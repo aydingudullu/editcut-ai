@@ -1,0 +1,568 @@
+import React, { useState } from 'react';
+import {
+  Camera,
+  Check,
+  Copy,
+  Download,
+  FileAudio,
+  FileCode2,
+  FileText,
+  Film,
+  FolderOpen,
+  Sparkles,
+  Subtitles,
+  Terminal,
+  Wand2,
+  X,
+} from 'lucide-react';
+import {
+  AiProviderId,
+  AiProviderStatus,
+  ExportFormat,
+  ExportResolution,
+  Language,
+  OllamaModelInfo,
+  ProjectState,
+  RuntimeCapabilities,
+} from '../types/studio';
+import { buildFfmpegExportCommand } from '../engine/storageBridge';
+import { getExportPixelDimensions } from '../engine/mp4ExportEngine';
+import { OllamaModelPicker } from './OllamaModelPicker';
+import { t } from '../i18n/translations';
+
+/* ==================== MAGIC AI & MCP MODAL ==================== */
+interface MagicModalProps {
+  lang: Language;
+  isOpen: boolean;
+  onClose: () => void;
+  activeProvider: AiProviderId;
+  aiProviders: AiProviderStatus[];
+  onSelectProvider: (id: AiProviderId) => void;
+  ollamaModel: string;
+  onSelectOllamaModel: (model: string) => void;
+  ollamaBaseUrl: string;
+  onChangeOllamaBaseUrl: (url: string) => void;
+  ollamaModels: OllamaModelInfo[];
+  ollamaReachable: boolean;
+  ollamaVia: 'browser' | 'server' | 'offline';
+  isLoadingOllamaModels: boolean;
+  onRefreshOllamaModels: () => void;
+  isApplying: boolean;
+  lastSummary: string | null;
+  lastError: string | null;
+  onRunGemini: (prompt: string) => void;
+  onRunLocal: (prompt: string) => void;
+}
+
+export const MagicModal: React.FC<MagicModalProps> = ({
+  lang,
+  isOpen,
+  onClose,
+  activeProvider,
+  aiProviders,
+  onSelectProvider,
+  ollamaModel,
+  onSelectOllamaModel,
+  ollamaBaseUrl,
+  onChangeOllamaBaseUrl,
+  ollamaModels,
+  ollamaReachable,
+  ollamaVia,
+  isLoadingOllamaModels,
+  onRefreshOllamaModels,
+  isApplying,
+  lastSummary,
+  lastError,
+  onRunGemini,
+  onRunLocal,
+}) => {
+  const [prompt, setPrompt] = useState('');
+  const [copiedMcp, setCopiedMcp] = useState(false);
+
+  if (!isOpen) return null;
+
+  const quickPrompts =
+    lang === 'tr'
+      ? [
+          'Dikey 9:16 doldur yap, kalın sarı kutu altyazı koy ve küfürleri buzlama ile biple',
+          'Müziğin ritmine göre kes, sıcak Kodachrome LUT uygula ve sesleri dengele',
+          'Sessizlikleri at (jump cut) ve oynatma kafasına yeni başlık katmanı ekle',
+          'Seçili klibi ters çevir, 1.25x hızlandır ve siyaha düşüş geçişi ekle',
+        ]
+      : [
+          'Switch to 9:16 vertical fill, bold yellow box captions, and bleep profanity with blur',
+          'Cut to the beat of music, apply warm Kodachrome LUT, and auto-balance audio',
+          'Jump cut silences and add a title layer at the playhead',
+          'Reverse selected clip, speed up 1.25x, and add dip to black transition',
+        ];
+
+  const mcpCurlSnippet = `curl -X POST http://localhost:3000/api/mcp/timeline/command \\
+  -H "Content-Type: application/json" \\
+  -d '{"source":"bashcut","action":{"type":"cut_to_beat"}}'`;
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
+      <div className="w-full max-w-2xl bg-[#111114] border border-[#27272E] rounded-lg overflow-hidden shadow-2xl">
+        <div className="px-5 py-3.5 border-b border-[#242429] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[#E5A93C]" />
+            <h2 className="text-sm font-semibold text-[#F4F4F5]">{t(lang, 'magicTitle')}</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 text-[#8E8E98] hover:text-white rounded transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-[#A1A1AA] leading-relaxed">{t(lang, 'magicSubtitle')}</p>
+            <div className="flex items-center bg-[#18181C] border border-[#242429] rounded p-0.5 shrink-0">
+              {(
+                ['gemini', 'openai', 'claude', 'ollama'] as AiProviderId[]
+              ).map((pid) => {
+                const st = aiProviders.find((p) => p.id === pid);
+                const label =
+                  pid === 'gemini'
+                    ? 'Gemini'
+                    : pid === 'openai'
+                      ? 'OpenAI'
+                      : pid === 'claude'
+                        ? 'Claude'
+                        : 'Ollama';
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    onClick={() => onSelectProvider(pid)}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                      activeProvider === pid
+                        ? 'bg-[#2A2A34] text-white'
+                        : 'text-[#8E8E98] hover:text-white'
+                    }`}
+                    title={st?.defaultModel}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {activeProvider === 'ollama' && (
+            <OllamaModelPicker
+              lang={lang}
+              selectedModel={ollamaModel}
+              onSelectModel={onSelectOllamaModel}
+              ollamaBaseUrl={ollamaBaseUrl}
+              onChangeBaseUrl={onChangeOllamaBaseUrl}
+              models={ollamaModels}
+              reachable={ollamaReachable}
+              via={ollamaVia}
+              isLoading={isLoadingOllamaModels}
+              onRefresh={onRefreshOllamaModels}
+              compact
+            />
+          )}
+
+          <textarea
+            rows={3}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder={t(lang, 'magicPlaceholder')}
+            className="w-full bg-[#09090B] border border-[#27272E] focus:border-[#E5A93C] rounded-md p-3 text-sm text-[#F4F4F5] placeholder:text-[#5A5A64] focus:outline-none resize-none"
+          />
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {quickPrompts.map((qp) => (
+              <button
+                key={qp}
+                type="button"
+                onClick={() => setPrompt(qp)}
+                className="text-left text-[11px] text-[#A1A1AA] hover:text-[#F4F4F5] bg-[#16161A] hover:bg-[#1E1E24] border border-[#242429] rounded px-2.5 py-2 transition-colors leading-snug"
+              >
+                {qp}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={!prompt.trim() || isApplying}
+              onClick={() => onRunLocal(prompt)}
+              className="px-3.5 py-2 text-xs font-medium bg-[#1B1B21] hover:bg-[#25252D] disabled:opacity-40 text-[#D4D4D8] border border-[#2A2A32] rounded-md transition-colors whitespace-nowrap"
+            >
+              {t(lang, 'magicLocalRun')}
+            </button>
+            <button
+              type="button"
+              disabled={!prompt.trim() || isApplying}
+              onClick={() => onRunGemini(prompt)}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#F4F4F5] hover:bg-white disabled:opacity-40 text-[#09090B] rounded-md transition-colors whitespace-nowrap"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              {isApplying ? t(lang, 'magicApplying') : t(lang, 'magicRun')}
+            </button>
+          </div>
+
+          {lastSummary && (
+            <div className="text-xs text-[#D4D4D8] bg-[#16201B] border border-[#234836] rounded px-3 py-2">
+              {lastSummary}
+            </div>
+          )}
+          {lastError && (
+            <div className="text-xs text-[#FCA5A5] bg-[#241316] border border-[#5C242B] rounded px-3 py-2">
+              {lastError}
+            </div>
+          )}
+
+          {/* Editroom MCP & bashcut Bridge */}
+          <div className="pt-4 border-t border-[#242429] space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[#D4D4D8]">
+                <Terminal className="w-3.5 h-3.5 text-[#8E8E98]" />
+                {t(lang, 'mcpBridgeTitle')}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(mcpCurlSnippet);
+                  setCopiedMcp(true);
+                  setTimeout(() => setCopiedMcp(false), 1800);
+                }}
+                className="flex items-center gap-1 text-[11px] text-[#8E8E98] hover:text-white transition-colors"
+              >
+                {copiedMcp ? <Check className="w-3 h-3 text-[#2FB37E]" /> : <Copy className="w-3 h-3" />}
+                {copiedMcp ? t(lang, 'copied') : 'Copy'}
+              </button>
+            </div>
+            <p className="text-[11px] text-[#8E8E98]">{t(lang, 'mcpBridgeDesc')}</p>
+            <pre className="bg-[#09090B] border border-[#242429] rounded p-2.5 text-[11px] font-mono text-[#A1A1AA] overflow-x-auto">
+              {mcpCurlSnippet}
+            </pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ==================== EXPORT STUDIO MODAL (MP4 WEBCODECS + VERTICAL + IN/OUT + WAV + PNG) ==================== */
+interface ExportModalProps {
+  lang: Language;
+  isOpen: boolean;
+  onClose: () => void;
+  project: ProjectState;
+  capabilities: RuntimeCapabilities;
+  isRendering: boolean;
+  renderProgress: number;
+  renderStage: string;
+  onExportVideo: (format: ExportFormat, resolution: ExportResolution, useInOut: boolean) => void;
+  onExportAudioWav: (useInOut: boolean) => void;
+  onExportFramePng: () => void;
+  onExportSrt: () => void;
+  onExportVtt: () => void;
+  onExportTxt: () => void;
+  onExportFcpxml: () => void;
+  onExportPremiereXml: () => void;
+  onExportProjectJson: () => void;
+  onImportProjectJson: (file: File) => void;
+}
+
+export const ExportModal: React.FC<ExportModalProps> = ({
+  lang,
+  isOpen,
+  onClose,
+  project,
+  capabilities,
+  isRendering,
+  renderProgress,
+  renderStage,
+  onExportVideo,
+  onExportAudioWav,
+  onExportFramePng,
+  onExportSrt,
+  onExportVtt,
+  onExportTxt,
+  onExportFcpxml,
+  onExportPremiereXml,
+  onExportProjectJson,
+  onImportProjectJson,
+}) => {
+  const [format, setFormat] = useState<ExportFormat>(capabilities.hasWebCodecs ? 'mp4' : 'webm');
+  const [resolution, setResolution] = useState<ExportResolution>('1080p');
+  const [useInOut, setUseInOut] = useState(
+    project.inOut.inPoint != null || project.inOut.outPoint != null
+  );
+  const [copiedFfmpeg, setCopiedFfmpeg] = useState(false);
+
+  if (!isOpen) return null;
+
+  const dims = getExportPixelDimensions(project.aspectRatio, resolution, project.cropFrame);
+  const hasInOut = project.inOut.inPoint != null || project.inOut.outPoint != null;
+  const ffmpegCmd = buildFfmpegExportCommand(project);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
+      <div className="w-full max-w-2xl max-h-[88vh] bg-[#111114] border border-[#27272E] rounded-lg overflow-hidden shadow-2xl flex flex-col">
+        <div className="px-5 py-3.5 border-b border-[#242429] flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2">
+            <Film className="w-4 h-4 text-[#E5A93C]" />
+            <h2 className="text-sm font-semibold text-[#F4F4F5]">{t(lang, 'exportTitle')}</h2>
+          </div>
+          <button
+            type="button"
+            disabled={isRendering}
+            onClick={onClose}
+            className="p-1 text-[#8E8E98] hover:text-white rounded transition-colors disabled:opacity-40"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {/* Sequence & Dimensions Metadata */}
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[#8E8E98] font-mono tabular-nums">
+            <span className="text-[#F4F4F5] font-sans font-medium">{project.name}</span>
+            <span aria-hidden="true">·</span>
+            <span>{project.aspectRatio} ({dims.width}×{dims.height})</span>
+            <span aria-hidden="true">·</span>
+            <span>{project.cropFrame.fitMode === 'fill' ? 'Fill' : 'Fit'}</span>
+            <span aria-hidden="true">·</span>
+            <span>{project.fps} fps</span>
+            <span aria-hidden="true">·</span>
+            <span>{project.targetLufs} LUFS</span>
+          </div>
+
+          {/* Primary Video Render Card */}
+          <div className="bg-[#16161A] border border-[#242429] rounded-md p-4 space-y-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Format Selector */}
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[#D4D4D8]">
+                  {lang === 'tr' ? 'Video Formatı' : 'Video Format'}
+                </p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!capabilities.hasWebCodecs}
+                    onClick={() => setFormat('mp4')}
+                    className={`py-1.5 px-2 text-xs font-medium rounded border transition-colors ${
+                      format === 'mp4'
+                        ? 'bg-[#22222A] border-[#E5A93C] text-white'
+                        : 'bg-[#111114] border-[#242429] text-[#8E8E98] disabled:opacity-35'
+                    }`}
+                  >
+                    MP4 (WebCodecs)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFormat('webm')}
+                    className={`py-1.5 px-2 text-xs font-medium rounded border transition-colors ${
+                      format === 'webm'
+                        ? 'bg-[#22222A] border-[#E5A93C] text-white'
+                        : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                    }`}
+                  >
+                    WebM (VP9)
+                  </button>
+                </div>
+              </div>
+
+              {/* Resolution Selector */}
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[#D4D4D8]">
+                  {lang === 'tr' ? 'Çözünürlük' : 'Resolution'}
+                  {project.aspectRatio === '9:16' && (
+                    <span className="ml-1.5 text-[10px] text-[#E5A93C]">
+                      (9:16 → 1080p önerilir)
+                    </span>
+                  )}
+                </p>
+                <div className="grid grid-cols-3 gap-1">
+                  {(['720p', '1080p', '4k'] as ExportResolution[]).map((res) => (
+                    <button
+                      key={res}
+                      type="button"
+                      onClick={() => setResolution(res)}
+                      className={`py-1.5 text-xs font-mono rounded border transition-colors ${
+                        resolution === res
+                          ? 'bg-[#22222A] border-[#E5A93C] text-white'
+                          : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                      }`}
+                    >
+                      {res.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {hasInOut && (
+              <label className="flex items-center gap-2 text-xs text-[#D4D4D8] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useInOut}
+                  onChange={(e) => setUseInOut(e.target.checked)}
+                  className="accent-[#E5A93C]"
+                />
+                {lang === 'tr'
+                  ? `Yalnızca In–Out aralığını dışa aktar (${(project.inOut.inPoint ?? 0).toFixed(1)}s – ${(project.inOut.outPoint ?? 0).toFixed(1)}s)`
+                  : `Export In–Out range only (${(project.inOut.inPoint ?? 0).toFixed(1)}s – ${(project.inOut.outPoint ?? 0).toFixed(1)}s)`}
+              </label>
+            )}
+
+            <div className="flex items-center justify-between gap-4 pt-1">
+              <p className="text-[11px] text-[#8E8E98]">
+                {lang === 'tr'
+                  ? 'Renk/.cube LUT, dikey kadraj, Harfiyen kinetik altyazı, ses miksajı ve 1 kHz bip tonu doğrudan tarayıcıda işlenir.'
+                  : 'Renders color/.cube LUT, vertical crop, Harfiyen kinetic captions, audio mix, and 1 kHz bleep locally in browser.'}
+              </p>
+              <button
+                type="button"
+                disabled={isRendering}
+                onClick={() => onExportVideo(format, resolution, useInOut && hasInOut)}
+                className="px-4 py-2 text-xs font-semibold bg-[#F4F4F5] hover:bg-white disabled:opacity-50 text-[#09090B] rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                {isRendering ? t(lang, 'rendering') : `${t(lang, 'startRender')} (.${format})`}
+              </button>
+            </div>
+
+            {isRendering && (
+              <div className="space-y-1">
+                <div className="h-1.5 bg-[#09090B] rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#E5A93C] transition-all duration-150"
+                    style={{ width: `${Math.round(renderProgress * 100)}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#A1A1AA]">
+                  <span className="truncate">{renderStage}</span>
+                  <span>{Math.round(renderProgress * 100)}%</span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Audio-Only WAV, PNG Frame Grab, Subtitles & Project Exports */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => onExportAudioWav(useInOut && hasInOut)}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+            >
+              <FileAudio className="w-3.5 h-3.5 text-[#2FB37E]" />
+              {t(lang, 'exportAudioWav')}
+            </button>
+            <button
+              type="button"
+              onClick={onExportFramePng}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+            >
+              <Camera className="w-3.5 h-3.5 text-[#60A5FA]" />
+              {t(lang, 'exportFramePng')}
+            </button>
+            <button
+              type="button"
+              onClick={onExportSrt}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+            >
+              <Subtitles className="w-3.5 h-3.5 text-[#E5A93C]" />
+              {t(lang, 'exportSrt')}
+            </button>
+            <button
+              type="button"
+              onClick={onExportVtt}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+            >
+              <Subtitles className="w-3.5 h-3.5 text-[#60A5FA]" />
+              {t(lang, 'exportVtt')}
+            </button>
+            <button
+              type="button"
+              onClick={onExportTxt}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+            >
+              <FileText className="w-3.5 h-3.5 text-[#A1A1AA]" />
+              {t(lang, 'exportTxt')}
+            </button>
+            <button
+              type="button"
+              onClick={onExportProjectJson}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 text-[#2FB37E]" />
+              {t(lang, 'exportProject')}
+            </button>
+          </div>
+
+          {/* Pro NLE Interchange (DaVinci Resolve / Final Cut Pro FCPXML & Adobe Premiere Pro XML) */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onExportFcpxml}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#16161B] hover:bg-[#202028] border border-[#2B2B36] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-[#E5A93C]" />
+              DaVinci / FCPX (.fcpxml)
+            </button>
+            <button
+              type="button"
+              onClick={onExportPremiereXml}
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#16161B] hover:bg-[#202028] border border-[#2B2B36] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-[#A78BFA]" />
+              Premiere Pro (.xml)
+            </button>
+          </div>
+
+          <label className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-[#16161A] hover:bg-[#1E1E24] border border-dashed border-[#2C2C36] rounded-md text-[#A1A1AA] hover:text-white transition-colors cursor-pointer">
+            <FolderOpen className="w-3.5 h-3.5" />
+            {lang === 'tr' ? 'Kayıtlı Proje İçe Aktar (.editroom.json)' : 'Import Project Bundle (.editroom.json)'}
+            <input
+              type="file"
+              accept=".json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  onImportProjectJson(file);
+                  e.target.value = '';
+                }
+              }}
+            />
+          </label>
+
+          {/* Tauri / Native FFmpeg Sidecar Command */}
+          <div className="pt-3 border-t border-[#242429] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-[#D4D4D8] flex items-center gap-1.5">
+                <FileCode2 className="w-3.5 h-3.5 text-[#8E8E98]" />
+                {t(lang, 'exportFfmpeg')}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(ffmpegCmd);
+                  setCopiedFfmpeg(true);
+                  setTimeout(() => setCopiedFfmpeg(false), 1800);
+                }}
+                className="flex items-center gap-1 text-[11px] text-[#E5A93C] hover:text-[#F5C15C]"
+              >
+                {copiedFfmpeg ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedFfmpeg ? t(lang, 'copied') : 'Copy'}
+              </button>
+            </div>
+            <pre className="bg-[#09090B] border border-[#242429] rounded p-2.5 text-[11px] font-mono text-[#A1A1AA] overflow-x-auto whitespace-pre-wrap break-all">
+              {ffmpegCmd}
+            </pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

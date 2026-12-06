@@ -1,0 +1,6 @@
+{
+  "name": "Editroom PC × Harfiyen",
+  "description": "Hafif PC video kurgu stüdyosu, kelime bazlı Harfiyen Türkçe konuşma tanıma, kinetik altyazı, sansür/bip motoru, Magic AI kurgu ve Tauri masaüstü desteği.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

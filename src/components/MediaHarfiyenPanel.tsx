@@ -1,0 +1,951 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  AlignLeft,
+  Clock,
+  Cpu,
+  FileUp,
+  FolderOpen,
+  Languages,
+  Plus,
+  RefreshCw,
+  Scissors,
+  Search,
+  Trash2,
+  User,
+  Wand2,
+  X,
+} from 'lucide-react';
+import {
+  AccuracyMode,
+  CaptionWord,
+  Language,
+  LocalModelId,
+  SpeakerProfile,
+  TargetLangCode,
+  TranscriptionLangCode,
+} from '../types/studio';
+import { formatTimecode } from '../engine/harfiyenEngine';
+import {
+  HARFIYEN_MODEL_SPECS,
+  SUPPORTED_LANGUAGES,
+} from '../engine/localModelEngine';
+
+interface MediaHarfiyenPanelProps {
+  lang: Language;
+  hasMedia: boolean;
+  captions: CaptionWord[];
+  translatedCaptions: CaptionWord[];
+  speakers: SpeakerProfile[];
+  currentTime: number;
+  selectedModel: LocalModelId;
+  accuracyMode: AccuracyMode;
+  transcriptionLang: TranscriptionLangCode;
+  targetTranslationLang: TargetLangCode;
+  onChangeTranscriptionLang: (code: TranscriptionLangCode) => void;
+  transcriptionTargetLabel: string;
+  transcriptionTargetDuration: number;
+  hasInOutRange: boolean;
+  isTranscribing: boolean;
+  transcribeProgress: number;
+  transcribeStage: string;
+  transcribeError: string | null;
+  onOpenFilePicker: () => void;
+  onImportSrtVtt: (file: File) => void;
+  onAlignPastedText: (rawText: string) => void;
+  onRunLocalModelTranscribe: () => void;
+  onRunGeminiTranscribe: () => void;
+  onSeek: (time: number) => void;
+  onUpdateWord: (id: string, patch: Partial<CaptionWord>) => void;
+  onTogglePhraseCut: (wordIds: string[], cut: boolean) => void;
+  onCyclePhraseSpeaker: (wordIds: string[]) => void;
+  onDeleteWord: (id: string) => void;
+  onUpdateTranslatedWord: (id: string, patch: Partial<CaptionWord>) => void;
+  onAddWord: () => void;
+  onOpenTextTools: () => void;
+}
+
+interface TranscriptPhraseGroup {
+  id: string;
+  startTime: number;
+  endTime: number;
+  speakerId?: string;
+  words: CaptionWord[];
+  translatedWords: CaptionWord[];
+}
+
+function formatShortDuration(sec: number, lang: Language): string {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (lang === 'tr') {
+    if (m === 0) return `${rem} sn`;
+    return rem === 0 ? `${m} dk` : `${m} dk ${rem} sn`;
+  }
+  if (m === 0) return `${rem}s`;
+  return rem === 0 ? `${m}m` : `${m}m ${rem}s`;
+}
+
+export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
+  lang,
+  hasMedia,
+  captions,
+  translatedCaptions,
+  speakers,
+  currentTime,
+  selectedModel,
+  accuracyMode,
+  transcriptionLang,
+  targetTranslationLang,
+  onChangeTranscriptionLang,
+  transcriptionTargetLabel,
+  transcriptionTargetDuration,
+  hasInOutRange,
+  isTranscribing,
+  transcribeProgress,
+  transcribeStage,
+  transcribeError,
+  onOpenFilePicker,
+  onImportSrtVtt,
+  onAlignPastedText,
+  onRunLocalModelTranscribe,
+  onRunGeminiTranscribe,
+  onSeek,
+  onUpdateWord,
+  onTogglePhraseCut,
+  onCyclePhraseSpeaker,
+  onDeleteWord,
+  onUpdateTranslatedWord,
+  onAddWord,
+  onOpenTextTools,
+}) => {
+  const srtInputRef = useRef<HTMLInputElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [textEditMode, setTextEditMode] = useState(false);
+  const [alignOpen, setAlignOpen] = useState(false);
+  const [alignDraft, setAlignDraft] = useState('');
+  const [editingWordId, setEditingWordId] = useState<string | null>(null);
+  const [editingTimingId, setEditingTimingId] = useState<string | null>(null);
+  const [editingTrId, setEditingTrId] = useState<string | null>(null);
+
+  const sourceBadge =
+    transcriptionLang === 'auto' ? (lang === 'tr' ? 'OTO' : 'AUTO') : transcriptionLang.toUpperCase();
+  const activeModelSpec = HARFIYEN_MODEL_SPECS.find((m) => m.id === selectedModel);
+  const censoredCount = captions.filter((w) => w.censored).length;
+  const cutCount = captions.filter((w) => w.cut).length;
+
+  const speakerMap = useMemo(
+    () => new Map(speakers.map((s) => [s.id, s])),
+    [speakers]
+  );
+
+  const normQuery = searchQuery.trim().toLocaleLowerCase('tr-TR');
+
+  // Group captions into readable Harfiyen phrase blocks with speaker boundaries & simultaneous translation
+  const phraseGroups = useMemo<TranscriptPhraseGroup[]>(() => {
+    if (captions.length === 0) return [];
+    const sorted = [...captions].sort((a, b) => a.startTime - b.startTime);
+    const filtered = normQuery
+      ? sorted.filter((w) => w.text.toLocaleLowerCase('tr-TR').includes(normQuery))
+      : sorted;
+
+    const groups: TranscriptPhraseGroup[] = [];
+    let current: CaptionWord[] = [];
+
+    const flush = () => {
+      if (current.length === 0) return;
+      const gStart = current[0].startTime;
+      const gEnd = current[current.length - 1].endTime;
+      const matchedTr = translatedCaptions.filter((tw) => {
+        const mid = (tw.startTime + tw.endTime) / 2;
+        return mid >= gStart - 0.12 && mid <= gEnd + 0.12;
+      });
+      groups.push({
+        id: current[0].id,
+        startTime: gStart,
+        endTime: gEnd,
+        speakerId: current[0].speakerId,
+        words: current,
+        translatedWords: matchedTr,
+      });
+      current = [];
+    };
+
+    for (let i = 0; i < filtered.length; i++) {
+      const w = filtered[i];
+      const prev = current[current.length - 1];
+      const gap = prev ? w.startTime - prev.endTime : 0;
+      const prevEndedSentence = prev ? /[.!?]$/.test(prev.text.trim()) : false;
+      const speakerChanged = prev && w.speakerId && prev.speakerId && w.speakerId !== prev.speakerId;
+
+      if (
+        current.length > 0 &&
+        (gap > 0.65 || prevEndedSentence || speakerChanged || current.length >= 6)
+      ) {
+        flush();
+      }
+      current.push(w);
+    }
+    flush();
+    return groups;
+  }, [captions, translatedCaptions, normQuery]);
+
+  const handlePrimaryTranscribe = () => {
+    if (selectedModel === 'gemini') {
+      onRunGeminiTranscribe();
+    } else {
+      onRunLocalModelTranscribe();
+    }
+  };
+
+  return (
+    <aside className="w-[312px] shrink-0 bg-[#111114] border-r border-[#242429] flex flex-col min-h-0 select-none">
+      {/* Hidden SRT / VTT Importer (UTF-8 + Windows-1254) */}
+      <input
+        ref={srtInputRef}
+        type="file"
+        accept=".srt,.vtt"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) {
+            onImportSrtVtt(f);
+            e.target.value = '';
+          }
+        }}
+      />
+
+      {/* Pure Harfiyen Top Header: "Transkript [TR]" */}
+      <div className="px-3.5 py-2.5 border-b border-[#242429] flex items-center justify-between gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <h2 className="text-[13px] font-semibold tracking-tight text-[#F4F4F5] truncate">
+            {lang === 'tr' ? 'Transkript' : 'Transcript'}
+          </h2>
+          <span className="text-[10px] font-mono text-[#8E8E98] shrink-0">{sourceBadge}</span>
+          {translatedCaptions.length > 0 && (
+            <span className="text-[10px] font-mono text-[#60A5FA] shrink-0">
+              → {targetTranslationLang.toUpperCase()}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => srtInputRef.current?.click()}
+            title={lang === 'tr' ? 'SRT / VTT Altyazı Aç' : 'Open SRT / VTT'}
+            className="p-1 text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22] rounded transition-colors"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAlignOpen((v) => !v)}
+            title={lang === 'tr' ? 'Metni Sese Hizala' : 'Align Script to Audio'}
+            className={`p-1 rounded transition-colors ${
+              alignOpen
+                ? 'bg-[#22222A] text-[#60A5FA]'
+                : 'text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22]'
+            }`}
+          >
+            <AlignLeft className="w-3.5 h-3.5" />
+          </button>
+
+          {captions.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => setTextEditMode((v) => !v)}
+                title={
+                  lang === 'tr'
+                    ? 'Metinden Kurgu Modu (tıklanan kelimeler videodan kesilir)'
+                    : 'Text-Based Edit Mode (click words to cut from video)'
+                }
+                className={`p-1 rounded transition-colors ${
+                  textEditMode
+                    ? 'bg-[#E5A93C] text-[#09090B]'
+                    : 'text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22]'
+                }`}
+              >
+                <Scissors className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchOpen((v) => !v);
+                  if (searchOpen) setSearchQuery('');
+                }}
+                title={lang === 'tr' ? 'Transkriptte ara' : 'Search transcript'}
+                className={`p-1 rounded transition-colors ${
+                  searchOpen
+                    ? 'bg-[#22222A] text-[#E5A93C]'
+                    : 'text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22]'
+                }`}
+              >
+                <Search className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={onAddWord}
+                title={lang === 'tr' ? 'Oynatma kafasına kelime ekle' : 'Add word at playhead'}
+                className="p-1 text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22] rounded transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={isTranscribing}
+                onClick={handlePrimaryTranscribe}
+                title={lang === 'tr' ? 'Yeniden yazıya dök' : 'Re-transcribe'}
+                className="p-1 text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22] disabled:opacity-40 rounded transition-colors"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isTranscribing ? 'animate-spin text-[#60A5FA]' : ''}`}
+                />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Harfiyen Inline "Metni Sese Hizala" Drawer */}
+      {alignOpen && (
+        <div className="p-3 border-b border-[#242429] bg-[#16161A] space-y-2 shrink-0">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-[#F4F4F5]">
+              {lang === 'tr' ? 'Metni Sese Hizala' : 'Align Script to Audio'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setAlignOpen(false)}
+              className="text-[#8E8E98] hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <p className="text-[10px] text-[#8E8E98] leading-snug">
+            {lang === 'tr'
+              ? 'Şarkı sözü, konuşma metni veya şiiri yapıştır. [Nakarat] başlıkları atlanır; kelimeler döküm zamanlarına hizalanır.'
+              : 'Paste lyrics or speech script. [Chorus] tags are skipped; words align to transcript timestamps.'}
+          </p>
+          <textarea
+            rows={4}
+            value={alignDraft}
+            onChange={(e) => setAlignDraft(e.target.value)}
+            placeholder={lang === 'tr' ? 'Doğru metni buraya yapıştırın...' : 'Paste exact script here...'}
+            className="w-full bg-[#0E0E12] border border-[#2C2C35] focus:border-[#3B82F6] rounded p-2 text-xs text-[#F4F4F5] placeholder:text-[#5A5A64] focus:outline-none resize-none"
+          />
+          <button
+            type="button"
+            disabled={!alignDraft.trim()}
+            onClick={() => {
+              onAlignPastedText(alignDraft);
+              setAlignDraft('');
+              setAlignOpen(false);
+            }}
+            className="harfiyen-primary-btn w-full py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded transition-colors"
+          >
+            {lang === 'tr' ? 'Zamanlara Hizala' : 'Align to Timestamps'}
+          </button>
+        </div>
+      )}
+
+      {/* Optional inline search bar when populated */}
+      {searchOpen && captions.length > 0 && (
+        <div className="px-3 py-2 border-b border-[#242429] flex items-center gap-1.5 shrink-0">
+          <Search className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
+          <input
+            autoFocus
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={lang === 'tr' ? 'Kelime ara...' : 'Filter words...'}
+            className="flex-1 min-w-0 bg-[#0E0E12] border border-[#2C2C35] focus:border-[#3B82F6] rounded px-2 py-1 text-xs text-[#F4F4F5] placeholder:text-[#5A5A64] focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="p-1 text-[#8E8E98] hover:text-white"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* EMPTY / READY STATE — Harfiyen Faithful Clean Flow */}
+      {captions.length === 0 ? (
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <p className="text-[12px] text-[#A1A1AA] leading-relaxed">
+            {lang === 'tr'
+              ? 'Yazıya dökmeden önce istersen kadrajı ayarla ve kullanacağın bölümü seç: zaman çizelgesindeki I ve O tuşlarıyla aralığı işaretle. Yalnızca seçili bölüm dökülür.'
+              : 'Before transcribing, adjust framing or mark an In/Out range (I / O keys on the timeline). Only the selected section is transcribed.'}
+          </p>
+
+          {/* Active File / Range Summary */}
+          <div className="text-[11px] text-[#8E8E98] space-y-1">
+            {hasMedia && transcriptionTargetLabel ? (
+              <>
+                <p className="font-medium text-[#D4D4D8] truncate" title={transcriptionTargetLabel}>
+                  {transcriptionTargetLabel}
+                </p>
+                <p className="font-mono tabular-nums">
+                  {hasInOutRange
+                    ? lang === 'tr'
+                      ? `Seçili bölüm, ${formatShortDuration(transcriptionTargetDuration, lang)}`
+                      : `Selected range, ${formatShortDuration(transcriptionTargetDuration, lang)}`
+                    : lang === 'tr'
+                      ? `Dosyanın tamamı, ${formatShortDuration(transcriptionTargetDuration, lang)}`
+                      : `Full file, ${formatShortDuration(transcriptionTargetDuration, lang)}`}
+                </p>
+              </>
+            ) : (
+              <div className="p-3 rounded-md border border-dashed border-[#2C2C35] bg-[#16161A] space-y-2">
+                <p className="text-[11px] text-[#A1A1AA]">
+                  {lang === 'tr'
+                    ? 'Henüz video veya ses dosyası yüklenmedi.'
+                    : 'No video or audio file loaded yet.'}
+                </p>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={onOpenFilePicker}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-[#1F1F26] hover:bg-[#2A2A34] border border-[#2F2F38] text-[#F4F4F5] rounded transition-colors"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[#60A5FA]" />
+                    {lang === 'tr' ? 'Dosya aç' : 'Open file'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => srtInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-[#1F1F26] hover:bg-[#2A2A34] border border-[#2F2F38] text-[#D4D4D8] rounded transition-colors"
+                  >
+                    <FileUp className="w-3.5 h-3.5 text-[#E5A93C]" />
+                    SRT/VTT
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Harfiyen Source Language Selector ("Videodaki dil") */}
+          <div className="flex items-center justify-between gap-2.5">
+            <label
+              htmlFor="harfiyen-video-lang"
+              className="text-xs text-[#A1A1AA] whitespace-nowrap shrink-0"
+            >
+              {lang === 'tr' ? 'Videodaki dil' : 'Video language'}
+            </label>
+            <select
+              id="harfiyen-video-lang"
+              value={transcriptionLang}
+              onChange={(e) => onChangeTranscriptionLang(e.target.value as TranscriptionLangCode)}
+              className="flex-1 min-w-0 bg-[#16161A] border border-[#2C2C35] focus:border-[#3B82F6] rounded-md px-2.5 py-1.5 text-xs text-[#F4F4F5] focus:outline-none"
+            >
+              <option value="auto">
+                {lang === 'tr' ? 'Otomatik Algıla' : 'Auto Detect'}
+              </option>
+              {SUPPORTED_LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {lang === 'tr' ? l.labelTr : l.labelEn}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Primary Harfiyen Action Button ("Yazıya dök") */}
+          <div className="space-y-2 pt-0.5">
+            <button
+              type="button"
+              disabled={isTranscribing || !hasMedia}
+              onClick={handlePrimaryTranscribe}
+              className="harfiyen-primary-btn inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors whitespace-nowrap shadow-sm"
+            >
+              {selectedModel === 'gemini' ? (
+                <Wand2 className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Cpu className="w-3.5 h-3.5 shrink-0" />
+              )}
+              {isTranscribing
+                ? `${transcribeProgress}% · ${transcribeStage || (lang === 'tr' ? 'İşleniyor...' : 'Processing...')}`
+                : lang === 'tr'
+                  ? 'Yazıya dök'
+                  : 'Transcribe'}
+            </button>
+
+            <div className="flex items-center justify-between text-[10px] text-[#71717A]">
+              <span className="font-mono truncate">
+                {activeModelSpec?.name ?? selectedModel} · {accuracyMode}
+              </span>
+              {selectedModel !== 'gemini' && hasMedia && (
+                <button
+                  type="button"
+                  disabled={isTranscribing}
+                  onClick={onRunGeminiTranscribe}
+                  className="text-[#60A5FA] hover:underline whitespace-nowrap shrink-0 ml-2"
+                >
+                  {lang === 'tr' ? 'Gemini AI ile' : 'Use Gemini AI'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {isTranscribing && (
+            <div className="space-y-1.5">
+              <div className="h-1.5 bg-[#1A1A20] rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#3B82F6] transition-all duration-150"
+                  style={{ width: `${Math.max(6, transcribeProgress)}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-[#8E8E98] leading-snug">{transcribeStage}</p>
+            </div>
+          )}
+
+          {transcribeError && (
+            <p className="text-[11px] text-[#FCA5A5] bg-[#E5484D]/10 border border-[#E5484D]/35 rounded-md px-2.5 py-2 leading-snug">
+              {transcribeError}
+            </p>
+          )}
+        </div>
+      ) : (
+        /* POPULATED TRANSCRIPT VIEW — Text-Edit Mode, Speakers, Precision Timing + Simultaneous Translation */
+        <div className="flex-1 flex flex-col min-h-0">
+          {/* Compact Status Bar */}
+          <div className="px-3.5 py-2 border-b border-[#242429] flex items-center justify-between gap-2 text-[11px] text-[#8E8E98] shrink-0">
+            <div className="flex items-center gap-1.5 font-mono tabular-nums truncate">
+              <span className="text-[#D4D4D8] font-medium">
+                {captions.length} {lang === 'tr' ? 'kelime' : 'words'}
+              </span>
+              {cutCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span className="text-[#E5A93C]">{cutCount} {lang === 'tr' ? 'kesik' : 'cut'}</span>
+                </>
+              )}
+              {censoredCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span className="text-[#FCA5A5]">{censoredCount} BIP</span>
+                </>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={onOpenTextTools}
+              className="flex items-center gap-1 text-[11px] font-medium text-[#60A5FA] hover:underline whitespace-nowrap shrink-0"
+            >
+              <Languages className="w-3 h-3" />
+              {lang === 'tr' ? 'Metin →' : 'Text →'}
+            </button>
+          </div>
+
+          {textEditMode && (
+            <div className="px-3.5 py-1.5 bg-[#262014] border-b border-[#8A6724]/50 text-[10px] text-[#F5D08A] flex items-center justify-between shrink-0">
+              <span>
+                {lang === 'tr'
+                  ? 'Kurgu modu açık: kelimeye tıkla → videodan kes / geri al'
+                  : 'Edit mode on: click any word to cut / restore from video'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setTextEditMode(false)}
+                className="font-semibold underline ml-2"
+              >
+                {lang === 'tr' ? 'Bitir' : 'Done'}
+              </button>
+            </div>
+          )}
+
+          {isTranscribing && (
+            <div className="px-3.5 py-2 border-b border-[#242429] space-y-1 shrink-0">
+              <div className="h-1.5 bg-[#1A1A20] rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#3B82F6] transition-all duration-150"
+                  style={{ width: `${Math.max(6, transcribeProgress)}%` }}
+                />
+              </div>
+              <p className="text-[10px] text-[#8E8E98] truncate">{transcribeStage}</p>
+            </div>
+          )}
+
+          {transcribeError && (
+            <div className="px-3 py-2 border-b border-[#242429] shrink-0">
+              <p className="text-[11px] text-[#FCA5A5] bg-[#E5484D]/10 border border-[#E5484D]/35 rounded px-2 py-1.5 leading-snug">
+                {transcribeError}
+              </p>
+            </div>
+          )}
+
+          {/* Phrase Blocks with Speaker Assignment, Phrase Scissors, Word Timing + Simultaneous Translation */}
+          <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+            {phraseGroups.map((group) => {
+              const isGroupActive =
+                currentTime >= group.startTime - 0.05 && currentTime <= group.endTime + 0.1;
+              const spk = group.speakerId ? speakerMap.get(group.speakerId) : undefined;
+              const allCut = group.words.every((w) => w.cut);
+              const groupWordIds = group.words.map((w) => w.id);
+
+              return (
+                <div
+                  key={group.id}
+                  className={`rounded-md border p-2.5 space-y-2 transition-colors ${
+                    allCut
+                      ? 'bg-[#121216] border-[#222228] opacity-65'
+                      : isGroupActive
+                        ? 'bg-[#191922] border-[#3B82F6]/70'
+                        : 'bg-[#16161A] border-[#242429] hover:border-[#32323D]'
+                  }`}
+                >
+                  {/* Group Start Timecode + Speaker + Phrase Scissors */}
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onSeek(group.startTime)}
+                        className="text-[10px] font-mono tabular-nums text-[#8E8E98] hover:text-[#60A5FA] transition-colors shrink-0"
+                      >
+                        {formatTimecode(group.startTime, 30)}
+                      </button>
+                      {spk && (
+                        <button
+                          type="button"
+                          onClick={() => onCyclePhraseSpeaker(groupWordIds)}
+                          title={
+                            lang === 'tr'
+                              ? 'Konuşmacıyı değiştirmek için tıklayın'
+                              : 'Click to reassign speaker'
+                          }
+                          style={{ color: spk.color }}
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold truncate hover:underline"
+                        >
+                          <User className="w-2.5 h-2.5 shrink-0" />
+                          {spk.name}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onTogglePhraseCut(groupWordIds, !allCut)}
+                        title={
+                          allCut
+                            ? lang === 'tr'
+                              ? 'Satırı videoya geri ekle'
+                              : 'Restore phrase to video'
+                            : lang === 'tr'
+                              ? 'Bütün satırı videodan kes'
+                              : 'Cut entire phrase from video'
+                        }
+                        className={`p-0.5 rounded transition-colors ${
+                          allCut
+                            ? 'text-[#E5A93C] bg-[#262014]'
+                            : 'text-[#5A5A64] hover:text-[#E5A93C]'
+                        }`}
+                      >
+                        <Scissors className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Interactive Words */}
+                  <div className="space-y-1">
+                    {group.words.map((word) => {
+                      const isActive =
+                        !word.cut &&
+                        currentTime >= word.startTime &&
+                        currentTime <= word.endTime + 0.05;
+                      const isEditing = editingWordId === word.id;
+                      const isTimingOpen = editingTimingId === word.id;
+
+                      return (
+                        <div key={word.id} className="space-y-1">
+                          <div
+                            className={`flex items-center gap-1 px-1.5 py-1 rounded text-xs transition-colors ${
+                              word.cut
+                                ? 'bg-[#121216] opacity-60'
+                                : isActive
+                                  ? 'bg-[#2563EB]/20 text-[#F4F4F5]'
+                                  : word.censored
+                                    ? 'bg-[#231417]'
+                                    : 'hover:bg-[#1E1E26]'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onSeek(word.startTime)}
+                              className="text-[10px] font-mono tabular-nums text-[#71717A] hover:text-[#F4F4F5] w-9 text-left shrink-0"
+                            >
+                              {word.startTime.toFixed(1)}s
+                            </button>
+
+                            {isEditing ? (
+                              <input
+                                autoFocus
+                                value={word.text}
+                                onChange={(e) => onUpdateWord(word.id, { text: e.target.value })}
+                                onBlur={() => setEditingWordId(null)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === 'Escape') {
+                                    setEditingWordId(null);
+                                  }
+                                }}
+                                className="flex-1 min-w-0 bg-[#0E0E12] border border-[#3B82F6] rounded px-1.5 py-0.5 text-xs text-[#F4F4F5] focus:outline-none"
+                              />
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  if (textEditMode || e.altKey) {
+                                    onUpdateWord(word.id, { cut: !word.cut });
+                                  } else {
+                                    onSeek(word.startTime);
+                                  }
+                                }}
+                                onDoubleClick={() => setEditingWordId(word.id)}
+                                title={
+                                  textEditMode
+                                    ? lang === 'tr'
+                                      ? 'Videodan kesmek / geri almak için tıkla'
+                                      : 'Click to cut / restore from video'
+                                    : lang === 'tr'
+                                      ? 'Atlamak için tıkla · Alt+tıkla kes · Çift tıkla düzenle'
+                                      : 'Click to seek · Alt+click to cut · Double-click to edit'
+                                }
+                                className={`flex-1 min-w-0 text-left truncate ${
+                                  word.cut
+                                    ? 'text-[#71717A] line-through'
+                                    : word.censored
+                                      ? 'text-[#FCA5A5] underline decoration-wavy decoration-[#E5A93C]'
+                                      : isActive
+                                        ? 'text-[#F4F4F5] font-semibold'
+                                        : 'text-[#E4E4E7]'
+                                }`}
+                              >
+                                {word.text}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingTimingId((prev) => (prev === word.id ? null : word.id))
+                              }
+                              title={lang === 'tr' ? 'Zamanlamayı düzenle' : 'Edit start/end timing'}
+                              className={`p-0.5 rounded transition-colors shrink-0 ${
+                                isTimingOpen
+                                  ? 'text-[#60A5FA] bg-[#22222A]'
+                                  : 'text-[#5A5A64] hover:text-[#D4D4D8]'
+                              }`}
+                            >
+                              <Clock className="w-3 h-3" />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => onUpdateWord(word.id, { censored: !word.censored })}
+                              title={lang === 'tr' ? 'Kelimeyi Biple / Sansürle' : 'Toggle Bleep'}
+                              className={`px-1 py-0.5 text-[9px] font-mono rounded transition-colors shrink-0 ${
+                                word.censored
+                                  ? 'bg-[#E5484D] text-white'
+                                  : 'text-[#5A5A64] hover:text-[#F4F4F5]'
+                              }`}
+                            >
+                              BIP
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => onDeleteWord(word.id)}
+                              className="p-0.5 text-[#5A5A64] hover:text-[#E5484D] transition-colors shrink-0"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+
+                          {/* Inline Harfiyen Precision Timing Editor with ±0.1s & "Şu an" */}
+                          {isTimingOpen && (
+                            <div className="mx-1.5 px-2 py-2 bg-[#0E0E12] border border-[#2C2C35] rounded space-y-1.5 text-[10px]">
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between text-[#8E8E98]">
+                                    <span>{lang === 'tr' ? 'Başlangıç' : 'Start'}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const val = Number(currentTime.toFixed(2));
+                                        onUpdateWord(word.id, {
+                                          startTime: val,
+                                          endTime: Number(Math.max(val + 0.08, word.endTime).toFixed(2)),
+                                        });
+                                      }}
+                                      className="text-[#60A5FA] hover:underline"
+                                    >
+                                      {lang === 'tr' ? 'Şu an' : 'Now'}
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        const step = e.shiftKey ? 0.5 : 0.1;
+                                        const val = Math.max(0, Number((word.startTime - step).toFixed(2)));
+                                        onUpdateWord(word.id, { startTime: val });
+                                      }}
+                                      className="px-1 py-0.5 bg-[#1B1B22] border border-[#2C2C35] rounded text-[#D4D4D8]"
+                                    >
+                                      −
+                                    </button>
+                                    <input
+                                      type="number"
+                                      step={0.05}
+                                      min={0}
+                                      value={word.startTime}
+                                      onChange={(e) => {
+                                        const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                        onUpdateWord(word.id, {
+                                          startTime: Number(val.toFixed(2)),
+                                          endTime: Number(Math.max(val + 0.08, word.endTime).toFixed(2)),
+                                        });
+                                      }}
+                                      className="w-full min-w-0 bg-[#16161A] border border-[#2C2C35] rounded px-1 py-0.5 font-mono text-[#F4F4F5] text-center focus:outline-none focus:border-[#3B82F6]"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        const step = e.shiftKey ? 0.5 : 0.1;
+                                        const val = Number((word.startTime + step).toFixed(2));
+                                        onUpdateWord(word.id, {
+                                          startTime: val,
+                                          endTime: Number(Math.max(val + 0.08, word.endTime).toFixed(2)),
+                                        });
+                                      }}
+                                      className="px-1 py-0.5 bg-[#1B1B22] border border-[#2C2C35] rounded text-[#D4D4D8]"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between text-[#8E8E98]">
+                                    <span>{lang === 'tr' ? 'Bitiş' : 'End'}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const val = Math.max(
+                                          word.startTime + 0.08,
+                                          Number(currentTime.toFixed(2))
+                                        );
+                                        onUpdateWord(word.id, { endTime: val });
+                                      }}
+                                      className="text-[#60A5FA] hover:underline"
+                                    >
+                                      {lang === 'tr' ? 'Şu an' : 'Now'}
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        const step = e.shiftKey ? 0.5 : 0.1;
+                                        const val = Math.max(
+                                          word.startTime + 0.08,
+                                          Number((word.endTime - step).toFixed(2))
+                                        );
+                                        onUpdateWord(word.id, { endTime: val });
+                                      }}
+                                      className="px-1 py-0.5 bg-[#1B1B22] border border-[#2C2C35] rounded text-[#D4D4D8]"
+                                    >
+                                      −
+                                    </button>
+                                    <input
+                                      type="number"
+                                      step={0.05}
+                                      min={word.startTime + 0.08}
+                                      value={word.endTime}
+                                      onChange={(e) => {
+                                        const val = Math.max(
+                                          word.startTime + 0.08,
+                                          parseFloat(e.target.value) || word.startTime + 0.1
+                                        );
+                                        onUpdateWord(word.id, { endTime: Number(val.toFixed(2)) });
+                                      }}
+                                      className="w-full min-w-0 bg-[#16161A] border border-[#2C2C35] rounded px-1 py-0.5 font-mono text-[#F4F4F5] text-center focus:outline-none focus:border-[#3B82F6]"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        const step = e.shiftKey ? 0.5 : 0.1;
+                                        const val = Number((word.endTime + step).toFixed(2));
+                                        onUpdateWord(word.id, { endTime: val });
+                                      }}
+                                      className="px-1 py-0.5 bg-[#1B1B22] border border-[#2C2C35] rounded text-[#D4D4D8]"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Simultaneous Synchronized Translation Line (T2) */}
+                  {group.translatedWords.length > 0 && (
+                    <div className="pt-1.5 border-t border-[#242429] space-y-1">
+                      <div className="flex items-center gap-1 text-[10px] font-mono text-[#60A5FA]">
+                        <Languages className="w-3 h-3 shrink-0" />
+                        <span>{targetTranslationLang.toUpperCase()}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {group.translatedWords.map((tw) => {
+                          const isTrEditing = editingTrId === tw.id;
+                          return isTrEditing ? (
+                            <input
+                              key={tw.id}
+                              autoFocus
+                              value={tw.text}
+                              onChange={(e) =>
+                                onUpdateTranslatedWord(tw.id, { text: e.target.value })
+                              }
+                              onBlur={() => setEditingTrId(null)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === 'Escape') setEditingTrId(null);
+                              }}
+                              className="w-24 bg-[#0E0E12] border border-[#3B82F6] rounded px-1.5 py-0.5 text-[11px] text-[#93C5FD] focus:outline-none"
+                            />
+                          ) : (
+                            <button
+                              key={tw.id}
+                              type="button"
+                              onClick={() => onSeek(tw.startTime)}
+                              onDoubleClick={() => setEditingTrId(tw.id)}
+                              title={
+                                lang === 'tr'
+                                  ? 'Çeviriyi düzenlemek için çift tıkla'
+                                  : 'Double-click to edit translation'
+                              }
+                              className="text-[11px] text-[#93C5FD] hover:text-white hover:bg-[#1E293B] px-1 py-0.5 rounded transition-colors text-left"
+                            >
+                              {tw.text}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+};

@@ -1,0 +1,345 @@
+@import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-obsidian: #09090B;
+  --color-surface: #111114;
+  --color-elevated: #18181C;
+  --color-hairline: #242429;
+  --color-hairline-strong: #32323A;
+  --color-studio-text: #F4F4F5;
+  --color-studio-muted: #8E8E98;
+  --color-studio-accent: #3B82F6;
+  --color-studio-amber: #E5A93C;
+  --color-studio-crimson: #E5484D;
+  --color-studio-emerald: #2FB37E;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #09090b;
+    color: #f4f4f5;
+    font-family: var(--font-sans);
+    letter-spacing: 0.005em;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Precision Studio Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #09090b;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27272d;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3a3a44;
+}
+
+/* Precision Range Sliders for Color Grading & Mixing */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  height: 18px;
+}
+
+input[type="range"].studio-slider::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 2px;
+  background: #27272e;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  background: #f4f4f5;
+  border: 1px solid #09090b;
+  margin-top: -4px;
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 120ms ease;
+}
+
+input[type="range"].studio-slider:hover::-webkit-slider-thumb {
+  background: #ffffff;
+  transform: scale(1.15);
+}
+
+input[type="range"].studio-slider:focus-visible {
+  outline: none;
+}
+
+input[type="range"].studio-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px #3b82f6;
+}
+
+/* ============================================================================
+   COMPREHENSIVE LIGHT EDITORIAL STUDIO THEME (html[data-theme="light"])
+   Every panel, timeline lane, select, input, button, and clip adapts cleanly
+   while keeping the video monitor canvas matte black (#050507) for color accuracy.
+   ============================================================================ */
+html[data-theme="light"] {
+  color-scheme: light;
+}
+
+html[data-theme="light"],
+html[data-theme="light"] body,
+html[data-theme="light"] #root {
+  background-color: #f1f3f7;
+  color: #111827;
+}
+
+/* Base Canvas, Timeline & Elevated Panel Surfaces */
+html[data-theme="light"] .bg-\[\#09090B\],
+html[data-theme="light"] .bg-\[\#0A0A0D\] {
+  background-color: #eef1f6 !important;
+}
+html[data-theme="light"] .bg-\[\#0B0B0E\],
+html[data-theme="light"] .bg-\[\#0E0E11\],
+html[data-theme="light"] .bg-\[\#0E0E12\] {
+  background-color: #ffffff !important;
+}
+html[data-theme="light"] .bg-\[\#111114\],
+html[data-theme="light"] .bg-\[\#111114\]\/92,
+html[data-theme="light"] .bg-\[\#121216\],
+html[data-theme="light"] .bg-\[\#131318\]\/95 {
+  background-color: #ffffff !important;
+}
+html[data-theme="light"] .bg-\[\#141418\],
+html[data-theme="light"] .bg-\[\#16161A\],
+html[data-theme="light"] .bg-\[\#16161B\],
+html[data-theme="light"] .bg-\[\#18181C\],
+html[data-theme="light"] .bg-\[\#18181E\],
+html[data-theme="light"] .bg-\[\#181820\],
+html[data-theme="light"] .bg-\[\#1A1A22\] {
+  background-color: #f6f7fa !important;
+}
+html[data-theme="light"] .bg-\[\#0F2133\],
+html[data-theme="light"] .bg-\[\#0F273B\] {
+  background-color: #e0f2fe !important;
+  color: #0369a1 !important;
+}
+html[data-theme="light"] .bg-\[\#261E0F\] {
+  background-color: #fef3c7 !important;
+  color: #92400e !important;
+}
+html[data-theme="light"] .bg-\[\#1B1B21\],
+html[data-theme="light"] .bg-\[\#1B1B22\],
+html[data-theme="light"] .bg-\[\#1C1C22\],
+html[data-theme="light"] .bg-\[\#1D1D24\],
+html[data-theme="light"] .bg-\[\#1E1E24\],
+html[data-theme="light"] .bg-\[\#1E1E26\],
+html[data-theme="light"] .bg-\[\#1F1F26\] {
+  background-color: #ebeef4 !important;
+}
+html[data-theme="light"] .bg-\[\#222228\],
+html[data-theme="light"] .bg-\[\#22222A\],
+html[data-theme="light"] .bg-\[\#22222C\],
+html[data-theme="light"] .bg-\[\#24242C\],
+html[data-theme="light"] .bg-\[\#25252D\],
+html[data-theme="light"] .bg-\[\#26262E\],
+html[data-theme="light"] .bg-\[\#2A2A34\] {
+  background-color: #e1e6f0 !important;
+}
+html[data-theme="light"] .bg-\[\#27272E\],
+html[data-theme="light"] .bg-\[\#2E2E38\],
+html[data-theme="light"] .bg-\[\#32323D\] {
+  background-color: #d5dce8 !important;
+}
+
+/* Native Form Controls (Selects, Inputs, Textareas) — never dark in Light Theme! */
+html[data-theme="light"] select,
+html[data-theme="light"] input[type="text"],
+html[data-theme="light"] input[type="number"],
+html[data-theme="light"] input[type="search"],
+html[data-theme="light"] textarea {
+  background-color: #ffffff !important;
+  color: #111827 !important;
+  border-color: #cbd2df !important;
+}
+html[data-theme="light"] select option {
+  background-color: #ffffff;
+  color: #111827;
+}
+
+/* Primary High-Contrast Action Buttons (e.g. "Yazıya dök", "Dışa aktar") — Crisp Harfiyen Blue in Light Mode */
+html[data-theme="light"] .bg-\[\#F4F4F5\],
+html[data-theme="light"] .studio-primary-btn {
+  background-color: #2563eb !important;
+  color: #ffffff !important;
+  border-color: #1d4ed8 !important;
+}
+html[data-theme="light"] .bg-\[\#F4F4F5\]:hover,
+html[data-theme="light"] .studio-primary-btn:hover {
+  background-color: #1d4ed8 !important;
+  color: #ffffff !important;
+}
+html[data-theme="light"] .bg-\[\#F4F4F5\] svg,
+html[data-theme="light"] .studio-primary-btn svg {
+  color: #ffffff !important;
+}
+
+/* Tinted Semantic Cards & Timeline Clips in Light Mode */
+html[data-theme="light"] .bg-\[\#172133\] {
+  background-color: #dbeafe !important;
+  border-color: #93c5fd !important;
+}
+html[data-theme="light"] .bg-\[\#122620\],
+html[data-theme="light"] .bg-\[\#13261F\],
+html[data-theme="light"] .bg-\[\#172821\] {
+  background-color: #d1fae5 !important;
+  border-color: #6ee7b7 !important;
+  color: #065f46 !important;
+}
+html[data-theme="light"] .bg-\[\#262014\] {
+  background-color: #fef3c7 !important;
+  border-color: #f59e0b !important;
+  color: #92400e !important;
+}
+html[data-theme="light"] .bg-\[\#162536\],
+html[data-theme="light"] .bg-\[\#152338\],
+html[data-theme="light"] .bg-\[\#132238\] {
+  background-color: #e0f2fe !important;
+  border-color: #38bdf8 !important;
+  color: #075985 !important;
+}
+html[data-theme="light"] .bg-\[\#191922\] {
+  background-color: #eef2ff !important;
+  border-color: #93c5fd !important;
+}
+html[data-theme="light"] .bg-\[\#221933\] {
+  background-color: #ede9fe !important;
+  border-color: #a78bfa !important;
+}
+html[data-theme="light"] .bg-\[\#261D17\] {
+  background-color: #ffedd5 !important;
+  border-color: #fb923c !important;
+}
+html[data-theme="light"] .bg-\[\#231417\],
+html[data-theme="light"] .bg-\[\#241316\],
+html[data-theme="light"] .bg-\[\#26181A\],
+html[data-theme="light"] .bg-\[\#36161B\] {
+  background-color: #fee2e2 !important;
+  border-color: #f87171 !important;
+  color: #991b1b !important;
+}
+
+/* Hairline Borders in Light Mode */
+html[data-theme="light"] .border-\[\#1A1A20\],
+html[data-theme="light"] .border-\[\#1D1D22\],
+html[data-theme="light"] .border-\[\#222228\],
+html[data-theme="light"] .border-\[\#242429\],
+html[data-theme="light"] .border-\[\#26262F\],
+html[data-theme="light"] .border-\[\#27272E\],
+html[data-theme="light"] .border-\[\#2A2A32\],
+html[data-theme="light"] .border-\[\#2B2B33\],
+html[data-theme="light"] .border-\[\#2C2C34\],
+html[data-theme="light"] .border-\[\#2C2C35\],
+html[data-theme="light"] .border-\[\#2D2D36\],
+html[data-theme="light"] .border-\[\#2E2E38\],
+html[data-theme="light"] .border-\[\#2F2F38\],
+html[data-theme="light"] .border-\[\#32323D\] {
+  border-color: #d4dae5 !important;
+}
+html[data-theme="light"] .divide-\[\#222228\] > :not(:last-child) {
+  border-color: #e2e6ef !important;
+}
+
+/* Typography Ink in Light Mode */
+html[data-theme="light"] .text-\[\#F4F4F5\],
+html[data-theme="light"] .text-white {
+  color: #111827 !important;
+}
+html[data-theme="light"] .text-\[\#E4E4E7\],
+html[data-theme="light"] .text-\[\#D4D4D8\] {
+  color: #1f2937 !important;
+}
+html[data-theme="light"] .text-\[\#A1A1AA\],
+html[data-theme="light"] .text-\[\#8E8E98\] {
+  color: #4b5563 !important;
+}
+html[data-theme="light"] .text-\[\#71717A\],
+html[data-theme="light"] .text-\[\#5A5A64\] {
+  color: #6b7280 !important;
+}
+html[data-theme="light"] .text-\[\#F5D08A\] {
+  color: #92400e !important;
+}
+html[data-theme="light"] .text-\[\#6EE7B7\] {
+  color: #047857 !important;
+}
+html[data-theme="light"] .text-\[\#93C5FD\],
+html[data-theme="light"] .text-\[\#BFDBFE\] {
+  color: #1d4ed8 !important;
+}
+html[data-theme="light"] .text-\[\#FCA5A5\] {
+  color: #b91c1c !important;
+}
+
+/* Preserve white text on solid accent buttons & dark video monitor */
+html[data-theme="light"] .bg-\[\#E5484D\],
+html[data-theme="light"] .bg-\[\#1D4ED8\],
+html[data-theme="light"] .bg-\[\#2563EB\],
+html[data-theme="light"] .bg-\[\#4F46E5\],
+html[data-theme="light"] .harfiyen-primary-btn,
+html[data-theme="light"] .harfiyen-primary-btn *,
+html[data-theme="light"] .studio-keep-dark {
+  color: #ffffff !important;
+}
+html[data-theme="light"] .studio-video-stage {
+  background-color: #050507 !important;
+  border-color: #c5cbd8 !important;
+}
+html[data-theme="light"] .studio-keep-amber-ink {
+  color: #09090b !important;
+}
+
+/* Light Mode Sliders & Scrollbars */
+html[data-theme="light"] ::-webkit-scrollbar-track {
+  background: #eceef2;
+}
+html[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: #c5cbd8;
+}
+html[data-theme="light"] input[type="range"].studio-slider::-webkit-slider-runnable-track {
+  background: #cfd4e0;
+}
+html[data-theme="light"] input[type="range"].studio-slider::-webkit-slider-thumb {
+  background: #2563eb;
+  border-color: #ffffff;
+}
