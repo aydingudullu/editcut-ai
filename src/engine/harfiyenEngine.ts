@@ -1,11 +1,27 @@
-import { CaptionWord, CensorMode, Language, MagicAction, SpeakerProfile } from '../types/studio';
+import {
+  CaptionWord,
+  CensorMode,
+  Language,
+  MagicAction,
+  ProfanitySensitivity,
+  SpeakerProfile,
+} from '../types/studio';
 
-// Curated Turkish & English profanity / sensitive dictionary for Harfiyen auto-bleep
-const PROFANITY_LIST = new Set([
+// Curated Turkish & English profanity / sensitive dictionary tiered by sensitivity (low / medium / high)
+const PROFANITY_LOW_CORE = new Set([
   'amk',
   'aq',
   'siktir',
   'sik',
+  'fuck',
+  'fucking',
+  'shit',
+  'bullshit',
+  'bitch',
+  'asshole',
+]);
+
+const PROFANITY_MEDIUM_EXTRA = new Set([
   'lanet',
   'bok',
   'boktan',
@@ -13,21 +29,28 @@ const PROFANITY_LIST = new Set([
   'aptal',
   'gerizekalı',
   'gerizekali',
-  'saçmalık',
-  'zırva',
-  'oha',
-  'yuh',
   'damn',
-  'shit',
-  'fuck',
-  'fucking',
   'crap',
-  'hell',
-  'bullshit',
   'idiot',
   'stupid',
-  'bitch',
-  'asshole',
+]);
+
+const PROFANITY_HIGH_EXTRA = new Set([
+  'saçmalık',
+  'sacmalik',
+  'zırva',
+  'zirva',
+  'oha',
+  'yuh',
+  'lan',
+  'ulan',
+  'dangalak',
+  'pislik',
+  'rezil',
+  'hell',
+  'suck',
+  'sucks',
+  'wtf',
 ]);
 
 export function normalizeWordToken(word: string): string {
@@ -37,19 +60,45 @@ export function normalizeWordToken(word: string): string {
     .trim();
 }
 
-export function isProfaneWord(word: string, customProfanity: string[] = []): boolean {
+export function isProfaneWord(
+  word: string,
+  customProfanity: string[] = [],
+  sensitivity: ProfanitySensitivity = 'medium'
+): boolean {
   const clean = normalizeWordToken(word);
   if (!clean) return false;
-  if (PROFANITY_LIST.has(clean)) return true;
+
   for (const custom of customProfanity) {
     const normCustom = normalizeWordToken(custom);
-    if (normCustom && (clean === normCustom || (normCustom.length >= 3 && clean.startsWith(normCustom)))) {
+    if (!normCustom) continue;
+    if (
+      clean === normCustom ||
+      (normCustom.length >= 3 && clean.startsWith(normCustom)) ||
+      (sensitivity === 'high' && normCustom.length >= 3 && clean.includes(normCustom))
+    ) {
       return true;
     }
   }
-  for (const bad of PROFANITY_LIST) {
-    if (bad.length >= 4 && clean.startsWith(bad)) {
-      return true;
+
+  const activeLists: Set<string>[] = [PROFANITY_LOW_CORE];
+  if (sensitivity === 'medium' || sensitivity === 'high') {
+    activeLists.push(PROFANITY_MEDIUM_EXTRA);
+  }
+  if (sensitivity === 'high') {
+    activeLists.push(PROFANITY_HIGH_EXTRA);
+  }
+
+  const minPrefixLen = sensitivity === 'low' ? 5 : sensitivity === 'medium' ? 4 : 3;
+
+  for (const list of activeLists) {
+    if (list.has(clean)) return true;
+    for (const bad of list) {
+      if (bad.length >= minPrefixLen && clean.startsWith(bad)) {
+        return true;
+      }
+      if (sensitivity === 'high' && bad.length >= 4 && clean.includes(bad)) {
+        return true;
+      }
     }
   }
   return false;
@@ -198,6 +247,75 @@ export function exportToPlainText(
     if (token) chunks.push(token);
   }
   return chunks.join(' ').replace(/\s+\n/g, '\n').trim();
+}
+
+export function exportDualSubtitles(
+  primaryWords: CaptionWord[],
+  secondaryWords: CaptionWord[],
+  format: 'srt' | 'vtt' | 'txt',
+  wordsPerLine: number,
+  censorMode: CensorMode,
+  speakers: SpeakerProfile[] = []
+): string {
+  const activePrimary = primaryWords.filter((w) => !w.cut);
+  const activeSecondary = secondaryWords.filter((w) => !w.cut);
+  const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
+  const primaryLines = groupWordsIntoLines(activePrimary, wordsPerLine);
+
+  const renderWord = (w: CaptionWord) =>
+    w.censored
+      ? formatCensoredText(
+          w.text,
+          censorMode === 'blur' || censorMode === 'bar' ? 'stars' : censorMode
+        )
+      : w.text;
+
+  const findOverlappingSecondary = (start: number, end: number): string => {
+    const matched = activeSecondary.filter((w) => {
+      const mid = (w.startTime + w.endTime) * 0.5;
+      return mid >= start - 0.15 && mid <= end + 0.15;
+    });
+    return matched.map(renderWord).filter(Boolean).join(' ').trim();
+  };
+
+  if (format === 'txt') {
+    return primaryLines
+      .map((line) => {
+        const start = line[0].startTime;
+        const end = line[line.length - 1].endTime;
+        const spkName = line[0].speakerId ? speakerMap.get(line[0].speakerId) : undefined;
+        const top = line.map(renderWord).filter(Boolean).join(' ');
+        const bottom = findOverlappingSecondary(start, end);
+        const head = spkName ? `${spkName}: ` : '';
+        return bottom ? `${head}${top}\n${bottom}` : `${head}${top}`;
+      })
+      .join('\n\n')
+      .trim();
+  }
+
+  let lastSpeakerId: string | undefined;
+  const cues = primaryLines.map((line, idx) => {
+    const start = line[0].startTime;
+    const end = line[line.length - 1].endTime;
+    const spkId = line[0].speakerId;
+    const spkName = spkId ? speakerMap.get(spkId) : undefined;
+    const top = line.map(renderWord).filter(Boolean).join(' ');
+    const bottom = findOverlappingSecondary(start, end);
+
+    if (format === 'vtt') {
+      const firstLine = spkName ? `<v ${spkName}>${top}` : top;
+      const body = bottom ? `${firstLine}\n${bottom}` : firstLine;
+      return `${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)}\n${body}\n`;
+    }
+
+    const prefix =
+      spkId && spkId !== lastSpeakerId && spkName ? `${spkName}: ` : '';
+    if (spkId) lastSpeakerId = spkId;
+    const body = bottom ? `${prefix}${top}\n${bottom}` : `${prefix}${top}`;
+    return `${idx + 1}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${body}\n`;
+  });
+
+  return format === 'vtt' ? `WEBVTT\n\n${cues.join('\n')}` : cues.join('\n');
 }
 
 function parseTimestampToSec(raw: string): number {
@@ -512,36 +630,108 @@ export function applyTurkishNumberRules(
   return out;
 }
 
+// Helper: compute Goertzel band energy at frequency fHz on 16kHz PCM window
+function goertzelBandPower(pcm: Float32Array, start: number, len: number, sr: number, fHz: number): number {
+  const end = Math.min(pcm.length, start + len);
+  const n = end - start;
+  if (n < 16) return 0;
+  const omega = (2 * Math.PI * fHz) / sr;
+  const coeff = 2 * Math.cos(omega);
+  let s1 = 0;
+  let s2 = 0;
+  for (let i = start; i < end; i++) {
+    const s0 = pcm[i] + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+  const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+  return Math.max(0, power) / (n * n);
+}
+
+// Helper: estimate fundamental pitch F0 (75..340 Hz) via normalized autocorrelation on 16kHz PCM
+function estimatePitchF0Hz(pcm: Float32Array, start: number, end: number, sr: number): number {
+  const winLen = Math.min(1024, end - start);
+  if (winLen < 320) return 155;
+  // Pick the highest-energy 64ms frame inside the utterance for crisp voiced pitch
+  const stride = Math.max(256, Math.floor((end - start - winLen) / 6));
+  let bestOff = start;
+  let bestEnergy = -1;
+  for (let off = start; off + winLen <= end; off += stride) {
+    let e = 0;
+    for (let i = 0; i < winLen; i += 2) {
+      const v = pcm[off + i];
+      e += v * v;
+    }
+    if (e > bestEnergy) {
+      bestEnergy = e;
+      bestOff = off;
+    }
+  }
+  if (bestEnergy < 1e-5) return 155;
+
+  const minLag = Math.max(24, Math.floor(sr / 340)); // ~47 samples @ 16kHz
+  const maxLag = Math.min(Math.floor(winLen * 0.48), Math.ceil(sr / 75)); // ~213 samples @ 16kHz
+  let zeroLag = 0;
+  const corrLen = winLen - maxLag;
+  for (let i = 0; i < corrLen; i++) {
+    const v = pcm[bestOff + i];
+    zeroLag += v * v;
+  }
+  if (zeroLag < 1e-6) return 155;
+
+  let bestLag = Math.round(sr / 155);
+  let bestCorr = -1;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let acc = 0;
+    for (let i = 0; i < corrLen; i += 2) {
+      acc += pcm[bestOff + i] * pcm[bestOff + i + lag];
+    }
+    const normCorr = (acc * 2) / zeroLag;
+    if (normCorr > bestCorr) {
+      bestCorr = normCorr;
+      bestLag = lag;
+    }
+  }
+  return bestCorr > 0.22 ? sr / bestLag : 155;
+}
+
 /**
- * Browser-native Speaker Diarization (Acoustic Spectral-Centroid + Pitch-Energy Clustering).
- * Segments transcript into utterances, extracts voice timbre features from PCM audio (if available),
- * and clusters into k speakers ("Konuşmacı 1", "Konuşmacı 2", ...).
+ * Harfiyen-grade Browser-Native Speaker Diarization:
+ * - Uses cached 16kHz mono PCM (works smoothly even on 90-minute MP4 videos!)
+ * - Extracts 6D acoustic voice timbre vector per utterance:
+ *   [Pitch F0 (75-340Hz), Band1 (100-350Hz), Band2 (350-1000Hz), Band3 (1-2.5kHz), Band4 (2.5-5kHz), ZCR]
+ * - Auto-selects speaker count k ∈ {2, 3, 4} via silhouette score when requestedSpeakers === 0
+ * - Applies turn-coherence smoothing & assigns pitch-matched default Turkish neural voices!
  */
 export async function diarizeCaptionsFromAudio(
   words: CaptionWord[],
   audioBlob: Blob | null,
-  requestedSpeakers: number, // 0 = auto (2)
-  lang: Language
+  requestedSpeakers: number, // 0 = auto (2..4)
+  lang: Language,
+  opts?: { cacheKey?: string; fallbackUrl?: string }
 ): Promise<{ words: CaptionWord[]; speakers: SpeakerProfile[] }> {
   const palette = ['#E5A93C', '#2FB37E', '#38BDF8', '#A78BFA', '#F472B6', '#FB923C'];
-  const k = Math.max(2, Math.min(6, requestedSpeakers > 0 ? requestedSpeakers : 2));
-  const speakers: SpeakerProfile[] = Array.from({ length: k }, (_, idx) => ({
-    id: `spk_${idx + 1}`,
-    name: lang === 'tr' ? `Konuşmacı ${idx + 1}` : `Speaker ${idx + 1}`,
-    color: palette[idx % palette.length],
-  }));
-
   const sorted = [...words].sort((a, b) => a.startTime - b.startTime);
-  if (sorted.length === 0) return { words, speakers };
+  if (sorted.length === 0) {
+    const fallbackK = Math.max(2, Math.min(6, requestedSpeakers > 0 ? requestedSpeakers : 2));
+    return {
+      words,
+      speakers: Array.from({ length: fallbackK }, (_, idx) => ({
+        id: `spk_${idx + 1}`,
+        name: lang === 'tr' ? `Konuşmacı ${idx + 1}` : `Speaker ${idx + 1}`,
+        color: palette[idx % palette.length],
+      })),
+    };
+  }
 
-  // Group into utterance phrases separated by >0.55s pause or sentence punctuation
+  // Group into utterance phrases separated by >0.48s pause or sentence punctuation
   const phrases: CaptionWord[][] = [];
   let cur: CaptionWord[] = [];
   for (const w of sorted) {
     const prev = cur[cur.length - 1];
     if (
       cur.length > 0 &&
-      (w.startTime - prev.endTime > 0.55 || /[.!?]$/.test(prev.text.trim()) || cur.length >= 10)
+      (w.startTime - prev.endTime > 0.48 || /[.!?…]$/.test(prev.text.trim()) || cur.length >= 12)
     ) {
       phrases.push(cur);
       cur = [];
@@ -550,52 +740,150 @@ export async function diarizeCaptionsFromAudio(
   }
   if (cur.length > 0) phrases.push(cur);
 
-  // Extract lightweight acoustic voice fingerprint [zeroCrossingRate, rms, lowMidRatio] per phrase
-  let features: Array<[number, number, number]> | null = null;
+  // Extract 6D acoustic voice embedding per phrase from 16kHz PCM (supports huge files cleanly!)
+  let features: number[][] | null = null;
+  let rawPitches: number[] | null = null;
+
   if (audioBlob) {
     try {
-      const ab = await audioBlob.arrayBuffer();
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      const decoded = await ctx.decodeAudioData(ab.slice(0));
-      const ch = decoded.getChannelData(0);
-      const sr = decoded.sampleRate;
+      const { resampleTo16kMonoFloat32 } = await import('./localModelEngine');
+      const { pcm } = await resampleTo16kMonoFloat32(audioBlob, {
+        cacheKey: opts?.cacheKey,
+        fallbackUrl: opts?.fallbackUrl,
+      });
+      const sr = 16000;
+      rawPitches = [];
       features = phrases.map((ph) => {
         const sIdx = Math.max(0, Math.floor(ph[0].startTime * sr));
-        const eIdx = Math.min(ch.length, Math.max(sIdx + 512, Math.floor(ph[ph.length - 1].endTime * sr)));
+        const eIdx = Math.min(
+          pcm.length,
+          Math.max(sIdx + 640, Math.floor(ph[ph.length - 1].endTime * sr))
+        );
+        const span = Math.max(640, eIdx - sIdx);
+        const mid = sIdx + Math.floor(span * 0.25);
+        const anaLen = Math.min(4096, Math.max(512, eIdx - mid));
+
+        // 1. Fundamental pitch F0
+        const f0 = estimatePitchF0Hz(pcm, sIdx, eIdx, sr);
+        rawPitches!.push(f0);
+
+        // 2. 4-Band vocal formant spectral envelope (Goertzel probes across 100-5000 Hz)
+        const b1 =
+          goertzelBandPower(pcm, mid, anaLen, sr, 140) +
+          goertzelBandPower(pcm, mid, anaLen, sr, 240);
+        const b2 =
+          goertzelBandPower(pcm, mid, anaLen, sr, 500) +
+          goertzelBandPower(pcm, mid, anaLen, sr, 780);
+        const b3 =
+          goertzelBandPower(pcm, mid, anaLen, sr, 1350) +
+          goertzelBandPower(pcm, mid, anaLen, sr, 2100);
+        const b4 =
+          goertzelBandPower(pcm, mid, anaLen, sr, 3200) +
+          goertzelBandPower(pcm, mid, anaLen, sr, 4400);
+        const totalB = Math.max(1e-9, b1 + b2 + b3 + b4);
+
+        // 3. Zero-crossing rate
         let zcr = 0;
-        let sumSq = 0;
-        let diffSq = 0;
-        const step = Math.max(1, Math.floor((eIdx - sIdx) / 4096));
-        let count = 0;
+        let cnt = 0;
+        const step = Math.max(1, Math.floor((eIdx - sIdx) / 3200));
         for (let n = sIdx + step; n < eIdx; n += step) {
-          const v = ch[n];
-          const prevV = ch[n - step];
-          if ((v >= 0 && prevV < 0) || (v < 0 && prevV >= 0)) zcr++;
-          sumSq += v * v;
-          const d = v - prevV;
-          diffSq += d * d;
-          count++;
+          if ((pcm[n] >= 0 && pcm[n - step] < 0) || (pcm[n] < 0 && pcm[n - step] >= 0)) zcr++;
+          cnt++;
         }
-        const rms = Math.sqrt(sumSq / Math.max(1, count));
-        const zcrRate = zcr / Math.max(1, count);
-        const brightness = Math.sqrt(diffSq / Math.max(1, count)) / Math.max(0.0001, rms);
-        return [zcrRate, rms, brightness];
+        const zcrRate = zcr / Math.max(1, cnt);
+
+        return [
+          Math.log2(Math.max(65, f0)),
+          Math.log1p((b1 / totalB) * 10),
+          Math.log1p((b2 / totalB) * 10),
+          Math.log1p((b3 / totalB) * 10),
+          Math.log1p((b4 / totalB) * 10),
+          zcrRate,
+        ];
       });
-      await ctx.close();
     } catch {
       features = null;
+      rawPitches = null;
     }
   }
 
+  const runKMeans = (norm: number[][], kVal: number): { assignments: number[]; silhouette: number } => {
+    const dims = norm[0].length;
+    const weights = [1.85, 1.15, 1.15, 1.0, 0.85, 0.65]; // Pitch F0 + lower/mid formants lead speaker ID
+    const distSq = (a: number[], b: number[]) => {
+      let s = 0;
+      for (let d = 0; d < dims; d++) s += weights[d] * (a[d] - b[d]) ** 2;
+      return s;
+    };
+
+    // Deterministic k-means++ style seeding starting from lowest-pitch to highest-pitch quantiles
+    const ranked = norm
+      .map((v, idx) => ({ idx, score: v[0] * 1.6 + v[2] + v[3] }))
+      .sort((a, b) => a.score - b.score);
+    const centroids = Array.from({ length: kVal }, (_, c) => {
+      const pick = ranked[Math.min(ranked.length - 1, Math.floor(((c + 0.5) / kVal) * ranked.length))];
+      return [...norm[pick.idx]];
+    });
+
+    const assignments = new Array<number>(norm.length).fill(0);
+    for (let iter = 0; iter < 18; iter++) {
+      for (let p = 0; p < norm.length; p++) {
+        let bestC = 0;
+        let bestD = Infinity;
+        for (let c = 0; c < kVal; c++) {
+          const d = distSq(norm[p], centroids[c]);
+          if (d < bestD) {
+            bestD = d;
+            bestC = c;
+          }
+        }
+        assignments[p] = bestC;
+      }
+      for (let c = 0; c < kVal; c++) {
+        const sum = new Array<number>(dims).fill(0);
+        let cnt = 0;
+        for (let p = 0; p < norm.length; p++) {
+          if (assignments[p] === c) {
+            for (let d = 0; d < dims; d++) sum[d] += norm[p][d];
+            cnt++;
+          }
+        }
+        if (cnt > 0) {
+          centroids[c] = sum.map((v) => v / cnt);
+        }
+      }
+    }
+
+    // Compute approximate silhouette quality for auto-k selection
+    let silSum = 0;
+    const counts = new Array<number>(kVal).fill(0);
+    assignments.forEach((a) => counts[a]++);
+    const activeClusters = counts.filter((c) => c >= 2).length;
+    if (activeClusters < kVal) return { assignments, silhouette: -1 };
+
+    for (let p = 0; p < norm.length; p++) {
+      const myC = assignments[p];
+      const intra = Math.sqrt(distSq(norm[p], centroids[myC]));
+      let nearestOther = Infinity;
+      for (let c = 0; c < kVal; c++) {
+        if (c === myC) continue;
+        const d = Math.sqrt(distSq(norm[p], centroids[c]));
+        if (d < nearestOther) nearestOther = d;
+      }
+      const denom = Math.max(intra, nearestOther, 1e-5);
+      silSum += (nearestOther - intra) / denom;
+    }
+    return { assignments, silhouette: silSum / norm.length };
+  };
+
+  let chosenK = Math.max(2, Math.min(6, requestedSpeakers > 0 ? requestedSpeakers : 2));
   const phraseSpeakerIds: string[] = [];
-  if (features && features.length >= k) {
-    // Normalize features & run deterministic 12-iteration k-means
-    const dims = 3;
-    const means = [0, 0, 0];
-    const stds = [0, 0, 0];
+  const clusterAvgPitch = new Map<number, number>();
+
+  if (features && features.length >= 2) {
+    const dims = features[0].length;
+    const means = new Array<number>(dims).fill(0);
+    const stds = new Array<number>(dims).fill(0);
     for (const f of features) {
       for (let d = 0; d < dims; d++) means[d] += f[d];
     }
@@ -604,68 +892,96 @@ export async function diarizeCaptionsFromAudio(
       for (let d = 0; d < dims; d++) stds[d] += (f[d] - means[d]) ** 2;
     }
     for (let d = 0; d < dims; d++) stds[d] = Math.sqrt(stds[d] / features.length) || 1;
-    const norm = features.map((f) => [
-      (f[0] - means[0]) / stds[0],
-      (f[1] - means[1]) / stds[1],
-      (f[2] - means[2]) / stds[2],
-    ]);
+    const norm = features.map((f) => f.map((v, d) => (v - means[d]) / stds[d]));
 
-    // Seed centroids by sorted brightness/ZCR quantiles
-    const ranked = norm
-      .map((v, idx) => ({ idx, score: v[0] + v[2] }))
-      .sort((a, b) => a.score - b.score);
-    const centroids = Array.from({ length: k }, (_, c) => {
-      const pick = ranked[Math.min(ranked.length - 1, Math.floor(((c + 0.5) / k) * ranked.length))];
-      return [...norm[pick.idx]];
-    });
-
-    const assignments = new Array<number>(norm.length).fill(0);
-    for (let iter = 0; iter < 12; iter++) {
-      for (let p = 0; p < norm.length; p++) {
-        let bestC = 0;
-        let bestDist = Infinity;
-        for (let c = 0; c < k; c++) {
-          const dist =
-            (norm[p][0] - centroids[c][0]) ** 2 +
-            (norm[p][1] - centroids[c][1]) ** 2 * 0.4 +
-            (norm[p][2] - centroids[c][2]) ** 2;
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestC = c;
-          }
+    let bestAssignments: number[];
+    if (requestedSpeakers === 0 && norm.length >= 8) {
+      // Auto-detect optimal number of speakers in {2, 3, 4} via silhouette score
+      const maxCandidateK = Math.min(4, Math.floor(norm.length / 3));
+      let bestSil = -2;
+      bestAssignments = new Array<number>(norm.length).fill(0);
+      for (let candK = 2; candK <= maxCandidateK; candK++) {
+        const res = runKMeans(norm, candK);
+        // Mild parsimony preference for k=2 unless k=3/4 separates clearly better
+        const adjustedSil = res.silhouette - (candK - 2) * 0.045;
+        if (adjustedSil > bestSil) {
+          bestSil = adjustedSil;
+          chosenK = candK;
+          bestAssignments = res.assignments;
         }
-        assignments[p] = bestC;
       }
-      for (let c = 0; c < k; c++) {
-        const sum = [0, 0, 0];
-        let cnt = 0;
-        for (let p = 0; p < norm.length; p++) {
-          if (assignments[p] === c) {
-            sum[0] += norm[p][0];
-            sum[1] += norm[p][1];
-            sum[2] += norm[p][2];
-            cnt++;
-          }
-        }
-        if (cnt > 0) {
-          centroids[c] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
+    } else {
+      chosenK = Math.min(chosenK, norm.length);
+      bestAssignments = runKMeans(norm, chosenK).assignments;
+    }
+
+    // Turn-coherence smoothing: prevent 1-word/short mid-sentence speaker flickers when pause < 0.35s
+    for (let p = 1; p < bestAssignments.length - 1; p++) {
+      if (bestAssignments[p - 1] === bestAssignments[p + 1] && bestAssignments[p] !== bestAssignments[p - 1]) {
+        const gapPrev = phrases[p][0].startTime - phrases[p - 1][phrases[p - 1].length - 1].endTime;
+        const gapNext = phrases[p + 1][0].startTime - phrases[p][phrases[p].length - 1].endTime;
+        if (phrases[p].length <= 3 && gapPrev < 0.4 && gapNext < 0.4) {
+          bestAssignments[p] = bestAssignments[p - 1];
         }
       }
     }
-    for (const c of assignments) {
-      phraseSpeakerIds.push(speakers[c].id);
+
+    // Order speaker IDs chronologically by first appearance so "Konuşmacı 1" is always who speaks first!
+    const remap = new Map<number, number>();
+    let nextNew = 0;
+    const remapped = bestAssignments.map((c) => {
+      if (!remap.has(c)) remap.set(c, nextNew++);
+      return remap.get(c)!;
+    });
+    chosenK = Math.max(1, nextNew);
+
+    // Compute average pitch per speaker for smart default Turkish neural voice assignment
+    if (rawPitches) {
+      const pitchSums = new Array<number>(chosenK).fill(0);
+      const pitchCnts = new Array<number>(chosenK).fill(0);
+      remapped.forEach((c, idx) => {
+        pitchSums[c] += rawPitches![idx];
+        pitchCnts[c]++;
+      });
+      for (let c = 0; c < chosenK; c++) {
+        clusterAvgPitch.set(c, pitchCnts[c] > 0 ? pitchSums[c] / pitchCnts[c] : 150);
+      }
+    }
+
+    for (const c of remapped) {
+      phraseSpeakerIds.push(`spk_${c + 1}`);
     }
   } else {
-    // Fallback: alternate speaker on longer pauses (>0.9s)
+    // Fallback without audio blob: alternate speaker on longer pauses (>0.85s)
     let spkIdx = 0;
     for (let p = 0; p < phrases.length; p++) {
       if (p > 0) {
         const gap = phrases[p][0].startTime - phrases[p - 1][phrases[p - 1].length - 1].endTime;
-        if (gap > 0.85) spkIdx = (spkIdx + 1) % k;
+        if (gap > 0.85) spkIdx = (spkIdx + 1) % chosenK;
       }
-      phraseSpeakerIds.push(speakers[spkIdx].id);
+      phraseSpeakerIds.push(`spk_${spkIdx + 1}`);
     }
   }
+
+  const defaultMaleVoices = ['tr-TR-AhmetNeural', 'en-US-AndrewMultilingualNeural'];
+  const defaultFemaleVoices = ['tr-TR-EmelNeural', 'en-US-AvaMultilingualNeural'];
+  let mIdx = 0;
+  let fIdx = 0;
+
+  const speakers: SpeakerProfile[] = Array.from({ length: chosenK }, (_, idx) => {
+    const avgF0 = clusterAvgPitch.get(idx) ?? (idx % 2 === 0 ? 128 : 205);
+    const isHigherPitch = avgF0 >= 165;
+    const suggestedEdgeVoice = isHigherPitch
+      ? defaultFemaleVoices[fIdx++ % defaultFemaleVoices.length]
+      : defaultMaleVoices[mIdx++ % defaultMaleVoices.length];
+    return {
+      id: `spk_${idx + 1}`,
+      name: lang === 'tr' ? `Konuşmacı ${idx + 1}` : `Speaker ${idx + 1}`,
+      color: palette[idx % palette.length],
+      dubProvider: 'edge',
+      dubVoiceId: suggestedEdgeVoice,
+    };
+  });
 
   const wordSpeakerMap = new Map<string, string>();
   phrases.forEach((ph, idx) => {
@@ -681,10 +997,95 @@ export async function diarizeCaptionsFromAudio(
   return { words: updated, speakers };
 }
 
+/**
+ * Extracts the cleanest 4–9 second uninterrupted speech clip of a specific detected speaker
+ * directly from the project's video/audio asset as a 16kHz WAV Data URL ready for instant
+ * zero-shot Voice Cloning (VoxCPM2 / reference audio).
+ */
+export async function extractSpeakerReferenceSampleWav(
+  audioBlob: Blob,
+  words: CaptionWord[],
+  speakerId: string,
+  opts?: { cacheKey?: string; fallbackUrl?: string }
+): Promise<{ dataUrl: string; durationSec: number; sampleText: string }> {
+  const spWords = words
+    .filter((w) => !w.cut && w.speakerId === speakerId && w.text.trim().length > 0)
+    .sort((a, b) => a.startTime - b.startTime);
+
+  if (spWords.length === 0) {
+    throw new Error('Bu konuşmacıya ait aktif konuşma segmenti bulunamadı.');
+  }
+
+  // Group into continuous runs belonging strictly to this speaker
+  const runs: Array<{ start: number; end: number; text: string }> = [];
+  let curStart = spWords[0].startTime;
+  let curEnd = spWords[0].endTime;
+  let curTexts = [spWords[0].text.trim()];
+
+  for (let i = 1; i < spWords.length; i++) {
+    const w = spWords[i];
+    if (w.startTime - curEnd <= 1.2 && w.endTime - curStart <= 9.5) {
+      curEnd = Math.max(curEnd, w.endTime);
+      curTexts.push(w.text.trim());
+    } else {
+      runs.push({ start: curStart, end: curEnd, text: curTexts.join(' ') });
+      curStart = w.startTime;
+      curEnd = w.endTime;
+      curTexts = [w.text.trim()];
+    }
+  }
+  runs.push({ start: curStart, end: curEnd, text: curTexts.join(' ') });
+
+  const { resampleTo16kMonoFloat32 } = await import('./localModelEngine');
+  const { pcm } = await resampleTo16kMonoFloat32(audioBlob, {
+    cacheKey: opts?.cacheKey,
+    fallbackUrl: opts?.fallbackUrl,
+  });
+  const sr = 16000;
+
+  // Pick the cleanest run near the ideal 6–8s reference clone length with strong vocal RMS
+  let bestRun = runs[0];
+  let bestScore = -1;
+  for (const r of runs) {
+    const dur = Math.max(0.5, r.end - r.start);
+    const sIdx = Math.max(0, Math.floor(r.start * sr));
+    const eIdx = Math.min(pcm.length, Math.floor(r.end * sr));
+    if (eIdx <= sIdx + 1600) continue;
+    let sumSq = 0;
+    for (let i = sIdx; i < eIdx; i += 2) sumSq += pcm[i] * pcm[i];
+    const rms = Math.sqrt(sumSq / Math.max(1, (eIdx - sIdx) / 2));
+    const durScore = dur >= 4.0 && dur <= 9.5 ? 1.5 : dur >= 2.2 ? 1.0 : 0.45;
+    const score = rms * durScore * Math.min(1.4, dur / 4.5);
+    if (score > bestScore) {
+      bestScore = score;
+      bestRun = r;
+    }
+  }
+
+  const sliceStartSec = Math.max(0, bestRun.start - 0.08);
+  const sliceEndSec = Math.min(pcm.length / sr, Math.min(sliceStartSec + 9.0, bestRun.end + 0.12));
+  const sIdx = Math.max(0, Math.floor(sliceStartSec * sr));
+  const eIdx = Math.min(pcm.length, Math.max(sIdx + sr, Math.floor(sliceEndSec * sr)));
+  const slicePcm = pcm.subarray(sIdx, eIdx);
+
+  const b64Wav = encodePcm16kToWavBase64(slicePcm);
+  return {
+    dataUrl: `data:audio/wav;base64,${b64Wav}`,
+    durationSec: Number((slicePcm.length / sr).toFixed(1)),
+    sampleText: bestRun.text.slice(0, 180),
+  };
+}
+
 export async function extractWaveformPeaks(
   fileOrBlob: Blob,
   samples = 96
 ): Promise<{ peaks: number[]; duration: number; audioBuffer: AudioBuffer | null }> {
+  // Never try to load multi-GB videos (e.g. 90-min MP4s) into a single ArrayBuffer at import time;
+  // Whisper & Viral scanners stream the MP4 audio track directly in small 4 MB slices on demand.
+  if (fileOrBlob.size > 220 * 1024 * 1024) {
+    const peaks = Array.from({ length: samples }, (_, i) => 0.22 + 0.18 * Math.abs(Math.sin(i * 0.55)));
+    return { peaks, duration: 0, audioBuffer: null };
+  }
   try {
     const arrayBuffer = await fileOrBlob.arrayBuffer();
     const audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
@@ -868,7 +1269,7 @@ export function createDemoCaptions(lang: Language): CaptionWord[] {
           { text: 'Editroom', start: 0.3, end: 0.95, censored: false },
           { text: 'PC', start: 0.95, end: 1.35, censored: false },
           { text: 've', start: 1.35, end: 1.6, censored: false },
-          { text: 'Harfiyen', start: 1.6, end: 2.35, censored: false },
+          { text: 'ClipCut', start: 1.6, end: 2.35, censored: false },
           { text: 'artık', start: 2.4, end: 2.85, censored: false },
           { text: 'tek', start: 2.85, end: 3.15, censored: false },
           { text: 'stüdyoda.', start: 3.15, end: 3.95, censored: false },
@@ -893,7 +1294,7 @@ export function createDemoCaptions(lang: Language): CaptionWord[] {
           { text: 'Editroom', start: 0.3, end: 0.95, censored: false },
           { text: 'PC', start: 0.95, end: 1.35, censored: false },
           { text: 'and', start: 1.35, end: 1.6, censored: false },
-          { text: 'Harfiyen', start: 1.6, end: 2.35, censored: false },
+          { text: 'ClipCut', start: 1.6, end: 2.35, censored: false },
           { text: 'now', start: 2.4, end: 2.8, censored: false },
           { text: 'in', start: 2.8, end: 3.05, censored: false },
           { text: 'one', start: 3.05, end: 3.35, censored: false },

@@ -1,5 +1,5 @@
-import React from 'react';
-import { RefreshCw } from 'lucide-react';
+import React, { useState } from 'react';
+import { Eye, RefreshCw } from 'lucide-react';
 import { Language, OllamaModelInfo } from '../types/studio';
 
 interface OllamaModelPickerProps {
@@ -29,15 +29,20 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
   onRefresh,
   compact = false,
 }) => {
-  const installedModels = models.filter((m) => m.installed);
-  const recommendedModels = models.filter((m) => !m.installed);
+  const [visionOnly, setVisionOnly] = useState(false);
+
+  const filteredModels = visionOnly ? models.filter((m) => m.supportsVision) : models;
+  const installedModels = filteredModels.filter((m) => m.installed);
+  const recommendedModels = filteredModels.filter((m) => !m.installed);
+  const totalInstalledCount = models.filter((m) => m.installed).length;
+  const visionCount = models.filter((m) => m.supportsVision).length;
   const isCustomModel =
     Boolean(selectedModel.trim()) &&
-    !models.some((m) => m.name.toLowerCase() === selectedModel.trim().toLowerCase());
+    !filteredModels.some((m) => m.name.toLowerCase() === selectedModel.trim().toLowerCase());
 
   return (
     <div
-      className={`bg-[#16161A] border border-[#27272E] rounded-md ${
+      className={`bg-cc-surface border border-cc-border rounded-md ${
         compact ? 'p-2.5 space-y-2' : 'p-3 space-y-2.5'
       }`}
     >
@@ -48,39 +53,78 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
               reachable ? 'bg-[#2FB37E]' : 'bg-[#E5A93C]'
             }`}
           />
-          <span className="text-[11px] font-semibold text-[#F4F4F5]">
+          <span className="text-[11px] font-semibold text-cc-text">
             {lang === 'tr' ? 'Ollama Model Seçimi' : 'Ollama Model Selector'}
           </span>
-          <span className="text-[10px] font-mono text-[#8E8E98]">
+          <span className="text-[10px] font-mono text-cc-muted">
             {reachable
               ? via === 'browser'
                 ? lang === 'tr'
-                  ? `Bağlı (Yerel PC · ${installedModels.length} model)`
-                  : `Connected (Local PC · ${installedModels.length})`
+                  ? `Bağlı (Yerel PC · ${totalInstalledCount} yüklü)`
+                  : `Connected (Local PC · ${totalInstalledCount})`
                 : lang === 'tr'
-                  ? `Bağlı (Sunucu · ${installedModels.length} model)`
-                  : `Connected (Server · ${installedModels.length})`
+                  ? `Bağlı (Sunucu/Tünel · ${totalInstalledCount} yüklü)`
+                  : `Connected (Server/Tunnel · ${totalInstalledCount})`
               : lang === 'tr'
                 ? 'Çevrimdışı'
                 : 'Offline'}
           </span>
         </div>
 
-        <button
-          type="button"
-          disabled={isLoading}
-          onClick={onRefresh}
-          className="flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium bg-[#22222A] hover:bg-[#2E2E38] disabled:opacity-50 border border-[#32323D] text-[#D4D4D8] rounded transition-colors"
-        >
-          <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin text-[#E5A93C]' : ''}`} />
-          {lang === 'tr' ? 'Modelleri Yenile' : 'Refresh Models'}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={visionOnly}
+            onClick={() => setVisionOnly((v) => !v)}
+            title={
+              lang === 'tr'
+                ? 'Yalnızca görsel işleme (Vision) destekli modelleri göster'
+                : 'Show only Vision-capable models'
+            }
+            className={`flex items-center gap-1.5 px-2 py-0.5 text-[10px] font-medium rounded border transition-colors ${
+              visionOnly
+                ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-sky-700 dark:text-sky-300'
+                : 'bg-cc-subtle border-cc-strong text-cc-muted hover:text-cc-text'
+            }`}
+          >
+            <Eye className="w-3 h-3" />
+            <span>
+              {lang === 'tr'
+                ? `Vision Yetenekli (${visionCount})`
+                : `Vision-Capable (${visionCount})`}
+            </span>
+            <span
+              className={`w-6 h-3.5 rounded-full p-0.5 transition-colors flex items-center ${
+                visionOnly ? 'bg-[#38BDF8] justify-end' : 'bg-cc-hover justify-start'
+              }`}
+            >
+              <span className="w-2.5 h-2.5 rounded-full bg-white" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={onRefresh}
+            className="flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium bg-cc-hover hover:bg-cc-hover disabled:opacity-50 border border-cc-strong text-cc-secondary rounded transition-colors"
+          >
+            <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin text-amber-600 dark:text-amber-400' : ''}`} />
+            {lang === 'tr' ? 'Modelleri Yenile' : 'Refresh Models'}
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <div className="space-y-1">
-          <label className="text-[10px] text-[#8E8E98] block">
-            {lang === 'tr' ? 'Aktif Ollama Modeli' : 'Active Ollama Model'}
+          <label className="text-[10px] text-cc-muted block">
+            {lang === 'tr'
+              ? visionOnly
+                ? 'Vision Destekli Ollama Modeli'
+                : 'Aktif Ollama Modeli'
+              : visionOnly
+                ? 'Vision-Capable Ollama Model'
+                : 'Active Ollama Model'}
           </label>
           <select
             value={isCustomModel ? '__custom__' : selectedModel}
@@ -89,7 +133,7 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
                 onSelectModel(e.target.value);
               }
             }}
-            className="w-full bg-[#09090B] border border-[#27272E] focus:border-[#E5A93C] rounded px-2 py-1.5 text-[11px] font-mono text-[#F4F4F5] focus:outline-none"
+            className="w-full bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded px-2 py-1.5 text-[11px] font-mono text-cc-text focus:outline-none"
           >
             {installedModels.length > 0 && (
               <optgroup
@@ -120,7 +164,7 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
         </div>
 
         <div className="space-y-1">
-          <label className="text-[10px] text-[#8E8E98] block">
+          <label className="text-[10px] text-cc-muted block">
             {lang === 'tr' ? 'Özel Model Adı / Etiketi' : 'Custom Model Tag'}
           </label>
           <input
@@ -128,13 +172,13 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
             value={selectedModel}
             onChange={(e) => onSelectModel(e.target.value)}
             placeholder="llama3.2-vision"
-            className="w-full bg-[#09090B] border border-[#27272E] focus:border-[#E5A93C] rounded px-2 py-1.5 text-[11px] font-mono text-[#F4F4F5] focus:outline-none"
+            className="w-full bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded px-2 py-1.5 text-[11px] font-mono text-cc-text focus:outline-none"
           />
         </div>
       </div>
 
       <div className="space-y-1">
-        <label className="text-[10px] text-[#8E8E98] block">
+        <label className="text-[10px] text-cc-muted block">
           {lang === 'tr' ? 'Ollama Sunucu Adresi (Yerel veya Tünel URL)' : 'Ollama Endpoint URL (Local or Tunnel)'}
         </label>
         <div className="flex items-center gap-1.5">
@@ -143,12 +187,12 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
             value={ollamaBaseUrl}
             onChange={(e) => onChangeBaseUrl(e.target.value)}
             placeholder="http://127.0.0.1:11434"
-            className="flex-1 bg-[#09090B] border border-[#27272E] focus:border-[#E5A93C] rounded px-2 py-1 text-[11px] font-mono text-[#D4D4D8] focus:outline-none"
+            className="flex-1 bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded px-2 py-1 text-[11px] font-mono text-cc-secondary focus:outline-none"
           />
           <button
             type="button"
             onClick={onRefresh}
-            className="px-2.5 py-1 text-[10px] font-medium bg-[#1F1F26] hover:bg-[#2A2A34] border border-[#2F2F38] text-[#E4E4E7] rounded whitespace-nowrap"
+            className="px-2.5 py-1 text-[10px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-secondary rounded whitespace-nowrap"
           >
             {lang === 'tr' ? 'Bağlan' : 'Connect'}
           </button>
@@ -156,15 +200,15 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
       </div>
 
       {!reachable && (
-        <div className="text-[10px] text-[#E5A93C]/95 bg-[#121216] border border-[#2C2C35] rounded p-2 space-y-1.5 leading-snug">
-          <p className="font-semibold text-[#F4F4F5]">
+        <div className="text-[10px] text-amber-600 dark:text-amber-400/95 bg-cc-surface border border-cc-strong rounded p-2 space-y-1.5 leading-snug">
+          <p className="font-semibold text-cc-text">
             {lang === 'tr'
               ? 'Yerel PC’deki Ollama’ya Bağlanma Rehberi:'
               : 'How to Connect Local PC Ollama:'}
           </p>
-          <div className="space-y-1 text-[#D4D4D8]">
+          <div className="space-y-1 text-cc-secondary">
             <p>
-              <span className="text-[#E5A93C] font-semibold">
+              <span className="text-amber-600 dark:text-amber-400 font-semibold">
                 {lang === 'tr' ? '1) HTTPS Tünel (Önerilen · Kesin Çalışır):' : '1) HTTPS Tunnel (Recommended):'}
               </span>{' '}
               {lang === 'tr'
@@ -174,12 +218,12 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
             <code
               onClick={() => navigator.clipboard?.writeText('cloudflared tunnel --url http://127.0.0.1:11434')}
               title={lang === 'tr' ? 'Kopyalamak için tıklayın' : 'Click to copy'}
-              className="block px-2 py-1 rounded bg-[#09090B] border border-[#27272E] font-mono text-[10px] text-[#7DD3FC] cursor-pointer hover:border-[#38BDF8] select-all"
+              className="block px-2 py-1 rounded bg-cc-canvas border border-cc-border font-mono text-[10px] text-sky-700 dark:text-sky-300 cursor-pointer hover:border-[#38BDF8] select-all"
             >
               cloudflared tunnel --url http://127.0.0.1:11434
             </code>
             <p>
-              <span className="text-[#E5A93C] font-semibold">
+              <span className="text-amber-600 dark:text-amber-400 font-semibold">
                 {lang === 'tr' ? '2) Doğrudan Localhost (CORS izni):' : '2) Direct Localhost (CORS):'}
               </span>{' '}
               {lang === 'tr'
@@ -189,15 +233,15 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
             <code
               onClick={() => navigator.clipboard?.writeText('setx OLLAMA_ORIGINS "*"')}
               title={lang === 'tr' ? 'Kopyalamak için tıklayın' : 'Click to copy'}
-              className="block px-2 py-1 rounded bg-[#09090B] border border-[#27272E] font-mono text-[10px] text-[#A7F3D0] cursor-pointer hover:border-[#2FB37E] select-all"
+              className="block px-2 py-1 rounded bg-cc-canvas border border-cc-border font-mono text-[10px] text-emerald-700 dark:text-emerald-300 cursor-pointer hover:border-[#2FB37E] select-all"
             >
               Windows: setx OLLAMA_ORIGINS &quot;*&quot; &nbsp;|&nbsp; macOS/Linux: OLLAMA_ORIGINS=&quot;*&quot; ollama serve
             </code>
           </div>
-          <p className="text-[#8E8E98]">
+          <p className="text-cc-muted">
             {lang === 'tr'
-              ? 'Not: Ollama bağlı değilken AI işlemleri hata vermeden otomatik olarak Google Gemini ile devam eder.'
-              : 'Note: While Ollama is offline, AI actions automatically fall back to Google Gemini.'}
+              ? 'Not: Ek maliyet oluşmaması için otomatik Gemini geçişi kapalıdır. Sağlayıcı değişikliği yalnızca sizin tercihinizle yapılır.'
+              : 'Note: Auto-fallback to Gemini is disabled to prevent unexpected billing. Switching providers is strictly manual.'}
           </p>
         </div>
       )}

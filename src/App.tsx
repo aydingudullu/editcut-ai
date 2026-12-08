@@ -4,23 +4,35 @@ import {
   Camera,
   Check,
   ChevronDown,
+  ChevronUp,
   Clapperboard,
+  Cloud,
   Columns2,
   Cpu,
   Crop,
   Download,
+  Eye,
   FilePlus2,
   FileUp,
   FolderOpen,
   FolderPlus,
   Frame,
+  Globe,
+  Keyboard,
   Moon,
+  MoreHorizontal,
+  MousePointer2,
+  PanelLeft,
+  PanelRight,
   Pause,
   Play,
+  Redo2,
   RefreshCw,
   RotateCcw,
   Save,
   ScanLine,
+  Scissors,
+  Server,
   Settings,
   SkipBack,
   SkipForward,
@@ -31,6 +43,7 @@ import {
   Subtitles,
   Sun,
   Trash2,
+  Undo2,
   Upload,
   Volume2,
   VolumeX,
@@ -57,9 +70,12 @@ import {
   ExportResolution,
   FadeCurve,
   Language,
+  LeftRailTab,
   LocalModelId,
   LogoOverlayConfig,
+  LutPresetId,
   MagicAction,
+  ManualFramingOverride,
   MediaAsset,
   OllamaModelInfo,
   ProjectState,
@@ -68,6 +84,7 @@ import {
   ScoreboardOcrReading,
   ShortcutAction,
   SMOOTHING_PRESET_PARAMS,
+  SpeakerProfile,
   StudioSettings,
   TargetLangCode,
   TimelineClip,
@@ -77,16 +94,23 @@ import {
   TranscriptionLangCode,
   TransitionType,
   TranslationModelId,
+  VerticalLayoutPreset,
+  VideoEffectId,
   VideoSceneAnalysis,
+  ViralClipCandidate,
+  ViralMixMode,
 } from './types/studio';
+import { getVideoEffectLabel } from './engine/effectsCatalog';
 import {
   alignTextToCaptions,
   applyTurkishNumberRules,
   diarizeCaptionsFromAudio,
   encodePcm16kToWavBase64,
+  exportDualSubtitles,
   exportToPlainText,
   exportToSRT,
   exportToVTT,
+  extractSpeakerReferenceSampleWav,
   extractWaveformPeaks,
   formatTimecode,
   isProfaneWord,
@@ -115,6 +139,7 @@ import {
   renderStudioFrame,
 } from './engine/compositor';
 import {
+  cacheDecodedAudioBuffer16k,
   clearLoadedPipelines,
   detectSpeechSegmentsFromPcm,
   groupCaptionWordsIntoPhrases,
@@ -125,6 +150,13 @@ import {
   translateCaptionsWithLocalOnnx,
 } from './engine/localModelEngine';
 import { parseCubeLut } from './engine/cubeLutEngine';
+import {
+  applyViralClipToProject,
+  buildMultiSegmentViralReelProject,
+  detectAudioViralCandidates,
+  getCalibratedWeights,
+  saveViralClipRating,
+} from './engine/viralClipEngine';
 import {
   computeAssetRmsDb,
   detectBeatsFromBlob,
@@ -144,6 +176,7 @@ import {
   buildLocalAutoEditPlan,
 } from './engine/trailerTemplateEngine';
 import {
+  evaluateCropFocalAtTime,
   resmoothFocalTrack,
   scanVideoForFaceAndSpeakerTracking,
 } from './engine/faceTrackingEngine';
@@ -159,16 +192,24 @@ import { runMatchHighlightAnalyzer } from './engine/matchHighlightAnalyzer';
 import {
   callOllamaDirectJson,
   discoverOllamaModels,
-  isLocalOllamaUrl,
   RECOMMENDED_OLLAMA_MODELS,
 } from './engine/ollamaClient';
 import { MediaHarfiyenPanel } from './components/MediaHarfiyenPanel';
+import { CapCutLeftWorkspace } from './components/CapCutLeftWorkspace';
+import { PromptEditHistoryItem } from './components/PromptEditDrawer';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
 import { ExportModal, MagicModal } from './components/StudioModals';
 import { SettingsModal, SettingsTab } from './components/SettingsModal';
 import { DirectorGenerateParams, TrailerStudioModal } from './components/TrailerStudioModal';
-import { VoiceoverStudioModal } from './components/VoiceoverStudioModal';
+import {
+  DubbingProgress,
+  DubProviderStatusInfo,
+  DubSynthesisOptions,
+  OriginalAudioHandling,
+  synthesizeTimeAlignedTranscriptDub,
+} from './engine/transcriptDubbingEngine';
+import { clearDynamicFilmstripCache, extractVideoFilmstrip } from './engine/filmstripEngine';
 import { t } from './i18n/translations';
 
 const INITIAL_TRACKS: TimelineTrack[] = [
@@ -316,7 +357,10 @@ export default function App() {
 
   const [assets, setAssets] = useState<MediaAsset[]>([]);
   const [mountedFolderName, setMountedFolderName] = useState<string | null>(null);
+  const [leftRailTab, setLeftRailTab] = useState<LeftRailTab>('media');
+  const [leftDrawerOpen, setLeftDrawerOpen] = useState<boolean>(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('appearance');
+  const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(false);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | null>(null);
 
@@ -348,13 +392,21 @@ export default function App() {
   // Modals & Async States
   const [magicOpen, setMagicOpen] = useState(false);
   const [trailerOpen, setTrailerOpen] = useState(false);
-  const [voiceoverOpen, setVoiceoverOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('models');
 
-  // Multi-Provider AI, Ollama Live Discovery & Multimodal Video Director States
+  // Full-Transcript Time-Aligned AI Dubbing States
+  const [isDubbingTranscript, setIsDubbingTranscript] = useState(false);
+  const [dubbingProgress, setDubbingProgress] = useState<DubbingProgress | null>(null);
+  const [dubbingError, setDubbingError] = useState<string | null>(null);
+  const [dubbedPreviewUrl, setDubbedPreviewUrl] = useState<string | null>(null);
+  const [dubbedMeta, setDubbedMeta] = useState<string>('');
+  const dubAbortRef = useRef<AbortController | null>(null);
+
+  // Multi-Provider AI, Dubbing TTS Providers, Ollama Live Discovery & Multimodal Video Director States
   const [aiProviders, setAiProviders] = useState<AiProviderStatus[]>([]);
+  const [dubProviders, setDubProviders] = useState<DubProviderStatusInfo[]>([]);
   const [ollamaModels, setOllamaModels] = useState<OllamaModelInfo[]>(RECOMMENDED_OLLAMA_MODELS);
   const [ollamaReachable, setOllamaReachable] = useState(false);
   const [ollamaVia, setOllamaVia] = useState<'browser' | 'server' | 'offline'>('offline');
@@ -364,6 +416,16 @@ export default function App() {
   const [isGeneratingPlan, setIsGeneratingPlan] = useState(false);
   const [generatedPlan, setGeneratedPlan] = useState<AutoEditPlan | null>(null);
   const [directorError, setDirectorError] = useState<string | null>(null);
+
+  // NeonClipping-Inspired Viral 9:16 Clipper States
+  const [viralCandidates, setViralCandidates] = useState<ViralClipCandidate[]>([]);
+  const [isScanningViral, setIsScanningViral] = useState(false);
+  const [viralScanProgress, setViralScanProgress] = useState(0);
+  const [viralScanStage, setViralScanStage] = useState('');
+  const [viralError, setViralError] = useState<string | null>(null);
+  const [viralRatingsCount, setViralRatingsCount] = useState<number>(
+    () => getCalibratedWeights('balanced').ratingsCount
+  );
 
   // Harfiyen Vertical Face / Active Speaker Camera Tracking States
   const [isScanningFaceTrack, setIsScanningFaceTrack] = useState(false);
@@ -412,9 +474,16 @@ export default function App() {
   const [computeMenuOpen, setComputeMenuOpen] = useState(false);
   const [projectsMenuOpen, setProjectsMenuOpen] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [aiMenuOpen, setAiMenuOpen] = useState(false);
+  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
+  const [stageRatioMenuOpen, setStageRatioMenuOpen] = useState(false);
+  const [aiMenuVisionOnly, setAiMenuVisionOnly] = useState(false);
   const computeMenuRef = useRef<HTMLDivElement>(null);
   const projectsMenuRef = useRef<HTMLDivElement>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
+  const aiMenuRef = useRef<HTMLDivElement>(null);
+  const overflowMenuRef = useRef<HTMLDivElement>(null);
+  const stageRatioMenuRef = useRef<HTMLDivElement>(null);
   const headerFileInputRef = useRef<HTMLInputElement>(null);
   const harfiyenImportRef = useRef<HTMLInputElement>(null);
   const srtStageInputRef = useRef<HTMLInputElement>(null);
@@ -422,6 +491,7 @@ export default function App() {
   const [isMagicApplying, setIsMagicApplying] = useState(false);
   const [magicSummary, setMagicSummary] = useState<string | null>(null);
   const [magicError, setMagicError] = useState<string | null>(null);
+  const [promptHistory, setPromptHistory] = useState<PromptEditHistoryItem[]>([]);
 
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
@@ -459,11 +529,20 @@ export default function App() {
   const cropOverlayOpenRef = useRef(cropOverlayOpen);
   cropOverlayOpenRef.current = cropOverlayOpen;
 
-  // Drag states for interactive Crop Box & Split Compare bar
+  // Drag states for interactive Crop Box, Focus Point Pin & Split Compare bar
   const [overlayDrag, setOverlayDrag] = useState<
     | null
     | { kind: 'split' }
-    | { kind: 'crop-pan'; startX: number; startY: number; initFocalX: number; initFocalY: number }
+    | {
+        kind: 'crop-pan';
+        startX: number;
+        startY: number;
+        initFocalX: number;
+        initFocalY: number;
+        activeOverrideId?: string;
+        initNormX?: number;
+        initNormY?: number;
+      }
     | {
         kind: 'crop-scale';
         startX: number;
@@ -471,6 +550,7 @@ export default function App() {
         initZoom: number;
         initFreeW: number;
         initFreeH: number;
+        activeOverrideId?: string;
       }
   >(null);
 
@@ -507,10 +587,15 @@ export default function App() {
     });
   }, []);
 
-  // Sync Dark / Light theme attribute on <html>
+  // Sync Light (default) / Dark theme attribute on <html>
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', settings.theme || 'dark');
+    document.documentElement.setAttribute('data-theme', settings.theme || 'light');
   }, [settings.theme]);
+
+  const openInspectorTab = useCallback((tab: InspectorTab) => {
+    setInspectorTab(tab);
+    setRightDrawerOpen(true);
+  }, []);
 
   // Detect real WebGPU adapter vendor/architecture (e.g. nvidia ampere, apple, intel)
   useEffect(() => {
@@ -528,7 +613,16 @@ export default function App() {
 
   // Close Header Dropdowns when clicking outside
   useEffect(() => {
-    if (!computeMenuOpen && !projectsMenuOpen && !modelMenuOpen) return;
+    if (
+      !computeMenuOpen &&
+      !projectsMenuOpen &&
+      !modelMenuOpen &&
+      !aiMenuOpen &&
+      !overflowMenuOpen &&
+      !stageRatioMenuOpen
+    ) {
+      return;
+    }
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (computeMenuRef.current && !computeMenuRef.current.contains(target)) {
@@ -540,10 +634,26 @@ export default function App() {
       if (modelMenuRef.current && !modelMenuRef.current.contains(target)) {
         setModelMenuOpen(false);
       }
+      if (aiMenuRef.current && !aiMenuRef.current.contains(target)) {
+        setAiMenuOpen(false);
+      }
+      if (overflowMenuRef.current && !overflowMenuRef.current.contains(target)) {
+        setOverflowMenuOpen(false);
+      }
+      if (stageRatioMenuRef.current && !stageRatioMenuRef.current.contains(target)) {
+        setStageRatioMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', onDocDown);
     return () => window.removeEventListener('mousedown', onDocDown);
-  }, [computeMenuOpen, projectsMenuOpen, modelMenuOpen]);
+  }, [
+    computeMenuOpen,
+    projectsMenuOpen,
+    modelMenuOpen,
+    aiMenuOpen,
+    overflowMenuOpen,
+    stageRatioMenuOpen,
+  ]);
 
   const handleChangeMasterVolume = useCallback((vol: number) => {
     const clamped = Math.max(0, Math.min(1, Number(vol.toFixed(2))));
@@ -595,7 +705,7 @@ export default function App() {
     return () => ro.disconnect();
   }, []);
 
-  // Fetch multi-provider AI readiness from server proxy
+  // Fetch multi-provider AI & Dubbing TTS readiness from server proxy
   const refreshAiProviders = useCallback(() => {
     fetch('/api/ai/providers')
       .then((r) => (r.ok ? r.json() : null))
@@ -605,33 +715,66 @@ export default function App() {
         }
       })
       .catch(() => {});
+    fetch('/api/tts-providers')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.providers)) {
+          setDubProviders(data.providers as DubProviderStatusInfo[]);
+        }
+      })
+      .catch(() => {});
   }, []);
 
-  const refreshOllamaModels = useCallback(async () => {
-    setIsLoadingOllamaModels(true);
-    try {
-      const res = await discoverOllamaModels(settingsRef.current.ollamaBaseUrl);
-      setOllamaModels(res.models);
-      setOllamaReachable(res.reachable);
-      setOllamaVia(res.via);
-      // If Ollama is connected and has installed models, auto-select an installed model if current selection isn't installed
-      if (res.reachable && res.installedCount > 0) {
-        const installed = res.models.filter((m) => m.installed);
-        const cur = (settingsRef.current.ollamaModel || '').trim().toLowerCase();
-        const hasCurrent = installed.some((m) => m.name.toLowerCase() === cur);
-        if (!hasCurrent && installed[0]) {
-          const preferred = installed.find((m) => m.supportsVision) ?? installed[0];
-          handleUpdateSettings({ ollamaModel: preferred.name });
-        }
+  const ollamaFetchInFlightRef = useRef(false);
+  const ollamaCheckedUrlRef = useRef<{ url: string; reachable: boolean } | null>(null);
+
+  const refreshOllamaModels = useCallback(
+    async (force = false) => {
+      const targetUrl = (settingsRef.current.ollamaBaseUrl || 'http://127.0.0.1:11434').trim();
+      if (ollamaFetchInFlightRef.current) return;
+      // Do not retry automatically if this URL was already checked and is unreachable
+      if (
+        !force &&
+        ollamaCheckedUrlRef.current &&
+        ollamaCheckedUrlRef.current.url === targetUrl &&
+        !ollamaCheckedUrlRef.current.reachable
+      ) {
+        return;
       }
-    } finally {
-      setIsLoadingOllamaModels(false);
-    }
-  }, [handleUpdateSettings]);
+
+      ollamaFetchInFlightRef.current = true;
+      setIsLoadingOllamaModels(true);
+      try {
+        const res = await discoverOllamaModels(targetUrl);
+        ollamaCheckedUrlRef.current = { url: targetUrl, reachable: res.reachable };
+        setOllamaModels(res.models);
+        setOllamaReachable(res.reachable);
+        setOllamaVia(res.via);
+        // If Ollama is connected and has installed models, auto-select an installed model if current selection isn't installed
+        if (res.reachable && res.installedCount > 0) {
+          const installed = res.models.filter((m) => m.installed);
+          const cur = (settingsRef.current.ollamaModel || '').trim().toLowerCase();
+          const hasCurrent = installed.some((m) => m.name.toLowerCase() === cur);
+          if (!hasCurrent && installed[0]) {
+            const preferred = installed.find((m) => m.supportsVision) ?? installed[0];
+            handleUpdateSettings({ ollamaModel: preferred.name });
+          }
+        }
+      } finally {
+        ollamaFetchInFlightRef.current = false;
+        setIsLoadingOllamaModels(false);
+      }
+    },
+    [handleUpdateSettings]
+  );
+
+  const handleManualRefreshOllama = useCallback(() => {
+    void refreshOllamaModels(true);
+  }, [refreshOllamaModels]);
 
   useEffect(() => {
     refreshAiProviders();
-    void refreshOllamaModels();
+    void refreshOllamaModels(false);
   }, [refreshAiProviders, refreshOllamaModels]);
 
   const commitProject = useCallback(
@@ -727,12 +870,32 @@ export default function App() {
       } else if (overlayDrag.kind === 'crop-pan') {
         const dx = ((e.clientX - overlayDrag.startX) / rect.width) * 2;
         const dy = ((e.clientY - overlayDrag.startY) / rect.height) * 2;
-        const nextX = Math.max(-1, Math.min(1, Number((overlayDrag.initFocalX + dx).toFixed(2))));
-        const nextY = Math.max(-1, Math.min(1, Number((overlayDrag.initFocalY + dy).toFixed(2))));
-        commitProject(
-          (prev) => ({ ...prev, cropFrame: { ...prev.cropFrame, focalX: nextX, focalY: nextY } }),
-          false
-        );
+        if (overlayDrag.activeOverrideId && overlayDrag.initNormX != null && overlayDrag.initNormY != null) {
+          // Dragging moves video right -> focal target moves left inside source frame
+          const nextNormX = Math.max(0.05, Math.min(0.95, Number((overlayDrag.initNormX - dx * 0.35).toFixed(3))));
+          const nextNormY = Math.max(0.08, Math.min(0.92, Number((overlayDrag.initNormY - dy * 0.35).toFixed(3))));
+          commitProject(
+            (prev) => ({
+              ...prev,
+              cropFrame: {
+                ...prev.cropFrame,
+                manualOverrides: (prev.cropFrame.manualOverrides || []).map((ov) =>
+                  ov.id === overlayDrag.activeOverrideId
+                    ? { ...ov, targetNormX: nextNormX, targetNormY: nextNormY, framingMode: 'manual' }
+                    : ov
+                ),
+              },
+            }),
+            false
+          );
+        } else {
+          const nextX = Math.max(-1, Math.min(1, Number((overlayDrag.initFocalX + dx).toFixed(2))));
+          const nextY = Math.max(-1, Math.min(1, Number((overlayDrag.initFocalY + dy).toFixed(2))));
+          commitProject(
+            (prev) => ({ ...prev, cropFrame: { ...prev.cropFrame, focalX: nextX, focalY: nextY } }),
+            false
+          );
+        }
       } else if (overlayDrag.kind === 'crop-scale') {
         const dx = (e.clientX - overlayDrag.startX) / rect.width;
         const dy = (e.clientY - overlayDrag.startY) / rect.height;
@@ -748,11 +911,26 @@ export default function App() {
           );
         } else {
           const delta = (dx + dy) * 1.4;
-          const nextZoom = Math.max(1, Math.min(3, Number((overlayDrag.initZoom + delta).toFixed(2))));
-          commitProject(
-            (prev) => ({ ...prev, cropFrame: { ...prev.cropFrame, zoom: nextZoom } }),
-            false
-          );
+          const nextZoom = Math.max(0.6, Math.min(2.8, Number((overlayDrag.initZoom + delta).toFixed(2))));
+          if (overlayDrag.activeOverrideId) {
+            commitProject(
+              (prev) => ({
+                ...prev,
+                cropFrame: {
+                  ...prev.cropFrame,
+                  manualOverrides: (prev.cropFrame.manualOverrides || []).map((ov) =>
+                    ov.id === overlayDrag.activeOverrideId ? { ...ov, zoom: nextZoom } : ov
+                  ),
+                },
+              }),
+              false
+            );
+          } else {
+            commitProject(
+              (prev) => ({ ...prev, cropFrame: { ...prev.cropFrame, zoom: nextZoom } }),
+              false
+            );
+          }
         }
       }
     };
@@ -880,7 +1058,10 @@ export default function App() {
           }
 
           mediaElementsRef.current.set(id, video);
-          const { peaks } = await extractWaveformPeaks(file, 64);
+          const { peaks, audioBuffer: importedVideoAudio } = await extractWaveformPeaks(file, 64);
+          if (importedVideoAudio) {
+            cacheDecodedAudioBuffer16k(id, importedVideoAudio, url);
+          }
           if (peaks.some((p) => p > 0.004)) {
             const linkedAudio = new Audio(url);
             linkedAudio.preload = 'auto';
@@ -891,6 +1072,7 @@ export default function App() {
             id,
             name: file.name,
             type: 'video',
+            origin: 'uploaded',
             url,
             duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 8,
             width: video.videoWidth || 1920,
@@ -904,11 +1086,15 @@ export default function App() {
           const audio = new Audio(url);
           audio.preload = 'auto';
           audioElementsRef.current.set(id, audio);
-          const { peaks, duration } = await extractWaveformPeaks(file, 96);
+          const { peaks, duration, audioBuffer: importedAudioBuf } = await extractWaveformPeaks(file, 96);
+          if (importedAudioBuf) {
+            cacheDecodedAudioBuffer16k(id, importedAudioBuf, url);
+          }
           added.push({
             id,
             name: file.name,
             type: 'audio',
+            origin: 'uploaded',
             url,
             duration: duration > 0 ? duration : 10,
             width: 0,
@@ -929,6 +1115,7 @@ export default function App() {
             id,
             name: file.name,
             type: 'image',
+            origin: 'uploaded',
             url,
             duration: 5,
             width: img.naturalWidth || 1920,
@@ -938,26 +1125,94 @@ export default function App() {
             thumbnailUrl: url,
             file,
           });
+        } else if (/\.(srt|vtt)$/i.test(file.name)) {
+          try {
+            const buf = await file.arrayBuffer();
+            const parsed = parseSrtOrVttBuffer(buf, projectRef.current.captionStyle.customProfanity);
+            if (parsed.words.length > 0) {
+              const lastEnd = parsed.words.reduce((max, w) => Math.max(max, w.endTime), 0);
+              const subFmt: 'srt' | 'vtt' = /\.vtt$/i.test(file.name) ? 'vtt' : 'srt';
+              added.push({
+                id,
+                name: file.name,
+                type: 'subtitle',
+                origin: 'uploaded',
+                url,
+                duration: Math.max(1, Number(lastEnd.toFixed(2))),
+                width: 0,
+                height: 0,
+                sizeBytes: file.size,
+                waveform: [],
+                subtitleTrack: 'T1',
+                subtitleFormat: subFmt,
+                subtitleLang: settings.transcriptionLang,
+                subtitleWords: parsed.words,
+                subtitleSpeakers: parsed.speakers,
+                file,
+              });
+              commitProject((prev) => ({
+                ...prev,
+                captions: parsed.words,
+                speakers: parsed.speakers.length > 0 ? parsed.speakers : (prev.speakers ?? []),
+                captionStyle: { ...prev.captionStyle, showCaptions: true },
+              }));
+            } else {
+              URL.revokeObjectURL(url);
+            }
+          } catch {
+            URL.revokeObjectURL(url);
+          }
         }
       }
 
       if (added.length > 0) {
         setAssets((prev) => [...added, ...prev]);
 
+        // Extract multi-frame timeline filmstrip thumbnails in background (isolated video probe)
+        for (const a of added) {
+          if (a.type === 'video' && a.url && a.duration > 0) {
+            void extractVideoFilmstrip({
+              url: a.url,
+              duration: a.duration,
+              onBatch: (frames) => {
+                setAssets((prev) =>
+                  prev.map((item) =>
+                    item.id === a.id
+                      ? {
+                          ...item,
+                          filmstrip: frames,
+                          thumbnailUrl: item.thumbnailUrl || frames[0]?.url,
+                        }
+                      : item
+                  )
+                );
+              },
+            });
+          }
+        }
+
+        const mediaAdded = added.filter(
+          (a): a is MediaAsset & { type: 'video' | 'audio' | 'image' } => a.type !== 'subtitle'
+        );
+
         // Auto-place imported media on an empty timeline at 00:00:00 (transfer Video -> V1 and embedded Audio -> A1 as linked layers)
-        if (projectRef.current.clips.length === 0) {
+        if (projectRef.current.clips.length === 0 && mediaAdded.length > 0) {
           const placedClips: TimelineClip[] = [];
           let vCursor = 0;
           let aCursor = 0;
-          for (const a of added) {
+          for (const a of mediaAdded) {
             const hasEmbeddedAudio =
               a.type === 'video' && a.waveform.some((p) => p > 0.004);
+            const linkGroupId = hasEmbeddedAudio
+              ? `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+              : undefined;
             const trId = a.type === 'audio' ? 'A1' : 'V1';
             const st = a.type === 'audio' ? aCursor : vCursor;
             placedClips.push({
               id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               assetId: a.id,
               trackId: trId,
+              linkGroupId,
               name: a.name,
               type: a.type,
               startTime: Number(st.toFixed(3)),
@@ -987,6 +1242,7 @@ export default function App() {
                 id: `clip_aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                 assetId: a.id,
                 trackId: 'A1',
+                linkGroupId,
                 name: `${a.name} (${lang === 'tr' ? 'Ses' : 'Audio'})`,
                 type: 'audio',
                 startTime: Number(st.toFixed(3)),
@@ -1011,7 +1267,7 @@ export default function App() {
             if (a.type === 'audio') aCursor += a.duration;
             else vCursor += a.duration;
           }
-          const firstBase = added[0].name.replace(/\.[^.]+$/, '');
+          const firstBase = mediaAdded[0].name.replace(/\.[^.]+$/, '');
           commitProject((prev) => ({
             ...prev,
             name:
@@ -1026,8 +1282,8 @@ export default function App() {
           setForceRenderTick((v) => v + 1);
           showToast(
             lang === 'tr'
-              ? `"${added[0].name}" video ve ses katmanlarıyla zaman çizelgesine aktarıldı.`
-              : `Opened "${added[0].name}" with video & audio layers on timeline.`
+              ? `"${mediaAdded[0].name}" video ve ses katmanlarıyla zaman çizelgesine aktarıldı.`
+              : `Opened "${mediaAdded[0].name}" with video & audio layers on timeline.`
           );
         } else {
           showToast(
@@ -1038,7 +1294,7 @@ export default function App() {
         }
       }
     },
-    [commitProject, lang, showToast]
+    [commitProject, lang, settings.transcriptionLang, showToast]
   );
 
   const handleMountFolder = useCallback(async () => {
@@ -1057,9 +1313,148 @@ export default function App() {
     }
   }, [handleImportFiles, lang, showToast]);
 
+  const registerSubtitleAsset = useCallback(
+    (params: {
+      name: string;
+      track: 'T1' | 'T2';
+      origin: 'uploaded' | 'generated';
+      langCode?: string;
+      words: CaptionWord[];
+      speakers?: SpeakerProfile[];
+      format?: 'srt' | 'vtt';
+      existingFile?: File;
+    }) => {
+      if (params.words.length === 0) return;
+      const lastEnd = params.words.reduce((max, w) => Math.max(max, w.endTime), 0);
+      const subFormat: 'srt' | 'vtt' =
+        params.format ?? (params.existingFile && /\.vtt$/i.test(params.existingFile.name) ? 'vtt' : 'srt');
+      const hasExt = /\.(srt|vtt)$/i.test(params.name);
+      const fileName = hasExt ? params.name : `${params.name}.${subFormat}`;
+
+      let file: File;
+      if (params.existingFile) {
+        file = params.existingFile;
+      } else {
+        const capStyle = projectRef.current.captionStyle;
+        const serialized =
+          subFormat === 'vtt'
+            ? exportToVTT(
+                params.words,
+                capStyle.wordsPerLine || 4,
+                capStyle.censorMode,
+                params.speakers ?? projectRef.current.speakers ?? []
+              )
+            : exportToSRT(
+                params.words,
+                capStyle.wordsPerLine || 4,
+                capStyle.censorMode,
+                params.speakers ?? projectRef.current.speakers ?? []
+              );
+        const mime = subFormat === 'vtt' ? 'text/vtt;charset=utf-8' : 'application/x-subrip;charset=utf-8';
+        file = new File([serialized], fileName, { type: mime });
+      }
+      const url = URL.createObjectURL(file);
+
+      const subAsset: MediaAsset = {
+        id: `asset_sub_${params.track.toLowerCase()}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: fileName,
+        type: 'subtitle',
+        origin: params.origin,
+        url,
+        duration: Math.max(1, Number(lastEnd.toFixed(2))),
+        width: 0,
+        height: 0,
+        sizeBytes: file.size,
+        waveform: [],
+        subtitleTrack: params.track,
+        subtitleFormat: subFormat,
+        subtitleLang: params.langCode,
+        subtitleWords: params.words,
+        subtitleSpeakers: params.speakers,
+        file,
+      };
+      setAssets((prev) => [subAsset, ...prev]);
+    },
+    []
+  );
+
+  const handleRegisterGeneratedAudio = useCallback(
+    async (payload: { blob: Blob; title: string }): Promise<MediaAsset | null> => {
+      const mimeType = payload.blob.type || 'audio/wav';
+      const file = new File([payload.blob], payload.title, { type: mimeType });
+      const url = URL.createObjectURL(payload.blob);
+      const audio = new Audio(url);
+      audio.preload = 'auto';
+
+      const assetId = `asset_ai_aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      audioElementsRef.current.set(assetId, audio);
+      const { peaks, duration } = await extractWaveformPeaks(file, 96);
+      const finalDuration = Math.max(0.5, duration || 3);
+
+      const newAsset: MediaAsset = {
+        id: assetId,
+        name: payload.title,
+        type: 'audio',
+        origin: 'generated',
+        url,
+        duration: finalDuration,
+        width: 0,
+        height: 0,
+        sizeBytes: file.size,
+        waveform: peaks,
+        file,
+      };
+      setAssets((prev) => [newAsset, ...prev]);
+      showToast(
+        lang === 'tr'
+          ? `"${payload.title}" Medya havuzuna eklendi — zaman çizelgesine sürükleyebilirsiniz.`
+          : `"${payload.title}" saved to Media — drag onto timeline anytime.`
+      );
+      return newAsset;
+    },
+    [lang, showToast]
+  );
+
   const handleAddAssetToTimeline = useCallback(
     (asset: MediaAsset) => {
-      const targetTrackId = asset.type === 'audio' ? 'A1' : 'V1';
+      if (asset.type === 'subtitle') {
+        const words = asset.subtitleWords ?? [];
+        if (words.length === 0) {
+          showToast(
+            lang === 'tr'
+              ? 'Bu altyazı materyalinde kelime verisi bulunamadı.'
+              : 'No subtitle words found in this asset.'
+          );
+          return;
+        }
+        const track = asset.subtitleTrack ?? 'T1';
+        commitProject((prev) => ({
+          ...prev,
+          captions: track === 'T1' ? words : prev.captions,
+          translatedCaptions: track === 'T2' ? words : prev.translatedCaptions,
+          speakers:
+            track === 'T1' && asset.subtitleSpeakers && asset.subtitleSpeakers.length > 0
+              ? asset.subtitleSpeakers
+              : (prev.speakers ?? []),
+          captionStyle: {
+            ...prev.captionStyle,
+            showCaptions: true,
+            displayMode:
+              track === 'T2' && prev.captionStyle.displayMode === 'original'
+                ? 'dual'
+                : prev.captionStyle.displayMode,
+          },
+        }));
+        showToast(
+          lang === 'tr'
+            ? `"${asset.name}" ${track} altyazı kanalına eklendi (${words.length} kelime).`
+            : `Added "${asset.name}" to ${track} subtitle lane (${words.length} words).`
+        );
+        return;
+      }
+
+      const clipKind: 'video' | 'audio' | 'image' = asset.type;
+      const targetTrackId = clipKind === 'audio' ? 'A1' : 'V1';
       let replacedDemo = false;
       commitProject((prev) => {
         const isUserAsset = !asset.id.startsWith('asset_demo_');
@@ -1078,13 +1473,17 @@ export default function App() {
           0
         );
         const hasEmbeddedAudio =
-          asset.type === 'video' && asset.waveform.some((p) => p > 0.004);
+          clipKind === 'video' && asset.waveform.some((p) => p > 0.004);
+        const linkGroupId = hasEmbeddedAudio
+          ? `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+          : undefined;
         const newClip: TimelineClip = {
           id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           assetId: asset.id,
           trackId: targetTrackId,
+          linkGroupId,
           name: asset.name,
-          type: asset.type,
+          type: clipKind,
           startTime: endOfTrack,
           duration: asset.duration,
           sourceOffset: 0,
@@ -1113,6 +1512,7 @@ export default function App() {
             id: `clip_aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             assetId: asset.id,
             trackId: 'A1',
+            linkGroupId,
             name: `${asset.name} (${lang === 'tr' ? 'Ses' : 'Audio'})`,
             type: 'audio',
             startTime: endOfTrack,
@@ -1155,19 +1555,20 @@ export default function App() {
 
   // Editroom Text & Solid Color Layer Generators
   const handleAddTextLayer = useCallback(
-    (customText?: string) => {
+    (customText?: string, atTimeSec?: number) => {
       commitProject((prev) => {
         const overlayTrack =
           prev.tracks.find((tr) => tr.type === 'video' && tr.id !== 'V1') ??
           prev.tracks.find((tr) => tr.type === 'video');
         const trackId = overlayTrack?.id ?? 'V2';
+        const startPos = Number((atTimeSec ?? currentTimeRef.current).toFixed(2));
         const newClip: TimelineClip = {
           id: `clip_txt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
           assetId: '',
           trackId,
           name: customText || (lang === 'tr' ? 'Başlık Katmanı' : 'Title Layer'),
           type: 'text',
-          startTime: Number(currentTimeRef.current.toFixed(2)),
+          startTime: startPos,
           duration: 3.5,
           sourceOffset: 0,
           sourceDuration: 30,
@@ -1203,19 +1604,20 @@ export default function App() {
   );
 
   const handleAddSolidLayer = useCallback(
-    (customColor?: string) => {
+    (customColor?: string, atTimeSec?: number) => {
       commitProject((prev) => {
         const overlayTrack =
           prev.tracks.find((tr) => tr.type === 'video' && tr.id !== 'V1') ??
           prev.tracks.find((tr) => tr.type === 'video');
         const trackId = overlayTrack?.id ?? 'V2';
+        const startPos = Number((atTimeSec ?? currentTimeRef.current).toFixed(2));
         const newClip: TimelineClip = {
           id: `clip_sol_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
           assetId: '',
           trackId,
           name: lang === 'tr' ? 'Düz Renk Katmanı' : 'Solid Color Layer',
           type: 'solid',
-          startTime: Number(currentTimeRef.current.toFixed(2)),
+          startTime: startPos,
           duration: 3.5,
           sourceOffset: 0,
           sourceDuration: 30,
@@ -1275,45 +1677,256 @@ export default function App() {
     [commitProject]
   );
 
-  const handleDeleteAsset = useCallback(
-    (assetId: string) => {
-      setAssets((prev) => prev.filter((a) => a.id !== assetId));
-      commitProject((prev) => ({
-        ...prev,
-        clips: prev.clips.filter((c) => c.assetId !== assetId),
-      }));
+  const handleDropAssetOnTimeline = useCallback(
+    (assetId: string, dropTimeSec: number, targetTrackId?: string) => {
+      const asset = assets.find((a) => a.id === assetId);
+      if (!asset) return;
+      const safeDropTime = Math.max(0, Number(dropTimeSec.toFixed(2)));
+
+      if (asset.type === 'subtitle') {
+        const rawWords = asset.subtitleWords ?? [];
+        if (rawWords.length === 0) {
+          showToast(
+            lang === 'tr'
+              ? 'Bu altyazı materyalinde kelime verisi bulunamadı.'
+              : 'No subtitle words found in this asset.'
+          );
+          return;
+        }
+        const targetTrackObj = projectRef.current.tracks.find((tr) => tr.id === targetTrackId);
+        const track: 'T1' | 'T2' =
+          targetTrackObj?.type === 'translation'
+            ? 'T2'
+            : targetTrackObj?.type === 'caption'
+              ? 'T1'
+              : (asset.subtitleTrack ?? 'T1');
+
+        const firstStart = rawWords[0]?.startTime ?? 0;
+        const shouldShift = safeDropTime > 0.35;
+        const delta = shouldShift ? safeDropTime - firstStart : 0;
+        const placedWords: CaptionWord[] = rawWords.map((w, idx) => ({
+          ...w,
+          id: `w_drop_${Date.now()}_${idx}`,
+          startTime: Math.max(0, Number((w.startTime + delta).toFixed(2))),
+          endTime: Math.max(0.08, Number((w.endTime + delta).toFixed(2))),
+        }));
+
+        commitProject((prev) => ({
+          ...prev,
+          captions: track === 'T1' ? placedWords : prev.captions,
+          translatedCaptions: track === 'T2' ? placedWords : prev.translatedCaptions,
+          speakers:
+            track === 'T1' && asset.subtitleSpeakers && asset.subtitleSpeakers.length > 0
+              ? asset.subtitleSpeakers
+              : (prev.speakers ?? []),
+          captionStyle: {
+            ...prev.captionStyle,
+            showCaptions: true,
+            displayMode:
+              track === 'T2' && prev.captionStyle.displayMode === 'original'
+                ? 'dual'
+                : prev.captionStyle.displayMode,
+          },
+        }));
+        showToast(
+          lang === 'tr'
+            ? `"${asset.name}" ${track} kanalına ${shouldShift ? `${safeDropTime.toFixed(1)}s konumundan ` : ''}bırakıldı (${placedWords.length} kelime).`
+            : `Dropped "${asset.name}" onto ${track}${shouldShift ? ` at ${safeDropTime.toFixed(1)}s` : ''} (${placedWords.length} words).`
+        );
+        return;
+      }
+
+      const clipKind: 'video' | 'audio' | 'image' = asset.type;
+      const desiredTrackType = clipKind === 'audio' ? 'audio' : 'video';
+      const hoveredTrack = projectRef.current.tracks.find(
+        (tr) => tr.id === targetTrackId && tr.type === desiredTrackType && !tr.locked
+      );
+      const resolvedTrackId = hoveredTrack?.id ?? (desiredTrackType === 'audio' ? 'A1' : 'V1');
+
+      commitProject((prev) => {
+        const isUserAsset = !asset.id.startsWith('asset_demo_');
+        const hasOnlyDemoClips =
+          prev.clips.length > 0 &&
+          prev.clips.every((c) => !c.assetId || c.assetId.startsWith('asset_demo_'));
+        const baseClips = isUserAsset && hasOnlyDemoClips ? [] : prev.clips;
+
+        const hasEmbeddedAudio =
+          clipKind === 'video' && asset.waveform.some((p) => p > 0.004);
+        const linkGroupId = hasEmbeddedAudio
+          ? `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+          : undefined;
+
+        const newClip: TimelineClip = {
+          id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          assetId: asset.id,
+          trackId: resolvedTrackId,
+          linkGroupId,
+          name: asset.name,
+          type: clipKind,
+          startTime: safeDropTime,
+          duration: asset.duration,
+          sourceOffset: 0,
+          sourceDuration: asset.duration,
+          color: { ...DEFAULT_COLOR_GRADE },
+          speed: 1,
+          speedRamp: 'constant',
+          transform: { ...DEFAULT_TRANSFORM },
+          transitionIn: 'none',
+          transitionOut: 'none',
+          fadeIn: 0,
+          fadeOut: 0,
+          volume: 1,
+          audioMuted: hasEmbeddedAudio,
+          audioFadeIn: 0,
+          audioFadeOut: 0,
+        };
+
+        const appendedClips: TimelineClip[] = [newClip];
+        if (hasEmbeddedAudio) {
+          if (!audioElementsRef.current.has(asset.id)) {
+            const linkedAudio = new Audio(asset.url);
+            linkedAudio.preload = 'auto';
+            audioElementsRef.current.set(asset.id, linkedAudio);
+          }
+          appendedClips.push({
+            id: `clip_aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            assetId: asset.id,
+            trackId: 'A1',
+            linkGroupId,
+            name: `${asset.name} (${lang === 'tr' ? 'Ses' : 'Audio'})`,
+            type: 'audio',
+            startTime: safeDropTime,
+            duration: asset.duration,
+            sourceOffset: 0,
+            sourceDuration: asset.duration,
+            color: { ...DEFAULT_COLOR_GRADE },
+            speed: 1,
+            speedRamp: 'constant',
+            transform: { ...DEFAULT_TRANSFORM },
+            transitionIn: 'none',
+            transitionOut: 'none',
+            fadeIn: 0,
+            fadeOut: 0,
+            volume: 1,
+            audioMuted: false,
+            audioFadeIn: 0,
+            audioFadeOut: 0,
+          });
+        }
+        setSelectedClipId(newClip.id);
+        return {
+          ...prev,
+          clips: [...baseClips, ...appendedClips],
+        };
+      });
+
+      showToast(
+        lang === 'tr'
+          ? `"${asset.name}" ${resolvedTrackId} katmanına (${safeDropTime.toFixed(1)}s) bırakıldı.`
+          : `Dropped "${asset.name}" onto ${resolvedTrackId} at ${safeDropTime.toFixed(1)}s.`
+      );
     },
-    [commitProject]
+    [assets, commitProject, lang, showToast]
   );
 
-  // Split clip cleanly into two clips
+  const handleDeleteAsset = useCallback(
+    (assetId: string) => {
+      const target = assets.find((a) => a.id === assetId);
+      setAssets((prev) => prev.filter((a) => a.id !== assetId));
+      mediaElementsRef.current.delete(assetId);
+      audioElementsRef.current.delete(assetId);
+      clearDynamicFilmstripCache(assetId);
+      if (target?.url && target.url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(target.url);
+        } catch {
+          // ignore revoke errors
+        }
+      }
+      if (target?.type === 'subtitle') {
+        const track = target.subtitleTrack ?? 'T1';
+        commitProject((prev) => ({
+          ...prev,
+          captions: track === 'T1' ? [] : prev.captions,
+          translatedCaptions: track === 'T2' ? [] : prev.translatedCaptions,
+        }));
+        showToast(
+          lang === 'tr'
+            ? `"${target.name}" medya havuzundan ve ${track} kanalından silindi.`
+            : `Deleted "${target.name}" from Media and ${track} lane.`
+        );
+      } else {
+        commitProject((prev) => ({
+          ...prev,
+          clips: prev.clips.filter((c) => c.assetId !== assetId),
+        }));
+        if (target) {
+          showToast(
+            lang === 'tr'
+              ? `"${target.name}" medya havuzundan ve zaman çizelgesinden silindi.`
+              : `Deleted "${target.name}" from Media and timeline.`
+          );
+        }
+      }
+    },
+    [assets, commitProject, lang, showToast]
+  );
+
+  // Split clip cleanly into two clips (also splits linked A/V partner together if linked)
   const handleSplitClipAtTime = useCallback(
     (clipId: string, timeSec: number) => {
       commitProject((prev) => {
-        const idx = prev.clips.findIndex((c) => c.id === clipId);
-        if (idx === -1) return prev;
-        const clip = prev.clips[idx];
-        const rel = timeSec - clip.startTime;
-        if (rel <= 0.12 || rel >= clip.duration - 0.12) return prev;
+        const target = prev.clips.find((c) => c.id === clipId);
+        if (!target) return prev;
+        const relTarget = timeSec - target.startTime;
+        if (relTarget <= 0.12 || relTarget >= target.duration - 0.12) return prev;
 
-        const leftClip: TimelineClip = {
-          ...clip,
-          duration: Number(rel.toFixed(3)),
-          transitionOut: 'none',
-          fadeOut: 0,
-        };
-        const rightClip: TimelineClip = {
-          ...clip,
-          id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          startTime: Number(timeSec.toFixed(3)),
-          duration: Number((clip.duration - rel).toFixed(3)),
-          sourceOffset: Number((clip.sourceOffset + rel * clip.speed).toFixed(3)),
-          transitionIn: 'none',
-          fadeIn: 0,
-        };
-        const nextClips = [...prev.clips];
-        nextClips.splice(idx, 1, leftClip, rightClip);
-        setSelectedClipId(rightClip.id);
+        const targetIds = new Set<string>([target.id]);
+        if (target.linkGroupId) {
+          for (const c of prev.clips) {
+            if (
+              c.linkGroupId === target.linkGroupId &&
+              timeSec > c.startTime + 0.12 &&
+              timeSec < c.startTime + c.duration - 0.12
+            ) {
+              targetIds.add(c.id);
+            }
+          }
+        }
+
+        const rightLinkGroupId = target.linkGroupId
+          ? `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+          : undefined;
+        let nextSelectedId: string | null = null;
+        const nextClips: TimelineClip[] = [];
+
+        for (const c of prev.clips) {
+          if (!targetIds.has(c.id)) {
+            nextClips.push(c);
+            continue;
+          }
+          const rel = timeSec - c.startTime;
+          const leftClip: TimelineClip = {
+            ...c,
+            duration: Number(rel.toFixed(3)),
+            transitionOut: 'none',
+            fadeOut: 0,
+          };
+          const rightClip: TimelineClip = {
+            ...c,
+            id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            linkGroupId: rightLinkGroupId,
+            startTime: Number(timeSec.toFixed(3)),
+            duration: Number((c.duration - rel).toFixed(3)),
+            sourceOffset: Number((c.sourceOffset + rel * c.speed).toFixed(3)),
+            transitionIn: 'none',
+            fadeIn: 0,
+          };
+          if (c.id === target.id) nextSelectedId = rightClip.id;
+          nextClips.push(leftClip, rightClip);
+        }
+
+        if (nextSelectedId) setSelectedClipId(nextSelectedId);
         return { ...prev, clips: nextClips };
       });
     },
@@ -1335,20 +1948,30 @@ export default function App() {
     }
   }, [handleSplitClipAtTime, selectedClipId]);
 
-  // Standard Delete OR Ripple Delete (shifts downstream clips on the same track left)
+  // Standard Delete OR Ripple Delete (respects linked A/V clip groups)
   const handleDeleteSelectedClip = useCallback(
     (ripple = false) => {
       if (!selectedClipId) return;
       commitProject((prev) => {
         const target = prev.clips.find((c) => c.id === selectedClipId);
         if (!target) return prev;
-        const remaining = prev.clips.filter((c) => c.id !== selectedClipId);
+        const deletedList = target.linkGroupId
+          ? prev.clips.filter((c) => c.linkGroupId === target.linkGroupId)
+          : [target];
+        const deletedIds = new Set(deletedList.map((c) => c.id));
+        const remaining = prev.clips.filter((c) => !deletedIds.has(c.id));
         if (!ripple) {
           return { ...prev, clips: remaining };
         }
         const shifted = remaining.map((c) => {
-          if (c.trackId === target.trackId && c.startTime >= target.startTime + target.duration - 0.02) {
-            return { ...c, startTime: Math.max(0, Number((c.startTime - target.duration).toFixed(3))) };
+          const matchedDel = deletedList.find(
+            (d) => d.trackId === c.trackId && c.startTime >= d.startTime + d.duration - 0.02
+          );
+          if (matchedDel) {
+            return {
+              ...c,
+              startTime: Math.max(0, Number((c.startTime - matchedDel.duration).toFixed(3))),
+            };
           }
           return c;
         });
@@ -1381,21 +2004,34 @@ export default function App() {
     showToast(lang === 'tr' ? 'Tüm kanallardaki boşluklar kapatıldı.' : 'Closed gaps across all tracks.');
   }, [commitProject, lang, showToast]);
 
-  // Duplicate Selected Clip right after itself
+  // Duplicate Selected Clip (and linked A/V partner if linked) right after itself
   const handleDuplicateSelectedClip = useCallback(() => {
     if (!selectedClipId) return;
     commitProject((prev) => {
       const clip = prev.clips.find((c) => c.id === selectedClipId);
       if (!clip) return prev;
-      const copy: TimelineClip = {
-        ...clip,
-        id: `clip_dup_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-        color: { ...clip.color },
-        transform: { ...clip.transform },
-        startTime: Number((clip.startTime + clip.duration).toFixed(3)),
-      };
-      setSelectedClipId(copy.id);
-      return { ...prev, clips: [...prev.clips, copy] };
+      const members = clip.linkGroupId
+        ? prev.clips.filter((c) => c.linkGroupId === clip.linkGroupId)
+        : [clip];
+      const dupLinkGroupId =
+        members.length > 1
+          ? `lnk_dup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+          : undefined;
+      let primaryCopyId = '';
+      const copies: TimelineClip[] = members.map((m) => {
+        const id = `clip_dup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        if (m.id === clip.id) primaryCopyId = id;
+        return {
+          ...m,
+          id,
+          linkGroupId: dupLinkGroupId,
+          color: { ...m.color },
+          transform: { ...m.transform },
+          startTime: Number((m.startTime + m.duration).toFixed(3)),
+        };
+      });
+      if (primaryCopyId) setSelectedClipId(primaryCopyId);
+      return { ...prev, clips: [...prev.clips, ...copies] };
     });
     showToast(lang === 'tr' ? 'Klip çoğaltıldı.' : 'Clip duplicated.');
   }, [commitProject, lang, selectedClipId, showToast]);
@@ -1774,6 +2410,89 @@ export default function App() {
     [commitProject]
   );
 
+  const handleUpdateClipsBatch = useCallback(
+    (
+      patches: Array<{ clipId: string; patch: Partial<TimelineClip> }>,
+      recordHistory = true
+    ) => {
+      if (patches.length === 0) return;
+      const patchMap = new Map(patches.map((p) => [p.clipId, p.patch]));
+      commitProject(
+        (prev) => ({
+          ...prev,
+          clips: prev.clips.map((c) => {
+            const patch = patchMap.get(c.id);
+            return patch ? { ...c, ...patch } : c;
+          }),
+        }),
+        recordHistory
+      );
+    },
+    [commitProject]
+  );
+
+  const handleToggleLinkClip = useCallback(
+    (clipId: string) => {
+      const target = projectRef.current.clips.find((c) => c.id === clipId);
+      if (!target) return;
+
+      if (target.linkGroupId) {
+        const groupId = target.linkGroupId;
+        commitProject((prev) => ({
+          ...prev,
+          clips: prev.clips.map((c) =>
+            c.linkGroupId === groupId ? { ...c, linkGroupId: undefined } : c
+          ),
+        }));
+        showToast(
+          lang === 'tr'
+            ? 'Ses & görüntü kilidi çözüldü — artık bağımsız hareket ettirebilirsiniz.'
+            : 'Audio & video unlinked — you can now move them independently.'
+        );
+        return;
+      }
+
+      // Find a complementary video/audio clip with the same assetId (prefer closest in time)
+      const wantType = target.type === 'audio' ? 'video' : 'audio';
+      const candidates = projectRef.current.clips
+        .filter(
+          (c) =>
+            c.id !== target.id &&
+            c.type === wantType &&
+            c.assetId &&
+            c.assetId === target.assetId
+        )
+        .sort(
+          (a, b) =>
+            Math.abs(a.startTime - target.startTime) - Math.abs(b.startTime - target.startTime)
+        );
+
+      const partner = candidates[0];
+      if (!partner) {
+        showToast(
+          lang === 'tr'
+            ? 'Bu kliple eşleşen ses/görüntü katmanı bulunamadı.'
+            : 'No matching audio/video layer found to link.'
+        );
+        return;
+      }
+
+      const newGroupId = `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      commitProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.id === target.id || c.id === partner.id ? { ...c, linkGroupId: newGroupId } : c
+        ),
+      }));
+      showToast(
+        lang === 'tr'
+          ? 'Ses ve görüntü tekrar bağlandı (birlikte hareket eder).'
+          : 'Audio and video linked together.'
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
   const handleUpdateTrack = useCallback(
     (trackId: string, patch: Partial<TimelineTrack>) => {
       commitProject((prev) => ({
@@ -1988,6 +2707,7 @@ export default function App() {
           cropOverlayOpenRef.current && proj.cropFrame.showTrackingOverlay,
         directorOverlay: directorOverlayStateRef.current,
         showSafeMargins,
+        previewOnlyGuides: true,
         splitCompare: splitCompareRef.current,
         splitCompareX: splitCompareXRef.current,
       });
@@ -2007,10 +2727,11 @@ export default function App() {
     let rafId = 0;
     let lastTs = performance.now();
     let lastUiSyncTs = 0;
+    let lastActiveV1ClipId: string | null = null;
     const playPending = new WeakSet<HTMLMediaElement>();
 
     const tick = (now: number) => {
-      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      const dt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
 
       const proj = projectRef.current;
@@ -2018,6 +2739,43 @@ export default function App() {
 
       if (isPlaying) {
         let nextTime = currentTimeRef.current + dt * playbackRate;
+
+        // Smooth video-clock lock: when playing forward on a steady V1 video clip, follow the
+        // decoded HTMLVideoElement clock to avoid drift-induced keyframe re-seeks (zero stutter!)
+        if (playbackRate > 0) {
+          const curClip = proj.clips.find(
+            (c) =>
+              c.trackId === 'V1' &&
+              c.type === 'video' &&
+              c.speedRamp === 'constant' &&
+              !c.reversed &&
+              c.frozenAt == null &&
+              currentTimeRef.current >= c.startTime &&
+              currentTimeRef.current < c.startTime + c.duration
+          );
+          if (curClip && curClip.id === lastActiveV1ClipId) {
+            const vidEl = mediaElementsRef.current.get(curClip.assetId);
+            if (
+              vidEl instanceof HTMLVideoElement &&
+              !vidEl.paused &&
+              !vidEl.seeking &&
+              vidEl.readyState >= 2
+            ) {
+              const videoTimelinePos =
+                curClip.startTime + (vidEl.currentTime - curClip.sourceOffset) / Math.max(0.1, curClip.speed);
+              if (
+                videoTimelinePos >= curClip.startTime - 0.05 &&
+                videoTimelinePos <= curClip.startTime + curClip.duration + 0.08 &&
+                Math.abs(videoTimelinePos - nextTime) < 0.65
+              ) {
+                nextTime = videoTimelinePos;
+              }
+            }
+          }
+          lastActiveV1ClipId = curClip?.id ?? null;
+        } else {
+          lastActiveV1ClipId = null;
+        }
 
         // Harfiyen Text-Based Editing: seamlessly skip cut word intervals during forward playback
         if (playbackRate > 0 && proj.captions.some((w) => w.cut)) {
@@ -2049,11 +2807,12 @@ export default function App() {
         }
         currentTimeRef.current = nextTime;
 
+        // Throttle heavy root React re-renders to ~11 Hz (canvas still renders smoothly at 60 FPS!)
         if (reachedBoundary) {
           shouldSyncUi = true;
           setCurrentTime(nextTime);
           setIsPlaying(false);
-        } else if (now - lastUiSyncTs >= 33) {
+        } else if (now - lastUiSyncTs >= 90) {
           lastUiSyncTs = now;
           shouldSyncUi = true;
           setCurrentTime(nextTime);
@@ -2152,7 +2911,9 @@ export default function App() {
             const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : rawTarget;
             const targetSrc = Math.max(0, Math.min(maxDur - 0.02, rawTarget));
 
-            if (!el.seeking && Math.abs(el.currentTime - targetSrc) > 0.35) {
+            // Generous 0.65s drift tolerance prevents mid-playback keyframe re-seek stutters
+            const driftThreshold = el.paused ? 0.12 : 0.65;
+            if (!el.seeking && Math.abs(el.currentTime - targetSrc) > driftThreshold) {
               el.currentTime = targetSrc;
             }
             if (el.paused && !el.ended && !playPending.has(el)) {
@@ -2200,7 +2961,8 @@ export default function App() {
           const rawTarget = clip.sourceOffset + local * clip.speed;
           const maxDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : rawTarget;
           const targetSrc = Math.max(0, Math.min(maxDur - 0.02, rawTarget));
-          if (!aud.seeking && Math.abs(aud.currentTime - targetSrc) > 0.35) {
+          const driftThreshold = aud.paused ? 0.1 : 0.45;
+          if (!aud.seeking && Math.abs(aud.currentTime - targetSrc) > driftThreshold) {
             aud.currentTime = targetSrc;
           }
           if (aud.paused && !aud.ended && !playPending.has(aud)) {
@@ -2475,8 +3237,8 @@ export default function App() {
     setOcrProgress(8);
     setOcrStage(
       lang === 'tr'
-        ? 'Maç Özeti Analizörü (Harfiyen + OCR) başlatılıyor...'
-        : 'Starting Match Highlight Analyzer (Harfiyen + OCR)...'
+        ? 'Maç Özeti Analizörü (ClipCut + OCR) başlatılıyor...'
+        : 'Starting Match Highlight Analyzer (ClipCut + OCR)...'
     );
     setOcrError(null);
     try {
@@ -2536,8 +3298,8 @@ export default function App() {
       } else {
         showToast(
           lang === 'tr'
-            ? 'Skor değişimi veya spiker olayı bulunamadı — köşeyi değiştirin veya önce Harfiyen transkript çalıştırın.'
-            : 'No score change or commentary event found — switch corner or run Harfiyen transcription first.'
+            ? 'Skor değişimi veya spiker olayı bulunamadı — köşeyi değiştirin veya önce ClipCut transkript çalıştırın.'
+            : 'No score change or commentary event found — switch corner or run ClipCut transcription first.'
         );
       }
     } catch (err) {
@@ -2602,10 +3364,14 @@ export default function App() {
         srcVideoClip.sourceOffset + (segStart - srcVideoClip.startTime) * srcVideoClip.speed
       );
       const vidId = `clip_hl_v_${Date.now()}_${i}`;
+      const hlLinkGroupId = hasEmbeddedAudio
+        ? `lnk_hl_${Date.now()}_${i}`
+        : undefined;
       reelClips.push({
         ...srcVideoClip,
         id: vidId,
         trackId: 'V1',
+        linkGroupId: hlLinkGroupId,
         name: `${mk.label}`,
         startTime: Number(cursor.toFixed(2)),
         duration: dur,
@@ -2620,6 +3386,7 @@ export default function App() {
           ...srcVideoClip,
           id: `clip_hl_a_${Date.now()}_${i}`,
           trackId: 'A1',
+          linkGroupId: hlLinkGroupId,
           type: 'audio',
           name: `${mk.label} (${lang === 'tr' ? 'Ses' : 'Audio'})`,
           startTime: Number(cursor.toFixed(2)),
@@ -2817,7 +3584,11 @@ export default function App() {
                 const match =
                   explicitTargets.size > 0
                     ? explicitTargets.has(w.text.toLocaleLowerCase('tr-TR').replace(/[.,!?]/g, ''))
-                    : isProfaneWord(w.text, next.captionStyle.customProfanity);
+                    : isProfaneWord(
+                        w.text,
+                        next.captionStyle.customProfanity,
+                        settingsRef.current.profanitySensitivity
+                      );
                 return match ? { ...w, censored: true } : w;
               });
             } else if (act.type === 'split_clip' && typeof act.timeSec === 'number') {
@@ -3132,9 +3903,10 @@ export default function App() {
   // If user transcribes an uploaded video that isn't placed on timeline yet, place it cleanly at 0.0s so captions & audio stay 100% locked
   const ensureTargetPlacedOnTimeline = useCallback(
     (target: { asset: MediaAsset | null; inTimeline: boolean }): number | null => {
-      if (target.inTimeline || !target.asset) return null;
       const asset = target.asset;
-      const targetTrackId = asset.type === 'audio' ? 'A1' : 'V1';
+      if (target.inTimeline || !asset || asset.type === 'subtitle') return null;
+      const clipKind: 'video' | 'audio' | 'image' = asset.type;
+      const targetTrackId = clipKind === 'audio' ? 'A1' : 'V1';
       let placedStart = 0;
       commitProject((prev) => {
         const hasOnlyDemoClips =
@@ -3148,7 +3920,7 @@ export default function App() {
           assetId: asset.id,
           trackId: targetTrackId,
           name: asset.name,
-          type: asset.type,
+          type: clipKind,
           startTime: placedStart,
           duration: asset.duration,
           sourceOffset: 0,
@@ -3197,7 +3969,7 @@ export default function App() {
 
   // Harfiyen Vertical Face Detection, Active Speaker Detection & Smooth Camera Tracking
   const handleRunFaceTracking = useCallback(
-    async (modeOverride?: Exclude<CameraTrackMode, 'off'>) => {
+    async (modeOverride?: Exclude<CameraTrackMode, 'off'>, openCropOverlay = true) => {
       const mode: Exclude<CameraTrackMode, 'off'> =
         modeOverride ??
         (projectRef.current.cropFrame.trackingMode === 'off'
@@ -3234,13 +4006,15 @@ export default function App() {
             ...prev.cropFrame,
             fitMode: 'fill',
             trackingMode: mode,
-            showTrackingOverlay: true,
+            showTrackingOverlay: openCropOverlay,
             focalTrack: result.keyframes,
             rawFocalTrack: result.rawKeyframes,
             trackingEngineLabel: result.engineLabel,
           },
         }));
-        setCropOverlayOpen(true);
+        if (openCropOverlay) {
+          setCropOverlayOpen(true);
+        }
 
         showToast(
           lang === 'tr'
@@ -3320,6 +4094,8 @@ export default function App() {
           const { pcm: pcm16k } = await resampleTo16kMonoFloat32(resolved.file, {
             startSec: resolved.sourceOffset,
             durationSec: resolved.duration * clipSpeed,
+            cacheKey: resolved.asset?.id,
+            fallbackUrl: resolved.asset?.url,
           });
           if (pcm16k.length > 0) {
             const encoded = encodePcm16kToWavBase64(pcm16k, 120);
@@ -3390,17 +4166,32 @@ export default function App() {
             endTime: end,
             censored:
               Boolean(w.censored) ||
-              isProfaneWord(w.text, project.captionStyle.customProfanity),
+              isProfaneWord(
+                w.text,
+                project.captionStyle.customProfanity,
+                settings.profanitySensitivity
+              ),
           });
         });
 
         setTranscribeProgress(100);
         if (newWords.length > 0) {
           commitProject((prev) => ({ ...prev, captions: newWords }));
+          const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          registerSubtitleAsset({
+            name:
+              lang === 'tr'
+                ? `Deşifre T1 (${settings.transcriptionLang.toUpperCase()}) · ${stamp}`
+                : `Transcript T1 (${settings.transcriptionLang.toUpperCase()}) · ${stamp}`,
+            track: 'T1',
+            origin: 'generated',
+            langCode: settings.transcriptionLang,
+            words: newWords,
+          });
           showToast(
             lang === 'tr'
-              ? `Harfiyen + Gemini ${newWords.length} kelimeyi sesle senkron işledi.`
-              : `Harfiyen + Gemini synced ${newWords.length} words to audio.`
+              ? `ClipCut + Gemini ${newWords.length} kelimeyi sesle senkron işledi ve Medya alanına ekledi.`
+              : `ClipCut + Gemini synced ${newWords.length} words and saved to Media.`
           );
         }
       } catch (err: unknown) {
@@ -3418,6 +4209,7 @@ export default function App() {
       project.captions,
       project.captionStyle.autoPunctuate,
       project.captionStyle.customProfanity,
+      registerSubtitleAsset,
       resolveTranscriptionTarget,
       settings.transcriptionLang,
       showToast,
@@ -3478,12 +4270,15 @@ export default function App() {
         const words = await transcribeWithLocalOnnxModel({
           modelId: settings.selectedModel,
           audioBlob: resolved.file,
+          cacheKey: resolved.asset?.id,
+          fallbackUrl: resolved.asset?.url,
           hasWebGpu: gpuAvailable || capabilities.hasWebGPU,
           computeDevice: settings.computeDevice,
           language: settings.transcriptionLang,
           accuracyMode: settings.accuracyMode,
           autoPunctuate: project.captionStyle.autoPunctuate,
           customProfanity: project.captionStyle.customProfanity,
+          profanitySensitivity: settings.profanitySensitivity,
           timeOffsetSec: timelineStart,
           sourceOffsetSec: resolved.sourceOffset,
           clipDurationSec: resolved.duration * clipSpeed,
@@ -3496,10 +4291,21 @@ export default function App() {
 
         if (words.length > 0) {
           commitProject((prev) => ({ ...prev, captions: words }));
+          const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          registerSubtitleAsset({
+            name:
+              lang === 'tr'
+                ? `Altyazı T1 (${settings.transcriptionLang.toUpperCase()}) · ${stamp}`
+                : `Subtitle T1 (${settings.transcriptionLang.toUpperCase()}) · ${stamp}`,
+            track: 'T1',
+            origin: 'generated',
+            langCode: settings.transcriptionLang,
+            words,
+          });
           showToast(
             lang === 'tr'
-              ? `Yerel model (${settings.selectedModel}) ${words.length} kelimeyi sesle senkron çözümledi.`
-              : `Local model (${settings.selectedModel}) synced ${words.length} words on-device.`
+              ? `Yerel model (${settings.selectedModel}) ${words.length} kelimeyi çözümledi ve Medya alanına ekledi.`
+              : `Local model (${settings.selectedModel}) synced ${words.length} words and saved to Media.`
           );
         } else {
           setTranscribeError(
@@ -3531,9 +4337,11 @@ export default function App() {
       lang,
       project.captionStyle.autoPunctuate,
       project.captionStyle.customProfanity,
+      registerSubtitleAsset,
       resolveTranscriptionTarget,
       settings.accuracyMode,
       settings.computeDevice,
+      settings.profanitySensitivity,
       settings.selectedModel,
       settings.transcriptionLang,
       showToast,
@@ -3574,7 +4382,7 @@ export default function App() {
         let translatedSegments = phrases;
         let doneViaDirectOllama = false;
 
-        if (settings.aiProvider === 'ollama' && isLocalOllamaUrl(settings.ollamaBaseUrl)) {
+        if (settings.aiProvider === 'ollama') {
           try {
             const directRes = await callOllamaDirectJson({
               baseUrl: settings.ollamaBaseUrl,
@@ -3646,10 +4454,21 @@ export default function App() {
               prev.captionStyle.displayMode === 'original' ? 'dual' : prev.captionStyle.displayMode,
           },
         }));
+        const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        registerSubtitleAsset({
+          name:
+            lang === 'tr'
+              ? `Çeviri T2 (${settings.targetTranslationLang.toUpperCase()}) · ${stamp}`
+              : `Translation T2 (${settings.targetTranslationLang.toUpperCase()}) · ${stamp}`,
+          track: 'T2',
+          origin: 'generated',
+          langCode: settings.targetTranslationLang,
+          words: translatedWords,
+        });
         showToast(
           lang === 'tr'
-            ? `Çeviri T2 kanalına eklendi (${settings.targetTranslationLang.toUpperCase()} · ${translatedWords.length} kelime).`
-            : `Translation added to T2 lane (${settings.targetTranslationLang.toUpperCase()} · ${translatedWords.length} words).`
+            ? `Çeviri T2 kanalına ve Medya alanına eklendi (${settings.targetTranslationLang.toUpperCase()} · ${translatedWords.length} kelime).`
+            : `Translation added to T2 lane & Media (${settings.targetTranslationLang.toUpperCase()} · ${translatedWords.length} words).`
         );
       }
     } catch (err: unknown) {
@@ -3670,6 +4489,7 @@ export default function App() {
     commitProject,
     gpuAvailable,
     lang,
+    registerSubtitleAsset,
     settings.aiProvider,
     settings.computeDevice,
     settings.ollamaBaseUrl,
@@ -3679,6 +4499,211 @@ export default function App() {
     settings.translationModel,
     showToast,
   ]);
+
+  // Edit a full original transcript segment (auto-reflects into project.captions while preserving speaker & timing)
+  const handleUpdateOriginalSegment = useCallback(
+    (startTime: number, endTime: number, newText: string) => {
+      const cleaned = newText.trim();
+      const tol = 0.12;
+      commitProject(
+        (prev) => {
+          const matchedOld = prev.captions.filter((w) => {
+            if (w.cut) return false;
+            const mid = (w.startTime + w.endTime) * 0.5;
+            return mid >= startTime - tol && mid <= endTime + tol;
+          });
+          const inheritedSpeakerId = matchedOld.find((w) => w.speakerId)?.speakerId;
+          const remaining = prev.captions.filter((w) => {
+            if (w.cut) return true;
+            const mid = (w.startTime + w.endTime) * 0.5;
+            return mid < startTime - tol || mid > endTime + tol;
+          });
+          const replacement = cleaned
+            ? redistributeTranslatedPhrasesToWords(
+                [{ startTime, endTime: Math.max(endTime, startTime + 0.25), text: cleaned }],
+                prev.captionStyle.customProfanity
+              ).map((w, idx) => ({
+                ...w,
+                id: `w_ed_${Date.now()}_${idx}`,
+                ...(inheritedSpeakerId ? { speakerId: inheritedSpeakerId } : {}),
+              }))
+            : [];
+          return {
+            ...prev,
+            captions: [...remaining, ...replacement].sort((a, b) => a.startTime - b.startTime),
+          };
+        },
+        false
+      );
+    },
+    [commitProject]
+  );
+
+  // Edit a full translated subtitle segment (auto-reflects into project.translatedCaptions across [startTime, endTime])
+  const handleUpdateTranslatedSegment = useCallback(
+    (startTime: number, endTime: number, newText: string) => {
+      const cleaned = newText.trim();
+      const tol = 0.12;
+      commitProject(
+        (prev) => {
+          const remaining = prev.translatedCaptions.filter((tw) => {
+            const mid = (tw.startTime + tw.endTime) * 0.5;
+            return mid < startTime - tol || mid > endTime + tol;
+          });
+          const replacement = cleaned
+            ? redistributeTranslatedPhrasesToWords(
+                [{ startTime, endTime: Math.max(endTime, startTime + 0.25), text: cleaned }],
+                prev.captionStyle.customProfanity
+              )
+            : [];
+          const nextTranslated = [...remaining, ...replacement].sort(
+            (a, b) => a.startTime - b.startTime
+          );
+          return {
+            ...prev,
+            translatedCaptions: nextTranslated,
+            captionStyle:
+              cleaned && prev.captionStyle.displayMode === 'original'
+                ? { ...prev.captionStyle, displayMode: 'dual' }
+                : prev.captionStyle,
+          };
+        },
+        false
+      );
+    },
+    [commitProject]
+  );
+
+  // AI-powered single-segment re-translation (triggered by the refresh icon on any segment)
+  const handleRetranslateSegment = useCallback(
+    async (segment: {
+      startTime: number;
+      endTime: number;
+      sourceText: string;
+      currentTranslation?: string;
+    }) => {
+      const src = segment.sourceText.trim();
+      if (!src) return;
+      const targetLang = settings.targetTranslationLang;
+      const sourceLang = settings.transcriptionLang;
+
+      let translatedText = '';
+      try {
+        // 1. Direct browser -> Ollama when Ollama is active
+        if (settings.aiProvider === 'ollama') {
+          try {
+            const directRes = await callOllamaDirectJson({
+              baseUrl: settings.ollamaBaseUrl,
+              model: settings.ollamaModel,
+              systemPrompt:
+                'You are a professional subtitle translator. Produce a natural, concise, well-timed subtitle translation. Return strictly valid JSON: {"text":"..."}.',
+              userPrompt: `Translate this single subtitle segment from ${sourceLang} to ${targetLang}.${
+                segment.currentTranslation
+                  ? ` Previous draft (improve or offer a cleaner natural phrasing): "${segment.currentTranslation}".`
+                  : ''
+              }\nOriginal: "${src}"`,
+            });
+            if (typeof directRes.json.text === 'string' && directRes.json.text.trim()) {
+              translatedText = directRes.json.text.trim();
+            }
+          } catch {
+            // Fall through to server / local engine
+          }
+        }
+
+        // 2. Server AI endpoint (/api/translate-transcript)
+        if (!translatedText) {
+          try {
+            const resp = await fetch('/api/translate-transcript', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: settings.aiProvider,
+                ollamaModel: settings.ollamaModel,
+                ollamaBaseUrl: settings.ollamaBaseUrl,
+                sourceLang,
+                targetLang,
+                segments: [
+                  {
+                    startTime: segment.startTime,
+                    endTime: segment.endTime,
+                    text: src,
+                    previousTranslation: segment.currentTranslation || undefined,
+                  },
+                ],
+              }),
+            });
+            const data = (await resp.json().catch(() => ({}))) as {
+              segments?: Array<{ text?: string }>;
+            };
+            if (resp.ok && Array.isArray(data.segments) && data.segments[0]?.text?.trim()) {
+              translatedText = data.segments[0].text.trim();
+            }
+          } catch {
+            // Fall through to local ONNX if available
+          }
+        }
+
+        // 3. Local ONNX fallback (NLLB-200 / M2M100) if server AI wasn't configured
+        if (!translatedText && settings.translationModel !== 'ai_cloud') {
+          const sliceWords = projectRef.current.captions.filter((w) => {
+            if (w.cut) return false;
+            const mid = (w.startTime + w.endTime) * 0.5;
+            return mid >= segment.startTime - 0.12 && mid <= segment.endTime + 0.12;
+          });
+          if (sliceWords.length > 0) {
+            const localRes = await translateCaptionsWithLocalOnnx({
+              modelId: settings.translationModel,
+              words: sliceWords,
+              sourceLang,
+              targetLang,
+              hasWebGpu: gpuAvailable || capabilities.hasWebGPU,
+              computeDevice: settings.computeDevice,
+              customProfanity: projectRef.current.captionStyle.customProfanity,
+            });
+            translatedText = localRes.map((w) => w.text).join(' ').trim();
+          }
+        }
+
+        if (!translatedText) {
+          throw new Error(
+            lang === 'tr'
+              ? 'Segment yeniden çevrilemedi — AI sağlayıcısını kontrol edin.'
+              : 'Could not re-translate segment — check AI provider settings.'
+          );
+        }
+
+        handleUpdateTranslatedSegment(segment.startTime, segment.endTime, translatedText);
+        showToast(
+          lang === 'tr'
+            ? `Segment yeniden çevrildi (${targetLang.toUpperCase()}).`
+            : `Segment re-translated (${targetLang.toUpperCase()}).`
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : lang === 'tr'
+              ? 'Segment çevirisi başarısız oldu.'
+              : 'Segment translation failed.'
+        );
+      }
+    },
+    [
+      capabilities.hasWebGPU,
+      gpuAvailable,
+      handleUpdateTranslatedSegment,
+      lang,
+      settings.aiProvider,
+      settings.computeDevice,
+      settings.ollamaBaseUrl,
+      settings.ollamaModel,
+      settings.targetTranslationLang,
+      settings.transcriptionLang,
+      settings.translationModel,
+      showToast,
+    ]
+  );
 
   // Harfiyen Real Microphone Audio Recorder (Captures WAV/WebM directly to A1 + Live VU + Optional Auto-Transcribe)
   const handleToggleMicRecord = useCallback(async () => {
@@ -3766,7 +4791,7 @@ export default function App() {
 
         const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
         const ext = blobType.includes('mp4') ? 'm4a' : 'webm';
-        const fileName = `Harfiyen_Mikrofon_${stamp}.${ext}`;
+        const fileName = `ClipCut_Mikrofon_${stamp}.${ext}`;
         const file = new File([blob], fileName, { type: blobType });
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
@@ -3782,6 +4807,7 @@ export default function App() {
           id: assetId,
           name: fileName,
           type: 'audio',
+          origin: 'generated',
           url,
           duration: finalDuration,
           width: 0,
@@ -3864,41 +4890,101 @@ export default function App() {
     showToast,
   ]);
 
-  // Harfiyen Studio Voiceover / TTS Insert to Track A1 + Optional Word-Synced Captions
+  // ClipCut Studio Voiceover / TTS Insert to Track A1 + Optional Word-Synced Captions & Original Audio Ducking
   const handleAddVoiceoverToTimeline = useCallback(
     async (payload: {
       wavBlob: Blob;
       title: string;
       spokenText: string;
       syncCaptions: boolean;
+      startTimeOverride?: number;
+      originalAudioHandling?: OriginalAudioHandling;
+      replacePreviousDub?: boolean;
+      existingAssetId?: string;
     }) => {
-      const file = new File([payload.wavBlob], payload.title, { type: 'audio/wav' });
-      const url = URL.createObjectURL(payload.wavBlob);
-      const audio = new Audio(url);
-      audio.preload = 'auto';
+      const existingAsset = payload.existingAssetId
+        ? assets.find((a) => a.id === payload.existingAssetId)
+        : undefined;
 
-      const assetId = `asset_tts_${Date.now()}`;
-      audioElementsRef.current.set(assetId, audio);
-      const { peaks, duration } = await extractWaveformPeaks(file, 96);
-      const finalDuration = Math.max(0.8, duration || 4);
-      const insertStart = Number(currentTimeRef.current.toFixed(2));
+      let assetId: string;
+      let finalDuration: number;
+      if (existingAsset) {
+        assetId = existingAsset.id;
+        finalDuration = Math.max(0.8, existingAsset.duration || 4);
+      } else {
+        const mimeType = payload.wavBlob.type || 'audio/wav';
+        const file = new File([payload.wavBlob], payload.title, { type: mimeType });
+        const url = URL.createObjectURL(payload.wavBlob);
+        const audio = new Audio(url);
+        audio.preload = 'auto';
 
-      const newAsset: MediaAsset = {
-        id: assetId,
-        name: payload.title,
-        type: 'audio',
-        url,
-        duration: finalDuration,
-        width: 0,
-        height: 0,
-        sizeBytes: file.size,
-        waveform: peaks,
-        file,
-      };
-      setAssets((prev) => [newAsset, ...prev]);
+        assetId = `asset_tts_${Date.now()}`;
+        audioElementsRef.current.set(assetId, audio);
+        const { peaks, duration } = await extractWaveformPeaks(file, 96);
+        finalDuration = Math.max(0.8, duration || 4);
+
+        const newAsset: MediaAsset = {
+          id: assetId,
+          name: payload.title,
+          type: 'audio',
+          origin: 'generated',
+          url,
+          duration: finalDuration,
+          width: 0,
+          height: 0,
+          sizeBytes: file.size,
+          waveform: peaks,
+          file,
+        };
+        setAssets((prev) => [newAsset, ...prev]);
+      }
+
+      const insertStart =
+        typeof payload.startTimeOverride === 'number'
+          ? Math.max(0, Number(payload.startTimeOverride.toFixed(2)))
+          : Number(currentTimeRef.current.toFixed(2));
+
+      let syncedWordsForAsset: CaptionWord[] = [];
+      if (payload.syncCaptions && payload.spokenText.trim()) {
+        const tokens = payload.spokenText.trim().split(/\s+/).filter(Boolean);
+        const totalChars = tokens.reduce((sum, tok) => sum + Math.max(2, tok.length), 0);
+        let cursor = insertStart;
+        syncedWordsForAsset = tokens.map((tok, idx) => {
+          const weight = Math.max(2, tok.length) / Math.max(1, totalChars);
+          const dur = Math.max(0.16, finalDuration * weight);
+          const wStart = cursor;
+          const wEnd = cursor + dur * 0.94;
+          cursor += dur;
+          return {
+            id: `w_tts_${Date.now()}_${idx}`,
+            text: tok,
+            startTime: Number(wStart.toFixed(2)),
+            endTime: Number(Math.max(wEnd, wStart + 0.14).toFixed(2)),
+            censored: isProfaneWord(tok, projectRef.current.captionStyle.customProfanity),
+          };
+        });
+      }
 
       const clipId = `clip_tts_${Date.now()}`;
       commitProject((prev) => {
+        let baseClips = payload.replacePreviousDub
+          ? prev.clips.filter((c) => !c.name.startsWith('ClipCut_Dublaj_'))
+          : prev.clips;
+
+        if (payload.originalAudioHandling === 'mute') {
+          baseClips = baseClips.map((c) =>
+            c.type === 'video' || c.type === 'audio'
+              ? { ...c, audioMuted: true, volume: 0 }
+              : c
+          );
+        } else if (payload.originalAudioHandling === 'duck') {
+          baseClips = baseClips.map((c) =>
+            c.type === 'video' || c.type === 'audio'
+              ? { ...c, volume: Math.min(c.volume, 0.15) }
+              : c
+          );
+        }
+
         const nextClip: TimelineClip = {
           id: clipId,
           assetId,
@@ -3922,43 +5008,143 @@ export default function App() {
           audioFadeOut: 0.1,
         };
 
-        let nextCaptions = prev.captions;
-        if (payload.syncCaptions && payload.spokenText.trim()) {
-          const tokens = payload.spokenText.trim().split(/\s+/).filter(Boolean);
-          const totalChars = tokens.reduce((sum, tok) => sum + Math.max(2, tok.length), 0);
-          let cursor = insertStart;
-          const synced: CaptionWord[] = tokens.map((tok, idx) => {
-            const weight = Math.max(2, tok.length) / Math.max(1, totalChars);
-            const dur = Math.max(0.16, finalDuration * weight);
-            const wStart = cursor;
-            const wEnd = cursor + dur * 0.94;
-            cursor += dur;
-            return {
-              id: `w_tts_${Date.now()}_${idx}`,
-              text: tok,
-              startTime: Number(wStart.toFixed(2)),
-              endTime: Number(Math.max(wEnd, wStart + 0.14).toFixed(2)),
-              censored: isProfaneWord(tok, prev.captionStyle.customProfanity),
-            };
-          });
-          nextCaptions = [...prev.captions, ...synced].sort((a, b) => a.startTime - b.startTime);
-        }
+        const nextCaptions =
+          syncedWordsForAsset.length > 0
+            ? [...prev.captions, ...syncedWordsForAsset].sort((a, b) => a.startTime - b.startTime)
+            : prev.captions;
 
         return {
           ...prev,
-          clips: [...prev.clips, nextClip],
+          clips: [...baseClips, nextClip],
           captions: nextCaptions,
         };
       });
 
+      if (syncedWordsForAsset.length > 0) {
+        registerSubtitleAsset({
+          name: `${payload.title.replace(/\.[^.]+$/, '')} · T1`,
+          track: 'T1',
+          origin: 'generated',
+          langCode: settings.transcriptionLang,
+          words: syncedWordsForAsset,
+        });
+      }
+
       setSelectedClipId(clipId);
       showToast(
         lang === 'tr'
-          ? `Seslendirme A1 kanalına eklendi (${finalDuration.toFixed(1)}s).`
-          : `Voiceover added to track A1 (${finalDuration.toFixed(1)}s).`
+          ? `Dublaj A1 kanalına ve Medya alanına eklendi (${finalDuration.toFixed(1)}s).`
+          : `Dubbing added to track A1 & Media (${finalDuration.toFixed(1)}s).`
       );
     },
-    [commitProject, lang, showToast]
+    [assets, commitProject, lang, registerSubtitleAsset, settings.transcriptionLang, showToast]
+  );
+
+  const handleCancelFullTranscriptDub = useCallback(() => {
+    dubAbortRef.current?.abort();
+    dubAbortRef.current = null;
+    setIsDubbingTranscript(false);
+    setDubbingProgress(null);
+  }, []);
+
+  const handleDubFullTranscript = useCallback(
+    async (
+      opts: DubSynthesisOptions & {
+        source: 'original' | 'translation';
+        autoMultiSpeaker: boolean;
+        originalAudioHandling: OriginalAudioHandling;
+      }
+    ) => {
+      const words =
+        opts.source === 'translation'
+          ? projectRef.current.translatedCaptions
+          : projectRef.current.captions;
+
+      if (!words || words.filter((w) => !w.cut && w.text.trim()).length === 0) {
+        setDubbingError(
+          lang === 'tr'
+            ? opts.source === 'translation'
+              ? 'Dublajlanacak çeviri altyazısı bulunamadı. Önce Metin sekmesinden çeviri üretin.'
+              : 'Dublajlanacak transkript bulunamadı. Önce videoyu yazıya dökün.'
+            : opts.source === 'translation'
+              ? 'No translated captions found. Translate captions first.'
+              : 'No transcript found. Transcribe the video first.'
+        );
+        return;
+      }
+
+      dubAbortRef.current?.abort();
+      const controller = new AbortController();
+      dubAbortRef.current = controller;
+
+      setIsDubbingTranscript(true);
+      setDubbingError(null);
+      setDubbingProgress({
+        completed: 0,
+        total: 1,
+        stage: lang === 'tr' ? 'Transkript cümleleri hazırlanıyor...' : 'Preparing transcript lines...',
+      });
+
+      try {
+        const result = await synthesizeTimeAlignedTranscriptDub({
+          ...opts,
+          words,
+          speakers: projectRef.current.speakers ?? [],
+          lang,
+          signal: controller.signal,
+          onProgress: (p) => setDubbingProgress(p),
+        });
+
+        setDubbedPreviewUrl((prevUrl) => {
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          return URL.createObjectURL(result.wavBlob);
+        });
+        setDubbedMeta(
+          lang === 'tr'
+            ? `${result.segmentsCount} cümle · ${result.durationSec.toFixed(1)}s · ${result.modelUsed}`
+            : `${result.segmentsCount} lines · ${result.durationSec.toFixed(1)}s · ${result.modelUsed}`
+        );
+
+        const suffix = opts.source === 'translation' ? 'Ceviri' : 'Transkript';
+        const title = `ClipCut_Dublaj_${opts.provider}_${suffix}_${new Date()
+          .toTimeString()
+          .slice(0, 5)
+          .replace(':', '')}.wav`;
+
+        await handleAddVoiceoverToTimeline({
+          wavBlob: result.wavBlob,
+          title,
+          spokenText: result.spokenText,
+          syncCaptions: false,
+          startTimeOverride: 0,
+          originalAudioHandling: opts.originalAudioHandling,
+          replacePreviousDub: true,
+        });
+
+        showToast(
+          lang === 'tr'
+            ? `Tüm transkript zaman hizalı dublajlandı (${result.segmentsCount} cümle · ${result.modelUsed}) ve A1 kanalına eklendi.`
+            : `Full transcript dubbed (${result.segmentsCount} lines · ${result.modelUsed}) and synced to Track A1.`
+        );
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          showToast(lang === 'tr' ? 'Transkript dublajı iptal edildi.' : 'Transcript dubbing cancelled.');
+        } else {
+          setDubbingError(
+            err instanceof Error
+              ? err.message
+              : lang === 'tr'
+                ? 'Tüm transkript dublajlanırken hata oluştu.'
+                : 'Failed to dub full transcript.'
+          );
+        }
+      } finally {
+        dubAbortRef.current = null;
+        setIsDubbingTranscript(false);
+        setDubbingProgress(null);
+      }
+    },
+    [handleAddVoiceoverToTimeline, lang, showToast]
   );
 
   // Multimodal Video Understanding (Keyframe Sampler + Audio Transcript -> Gemini / OpenAI / Claude / Dual-Path Ollama)
@@ -3981,8 +5167,8 @@ export default function App() {
         let rawScenes: Array<Partial<VideoSceneAnalysis>> = [];
         let providerLabel: string = settings.aiProvider;
 
-        // Path A: Direct Browser -> Local PC Ollama (works when web app is on Cloud Run and user has Ollama running locally!)
-        if (settings.aiProvider === 'ollama' && isLocalOllamaUrl(settings.ollamaBaseUrl)) {
+        // Path A: Direct Browser -> Local PC Ollama or HTTPS Tunnel (bypasses cloud egress firewall!)
+        if (settings.aiProvider === 'ollama') {
           try {
             const directRes = await callOllamaDirectJson({
               baseUrl: settings.ollamaBaseUrl,
@@ -4097,36 +5283,106 @@ export default function App() {
             assets,
             lang,
           });
-          setGeneratedPlan(plan);
+          setGeneratedPlan({
+            ...plan,
+            generatedBy: lang === 'tr' ? 'Kural Tabanlı Şablon (AI’sız)' : 'Rule-Based Blueprint (No AI)',
+            isRuleBased: true,
+            evidenceSummary: {
+              keyframes: 0,
+              markers: (projectRef.current.markers ?? []).length,
+              transcriptLines: 0,
+              sceneAnalyses: sceneAnalyses.length,
+            },
+          });
           return;
         }
 
-        const extracted = await extractKeyframesForAssets(assets, mediaElementsRef.current, 1);
-        const transcript = projectRef.current.captions.map((w) => w.text).join(' ');
+        // Sample up to 6 real timestamped keyframes across visual assets
+        const framesPerClip =
+          visualAssets.length === 1 ? 6 : Math.max(2, Math.floor(6 / visualAssets.length));
+        const extracted = await extractKeyframesForAssets(
+          assets,
+          mediaElementsRef.current,
+          framesPerClip
+        );
+
+        const formatMmSs = (sec: number): string => {
+          const s = Math.max(0, Math.round(sec));
+          const m = Math.floor(s / 60);
+          const r = s % 60;
+          return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+        };
+
+        // Flatten up to 6 timestamped frames with explicit asset index + timestamp + ratio labels
+        const labeledFrames: Array<{ label: string; data: string }> = [];
+        for (const item of extracted) {
+          const assetIndex = visualAssets.findIndex((a) => a.id === item.assetId);
+          const idxSafe = assetIndex >= 0 ? assetIndex : 0;
+          const dur = Math.max(0.5, item.duration || 1);
+          for (let fi = 0; fi < item.framesBase64.length; fi++) {
+            if (labeledFrames.length >= 6) break;
+            const ts = item.frameTimestampsSec[fi] ?? 0;
+            const ratio = Math.max(0, Math.min(0.95, ts / dur));
+            labeledFrames.push({
+              label: `Asset #${idxSafe} (${item.assetName}) @ ${formatMmSs(ts)} (ratio=${ratio.toFixed(2)})`,
+              data: item.framesBase64[fi],
+            });
+          }
+          if (labeledFrames.length >= 6) break;
+        }
+
+        // Build timestamped transcript lines from active captions
+        const activeWords = projectRef.current.captions.filter((w) => !w.cut && w.text.trim());
+        const transcriptLines: string[] = [];
+        for (let i = 0; i < activeWords.length; i += 14) {
+          const chunk = activeWords.slice(i, i + 14);
+          if (chunk.length === 0) continue;
+          transcriptLines.push(
+            `[${formatMmSs(chunk[0].startTime)}] ${chunk.map((w) => w.text).join(' ')}`
+          );
+        }
+        const timestampedTranscript = transcriptLines.join('\n').slice(0, 4000);
+        const timelineMarkers = (projectRef.current.markers ?? []).map((mk) => ({
+          time: Number(mk.time.toFixed(2)),
+          label: mk.label,
+          kind: mk.kind,
+        }));
 
         let producedPlan: AutoEditPlan | null = null;
         let providerLabel: string = settings.aiProvider;
         let directOllamaError: string | null = null;
 
-        // Path A: When Ollama points to localhost/127.0.0.1, connect directly from the browser to user's local PC Ollama!
-        if (settings.aiProvider === 'ollama' && isLocalOllamaUrl(settings.ollamaBaseUrl)) {
+        // Path A: Direct Browser -> Local PC Ollama or HTTPS Tunnel (bypasses cloud egress firewall!)
+        if (settings.aiProvider === 'ollama') {
           try {
             const isMatch = params.templateId === 'match_highlights';
+            const frameIndexText = labeledFrames
+              .map((f, idx) => `Frame ${idx + 1}: ${f.label}`)
+              .join('\n');
             const directRes = await callOllamaDirectJson({
               baseUrl: settings.ollamaBaseUrl,
               model: settings.ollamaModel,
               systemPrompt: isMatch
-                ? 'You are a live football broadcast highlights director. Return strictly valid JSON with "templateId","title","summary","aspectRatio","targetLufs","captionPresetId","matchInfo","shots" (each shot having actLabel, assetIndex, sourceOffsetRatio, durationSec, speed, speedRamp, transitionIn, transitionOut, lut, eventType, matchMinute, homeScore, awayScore, scoreDisplay, replayOverlay).'
-                : 'You are a Hollywood trailer & teaser NLE director. Return strictly valid JSON with "templateId","title","summary","aspectRatio","targetLufs","captionPresetId","shots".',
-              userPrompt: `Create an Auto-Edit Shotlist in ${lang === 'tr' ? 'Turkish' : 'English'} for template "${params.templateId}", targetDurationSec=${params.targetDurationSec}, pacing="${params.pacing}", includeTitleCards=${params.includeTitleCards}. Brief: "${params.prompt}". Assets: ${JSON.stringify(
-                visualAssets.map((a, index) => ({ index, name: a.name, duration: a.duration }))
-              )}. MatchOptions: ${JSON.stringify(params.matchOptions ?? null)}. Transcript: "${transcript.slice(0, 1200)}". Produce 6-12 shots.`,
-              imagesBase64: extracted.map((e) => e.framesBase64[0] || '').filter(Boolean),
+                ? 'You are a live football broadcast highlights director. ONLY cite events, minutes, or scores visibly grounded in the attached frames, timeline markers, or transcript — NEVER fabricate goals or scores. Return strictly valid JSON with "templateId","title","summary","aspectRatio","targetLufs","captionPresetId","matchInfo","shots" (each shot having actLabel, assetIndex, sourceOffsetRatio, durationSec, speed, speedRamp, transitionIn, transitionOut, lut, eventType, matchMinute, homeScore, awayScore, scoreDisplay, replayOverlay).'
+                : 'You are a Hollywood trailer & teaser NLE director. Ground every shot strictly in the attached timestamped frames, timeline markers, and transcript. Return strictly valid JSON with "templateId","title","summary","aspectRatio","targetLufs","captionPresetId","shots".',
+              userPrompt: `Create an Auto-Edit Shotlist in ${lang === 'tr' ? 'Turkish' : 'English'} for template "${params.templateId}", targetDurationSec=${params.targetDurationSec}, pacing="${params.pacing}", includeTitleCards=${params.includeTitleCards}.
+Brief: "${params.prompt}".
+Assets: ${JSON.stringify(
+                visualAssets.map((a, index) => ({ index, name: a.name, duration: Number(a.duration.toFixed(1)) }))
+              )}.
+MatchOptions: ${JSON.stringify(params.matchOptions ?? null)}.
+Timeline Markers (${timelineMarkers.length}): ${JSON.stringify(timelineMarkers.slice(0, 30))}.
+Attached Timestamped Keyframes (${labeledFrames.length}):
+${frameIndexText || '(none)'}
+Timestamped Transcript:
+${timestampedTranscript || '(no transcript yet)'}
+Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real footage.`,
+              imagesBase64: labeledFrames.map((f) => f.data).filter(Boolean),
             });
             const candidate = directRes.json as unknown as AutoEditPlan;
             if (candidate && Array.isArray(candidate.shots) && candidate.shots.length > 0) {
               producedPlan = candidate;
-              providerLabel = `ollama (${directRes.modelUsed})`;
+              providerLabel = `Ollama · ${directRes.modelUsed}`;
             }
           } catch (directErr) {
             directOllamaError = directErr instanceof Error ? directErr.message : String(directErr);
@@ -4156,11 +5412,9 @@ export default function App() {
                 type: a.type,
               })),
               sceneAnalyses,
-              transcript,
-              framesBase64: extracted.map((e) => ({
-                label: e.assetName,
-                data: e.framesBase64[0] || '',
-              })),
+              markers: timelineMarkers,
+              transcript: timestampedTranscript,
+              framesBase64: labeledFrames,
             }),
           });
 
@@ -4176,28 +5430,30 @@ export default function App() {
           providerLabel = data.providerUsed || settings.aiProvider;
         }
 
-        setGeneratedPlan(producedPlan);
+        setGeneratedPlan({
+          ...producedPlan,
+          generatedBy: providerLabel,
+          isRuleBased: false,
+          evidenceSummary: {
+            keyframes: labeledFrames.length,
+            markers: timelineMarkers.length,
+            transcriptLines: transcriptLines.length,
+            sceneAnalyses: sceneAnalyses.length,
+          },
+        });
         showToast(
           lang === 'tr'
-            ? `Sahne planı (${providerLabel}) hazır — önizleyip tek tıkla uygulayabilirsiniz.`
-            : `Shotlist blueprint (${providerLabel}) ready — preview and apply in 1 click.`
+            ? `Gerçek AI sahne planı (${providerLabel}) hazır — önizleyip tek tıkla uygulayabilirsiniz.`
+            : `Real AI shotlist (${providerLabel}) ready — preview and apply in 1 click.`
         );
       } catch (err: unknown) {
-        const localPlan = buildLocalAutoEditPlan({
-          templateId: params.templateId,
-          prompt: params.prompt,
-          targetDurationSec: params.targetDurationSec,
-          pacing: params.pacing,
-          includeTitleCards: params.includeTitleCards,
-          matchOptions: params.matchOptions,
-          assets,
-          lang,
-        });
-        setGeneratedPlan(localPlan);
+        // NEVER silently substitute a mock/rule-based plan when the user asked for AI!
+        setGeneratedPlan(null);
+        const msg = err instanceof Error ? err.message : String(err);
         setDirectorError(
           lang === 'tr'
-            ? `AI sağlayıcı yanıt vermedi (${err instanceof Error ? err.message : 'hata'}); yerel yönetmen planı oluşturuldu.`
-            : `AI provider unavailable (${err instanceof Error ? err.message : 'error'}); built offline director blueprint.`
+            ? `AI sahne planı alınamadı (${msg}). Ollama/API bağlantınızı kontrol edip tekrar deneyin veya isterseniz "Kural Tabanlı Plan (AI'sız)" düğmesini kullanın.`
+            : `AI blueprint failed (${msg}). Check your Ollama/API connection and retry, or click "Rule-Based Plan (No AI)" explicitly.`
         );
       } finally {
         setIsGeneratingPlan(false);
@@ -4226,7 +5482,358 @@ export default function App() {
     },
     [assets, commitProject, handleSeek, lang, showToast]
   );
-      // (old body removed — replaced above with unified handleRunLocalModelTranscribe + mic/voiceover/director)
+
+  // NeonClipping-Inspired Viral 9:16 Audio Peak + AI Viral Judge Scanner
+  const handleScanViralClips = useCallback(
+    async (opts: {
+      mixMode: ViralMixMode;
+      minDurationSec: number;
+      maxDurationSec: number;
+      maxClips: number;
+      defaultLayout: VerticalLayoutPreset;
+      useAiScoring: boolean;
+    }) => {
+      setIsScanningViral(true);
+      setViralError(null);
+      setViralScanProgress(6);
+      setViralScanStage(
+        lang === 'tr'
+          ? 'Kaynak medya hazırlanıyor...'
+          : 'Preparing source media...'
+      );
+      try {
+        const primaryAssetIdx = assets.findIndex(
+          (a) => (a.type === 'video' || a.type === 'audio') && !!a.file
+        );
+        if (primaryAssetIdx < 0) {
+          throw new Error(
+            lang === 'tr'
+              ? 'Viral klip taraması için medyada sesi olan bir video veya ses dosyası olmalı.'
+              : 'At least 1 video or audio asset with a source file is required.'
+          );
+        }
+        const primaryAsset = assets[primaryAssetIdx];
+        const candidates = await detectAudioViralCandidates({
+          asset: primaryAsset,
+          assetIndex: primaryAssetIdx,
+          captions: projectRef.current.captions,
+          mixMode: opts.mixMode,
+          minDurationSec: opts.minDurationSec,
+          maxDurationSec: opts.maxDurationSec,
+          maxClips: opts.maxClips,
+          defaultLayout: opts.defaultLayout,
+          lang,
+          onProgress: (pct, stage) => {
+            setViralScanProgress(opts.useAiScoring ? Math.round(pct * 0.7) : pct);
+            setViralScanStage(stage);
+          },
+        });
+
+        setViralCandidates(candidates);
+
+        if (!opts.useAiScoring || candidates.length === 0) {
+          setViralScanProgress(100);
+          setViralScanStage(
+            lang === 'tr'
+              ? `${candidates.length} yüksek enerjili viral aday bulundu.`
+              : `Found ${candidates.length} high-energy viral candidates.`
+          );
+          showToast(
+            lang === 'tr'
+              ? `${candidates.length} viral klip adayı akustik sinyalle bulundu.`
+              : `Detected ${candidates.length} viral clip candidates acoustically.`
+          );
+          return;
+        }
+
+        // Phase 2: AI Viral Judge & Opening Hook Generator
+        setViralScanProgress(76);
+        setViralScanStage(
+          lang === 'tr'
+            ? `AI Viral Jüri (${settings.aiProvider === 'ollama' ? settings.ollamaModel || 'Ollama' : settings.aiProvider.toUpperCase()}) kanca ve skor üretiyor...`
+            : `AI Viral Judge scoring clips & crafting hooks...`
+        );
+
+        const compactCandidates = candidates.map((c) => ({
+          id: c.id,
+          startTime: c.startTime,
+          endTime: c.endTime,
+          durationSec: c.durationSec,
+          audioEnergyScore: c.audioEnergyScore,
+          raisedVoiceScore: c.raisedVoiceScore,
+          peakDbDelta: c.peakDbDelta,
+          transcriptExcerpt: c.transcriptExcerpt.slice(0, 600),
+        }));
+
+        let scoredClips: Array<{
+          id: string;
+          viralScore?: number;
+          startTime?: number;
+          endTime?: number;
+          title?: string;
+          hookHeadline?: string;
+          reason?: string;
+          suggestedLayout?: VerticalLayoutPreset;
+        }> = [];
+        let scoredProviderLabel = settings.aiProvider.toUpperCase();
+        let aiScoreError: string | null = null;
+
+        // Direct browser -> Ollama (works for both localhost and HTTPS tunnels)
+        if (settings.aiProvider === 'ollama') {
+          try {
+            const directRes = await callOllamaDirectJson({
+              baseUrl: settings.ollamaBaseUrl,
+              model: settings.ollamaModel,
+              systemPrompt:
+                'You are a viral short-form video producer (TikTok, Reels, YouTube Shorts). Score each candidate honestly from 1 to 100. Make sure every clip is a COMPLETE narrative arc (setup + joke/punchline/payoff) and optionally refine startTime/endTime within ±10s so no joke or sentence is cut mid-thought. Return strictly valid JSON: {"clips":[{"id":"...","viralScore":85,"startTime":12.0,"endTime":44.5,"title":"...","hookHeadline":"...","reason":"...","suggestedLayout":"auto_speaker"}]}',
+              userPrompt: `Language: ${lang === 'tr' ? 'Turkish' : 'English'}. MixMode: ${opts.mixMode}. Video: "${primaryAsset.name}" (${primaryAsset.duration.toFixed(1)}s). Score these ${compactCandidates.length} candidates:\n${JSON.stringify(compactCandidates)}`,
+            });
+            const rawClips = (directRes.json as { clips?: unknown[] })?.clips;
+            if (Array.isArray(rawClips) && rawClips.length > 0) {
+              scoredClips = rawClips as typeof scoredClips;
+              scoredProviderLabel = `Ollama · ${directRes.modelUsed}`;
+            }
+          } catch (directErr) {
+            aiScoreError = directErr instanceof Error ? directErr.message : String(directErr);
+          }
+        }
+
+        // Server proxy (/api/viral-score) for Gemini / OpenAI / Claude / Tunnel Ollama
+        if (scoredClips.length === 0) {
+          try {
+            const resp = await fetch('/api/viral-score', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: settings.aiProvider,
+                ollamaModel: settings.ollamaModel,
+                ollamaBaseUrl: settings.ollamaBaseUrl,
+                language: lang,
+                mixMode: opts.mixMode,
+                videoName: primaryAsset.name,
+                videoDuration: primaryAsset.duration,
+                candidates: compactCandidates,
+              }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !Array.isArray(data.clips) || data.clips.length === 0) {
+              throw new Error(data.error || aiScoreError || 'AI viral scoring failed');
+            }
+            scoredClips = data.clips;
+            scoredProviderLabel = data.providerUsed || settings.aiProvider.toUpperCase();
+          } catch (proxyErr) {
+            aiScoreError = proxyErr instanceof Error ? proxyErr.message : String(proxyErr);
+          }
+        }
+
+        if (scoredClips.length > 0) {
+          const validLayouts: VerticalLayoutPreset[] = [
+            'auto_speaker',
+            'blurred_fill',
+            'split_top_face',
+            'split_bottom_face',
+            'pip_circle',
+          ];
+          const byId = new Map(scoredClips.map((c) => [c.id, c]));
+          const maxAssetDur = Math.max(5, primaryAsset.duration || 60);
+          const merged = candidates
+            .map((cand) => {
+              const ai = byId.get(cand.id);
+              if (!ai) return cand;
+              const nextLayout =
+                ai.suggestedLayout && validLayouts.includes(ai.suggestedLayout)
+                  ? ai.suggestedLayout
+                  : cand.suggestedLayout;
+              // Safely apply AI narrative startTime/endTime refinements within ±10s
+              let refinedStart = cand.startTime;
+              let refinedEnd = cand.endTime;
+              if (
+                typeof ai.startTime === 'number' &&
+                Number.isFinite(ai.startTime) &&
+                Math.abs(ai.startTime - cand.startTime) <= 10
+              ) {
+                refinedStart = Number(Math.max(0, Math.min(maxAssetDur - 4, ai.startTime)).toFixed(2));
+              }
+              if (
+                typeof ai.endTime === 'number' &&
+                Number.isFinite(ai.endTime) &&
+                Math.abs(ai.endTime - cand.endTime) <= 10 &&
+                ai.endTime > refinedStart + 4
+              ) {
+                refinedEnd = Number(Math.min(maxAssetDur, ai.endTime).toFixed(2));
+              }
+              return {
+                ...cand,
+                startTime: refinedStart,
+                endTime: refinedEnd,
+                durationSec: Number(Math.max(2, refinedEnd - refinedStart).toFixed(1)),
+                viralScore:
+                  typeof ai.viralScore === 'number'
+                    ? Math.max(1, Math.min(100, Math.round(ai.viralScore)))
+                    : cand.viralScore,
+                title: ai.title && ai.title.trim() ? ai.title.trim() : cand.title,
+                hookHeadline:
+                  ai.hookHeadline && ai.hookHeadline.trim()
+                    ? ai.hookHeadline.trim().slice(0, 34)
+                    : cand.hookHeadline,
+                reason: ai.reason && ai.reason.trim() ? ai.reason.trim() : cand.reason,
+                suggestedLayout: nextLayout,
+                scoredBy: scoredProviderLabel,
+              };
+            })
+            .sort((a, b) => b.viralScore - a.viralScore);
+          setViralCandidates(merged);
+          setViralScanProgress(100);
+          setViralScanStage(
+            lang === 'tr'
+              ? `${merged.length} viral klip ${scoredProviderLabel} ile puanlandı.`
+              : `Scored ${merged.length} viral clips via ${scoredProviderLabel}.`
+          );
+          showToast(
+            lang === 'tr'
+              ? `${merged.length} viral klip (${scoredProviderLabel}) hazır.`
+              : `${merged.length} viral clips scored via ${scoredProviderLabel}.`
+          );
+        } else {
+          // Keep genuine acoustic candidates clearly labeled; surface real AI error honestly
+          setViralScanProgress(100);
+          setViralScanStage(
+            lang === 'tr'
+              ? 'Akustik adaylar hazır (AI puanlama alınamadı).'
+              : 'Acoustic candidates ready (AI scoring unavailable).'
+          );
+          setViralError(
+            lang === 'tr'
+              ? `AI Viral Jüri yanıt vermedi (${aiScoreError || 'bağlantı hatası'}). Aşağıdaki sonuçlar yalnızca gerçek Akustik Sinyal Analizi skorlarını gösterir.`
+              : `AI Viral Judge failed (${aiScoreError || 'connection error'}). Showing genuine Acoustic Signal Analysis scores below.`
+          );
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setViralError(msg);
+      } finally {
+        setIsScanningViral(false);
+      }
+    },
+    [
+      assets,
+      lang,
+      settings.aiProvider,
+      settings.ollamaBaseUrl,
+      settings.ollamaModel,
+      showToast,
+    ]
+  );
+
+  const handleRateViralClip = useCallback(
+    (clipId: string, rating: number) => {
+      const target = viralCandidates.find((c) => c.id === clipId);
+      if (!target) return;
+      const weights = saveViralClipRating(target, rating);
+      setViralRatingsCount(weights.ratingsCount);
+      setViralCandidates((prev) =>
+        prev.map((c) => (c.id === clipId ? { ...c, rating } : c))
+      );
+      showToast(
+        lang === 'tr'
+          ? weights.ratingsCount >= 5
+            ? `Puan kaydedildi (${weights.ratingsCount} oy) — yerel viral tercih sıralayıcı aktif!`
+            : `Puan kaydedildi (${weights.ratingsCount}/5 oy — 5 oyda yerel öğrenme başlar).`
+          : weights.ratingsCount >= 5
+            ? `Rated (${weights.ratingsCount} votes) — local preference ranker calibrated!`
+            : `Rated (${weights.ratingsCount}/5 votes to calibrate ranker).`
+      );
+    },
+    [lang, showToast, viralCandidates]
+  );
+
+  const handleUpdateViralHook = useCallback((clipId: string, hookHeadline: string) => {
+    setViralCandidates((prev) =>
+      prev.map((c) => (c.id === clipId ? { ...c, hookHeadline } : c))
+    );
+  }, []);
+
+  const handleApplyViralClip = useCallback(
+    (
+      clip: ViralClipCandidate,
+      opts: {
+        layout: VerticalLayoutPreset;
+        includeHookCard: boolean;
+        showSafeZones: boolean;
+        autoFaceTrack: boolean;
+      }
+    ) => {
+      const asset = assets.find((a) => a.id === clip.assetId) ?? assets[clip.assetIndex];
+      if (!asset) return;
+      commitProject(
+        (prev) =>
+          applyViralClipToProject(prev, clip, asset, {
+            layout: opts.layout,
+            includeHookCard: opts.includeHookCard,
+            showSafeZones: opts.showSafeZones,
+            lang,
+          }),
+        true
+      );
+      handleSeek(0);
+      setTrailerOpen(false);
+      showToast(
+        lang === 'tr'
+          ? `"${clip.title}" 9:16 dikey viral klibe dönüştürüldü (Ctrl+Z ile geri alınabilir).`
+          : `Converted "${clip.title}" into 9:16 vertical viral clip (Ctrl+Z to undo).`
+      );
+      if (opts.autoFaceTrack && opts.layout !== 'blurred_fill') {
+        setTimeout(() => {
+          void handleRunFaceTracking('active_speaker', false);
+        }, 120);
+      }
+    },
+    [assets, commitProject, handleRunFaceTracking, handleSeek, lang, showToast]
+  );
+
+  const handleBuildViralReel = useCallback(
+    (
+      selectedClips: ViralClipCandidate[],
+      opts: {
+        layout: VerticalLayoutPreset;
+        includeHookCard: boolean;
+        showSafeZones: boolean;
+        autoFaceTrack: boolean;
+        targetTotalSec: number;
+        hookFirst: boolean;
+      }
+    ) => {
+      if (selectedClips.length === 0) return;
+      const first = selectedClips[0];
+      const asset = assets.find((a) => a.id === first.assetId) ?? assets[first.assetIndex];
+      if (!asset) return;
+      commitProject(
+        (prev) =>
+          buildMultiSegmentViralReelProject(prev, selectedClips, asset, {
+            layout: opts.layout,
+            includeHookCard: opts.includeHookCard,
+            showSafeZones: opts.showSafeZones,
+            targetTotalSec: opts.targetTotalSec,
+            hookFirst: opts.hookFirst,
+            lang,
+          }),
+        true
+      );
+      handleSeek(0);
+      setTrailerOpen(false);
+      showToast(
+        lang === 'tr'
+          ? `${selectedClips.length} farklı andan oluşan 9:16 Viral Reel zaman çizelgesine kurgulandı (Ctrl+Z ile geri alınabilir).`
+          : `Built 9:16 Viral Reel from ${selectedClips.length} distinct moments (Ctrl+Z to undo).`
+      );
+      if (opts.autoFaceTrack && opts.layout !== 'blurred_fill') {
+        setTimeout(() => {
+          void handleRunFaceTracking('active_speaker', false);
+        }, 140);
+      }
+    },
+    [assets, commitProject, handleRunFaceTracking, handleSeek, lang, showToast]
+  );
 
   // Harfiyen Local Live Microphone Dictation via Browser Web Speech API
   const handleToggleLiveDictate = useCallback(() => {
@@ -4382,17 +5989,28 @@ export default function App() {
           ...prev,
           captions: parsed.words,
           speakers: parsed.speakers.length > 0 ? parsed.speakers : (prev.speakers ?? []),
+          captionStyle: { ...prev.captionStyle, showCaptions: true },
         }));
+        registerSubtitleAsset({
+          name: file.name,
+          track: 'T1',
+          origin: 'uploaded',
+          langCode: settings.transcriptionLang,
+          words: parsed.words,
+          speakers: parsed.speakers,
+          format: /\.vtt$/i.test(file.name) ? 'vtt' : 'srt',
+          existingFile: file,
+        });
         showToast(
           lang === 'tr'
-            ? `"${file.name}" içe aktarıldı (${parsed.words.length} kelime).`
-            : `Imported "${file.name}" (${parsed.words.length} words).`
+            ? `"${file.name}" içe aktarıldı ve Medya alanına eklendi (${parsed.words.length} kelime).`
+            : `Imported "${file.name}" to timeline & Media (${parsed.words.length} words).`
         );
       } catch {
         showToast(lang === 'tr' ? 'Altyazı dosyası okunamadı.' : 'Failed to parse subtitle file.');
       }
     },
-    [commitProject, lang, showToast]
+    [commitProject, lang, registerSubtitleAsset, settings.transcriptionLang, showToast]
   );
 
   // Harfiyen Text-to-Audio Script Alignment
@@ -4411,13 +6029,21 @@ export default function App() {
         return;
       }
       commitProject((prev) => ({ ...prev, captions: aligned }));
+      const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      registerSubtitleAsset({
+        name: lang === 'tr' ? `Hizalı Metin T1 · ${stamp}` : `Aligned Script T1 · ${stamp}`,
+        track: 'T1',
+        origin: 'generated',
+        langCode: settings.transcriptionLang,
+        words: aligned,
+      });
       showToast(
         lang === 'tr'
-          ? `${aligned.length} kelime ses zamanlamasına hizalandı.`
-          : `Aligned ${aligned.length} words to audio timing.`
+          ? `${aligned.length} kelime ses zamanlamasına hizalandı ve Medya alanına eklendi.`
+          : `Aligned ${aligned.length} words and saved to Media.`
       );
     },
-    [commitProject, lang, showToast, totalDuration]
+    [commitProject, lang, registerSubtitleAsset, settings.transcriptionLang, showToast, totalDuration]
   );
 
   // Harfiyen Turkish Number Rules (TDK 1–9 words / 10+ digits OR All Digits)
@@ -4480,7 +6106,11 @@ export default function App() {
           projectRef.current.captions,
           target.file,
           speakerCount,
-          lang
+          lang,
+          {
+            cacheKey: target.asset?.id,
+            fallbackUrl: target.asset?.url,
+          }
         );
         commitProject((prev) => ({
           ...prev,
@@ -4489,8 +6119,8 @@ export default function App() {
         }));
         showToast(
           lang === 'tr'
-            ? `${res.speakers.length} konuşmacı ayrıştırıldı.`
-            : `Separated ${res.speakers.length} speaker(s).`
+            ? `${res.speakers.length} konuşmacı ayrıştırıldı (ses tınısı & otomatik ses ataması hazır).`
+            : `Separated ${res.speakers.length} speaker(s) with automatic voice assignment.`
         );
       } catch {
         showToast(lang === 'tr' ? 'Konuşmacı ayrımı başarısız oldu.' : 'Speaker diarization failed.');
@@ -4512,6 +6142,76 @@ export default function App() {
       );
     },
     [commitProject]
+  );
+
+  const handleUpdateSpeaker = useCallback(
+    (speakerId: string, patch: Partial<SpeakerProfile>) => {
+      commitProject((prev) => ({
+        ...prev,
+        speakers: (prev.speakers ?? []).map((s) => (s.id === speakerId ? { ...s, ...patch } : s)),
+      }));
+    },
+    [commitProject]
+  );
+
+  const handleCloneSpeakerFromVideo = useCallback(
+    async (speakerId: string) => {
+      const target = resolveTranscriptionTarget();
+      if (!target.file || projectRef.current.captions.length === 0) {
+        showToast(
+          lang === 'tr'
+            ? 'Ses klonlama örneği çıkarmak için videolu/sesli medya ve konuşmacı ayrımı gerekli.'
+            : 'Audio/video media and diarized captions are required to extract a voice clone sample.'
+        );
+        return;
+      }
+      try {
+        const sample = await extractSpeakerReferenceSampleWav(
+          target.file,
+          projectRef.current.captions,
+          speakerId,
+          {
+            cacheKey: target.asset?.id,
+            fallbackUrl: target.asset?.url,
+          }
+        );
+        if (!sample) {
+          showToast(
+            lang === 'tr'
+              ? 'Bu konuşmacı için yeterli temiz ses kesiti bulunamadı.'
+              : 'Could not find enough clean audio for this speaker.'
+          );
+          return;
+        }
+        const spkName =
+          projectRef.current.speakers?.find((s) => s.id === speakerId)?.name ?? speakerId;
+        commitProject((prev) => ({
+          ...prev,
+          speakers: (prev.speakers ?? []).map((s) =>
+            s.id === speakerId
+              ? {
+                  ...s,
+                  dubProvider: 'voxcpm2',
+                  cloneRefAudioBase64: sample.dataUrl,
+                  cloneRefAudioName: `${spkName}_${sample.durationSec.toFixed(1)}s.wav`,
+                }
+              : s
+          ),
+        }));
+        showToast(
+          lang === 'tr'
+            ? `${spkName} için ${sample.durationSec.toFixed(1)}s klon referansı çıkarıldı ("${sample.sampleText.slice(0, 42)}...")`
+            : `Extracted ${sample.durationSec.toFixed(1)}s clone sample for ${spkName}`
+        );
+      } catch {
+        showToast(
+          lang === 'tr'
+            ? 'Konuşmacı ses örneği çıkarılamadı.'
+            : 'Failed to extract speaker reference audio.'
+        );
+      }
+    },
+    [commitProject, lang, resolveTranscriptionTarget, showToast]
   );
 
   const handleCyclePhraseSpeaker = useCallback(
@@ -4605,10 +6305,10 @@ export default function App() {
   const handleExportHarfiyenFile = useCallback(async () => {
     await saveBlobToDisk(
       new Blob([JSON.stringify(projectRef.current, null, 2)], { type: 'application/json' }),
-      `${projectRef.current.name.replace(/\s+/g, '_')}.harfiyen`,
+      `${projectRef.current.name.replace(/\s+/g, '_')}.clipcut`,
       'application/json'
     );
-    showToast(lang === 'tr' ? '.harfiyen proje dosyası kaydedildi.' : 'Saved .harfiyen project file.');
+    showToast(lang === 'tr' ? '.clipcut proje dosyası kaydedildi.' : 'Saved .clipcut project file.');
   }, [lang, showToast]);
 
   const handleImportHarfiyenFile = useCallback(
@@ -4617,26 +6317,76 @@ export default function App() {
         const text = await file.text();
         const parsed = JSON.parse(text) as Partial<ProjectState>;
         if (parsed && (Array.isArray(parsed.tracks) || Array.isArray(parsed.captions))) {
-          commitProject(() => normalizeLoadedProject(parsed, lang));
+          const normalized = normalizeLoadedProject(parsed, lang);
+          commitProject(() => normalized);
+          if (normalized.captions.length > 0) {
+            registerSubtitleAsset({
+              name: `${file.name.replace(/\.[^.]+$/, '')} · T1`,
+              track: 'T1',
+              origin: 'uploaded',
+              langCode: settings.transcriptionLang,
+              words: normalized.captions,
+              speakers: normalized.speakers,
+            });
+          }
+          if (normalized.translatedCaptions.length > 0) {
+            registerSubtitleAsset({
+              name: `${file.name.replace(/\.[^.]+$/, '')} · T2`,
+              track: 'T2',
+              origin: 'uploaded',
+              langCode: settings.targetTranslationLang,
+              words: normalized.translatedCaptions,
+            });
+          }
           showToast(lang === 'tr' ? `Proje açıldı: ${file.name}` : `Opened project: ${file.name}`);
         } else {
-          showToast(lang === 'tr' ? 'Geçersiz .harfiyen dosyası.' : 'Invalid .harfiyen file.');
+          showToast(lang === 'tr' ? 'Geçersiz .clipcut proje dosyası.' : 'Invalid .clipcut project file.');
         }
       } catch {
         showToast(lang === 'tr' ? 'Proje dosyası okunamadı.' : 'Failed to read project file.');
       }
     },
-    [commitProject, lang, showToast]
+    [commitProject, lang, registerSubtitleAsset, settings.targetTranslationLang, settings.transcriptionLang, showToast]
   );
 
   // Magic AI Runner (Server Gemini + Local Fallback)
   const handleRunMagicGemini = useCallback(
     async (prompt: string) => {
+      const cleanedPrompt = prompt.trim();
+      if (!cleanedPrompt) return;
+      const pushHistory = (
+        mode: 'ai' | 'local',
+        providerLabel: string,
+        summary: string | null,
+        error: string | null
+      ) => {
+        const entry: PromptEditHistoryItem = {
+          id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          prompt: cleanedPrompt,
+          mode,
+          providerLabel,
+          summary,
+          error,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        };
+        setPromptHistory((prev) => [entry, ...prev].slice(0, 20));
+      };
+
+      const providerLabel =
+        settings.aiProvider === 'ollama'
+          ? `Ollama (${settings.ollamaModel.split(':')[0] || 'local'})`
+          : settings.aiProvider === 'openai'
+            ? 'OpenAI'
+            : settings.aiProvider === 'claude'
+              ? 'Claude'
+              : 'Gemini';
+
       if (settings.magicEngineMode === 'local') {
-        const res = parseLocalMagicPrompt(prompt, lang, currentTimeRef.current);
+        const res = parseLocalMagicPrompt(cleanedPrompt, lang, currentTimeRef.current);
         applyMagicActions(res.actions);
         setMagicSummary(res.summary);
         setMagicError(null);
+        pushHistory('local', lang === 'tr' ? 'Yerel Motor' : 'Local Engine', res.summary, null);
         return;
       }
 
@@ -4647,13 +6397,13 @@ export default function App() {
         let actions: MagicAction[] | null = null;
         let summaryText = '';
 
-        if (settings.aiProvider === 'ollama' && isLocalOllamaUrl(settings.ollamaBaseUrl)) {
+        if (settings.aiProvider === 'ollama') {
           try {
             const directRes = await callOllamaDirectJson({
               baseUrl: settings.ollamaBaseUrl,
               model: settings.ollamaModel,
               systemPrompt: 'You are Editroom Magic NLE Agent. Translate user command into JSON {"summary":"...","actions":[{"type":"..."}]}.',
-              userPrompt: `Command (${lang}): "${prompt}". Timeline: ${JSON.stringify({
+              userPrompt: `Command (${lang}): "${cleanedPrompt}". Timeline: ${JSON.stringify({
                 aspectRatio: project.aspectRatio,
                 playhead: currentTimeRef.current,
                 selectedClipId,
@@ -4674,7 +6424,7 @@ export default function App() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              prompt,
+              prompt: cleanedPrompt,
               language: lang,
               provider: settings.aiProvider,
               ollamaModel: settings.ollamaModel,
@@ -4705,17 +6455,28 @@ export default function App() {
         }
 
         applyMagicActions(actions);
-        setMagicSummary(summaryText || (lang === 'tr' ? 'Kurgu uygulandı.' : 'Edits applied.'));
+        const finalSummary =
+          summaryText || (lang === 'tr' ? 'Kurgu uygulandı.' : 'Edits applied.');
+        setMagicSummary(finalSummary);
+        pushHistory('ai', providerLabel, finalSummary, null);
       } catch (err: unknown) {
         if (settings.magicEngineMode === 'hybrid') {
-          const fallback = parseLocalMagicPrompt(prompt, lang, currentTimeRef.current);
+          const fallback = parseLocalMagicPrompt(cleanedPrompt, lang, currentTimeRef.current);
           if (fallback.actions.length > 0) {
             applyMagicActions(fallback.actions);
             setMagicSummary(fallback.summary);
+            pushHistory(
+              'local',
+              lang === 'tr' ? 'Hibrit Yerel' : 'Hybrid Local',
+              fallback.summary,
+              null
+            );
             return;
           }
         }
-        setMagicError(err instanceof Error ? err.message : 'Magic error');
+        const errMsg = err instanceof Error ? err.message : 'Magic error';
+        setMagicError(errMsg);
+        pushHistory('ai', providerLabel, null, errMsg);
       } finally {
         setIsMagicApplying(false);
       }
@@ -4738,12 +6499,28 @@ export default function App() {
 
   const handleRunMagicLocal = useCallback(
     (prompt: string) => {
+      const cleanedPrompt = prompt.trim();
+      if (!cleanedPrompt) return;
       setMagicError(null);
-      const res = parseLocalMagicPrompt(prompt, lang, currentTimeRef.current);
+      const res = parseLocalMagicPrompt(cleanedPrompt, lang, currentTimeRef.current);
       if (res.actions.length > 0) {
         applyMagicActions(res.actions);
       }
       setMagicSummary(res.summary);
+      setPromptHistory((prev) =>
+        [
+          {
+            id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            prompt: cleanedPrompt,
+            mode: 'local' as const,
+            providerLabel: lang === 'tr' ? 'Hızlı Yerel' : 'Instant Local',
+            summary: res.summary,
+            error: null,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          },
+          ...prev,
+        ].slice(0, 20)
+      );
     },
     [applyMagicActions, lang]
   );
@@ -5011,14 +6788,14 @@ export default function App() {
     ]
   );
 
-  // Full-Resolution PNG Frame Grab at Playhead
-  const handleExportFramePng = useCallback(async () => {
+  // Full-Resolution PNG Frame Grab Core at Playhead
+  const handleExportFramePngCore = useCallback(async () => {
     const dims = getExportPixelDimensions(project.aspectRatio, '1080p', project.cropFrame);
     const off = document.createElement('canvas');
     off.width = dims.width;
     off.height = dims.height;
     const ctx = off.getContext('2d');
-    if (!ctx) return;
+    if (!ctx) return null;
     renderStudioFrame({
       ctx,
       width: dims.width,
@@ -5040,27 +6817,97 @@ export default function App() {
       showSafeMargins: false,
     });
     const blob = await new Promise<Blob | null>((resolve) => off.toBlob(resolve, 'image/png'));
-    if (blob) {
-      await saveBlobToDisk(
-        blob,
-        `${project.name.replace(/\s+/g, '_')}_frame_${currentTimeRef.current.toFixed(2)}s.png`,
-        'image/png'
-      );
-      showToast(lang === 'tr' ? 'Kare PNG olarak indirildi.' : 'Frame grabbed as PNG.');
-    }
+    if (!blob) return null;
+
+    const capturedAt = Number(currentTimeRef.current.toFixed(2));
+    const tcLabel = formatTimecode(capturedAt, project.fps).replace(/:/g, '-');
+    const frameFileName = `${project.name.replace(/\s+/g, '_')}_kare_${tcLabel}.png`;
+    const frameUrl = URL.createObjectURL(blob);
+    const frameFile = new File([blob], frameFileName, { type: 'image/png' });
+    const frameAssetId = `asset_frame_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const frameImg = new Image();
+    frameImg.src = frameUrl;
+    await new Promise<void>((resolve) => {
+      frameImg.onload = () => resolve();
+      frameImg.onerror = () => resolve();
+    });
+    mediaElementsRef.current.set(frameAssetId, frameImg);
+    const frameAsset: MediaAsset = {
+      id: frameAssetId,
+      name: frameFileName,
+      type: 'image',
+      origin: 'generated',
+      capturedKind: 'frame_capture',
+      capturedAtSec: capturedAt,
+      url: frameUrl,
+      duration: 5,
+      width: dims.width,
+      height: dims.height,
+      sizeBytes: blob.size,
+      waveform: [],
+      thumbnailUrl: frameUrl,
+      file: frameFile,
+    };
+    setAssets((prev) => [frameAsset, ...prev]);
+    return { blob, frameFileName, capturedAt };
   }, [
     assetsMap,
     customLutsMap,
-    lang,
     project.aspectRatio,
     project.captions,
     project.captionStyle,
     project.clips,
     project.cropFrame,
+    project.fps,
+    project.logoOverlay,
+    project.matchScorebug,
     project.name,
+    project.speakers,
     project.tracks,
-    showToast,
+    project.translatedCaptions,
   ]);
+
+  const handleCaptureFrameToLibrary = useCallback(async () => {
+    const captured = await handleExportFramePngCore();
+    if (!captured) return;
+    setLeftRailTab('media');
+    setLeftDrawerOpen(true);
+    showToast(
+      lang === 'tr'
+        ? `Kare yakalandı (${formatTimecode(captured.capturedAt, project.fps)}) · Görüntü Kütüphanesine eklendi.`
+        : `Frame captured (${formatTimecode(captured.capturedAt, project.fps)}) · Added to Image Library.`
+    );
+  }, [handleExportFramePngCore, lang, project.fps, showToast]);
+
+  const handleExportFramePng = useCallback(async () => {
+    const captured = await handleExportFramePngCore();
+    if (!captured) return;
+    await saveBlobToDisk(captured.blob, captured.frameFileName, 'image/png');
+    showToast(
+      lang === 'tr'
+        ? 'Kare PNG olarak indirildi ve Görüntü Kütüphanesine eklendi.'
+        : 'Frame exported as PNG and added to Image Library.'
+    );
+  }, [handleExportFramePngCore, lang, showToast]);
+
+  const handleDownloadAsset = useCallback(
+    async (asset: MediaAsset) => {
+      try {
+        const blob: Blob = asset.file
+          ? asset.file
+          : await fetch(asset.url).then((r) => r.blob());
+        await saveBlobToDisk(blob, asset.name, blob.type || 'application/octet-stream');
+        showToast(
+          lang === 'tr' ? `${asset.name} indirildi.` : `Downloaded ${asset.name}.`
+        );
+      } catch {
+        showToast(
+          lang === 'tr' ? 'Dosya indirilemedi.' : 'Failed to download file.'
+        );
+      }
+    },
+    [lang, showToast]
+  );
 
   // Save Project Locally (IndexedDB + Tauri Native Rust FS)
   const handleSaveProjectLocal = useCallback(async () => {
@@ -5128,11 +6975,6 @@ export default function App() {
           handleSeek(currentTimeRef.current + 1 / projectRef.current.fps);
           return;
         }
-        if (e.key === 'Delete' || e.key === 'Backspace') {
-          e.preventDefault();
-          handleDeleteSelectedClip(false);
-          return;
-        }
       }
       if (!mod && !e.altKey && (e.key === '[' || e.key === ']' || e.key === '{' || e.key === '}')) {
         if (projectRef.current.captions.length > 0) {
@@ -5146,9 +6988,13 @@ export default function App() {
       // Match against customizable Shortcuts map
       const combo = formatKeyEventCombo(e).toLowerCase();
       const map = settingsRef.current.shortcuts;
-      const matched = (Object.keys(map) as ShortcutAction[]).find(
-        (action) => map[action].toLowerCase() === combo
+      let matched = (Object.keys(map) as ShortcutAction[]).find(
+        (action) => map[action]?.toLowerCase() === combo
       );
+      // Treat Backspace as an alias when deleteClip is bound to Delete and Backspace isn't rebound elsewhere
+      if (!matched && combo === 'backspace' && map.deleteClip?.toLowerCase() === 'delete') {
+        matched = 'deleteClip';
+      }
       if (!matched) return;
 
       e.preventDefault();
@@ -5164,6 +7010,9 @@ export default function App() {
           break;
         case 'split':
           handleSplitAtPlayhead();
+          break;
+        case 'deleteClip':
+          handleDeleteSelectedClip(false);
           break;
         case 'rippleDelete':
           handleDeleteSelectedClip(true);
@@ -5250,13 +7099,13 @@ export default function App() {
   const resolvedTranscriptionTarget = resolveTranscriptionTarget();
 
   return (
-    <div className="h-screen w-screen bg-[#09090B] text-[#F4F4F5] flex flex-col overflow-hidden">
+    <div className="h-screen w-screen bg-cc-canvas text-cc-text flex flex-col overflow-hidden">
       {/* Hidden Global File Inputs */}
       <input
         ref={headerFileInputRef}
         type="file"
         multiple
-        accept="video/*,audio/*,image/*"
+        accept="video/*,audio/*,image/*,.srt,.vtt"
         className="hidden"
         onChange={(e) => {
           if (e.target.files?.length) {
@@ -5268,7 +7117,7 @@ export default function App() {
       <input
         ref={harfiyenImportRef}
         type="file"
-        accept=".harfiyen,.json"
+        accept=".clipcut,.harfiyen,.json"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -5292,45 +7141,37 @@ export default function App() {
         }}
       />
 
-      {/* Harfiyen-Faithful 3-Zone Studio Header */}
-      <header className="h-12 px-3.5 bg-[#111114] border-b border-[#242429] flex items-center justify-between gap-3 shrink-0 select-none">
-        {/* Zone 1 (Left): Brand Mark + Dosya Aç + Projeler Dropdown */}
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="w-6 h-6 rounded bg-[#1A1A20] border border-[#2E2E38] flex items-center justify-center">
-              <span className="w-2.5 h-2.5 rounded-[2px] bg-[#E5A93C]" />
+      {/* CapCut Web-Inspired Clean 3-Zone Studio Header (48px) */}
+      <header className="h-12 px-3 bg-cc-surface border-b border-cc-border flex items-center justify-between gap-3 shrink-0 select-none z-30">
+        {/* Zone 1 (Left): CapCut-style Minimal Brand Mark + Project Menu + Editable Title */}
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <div className="flex items-center gap-2 pr-1 shrink-0">
+            <div className="w-7 h-7 rounded-lg bg-cc-cta text-cc-cta-text flex items-center justify-center shadow-xs">
+              <Scissors className="w-3.5 h-3.5 stroke-[2.4]" />
             </div>
-            <span className="text-[13px] font-semibold tracking-tight text-[#F4F4F5] whitespace-nowrap">
-              Editroom <span className="text-[#71717A] font-normal">×</span> Harfiyen
+            <span className="text-[13px] font-bold tracking-tight text-cc-text whitespace-nowrap hidden sm:inline">
+              Clip<span className="text-cc-accent-ink">Cut</span>
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => headerFileInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-[#18181C] hover:bg-[#22222A] text-[#F4F4F5] border border-[#2A2A32] rounded-md transition-colors whitespace-nowrap"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-[#E5A93C]" />
-            {lang === 'tr' ? 'Dosya aç' : 'Open file'}
-          </button>
-
-          {/* Projeler Dropdown (New, Close/Clear, Save, .harfiyen, Delete Saved, Theme, Lang) */}
+          {/* Projeler Dropdown */}
           <div ref={projectsMenuRef} className="relative">
             <button
               type="button"
               onClick={() => setProjectsMenuOpen((v) => !v)}
-              className={`flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 projectsMenuOpen
-                  ? 'bg-[#22222C] border-[#60A5FA] text-white'
-                  : 'bg-[#18181C] hover:bg-[#22222A] border-[#2A2A32] text-[#E4E4E7]'
+                  ? 'bg-cc-accent-soft text-cc-accent-ink'
+                  : 'hover:bg-cc-subtle text-cc-text'
               }`}
             >
-              <span>{lang === 'tr' ? 'Projeler' : 'Projects'}</span>
-              <ChevronDown className="w-3 h-3 text-[#8E8E98]" />
+              <FolderOpen className="w-3.5 h-3.5 text-cc-accent-ink" />
+              <span className="hidden md:inline">{lang === 'tr' ? 'Proje' : 'Project'}</span>
+              <ChevronDown className="w-3 h-3 text-cc-muted" />
             </button>
 
             {projectsMenuOpen && (
-              <div className="absolute left-0 top-full mt-1.5 w-72 bg-[#16161B] border border-[#2D2D36] rounded-lg shadow-2xl p-2 z-50 space-y-1">
+              <div className="absolute left-0 top-full mt-1.5 w-72 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2 z-50 space-y-1">
                 <button
                   type="button"
                   onClick={() => {
@@ -5339,7 +7180,7 @@ export default function App() {
                       lang === 'tr' ? 'Yeni boş proje oluşturuldu.' : 'Created new empty project.'
                     );
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-[#E4E4E7] hover:bg-[#22222C] rounded transition-colors"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-cc-secondary hover:bg-cc-hover rounded transition-colors"
                 >
                   <FilePlus2 className="w-3.5 h-3.5 text-[#2FB37E]" />
                   {lang === 'tr' ? 'Yeni Boş Proje' : 'New Empty Project'}
@@ -5351,7 +7192,7 @@ export default function App() {
                     setProjectsMenuOpen(false);
                     handleCloseAndClearProject();
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-[#FCA5A5] hover:bg-[#2B181B] rounded transition-colors"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:bg-rose-950/50 rounded transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5 text-[#E5484D]" />
                   {lang === 'tr' ? 'Projeyi Kapat / Temizle' : 'Close & Clear Project'}
@@ -5363,9 +7204,9 @@ export default function App() {
                     setProjectsMenuOpen(false);
                     void handleSaveProjectLocal();
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-[#E4E4E7] hover:bg-[#22222C] rounded transition-colors"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-cc-secondary hover:bg-cc-hover rounded transition-colors"
                 >
-                  <Save className="w-3.5 h-3.5 text-[#60A5FA]" />
+                  <Save className="w-3.5 h-3.5 text-cc-accent-ink" />
                   {lang === 'tr' ? 'Projeyi Kaydet (Ctrl+S)' : 'Save Project (Ctrl+S)'}
                 </button>
 
@@ -5375,23 +7216,23 @@ export default function App() {
                     setProjectsMenuOpen(false);
                     void handleMountFolder();
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-[#E4E4E7] hover:bg-[#22222C] rounded transition-colors"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-cc-secondary hover:bg-cc-hover rounded transition-colors"
                 >
-                  <FolderPlus className="w-3.5 h-3.5 text-[#E5A93C]" />
+                  <FolderPlus className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                   {lang === 'tr' ? 'Yerel Klasör Bağla' : 'Mount Local Folder'}
                 </button>
 
-                <div className="grid grid-cols-2 gap-1 pt-1 border-t border-[#26262F]">
+                <div className="grid grid-cols-2 gap-1 pt-1 border-t border-cc-border">
                   <button
                     type="button"
                     onClick={() => {
                       setProjectsMenuOpen(false);
                       void handleExportHarfiyenFile();
                     }}
-                    className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] bg-[#111114] hover:bg-[#22222C] border border-[#26262F] text-[#D4D4D8] rounded"
+                    className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-secondary rounded"
                   >
                     <Download className="w-3 h-3 text-[#2FB37E]" />
-                    .harfiyen {lang === 'tr' ? 'Kaydet' : 'Save'}
+                    .clipcut {lang === 'tr' ? 'Kaydet' : 'Save'}
                   </button>
                   <button
                     type="button"
@@ -5399,21 +7240,21 @@ export default function App() {
                       setProjectsMenuOpen(false);
                       harfiyenImportRef.current?.click();
                     }}
-                    className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] bg-[#111114] hover:bg-[#22222C] border border-[#26262F] text-[#D4D4D8] rounded"
+                    className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-secondary rounded"
                   >
-                    <FileUp className="w-3 h-3 text-[#60A5FA]" />
-                    .harfiyen {lang === 'tr' ? 'Aç' : 'Open'}
+                    <FileUp className="w-3 h-3 text-cc-accent-ink" />
+                    .clipcut {lang === 'tr' ? 'Aç' : 'Open'}
                   </button>
                 </div>
 
-                <div className="pt-1 border-t border-[#26262F] flex items-center justify-between gap-1 px-1">
+                <div className="pt-1 border-t border-cc-border flex items-center justify-between gap-1 px-1">
                   <button
                     type="button"
                     onClick={() => {
                       setProjectsMenuOpen(false);
                       setMagicOpen(true);
                     }}
-                    className="flex items-center gap-1 px-2 py-1 text-[11px] text-[#E5A93C] hover:bg-[#22222C] rounded"
+                    className="flex items-center gap-1 px-2 py-1 text-[11px] text-amber-600 dark:text-amber-400 hover:bg-cc-hover rounded"
                   >
                     <Sparkles className="w-3 h-3" />
                     {t(lang, 'magicBtn')}
@@ -5426,18 +7267,18 @@ export default function App() {
                         handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
                       }
                       title={settings.theme === 'dark' ? t(lang, 'themeLight') : t(lang, 'themeDark')}
-                      className="p-1.5 bg-[#111114] hover:bg-[#22222A] text-[#D4D4D8] border border-[#26262F] rounded"
+                      className="p-1.5 bg-cc-surface hover:bg-cc-hover text-cc-secondary border border-cc-border rounded"
                     >
                       {settings.theme === 'dark' ? (
-                        <Sun className="w-3.5 h-3.5 text-[#E5A93C]" />
+                        <Sun className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                       ) : (
-                        <Moon className="w-3.5 h-3.5 text-[#60A5FA]" />
+                        <Moon className="w-3.5 h-3.5 text-cc-accent-ink" />
                       )}
                     </button>
                     <button
                       type="button"
                       onClick={() => setLang((l) => (l === 'tr' ? 'en' : 'tr'))}
-                      className="px-2 py-1 text-[11px] font-mono bg-[#111114] hover:bg-[#22222A] text-[#D4D4D8] border border-[#26262F] rounded"
+                      className="px-2 py-1 text-[11px] font-mono bg-cc-surface hover:bg-cc-hover text-cc-secondary border border-cc-border rounded"
                     >
                       {lang.toUpperCase()}
                     </button>
@@ -5446,14 +7287,14 @@ export default function App() {
 
                 {/* Saved Local Projects with Direct Open & Delete */}
                 {savedProjects.length > 0 && (
-                  <div className="pt-1.5 border-t border-[#26262F] space-y-1 max-h-44 overflow-y-auto">
-                    <p className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[#8E8E98]">
+                  <div className="pt-1.5 border-t border-cc-border space-y-1 max-h-44 overflow-y-auto">
+                    <p className="px-2 text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
                       {lang === 'tr' ? 'Kayıtlı Projeler' : 'Saved Projects'}
                     </p>
                     {savedProjects.map((sp) => (
                       <div
                         key={sp.id}
-                        className="flex items-center justify-between gap-1 px-2 py-1 rounded hover:bg-[#22222C] group"
+                        className="flex items-center justify-between gap-1 px-2 py-1 rounded hover:bg-cc-hover group"
                       >
                         <button
                           type="button"
@@ -5464,7 +7305,7 @@ export default function App() {
                               lang === 'tr' ? `Proje açıldı: ${sp.name}` : `Opened: ${sp.name}`
                             );
                           }}
-                          className="flex-1 text-left text-xs text-[#D4D4D8] truncate hover:text-white"
+                          className="flex-1 text-left text-xs text-cc-secondary truncate hover:text-cc-text"
                         >
                           {sp.name}
                         </button>
@@ -5486,7 +7327,7 @@ export default function App() {
                             }
                           }}
                           title={lang === 'tr' ? 'Kayıtlı projeyi sil' : 'Delete saved project'}
-                          className="p-1 text-[#71717A] hover:text-[#E5484D] rounded"
+                          className="p-1 text-cc-muted hover:text-[#E5484D] rounded"
                         >
                           <Trash2 className="w-3 h-3" />
                         </button>
@@ -5497,41 +7338,340 @@ export default function App() {
               </div>
             )}
           </div>
+          {/* Editable Project Title + 1-Click Close */}
+          <div className="flex items-center gap-1 pl-1 border-l border-cc-border">
+            <input
+              type="text"
+              value={project.name}
+              onChange={(e) =>
+                commitProject((prev) => ({ ...prev, name: e.target.value }), false)
+              }
+              className="bg-transparent text-xs font-medium text-cc-text hover:bg-cc-subtle focus:bg-cc-subtle px-2 py-1 rounded-md border border-transparent focus:border-cc-strong focus:outline-none w-[120px] sm:w-[168px] truncate"
+            />
+            {hasWorkspaceContent && (
+              <button
+                type="button"
+                onClick={() => handleCloseAndClearProject()}
+                title={lang === 'tr' ? 'Projeyi kapat ve temizle' : 'Close & clear project'}
+                className="p-1 text-cc-muted hover:text-cc-danger hover:bg-cc-danger-soft rounded-md transition-colors shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Zone 2 (Center): Editable Project Title + 1-Click Close/Clear Button */}
-        <div className="flex items-center justify-center gap-1.5 min-w-0 flex-1 max-w-md">
-          <input
-            type="text"
-            value={project.name}
-            onChange={(e) =>
-              commitProject((prev) => ({ ...prev, name: e.target.value }), false)
-            }
-            className="bg-transparent text-xs font-medium text-center text-[#D4D4D8] hover:text-white focus:text-white focus:bg-[#18181C] px-2.5 py-1 rounded border border-transparent focus:border-[#2E2E38] focus:outline-none min-w-[110px] max-w-[230px] truncate"
-          />
-          {hasWorkspaceContent && (
+        {/* Zone 2 (Center): CapCut Quick Tool Switcher + Undo / Redo */}
+        <div className="hidden md:flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-cc-subtle border border-cc-border">
             <button
               type="button"
-              onClick={() => handleCloseAndClearProject()}
-              title={lang === 'tr' ? 'Projeyi kapat ve temizle' : 'Close & clear project'}
-              className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-[#18181C] hover:bg-[#2B181B] text-[#A1A1AA] hover:text-[#FCA5A5] border border-[#26262F] rounded-md transition-colors whitespace-nowrap shrink-0"
+              onClick={() => setToolMode('select')}
+              title={t(lang, 'toolSelect')}
+              className={`p-1.5 rounded-md transition-colors ${
+                toolMode === 'select'
+                  ? 'bg-cc-surface text-cc-text shadow-xs'
+                  : 'text-cc-muted hover:text-cc-text'
+              }`}
             >
-              <X className="w-3 h-3" />
-              <span className="hidden md:inline">{lang === 'tr' ? 'Kapat' : 'Close'}</span>
+              <MousePointer2 className="w-3.5 h-3.5" />
             </button>
-          )}
-        </div>
+            <button
+              type="button"
+              onClick={() => setToolMode('blade')}
+              title={t(lang, 'toolBlade')}
+              className={`p-1.5 rounded-md transition-colors ${
+                toolMode === 'blade'
+                  ? 'bg-cc-surface text-cc-accent-ink shadow-xs'
+                  : 'text-cc-muted hover:text-cc-text'
+              }`}
+            >
+              <Scissors className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
-        {/* Zone 3 (Right): AI Kurgu + ASR Model (Seda ▾) + GPU/CPU + Ayarlar + Dışa Aktar */}
-        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="h-4 w-px bg-cc-border mx-0.5" />
+
           <button
             type="button"
-            onClick={() => setTrailerOpen(true)}
-            className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-[#18181C] hover:bg-[#22222A] text-[#F4F4F5] border border-[#2A2A32] rounded-md transition-colors whitespace-nowrap"
+            onClick={handleUndo}
+            disabled={historyPast.length === 0}
+            title={`${t(lang, 'undo')} (Ctrl+Z)`}
+            className="p-1.5 rounded-md text-cc-secondary hover:text-cc-text hover:bg-cc-subtle disabled:opacity-35 transition-colors"
           >
-            <Clapperboard className="w-3.5 h-3.5 text-[#E5A93C]" />
-            {t(lang, 'directorBtn')}
+            <Undo2 className="w-3.5 h-3.5" />
           </button>
+          <button
+            type="button"
+            onClick={handleRedo}
+            disabled={historyFuture.length === 0}
+            title={`${t(lang, 'redo')} (Ctrl+Y)`}
+            className="p-1.5 rounded-md text-cc-secondary hover:text-cc-text hover:bg-cc-subtle disabled:opacity-35 transition-colors"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Zone 3 (Right): AI Provider + ASR + Compute + Export CTA + CapCut Overflow Menu (•••) */}
+        <div className="flex items-center gap-1.5 shrink-0">
+
+          {/* Quick AI Provider & Ollama Vision Model Switcher (Gemini ↔ Ollama) */}
+          <div ref={aiMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setAiMenuOpen((v) => {
+                  const next = !v;
+                  if (next) void refreshOllamaModels(false);
+                  return next;
+                });
+              }}
+              title={
+                lang === 'tr'
+                  ? 'Hızlı AI Sağlayıcı ve Ollama Vision Model Seçici (Gemini ↔ Ollama)'
+                  : 'Quick AI Provider & Ollama Vision Model Switcher (Gemini ↔ Ollama)'
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
+                aiMenuOpen
+                  ? 'bg-cc-hover border-[#2FB37E] text-cc-text'
+                  : settings.aiProvider === 'ollama'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-50 dark:bg-emerald-950/50 border-[#2FB37E]/60 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-cc-subtle hover:bg-cc-hover border-cc-border text-cc-secondary'
+              }`}
+            >
+              {settings.aiProvider === 'ollama' ? (
+                <Server className="w-3.5 h-3.5 text-[#2FB37E]" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+              )}
+              <span className="max-w-[110px] truncate">
+                {settings.aiProvider === 'ollama'
+                  ? settings.ollamaModel.split(':')[0]
+                  : settings.aiProvider === 'gemini'
+                    ? 'Gemini'
+                    : settings.aiProvider.toUpperCase()}
+              </span>
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  settings.aiProvider === 'ollama'
+                    ? ollamaReachable
+                      ? 'bg-[#2FB37E]'
+                      : 'bg-[#F59E0B]'
+                    : 'bg-[#60A5FA]'
+                }`}
+              />
+              <ChevronDown className="w-3 h-3 text-cc-muted" />
+            </button>
+
+            {aiMenuOpen && (
+              <div className="absolute right-0 top-full mt-1.5 w-80 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2.5 z-50 space-y-2.5">
+                {/* Explicit Provider Quick Toggle: Gemini ↔ Ollama */}
+                <div>
+                  <p className="px-1 text-[10px] font-semibold uppercase tracking-wider text-cc-muted mb-1.5">
+                    {lang === 'tr' ? 'HIZLI SAĞLAYICI GEÇİŞİ' : 'QUICK PROVIDER SWITCH'}
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleUpdateSettings({ aiProvider: 'gemini' });
+                        showToast(
+                          lang === 'tr'
+                            ? 'AI sağlayıcısı: Google Gemini (Bulut)'
+                            : 'AI Provider: Google Gemini (Cloud)'
+                        );
+                      }}
+                      className={`px-2.5 py-2 rounded-md border text-left transition-colors ${
+                        settings.aiProvider === 'gemini'
+                          ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C] text-amber-700 dark:text-amber-300'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold flex items-center gap-1.5">
+                          <Cloud className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                          Gemini
+                        </span>
+                        {settings.aiProvider === 'gemini' && (
+                          <Check className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                        )}
+                      </div>
+                      <p className="text-[10px] opacity-75 mt-0.5">
+                        {lang === 'tr' ? 'Bulut · Çoklu-ortam' : 'Cloud · Multimodal'}
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleUpdateSettings({ aiProvider: 'ollama' });
+                        void refreshOllamaModels(false);
+                        showToast(
+                          lang === 'tr'
+                            ? `AI sağlayıcısı: Yerel Ollama (${settings.ollamaModel})`
+                            : `AI Provider: Local Ollama (${settings.ollamaModel})`
+                        );
+                      }}
+                      className={`px-2.5 py-2 rounded-md border text-left transition-colors ${
+                        settings.aiProvider === 'ollama'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#2FB37E] text-emerald-700 dark:text-emerald-300'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold flex items-center gap-1.5">
+                          <Server className="w-3.5 h-3.5 text-[#2FB37E]" />
+                          Ollama
+                        </span>
+                        {settings.aiProvider === 'ollama' && (
+                          <Check className="w-3.5 h-3.5 text-[#2FB37E]" />
+                        )}
+                      </div>
+                      <p className="text-[10px] opacity-75 mt-0.5">
+                        {ollamaReachable
+                          ? lang === 'tr'
+                            ? 'Yerel · Çevrimiçi'
+                            : 'Local · Online'
+                          : lang === 'tr'
+                            ? 'Yerel · Çevrimdışı'
+                            : 'Local · Offline'}
+                      </p>
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-cc-muted mt-1 px-0.5">
+                    {lang === 'tr'
+                      ? 'Otomatik Gemini geçişi kapalıdır; sağlayıcı yalnızca sizin seçiminizle değişir.'
+                      : 'Auto-fallback to Gemini is disabled; provider switches only on your choice.'}
+                  </p>
+                </div>
+
+                {/* Ollama Models List with Vision Filter */}
+                <div className="border-t border-cc-border pt-2">
+                  <div className="flex items-center justify-between gap-1.5 mb-1.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
+                      {lang === 'tr' ? 'OLLAMA MODELLERİ' : 'OLLAMA MODELS'}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={aiMenuVisionOnly}
+                        onClick={() => setAiMenuVisionOnly((v) => !v)}
+                        title={
+                          lang === 'tr'
+                            ? 'Yalnızca görsel işleme (Vision) destekli modelleri göster'
+                            : 'Show only Vision-capable models'
+                        }
+                        className={`flex items-center gap-1.5 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                          aiMenuVisionOnly
+                            ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-sky-700 dark:text-sky-300'
+                            : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                        }`}
+                      >
+                        <Eye className="w-2.5 h-2.5" />
+                        <span>{lang === 'tr' ? 'Vision Yetenekli' : 'Vision-Capable'}</span>
+                        <span
+                          className={`w-5 h-3 rounded-full p-0.5 transition-colors flex items-center ${
+                            aiMenuVisionOnly ? 'bg-[#38BDF8] justify-end' : 'bg-cc-hover justify-start'
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full bg-white" />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleManualRefreshOllama}
+                        disabled={isLoadingOllamaModels}
+                        title={lang === 'tr' ? 'Yerel modelleri yenile' : 'Refresh local models'}
+                        className="p-1 rounded bg-cc-surface border border-cc-border text-cc-muted hover:text-cc-text transition-colors"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${isLoadingOllamaModels ? 'animate-spin text-[#2FB37E]' : ''}`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                    {ollamaModels
+                      .filter((m) => (aiMenuVisionOnly ? m.supportsVision : true))
+                      .map((m) => {
+                        const isActive =
+                          settings.aiProvider === 'ollama' && settings.ollamaModel === m.name;
+                        return (
+                          <button
+                            key={m.name}
+                            type="button"
+                            onClick={() => {
+                              handleUpdateSettings({
+                                aiProvider: 'ollama',
+                                ollamaModel: m.name,
+                              });
+                              setAiMenuOpen(false);
+                              showToast(
+                                lang === 'tr'
+                                  ? `Ollama modeli seçildi: ${m.name}`
+                                  : `Selected Ollama model: ${m.name}`
+                              );
+                            }}
+                            className={`w-full text-left px-2 py-1.5 rounded-md border flex items-center justify-between gap-2 transition-colors ${
+                              isActive
+                                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#2FB37E] text-white'
+                                : 'bg-cc-surface border-transparent hover:border-cc-strong text-cc-secondary'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] font-mono truncate">{m.name}</span>
+                                {m.installed && (
+                                  <span className="text-[8px] font-semibold px-1 py-0.5 rounded bg-[#2FB37E]/20 text-emerald-700 dark:text-emerald-300 shrink-0">
+                                    {lang === 'tr' ? 'Yüklü' : 'Installed'}
+                                  </span>
+                                )}
+                                {m.supportsVision && (
+                                  <span className="text-[8px] font-semibold px-1 py-0.5 rounded bg-[#E5A93C]/20 text-amber-700 dark:text-amber-300 shrink-0">
+                                    Vision
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[10px] text-cc-muted truncate">
+                                {m.sizeLabel}
+                                {m.family ? ` · ${m.family}` : ''}
+                                {m.supportsVision
+                                  ? lang === 'tr'
+                                    ? ' · Görüntü analizi'
+                                    : ' · Vision analysis'
+                                  : lang === 'tr'
+                                    ? ' · Metin / Kurgu'
+                                    : ' · Text / Editing'}
+                              </p>
+                            </div>
+                            {isActive && <Check className="w-3.5 h-3.5 text-[#2FB37E] shrink-0" />}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                <div className="border-t border-cc-border pt-2 flex items-center justify-between">
+                  <span className="text-[10px] font-mono text-cc-muted truncate max-w-[160px]">
+                    {settings.ollamaBaseUrl}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAiMenuOpen(false);
+                      setSettingsInitialTab('local_ai');
+                      setSettingsOpen(true);
+                    }}
+                    className="text-[11px] font-medium text-[#2FB37E] hover:text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
+                  >
+                    {lang === 'tr' ? 'Yerel AI Ayarları →' : 'Local AI Settings →'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Harfiyen Live ASR Model Switcher ("Seda ▾") */}
           <div ref={modelMenuRef} className="relative">
@@ -5540,19 +7680,19 @@ export default function App() {
               onClick={() => setModelMenuOpen((v) => !v)}
               className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
                 modelMenuOpen
-                  ? 'bg-[#22222C] border-[#E5A93C] text-white'
-                  : 'bg-[#18181C] hover:bg-[#22222A] border-[#2A2A32] text-[#E4E4E7]'
+                  ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                  : 'bg-cc-subtle hover:bg-cc-hover border-cc-border text-cc-secondary'
               }`}
             >
-              <AudioWaveform className="w-3.5 h-3.5 text-[#E5A93C]" />
+              <AudioWaveform className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
               <span>{activeAsrSpec.name}</span>
-              <ChevronDown className="w-3 h-3 text-[#8E8E98]" />
+              <ChevronDown className="w-3 h-3 text-cc-muted" />
             </button>
 
             {modelMenuOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-64 bg-[#16161B] border border-[#2D2D36] rounded-lg shadow-2xl p-2 z-50 space-y-1">
-                <p className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#8E8E98]">
-                  {lang === 'tr' ? 'YAZIYA DÖKME MODELİ' : 'TRANSCRIPTION MODEL'}
+              <div className="absolute right-0 top-full mt-1.5 w-72 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2 z-50 space-y-1">
+                <p className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
+                  {lang === 'tr' ? 'WHISPER & YAZIYA DÖKME MODELİ' : 'WHISPER & TRANSCRIPTION MODEL'}
                 </p>
                 {HARFIYEN_MODEL_SPECS.map((m) => (
                   <button
@@ -5569,16 +7709,25 @@ export default function App() {
                     }}
                     className={`w-full text-left px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 transition-colors ${
                       settings.selectedModel === m.id
-                        ? 'bg-[#22222C] text-white'
-                        : 'hover:bg-[#1E1E26] text-[#D4D4D8]'
+                        ? 'bg-cc-hover text-cc-text'
+                        : 'hover:bg-cc-subtle text-cc-secondary'
                     }`}
                   >
                     <div className="min-w-0">
-                      <p className="text-xs font-medium truncate">{m.name}</p>
-                      <p className="text-[10px] text-[#8E8E98] truncate">{m.sizeLabel}</p>
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-xs font-medium truncate">{m.name}</p>
+                        {m.id === 'whisper_large_v3_turbo' && (
+                          <span className="px-1 py-px text-[9px] font-mono font-bold rounded bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 shrink-0">
+                            TURBO
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-cc-muted truncate">
+                        {m.sizeLabel} · {lang === 'tr' ? m.languagesTr : m.languagesEn}
+                      </p>
                     </div>
                     {settings.selectedModel === m.id && (
-                      <Check className="w-3.5 h-3.5 text-[#E5A93C] shrink-0" />
+                      <Check className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                     )}
                   </button>
                 ))}
@@ -5593,13 +7742,13 @@ export default function App() {
               onClick={() => setComputeMenuOpen((v) => !v)}
               className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
                 computeMenuOpen
-                  ? 'bg-[#22222C] border-[#60A5FA] text-white'
-                  : 'bg-[#18181C] hover:bg-[#22222A] border-[#2A2A32] text-[#E4E4E7]'
+                  ? 'bg-cc-hover border-[#60A5FA] text-cc-text'
+                  : 'bg-cc-subtle hover:bg-cc-hover border-cc-border text-cc-secondary'
               }`}
             >
               <Cpu
                 className={`w-3.5 h-3.5 ${
-                  settings.computeDevice === 'wasm' ? 'text-[#2FB37E]' : 'text-[#60A5FA]'
+                  settings.computeDevice === 'wasm' ? 'text-[#2FB37E]' : 'text-cc-accent-ink'
                 }`}
               />
               <span className="hidden sm:inline">
@@ -5615,12 +7764,12 @@ export default function App() {
                       ? 'Otomatik'
                       : 'Auto'}
               </span>
-              <ChevronDown className="w-3 h-3 text-[#8E8E98]" />
+              <ChevronDown className="w-3 h-3 text-cc-muted" />
             </button>
 
             {computeMenuOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-72 bg-[#16161B] border border-[#2D2D36] rounded-lg shadow-2xl p-2 z-50">
-                <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#8E8E98]">
+              <div className="absolute right-0 top-full mt-1.5 w-72 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2 z-50">
+                <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
                   {lang === 'tr' ? 'MODEL NEREDE ÇALIŞSIN' : 'COMPUTE DEVICE'}
                 </p>
 
@@ -5630,21 +7779,21 @@ export default function App() {
                     onClick={() => handleChangeComputeDevice('auto')}
                     className={`w-full text-left px-2.5 py-2 rounded-md flex items-start gap-2.5 transition-colors ${
                       settings.computeDevice === 'auto'
-                        ? 'bg-[#22222C] text-white'
-                        : 'hover:bg-[#1E1E26] text-[#D4D4D8]'
+                        ? 'bg-cc-hover text-cc-text'
+                        : 'hover:bg-cc-subtle text-cc-secondary'
                     }`}
                   >
                     <span className="w-3.5 h-4 flex items-center justify-center shrink-0 mt-0.5">
                       {settings.computeDevice === 'auto' && (
-                        <Check className="w-3.5 h-3.5 text-[#E5A93C]" />
+                        <Check className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                       )}
                     </span>
                     <div className="min-w-0">
                       <p className="text-xs font-medium flex items-center gap-1.5">
-                        <RefreshCw className="w-3 h-3 text-[#D4D4D8]" />
+                        <RefreshCw className="w-3 h-3 text-cc-secondary" />
                         {lang === 'tr' ? 'Otomatik' : 'Automatic'}
                       </p>
-                      <p className="text-[11px] text-[#8E8E98] leading-snug mt-0.5">
+                      <p className="text-[11px] text-cc-muted leading-snug mt-0.5">
                         {lang === 'tr'
                           ? 'Ekran kartı varsa onu kullanır, sorun çıkarsa işlemciye geçer.'
                           : 'Uses GPU when available, falls back to CPU if needed.'}
@@ -5657,21 +7806,21 @@ export default function App() {
                     onClick={() => handleChangeComputeDevice('webgpu')}
                     className={`w-full text-left px-2.5 py-2 rounded-md flex items-start gap-2.5 transition-colors ${
                       settings.computeDevice === 'webgpu'
-                        ? 'bg-[#22222C] text-white'
-                        : 'hover:bg-[#1E1E26] text-[#D4D4D8]'
+                        ? 'bg-cc-hover text-cc-text'
+                        : 'hover:bg-cc-subtle text-cc-secondary'
                     }`}
                   >
                     <span className="w-3.5 h-4 flex items-center justify-center shrink-0 mt-0.5">
                       {settings.computeDevice === 'webgpu' && (
-                        <Check className="w-3.5 h-3.5 text-[#60A5FA]" />
+                        <Check className="w-3.5 h-3.5 text-cc-accent-ink" />
                       )}
                     </span>
                     <div className="min-w-0">
                       <p className="text-xs font-medium flex items-center gap-1.5">
-                        <Cpu className="w-3 h-3 text-[#60A5FA]" />
+                        <Cpu className="w-3 h-3 text-cc-accent-ink" />
                         {lang === 'tr' ? 'Ekran kartı (WebGPU)' : 'GPU (WebGPU)'}
                       </p>
-                      <p className="text-[11px] text-[#8E8E98] leading-snug mt-0.5">
+                      <p className="text-[11px] text-cc-muted leading-snug mt-0.5">
                         {lang === 'tr'
                           ? gpuAvailable
                             ? 'En hızlısı.'
@@ -5688,8 +7837,8 @@ export default function App() {
                     onClick={() => handleChangeComputeDevice('wasm')}
                     className={`w-full text-left px-2.5 py-2 rounded-md flex items-start gap-2.5 transition-colors ${
                       settings.computeDevice === 'wasm'
-                        ? 'bg-[#22222C] text-white'
-                        : 'hover:bg-[#1E1E26] text-[#D4D4D8]'
+                        ? 'bg-cc-hover text-cc-text'
+                        : 'hover:bg-cc-subtle text-cc-secondary'
                     }`}
                   >
                     <span className="w-3.5 h-4 flex items-center justify-center shrink-0 mt-0.5">
@@ -5702,7 +7851,7 @@ export default function App() {
                         <Cpu className="w-3 h-3 text-[#2FB37E]" />
                         {lang === 'tr' ? 'İşlemci (WASM)' : 'CPU (WASM)'}
                       </p>
-                      <p className="text-[11px] text-[#8E8E98] leading-snug mt-0.5">
+                      <p className="text-[11px] text-cc-muted leading-snug mt-0.5">
                         {lang === 'tr'
                           ? 'Daha yavaş, ama her cihazda çalışır.'
                           : 'Slower, but compatible with every device.'}
@@ -5711,10 +7860,10 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="mt-2 pt-2 border-t border-[#26262F] px-2 flex items-center justify-between text-[11px] text-[#8E8E98]">
+                <div className="mt-2 pt-2 border-t border-cc-border px-2 flex items-center justify-between text-[11px] text-cc-muted">
                   <span className="truncate font-mono">
                     {lang === 'tr' ? 'Şu an:' : 'Active:'}{' '}
-                    <span className="text-[#D4D4D8]">
+                    <span className="text-cc-secondary">
                       {settings.computeDevice === 'wasm' ? 'WASM (CPU)' : gpuAdapterLabel}
                     </span>
                   </span>
@@ -5723,105 +7872,418 @@ export default function App() {
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsInitialTab('models');
-              setSettingsOpen(true);
-            }}
-            title={t(lang, 'settingsBtn')}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-[#18181C] hover:bg-[#22222A] text-[#D4D4D8] hover:text-white border border-[#242429] rounded-md transition-colors whitespace-nowrap"
-          >
-            <Settings className="w-3.5 h-3.5 text-[#8E8E98]" />
-            <span className="hidden xl:inline">{t(lang, 'settingsBtn')}</span>
-          </button>
-
+          {/* Primary CapCut High-Contrast Export CTA */}
           <button
             type="button"
             onClick={() => setExportOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#F4F4F5] hover:bg-white text-[#09090B] rounded-md transition-colors whitespace-nowrap"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text rounded-lg transition-colors whitespace-nowrap shadow-xs"
           >
             <Download className="w-3.5 h-3.5" />
             {t(lang, 'exportBtn')}
           </button>
+
+          {/* CapCut Web-Style Overflow Preferences Menu (•••) */}
+          <div ref={overflowMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setOverflowMenuOpen((v) => !v)}
+              title={lang === 'tr' ? 'Menü, Tema ve Dil' : 'Menu, Theme & Language'}
+              className={`p-1.5 rounded-lg border transition-colors ${
+                overflowMenuOpen
+                  ? 'bg-cc-accent-soft border-cc-accent text-cc-accent-ink'
+                  : 'bg-cc-surface hover:bg-cc-subtle border-cc-border text-cc-secondary hover:text-cc-text'
+              }`}
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+
+            {overflowMenuOpen && (
+              <div className="absolute right-0 top-full mt-1.5 w-60 bg-cc-surface border border-cc-border rounded-xl shadow-xl p-1.5 z-50 space-y-1 text-xs">
+                {/* Workspace Controls */}
+                <p className="px-2.5 pt-1 pb-0.5 text-[10px] font-medium text-cc-muted">
+                  {lang === 'tr' ? 'Çalışma Alanı' : 'Workspace'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLeftDrawerOpen((v) => !v);
+                    setOverflowMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <PanelLeft className="w-3.5 h-3.5 text-cc-muted" />
+                    {lang === 'tr' ? 'Sol kenar çubuğu' : 'Left sidebar'}
+                  </span>
+                  <span className="text-[10px] font-mono text-cc-accent-ink">
+                    {leftDrawerOpen ? (lang === 'tr' ? 'Açık' : 'On') : (lang === 'tr' ? 'Gizli' : 'Off')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRightDrawerOpen((v) => !v);
+                    setOverflowMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <PanelRight className="w-3.5 h-3.5 text-cc-muted" />
+                    {lang === 'tr' ? 'Sağ denetçi paneli' : 'Right inspector'}
+                  </span>
+                  <span className="text-[10px] font-mono text-cc-accent-ink">
+                    {rightDrawerOpen ? (lang === 'tr' ? 'Açık' : 'On') : (lang === 'tr' ? 'Gizli' : 'Off')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    setTrailerOpen(true);
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
+                >
+                  <Clapperboard className="w-3.5 h-3.5 text-cc-accent-ink" />
+                  {t(lang, 'directorBtn')}
+                </button>
+
+                {/* Preferences: Language, Theme, Shortcuts, Settings */}
+                <div className="my-1 border-t border-cc-border" />
+                <p className="px-2.5 pt-0.5 pb-0.5 text-[10px] font-medium text-cc-muted">
+                  {lang === 'tr' ? 'Ayarlar' : 'Settings'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setLang((l) => (l === 'tr' ? 'en' : 'tr'))}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <Globe className="w-3.5 h-3.5 text-cc-muted" />
+                    {lang === 'tr' ? 'Dil: Türkçe' : 'Language: English'}
+                  </span>
+                  <span className="text-[10px] font-mono font-semibold text-cc-accent-ink">
+                    {lang === 'tr' ? 'TR → EN' : 'EN → TR'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleUpdateSettings({
+                      theme: settings.theme === 'dark' ? 'light' : 'dark',
+                    })
+                  }
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    {settings.theme === 'dark' ? (
+                      <Sun className="w-3.5 h-3.5 text-cc-warning" />
+                    ) : (
+                      <Moon className="w-3.5 h-3.5 text-cc-accent-ink" />
+                    )}
+                    {lang === 'tr' ? 'Tema' : 'Theme'}
+                  </span>
+                  <span className="text-[10px] font-medium text-cc-muted">
+                    {settings.theme === 'dark'
+                      ? lang === 'tr'
+                        ? 'Koyu → Açık'
+                        : 'Dark → Light'
+                      : lang === 'tr'
+                        ? 'Açık → Koyu'
+                        : 'Light → Dark'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    setSettingsInitialTab('shortcuts');
+                    setSettingsOpen(true);
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
+                >
+                  <Keyboard className="w-3.5 h-3.5 text-cc-muted" />
+                  {lang === 'tr' ? 'Klavye Kısayolları' : 'Keyboard Shortcuts'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    setSettingsInitialTab('models');
+                    setSettingsOpen(true);
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
+                >
+                  <Settings className="w-3.5 h-3.5 text-cc-muted" />
+                  {lang === 'tr' ? 'Tüm Stüdyo Ayarları' : 'All Studio Settings'}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* Main 3-Pane Studio Workspace */}
+      {/* Main 3-Pane CapCut Studio Workspace (Left Icon Rail + Drawer | Center Stage | Collapsible Inspector + Right Icon Rail) */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left: Pure Harfiyen Transcript Panel (Simultaneous Original + Translation + Text-Based Editing + Align) */}
-        <MediaHarfiyenPanel
+        <CapCutLeftWorkspace
           lang={lang}
-          hasMedia={assets.length > 0 || project.clips.length > 0}
-          captions={project.captions}
-          translatedCaptions={project.translatedCaptions}
-          speakers={project.speakers ?? []}
-          currentTime={currentTime}
-          selectedModel={settings.selectedModel}
-          accuracyMode={settings.accuracyMode}
-          transcriptionLang={settings.transcriptionLang}
-          targetTranslationLang={settings.targetTranslationLang}
-          onChangeTranscriptionLang={(code: TranscriptionLangCode) =>
-            handleUpdateSettings({ transcriptionLang: code })
-          }
-          transcriptionTargetLabel={resolvedTranscriptionTarget.label}
-          transcriptionTargetDuration={resolvedTranscriptionTarget.duration}
-          hasInOutRange={
-            project.inOut.inPoint != null &&
-            project.inOut.outPoint != null &&
-            project.inOut.outPoint > project.inOut.inPoint + 0.25
-          }
-          isTranscribing={isTranscribing}
-          transcribeProgress={transcribeProgress}
-          transcribeStage={transcribeStage}
-          transcribeError={transcribeError}
-          onOpenFilePicker={() => headerFileInputRef.current?.click()}
-          onImportSrtVtt={(file) => void handleImportSrtVtt(file)}
-          onAlignPastedText={handleAlignPastedText}
-          onRunLocalModelTranscribe={() => void handleRunLocalModelTranscribe()}
-          onRunGeminiTranscribe={() => void handleRunGeminiTranscribe()}
-          onSeek={handleSeek}
-          onUpdateWord={(id, patch) =>
-            commitProject((prev) => ({
-              ...prev,
-              captions: prev.captions.map((w) => (w.id === id ? { ...w, ...patch } : w)),
-            }))
-          }
-          onTogglePhraseCut={handleTogglePhraseCut}
-          onCyclePhraseSpeaker={handleCyclePhraseSpeaker}
-          onDeleteWord={(id) =>
-            commitProject((prev) => ({
-              ...prev,
-              captions: prev.captions.filter((w) => w.id !== id),
-            }))
-          }
-          onUpdateTranslatedWord={(id, patch) =>
-            commitProject((prev) => ({
-              ...prev,
-              translatedCaptions: prev.translatedCaptions.map((w) =>
-                w.id === id ? { ...w, ...patch } : w
-              ),
-            }))
-          }
-          onAddWord={() => {
-            const start = Number(currentTimeRef.current.toFixed(2));
-            const newWord: CaptionWord = {
-              id: `w_man_${Date.now()}`,
-              text: lang === 'tr' ? 'Kelime' : 'Word',
-              startTime: start,
-              endTime: Number((start + 0.6).toFixed(2)),
-              censored: false,
-            };
-            commitProject((prev) => ({
-              ...prev,
-              captions: [...prev.captions, newWord].sort((a, b) => a.startTime - b.startTime),
-            }));
+          activeTab={leftRailTab}
+          drawerOpen={leftDrawerOpen}
+          onSelectTab={(tab) => {
+            if (leftDrawerOpen && leftRailTab === tab) {
+              setLeftDrawerOpen(false);
+            } else {
+              setLeftRailTab(tab);
+              setLeftDrawerOpen(true);
+            }
           }}
-          onOpenTextTools={() => setInspectorTab('text')}
+          onToggleDrawer={() => setLeftDrawerOpen((v) => !v)}
+          onOpenShortcuts={() => {
+            setSettingsInitialTab('shortcuts');
+            setSettingsOpen(true);
+          }}
+          assets={assets}
+          mountedFolderName={mountedFolderName}
+          onOpenFilePicker={() => headerFileInputRef.current?.click()}
+          onMountFolder={() => void handleMountFolder()}
+          onAddAssetToTimeline={handleAddAssetToTimeline}
+          onDeleteAsset={handleDeleteAsset}
+          onCaptureFrame={() => void handleCaptureFrameToLibrary()}
+          onDownloadAsset={(asset) => void handleDownloadAsset(asset)}
+          onAddTextLayer={() => handleAddTextLayer()}
+          onAddSolidLayer={() => handleAddSolidLayer()}
+          onOpenSrtPicker={() => srtStageInputRef.current?.click()}
+          captionsCount={project.captions.filter((w) => !w.cut && w.text.trim()).length}
+          translatedCount={project.translatedCaptions.filter((w) => w.text.trim()).length}
+          viralCandidates={viralCandidates}
+          isScanningViral={isScanningViral}
+          onOpenTrailerStudio={() => setTrailerOpen(true)}
+          onOpenMagicAi={() => setMagicOpen(true)}
+          activeProvider={settings.aiProvider}
+          aiProviders={aiProviders}
+          onSelectProvider={(id: AiProviderId) => handleUpdateSettings({ aiProvider: id })}
+          ollamaModel={settings.ollamaModel}
+          ollamaReachable={ollamaReachable}
+          onOpenOllamaSettings={() => {
+            setSettingsInitialTab('local_ai');
+            setSettingsOpen(true);
+          }}
+          aspectRatio={project.aspectRatio}
+          clipCount={project.clips.length}
+          canUndo={historyPast.length > 0}
+          onUndo={handleUndo}
+          isMagicApplying={isMagicApplying}
+          magicSummary={magicSummary}
+          magicError={magicError}
+          promptHistory={promptHistory}
+          onRunMagicAiPrompt={(prompt) => void handleRunMagicGemini(prompt)}
+          onRunMagicLocalPrompt={handleRunMagicLocal}
+          directorPanelOpen={directorPanelOpen}
+          onToggleDirectorPanel={() => setDirectorPanelOpen((v) => !v)}
+          onSeek={handleSeek}
+          speakers={project.speakers ?? []}
+          onJumpCutSilences={handleJumpCutSilences}
+          onCutToBeat={() => void handleCutToBeat()}
+          onAutoBalanceAudio={() => void handleAutoBalanceAudio()}
+          onDetachAudio={handleDetachAudio}
+          captionStyle={project.captionStyle}
+          onUpdateCaptionStyle={(patch) =>
+            commitProject((prev) => ({
+              ...prev,
+              captionStyle: { ...prev.captionStyle, ...patch },
+            }))
+          }
+          selectedClip={selectedClip}
+          previewThumbUrl={
+            (selectedClip ? assetsMap.get(selectedClip.assetId)?.thumbnailUrl : undefined) ||
+            assets.find((a) => a.thumbnailUrl && (a.type === 'video' || a.type === 'image'))
+              ?.thumbnailUrl
+          }
+          onApplyVideoEffect={(effectId: VideoEffectId, intensity = 0.75) => {
+            const targetClip =
+              selectedClip && selectedClip.type !== 'audio'
+                ? selectedClip
+                : project.clips.find((c) => c.type !== 'audio') ?? null;
+            if (!targetClip) {
+              showToast(
+                lang === 'tr'
+                  ? 'Efekt uygulamak için önce zaman çizelgesine bir video veya görsel ekleyin.'
+                  : 'Add a video or image clip to the timeline first.'
+              );
+              return;
+            }
+            if (targetClip.id !== selectedClipId) setSelectedClipId(targetClip.id);
+            handleUpdateClip(
+              targetClip.id,
+              {
+                videoEffect: effectId,
+                videoEffectIntensity:
+                  effectId === 'none'
+                    ? targetClip.videoEffectIntensity ?? 0.75
+                    : targetClip.videoEffect === effectId
+                      ? targetClip.videoEffectIntensity ?? intensity
+                      : intensity,
+              },
+              true
+            );
+            showToast(
+              effectId === 'none'
+                ? lang === 'tr'
+                  ? 'Video efekti kaldırıldı.'
+                  : 'Video effect removed.'
+                : lang === 'tr'
+                  ? `Efekt uygulandı: ${getVideoEffectLabel(effectId, lang)}`
+                  : `Effect applied: ${getVideoEffectLabel(effectId, lang)}`
+            );
+          }}
+          onUpdateEffectIntensity={(intensity: number) => {
+            if (!selectedClip || selectedClip.type === 'audio') return;
+            handleUpdateClip(selectedClip.id, { videoEffectIntensity: intensity }, false);
+          }}
+          onApplyLutPreset={(lut: LutPresetId) => {
+            const targetClip =
+              selectedClip && selectedClip.type !== 'audio'
+                ? selectedClip
+                : project.clips.find((c) => c.type !== 'audio') ?? null;
+            if (!targetClip) {
+              showToast(
+                lang === 'tr'
+                  ? 'LUT uygulamak için önce zaman çizelgesine bir video veya görsel ekleyin.'
+                  : 'Add a video or image clip to the timeline to apply a LUT.'
+              );
+              return;
+            }
+            if (targetClip.id !== selectedClipId) setSelectedClipId(targetClip.id);
+            handleUpdateClip(targetClip.id, { color: { ...targetClip.color, lut } }, true);
+          }}
+          onApplyTransition={(transition, target, durationSec) => {
+            const targetClip =
+              selectedClip && selectedClip.type !== 'audio'
+                ? selectedClip
+                : project.clips.find((c) => c.type !== 'audio') ?? null;
+            if (!targetClip) {
+              showToast(
+                lang === 'tr'
+                  ? 'Geçiş uygulamak için önce zaman çizelgesine bir video veya görsel ekleyin.'
+                  : 'Add a video or image clip to the timeline first.'
+              );
+              return;
+            }
+            if (targetClip.id !== selectedClipId) setSelectedClipId(targetClip.id);
+            const patch: Partial<TimelineClip> = { transitionDuration: durationSec };
+            if (target === 'in') patch.transitionIn = transition;
+            else if (target === 'out') patch.transitionOut = transition;
+            else {
+              patch.transitionIn = transition;
+              patch.transitionOut = transition;
+            }
+            handleUpdateClip(targetClip.id, patch, true);
+            showToast(
+              transition === 'none'
+                ? lang === 'tr'
+                  ? 'Geçiş kaldırıldı.'
+                  : 'Transition removed.'
+                : lang === 'tr'
+                  ? `Geçiş eklendi (${durationSec.toFixed(2)}s)`
+                  : `Transition applied (${durationSec.toFixed(2)}s)`
+            );
+          }}
+          onApplyTransitionToAllV1={(transition, durationSec) => {
+            handleApplyTransitionToAllV1(transition, 'none', durationSec, 'ease_in_out');
+          }}
+          onUpdateTransitionDuration={(durationSec) => {
+            if (!selectedClip || selectedClip.type === 'audio') return;
+            handleUpdateClip(selectedClip.id, { transitionDuration: durationSec }, false);
+          }}
+          onOpenInspectorTab={openInspectorTab}
+          transcriptNode={
+            <MediaHarfiyenPanel
+              embedded
+              lang={lang}
+              hasMedia={assets.length > 0 || project.clips.length > 0}
+              captions={project.captions}
+              translatedCaptions={project.translatedCaptions}
+              speakers={project.speakers ?? []}
+              currentTime={currentTime}
+              selectedModel={settings.selectedModel}
+              onSelectModel={(modelId: LocalModelId) => {
+                handleUpdateSettings({ selectedModel: modelId });
+                const spec = HARFIYEN_MODEL_SPECS.find((m) => m.id === modelId);
+                if (spec) {
+                  showToast(
+                    lang === 'tr' ? `Model seçildi: ${spec.name}` : `Selected model: ${spec.name}`
+                  );
+                }
+              }}
+              accuracyMode={settings.accuracyMode}
+              transcriptionLang={settings.transcriptionLang}
+              targetTranslationLang={settings.targetTranslationLang}
+              onChangeTranscriptionLang={(code: TranscriptionLangCode) =>
+                handleUpdateSettings({ transcriptionLang: code })
+              }
+              transcriptionTargetLabel={resolvedTranscriptionTarget.label}
+              transcriptionTargetDuration={resolvedTranscriptionTarget.duration}
+              hasInOutRange={
+                project.inOut.inPoint != null &&
+                project.inOut.outPoint != null &&
+                project.inOut.outPoint > project.inOut.inPoint + 0.25
+              }
+              isTranscribing={isTranscribing}
+              transcribeProgress={transcribeProgress}
+              transcribeStage={transcribeStage}
+              transcribeError={transcribeError}
+              onOpenFilePicker={() => headerFileInputRef.current?.click()}
+              onImportSrtVtt={(file) => void handleImportSrtVtt(file)}
+              onAlignPastedText={handleAlignPastedText}
+              onRunLocalModelTranscribe={() => void handleRunLocalModelTranscribe()}
+              onRunGeminiTranscribe={() => void handleRunGeminiTranscribe()}
+              onSeek={handleSeek}
+              onUpdateWord={(id, patch) =>
+                commitProject((prev) => ({
+                  ...prev,
+                  captions: prev.captions.map((w) => (w.id === id ? { ...w, ...patch } : w)),
+                }))
+              }
+              onTogglePhraseCut={handleTogglePhraseCut}
+              onCyclePhraseSpeaker={handleCyclePhraseSpeaker}
+              onDeleteWord={(id) =>
+                commitProject((prev) => ({
+                  ...prev,
+                  captions: prev.captions.filter((w) => w.id !== id),
+                }))
+              }
+              onUpdateTranslatedWord={(id, patch) =>
+                commitProject((prev) => ({
+                  ...prev,
+                  translatedCaptions: prev.translatedCaptions.map((w) =>
+                    w.id === id ? { ...w, ...patch } : w
+                  ),
+                }))
+              }
+              onUpdateTranslatedSegment={handleUpdateTranslatedSegment}
+              onRetranslateSegment={handleRetranslateSegment}
+              onAddWord={() => {
+                const start = Number(currentTimeRef.current.toFixed(2));
+                const newWord: CaptionWord = {
+                  id: `w_man_${Date.now()}`,
+                  text: lang === 'tr' ? 'Kelime' : 'Word',
+                  startTime: start,
+                  endTime: Number((start + 0.6).toFixed(2)),
+                  censored: false,
+                };
+                commitProject((prev) => ({
+                  ...prev,
+                  captions: [...prev.captions, newWord].sort((a, b) => a.startTime - b.startTime),
+                }));
+              }}
+              onOpenTextTools={() => openInspectorTab('text')}
+              onOpenTranscriptDubbing={() => openInspectorTab('voiceover')}
+              isDubbingTranscript={isDubbingTranscript}
+            />
+          }
         />
 
-        {/* Center: Live Canvas Video Stage + Empty Harfiyen Dropzone + Precision Transport */}
-        <section className="flex-1 min-w-0 bg-[#09090B] flex flex-col overflow-hidden">
+        {/* Center: Clean CapCut Canvas Video Stage + Floating Oran & AI Action Bar */}
+        <section className="flex-1 min-w-0 bg-cc-canvas flex flex-col overflow-hidden">
           <div
             ref={stageWrapperRef}
             onDragOver={(e) => {
@@ -5835,37 +8297,182 @@ export default function App() {
               const files = Array.from(e.dataTransfer.files);
               if (files.length === 0) return;
               const srtFile = files.find((f) => /\.(srt|vtt)$/i.test(f.name));
-              const harfFile = files.find((f) => /\.(harfiyen|json)$/i.test(f.name));
-              const mediaFiles = files.filter((f) => !/\.(srt|vtt|harfiyen|json)$/i.test(f.name));
+              const harfFile = files.find((f) => /\.(clipcut|harfiyen|json)$/i.test(f.name));
+              const mediaFiles = files.filter((f) => !/\.(srt|vtt|clipcut|harfiyen|json)$/i.test(f.name));
               if (harfFile) void handleImportHarfiyenFile(harfFile);
               if (srtFile) void handleImportSrtVtt(srtFile);
               if (mediaFiles.length > 0) void handleImportFiles(mediaFiles);
             }}
-            className={`flex-1 min-h-0 p-4 flex items-center justify-center overflow-hidden relative transition-colors ${
-              isStageDragging ? 'bg-[#101827]' : ''
+            className={`flex-1 min-h-0 px-6 pt-12 pb-4 flex items-center justify-center overflow-hidden relative transition-colors ${
+              isStageDragging ? 'bg-cc-accent-soft' : ''
             }`}
           >
+            {/* Floating Top-Left "Oran" (Aspect Ratio) Button — CapCut Web signature */}
+            <div ref={stageRatioMenuRef} className="absolute top-3 left-4 z-30">
+              <button
+                type="button"
+                onClick={() => setStageRatioMenuOpen((v) => !v)}
+                className={`flex flex-col items-center justify-center w-11 h-11 rounded-xl border bg-cc-surface shadow-xs transition-colors ${
+                  stageRatioMenuOpen
+                    ? 'border-cc-accent text-cc-accent-ink'
+                    : 'border-cc-border hover:border-cc-strong text-cc-secondary hover:text-cc-text'
+                }`}
+                title={lang === 'tr' ? 'Tuval Oranı' : 'Canvas Aspect Ratio'}
+              >
+                <Crop className="w-3.5 h-3.5" />
+                <span className="text-[9px] font-semibold mt-0.5 leading-none">
+                  {project.aspectRatio === 'free'
+                    ? lang === 'tr'
+                      ? 'Oran'
+                      : 'Ratio'
+                    : project.aspectRatio}
+                </span>
+              </button>
+
+              {stageRatioMenuOpen && (
+                <div className="absolute left-0 top-full mt-1.5 w-44 bg-cc-surface border border-cc-border rounded-xl shadow-xl p-1.5 space-y-0.5 z-50">
+                  {(
+                    [
+                      { id: '16:9' as AspectRatio, labelTr: '16:9 Yatay', labelEn: '16:9 Landscape' },
+                      { id: '9:16' as AspectRatio, labelTr: '9:16 Dikey', labelEn: '9:16 Vertical' },
+                      { id: '4:5' as AspectRatio, labelTr: '4:5 Sosyal', labelEn: '4:5 Portrait' },
+                      { id: '1:1' as AspectRatio, labelTr: '1:1 Kare', labelEn: '1:1 Square' },
+                      { id: 'free' as AspectRatio, labelTr: 'Serbest', labelEn: 'Free' },
+                    ]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        commitProject((prev) => ({
+                          ...prev,
+                          aspectRatio: opt.id,
+                          cropFrame: {
+                            ...prev.cropFrame,
+                            fitMode:
+                              opt.id === '9:16' || opt.id === '4:5' || opt.id === '1:1'
+                                ? 'fill'
+                                : prev.cropFrame.fitMode,
+                          },
+                        }));
+                        setStageRatioMenuOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg transition-colors ${
+                        project.aspectRatio === opt.id
+                          ? 'bg-cc-accent-soft text-cc-accent-ink font-semibold'
+                          : 'text-cc-text hover:bg-cc-subtle'
+                      }`}
+                    >
+                      <span>{lang === 'tr' ? opt.labelTr : opt.labelEn}</span>
+                      {project.aspectRatio === opt.id && <Check className="w-3.5 h-3.5" />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Floating Top-Center Contextual Action Bar — CapCut Web "Yapay zekâ ile düzenleyin" */}
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 px-2 py-1 rounded-xl bg-cc-surface border border-cc-border shadow-sm">
+              <button
+                type="button"
+                onClick={() => setMagicOpen(true)}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-cc-text hover:bg-cc-subtle transition-colors whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-cc-accent-ink" />
+                <span>{lang === 'tr' ? 'Yapay zekâ ile düzenleyin' : 'Edit with AI'}</span>
+              </button>
+              <div className="h-4 w-px bg-cc-border mx-0.5" />
+              <button
+                type="button"
+                onClick={() => setCropOverlayOpen((v) => !v)}
+                title={lang === 'tr' ? 'Akıllı Kadraj / Kırpma (C)' : 'Smart Framing / Crop (C)'}
+                className={`p-1.5 rounded-lg transition-colors ${
+                  cropOverlayOpen
+                    ? 'bg-cc-accent-soft text-cc-accent-ink'
+                    : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
+                }`}
+              >
+                <Crop className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setDirectorPanelOpen((v) => !v)}
+                title={lang === 'tr' ? 'Yönetmen HUD & Skorboard OCR' : 'Director HUD & Scoreboard OCR'}
+                className={`p-1.5 rounded-lg transition-colors ${
+                  directorPanelOpen || directorOverlayEnabled
+                    ? 'bg-cc-accent-soft text-cc-accent-ink'
+                    : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
+                }`}
+              >
+                <Clapperboard className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSplitCompare((v) => !v)}
+                title={t(lang, 'beforeAfter')}
+                className={`p-1.5 rounded-lg transition-colors ${
+                  splitCompare
+                    ? 'bg-cc-accent-soft text-cc-accent-ink'
+                    : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
+                }`}
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCaptureFrameToLibrary()}
+                title={
+                  lang === 'tr'
+                    ? 'Önemli anı yakala ve Görüntü Kütüphanesine (Assets) ekle'
+                    : 'Capture current video frame into Image Library (Assets)'
+                }
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cc-subtle hover:bg-cc-accent-soft border border-cc-border hover:border-cc-accent text-[11px] font-medium text-cc-text hover:text-cc-accent-ink transition-colors whitespace-nowrap"
+              >
+                <Camera className="w-3.5 h-3.5 text-cc-accent-ink" />
+                <span>{lang === 'tr' ? 'Kare Yakala' : 'Capture Frame'}</span>
+                {assets.filter((a) => a.capturedKind === 'frame_capture').length > 0 && (
+                  <span className="px-1 py-px rounded bg-cc-accent text-[#051316] text-[9px] font-mono font-bold tabular-nums leading-none">
+                    {assets.filter((a) => a.capturedKind === 'frame_capture').length}
+                  </span>
+                )}
+              </button>
+            </div>
+
             <div
               ref={stageBoxRef}
               style={stageAspectStyle}
-              className="studio-video-stage bg-[#050507] border border-[#242429] rounded overflow-hidden flex items-center justify-center relative select-none shrink-0"
+              className={`studio-video-stage bg-cc-stage rounded-sm overflow-visible flex items-center justify-center relative select-none shrink-0 transition-shadow ${
+                project.clips.length > 0
+                  ? 'ring-[1.5px] ring-[#00CAE0] shadow-md'
+                  : 'border border-cc-border shadow-xs'
+              }`}
             >
-              <canvas ref={canvasRef} className="w-full h-full object-contain block" />
+              {/* CapCut Turquoise Selection Corner Handles when video is present */}
+              {project.clips.length > 0 && !cropOverlayOpen && (
+                <>
+                  <span className="pointer-events-none absolute -top-1.5 -left-1.5 w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-[#00CAE0] z-20" />
+                  <span className="pointer-events-none absolute -top-1.5 -right-1.5 w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-[#00CAE0] z-20" />
+                  <span className="pointer-events-none absolute -bottom-1.5 -left-1.5 w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-[#00CAE0] z-20" />
+                  <span className="pointer-events-none absolute -bottom-1.5 -right-1.5 w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-[#00CAE0] z-20" />
+                </>
+              )}
 
-              {/* Clean Harfiyen Empty Stage Dropzone (Zero Mock Data) */}
+              <canvas ref={canvasRef} className="w-full h-full object-contain block rounded-sm" />
+
+              {/* Clean CapCut Empty Stage Dropzone (Adapts cleanly to Light & Dark themes) */}
               {project.clips.length === 0 && project.captions.length === 0 && !bgModeIsAnimated && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-[#09090B]/92 z-10">
+                <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-cc-surface/96 rounded-sm z-10">
                   <div className="max-w-sm space-y-3">
-                    <div className="w-11 h-11 mx-auto rounded-lg bg-[#16161C] border border-[#2B2B36] flex items-center justify-center">
-                      <Upload className="w-5 h-5 text-[#E5A93C]" />
+                    <div className="w-12 h-12 mx-auto rounded-2xl bg-cc-subtle border border-cc-border flex items-center justify-center">
+                      <Upload className="w-5 h-5 text-cc-accent-ink" />
                     </div>
                     <div className="space-y-1">
-                      <p className="text-sm font-semibold text-[#F4F4F5]">
+                      <p className="text-sm font-semibold text-cc-text">
                         {lang === 'tr'
                           ? 'Video veya ses dosyasını buraya sürükleyin'
                           : 'Drop a video or audio file here'}
                       </p>
-                      <p className="text-xs text-[#8E8E98]">
+                      <p className="text-xs text-cc-muted">
                         {lang === 'tr'
                           ? 'MP4, MOV, WebM, MP3, WAV veya mevcut SRT/VTT altyazı açabilirsiniz.'
                           : 'Supports MP4, MOV, WebM, MP3, WAV, or existing SRT/VTT subtitles.'}
@@ -5875,23 +8482,23 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => headerFileInputRef.current?.click()}
-                        className="harfiyen-primary-btn px-3.5 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] text-white rounded-md transition-colors"
+                        className="px-4 py-2 text-xs font-semibold bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text rounded-lg transition-colors"
                       >
                         {lang === 'tr' ? 'Dosya seç' : 'Choose file'}
                       </button>
                       <button
                         type="button"
                         onClick={() => srtStageInputRef.current?.click()}
-                        className="px-3 py-2 text-xs font-medium bg-[#18181E] hover:bg-[#22222C] border border-[#2C2C38] text-[#D4D4D8] rounded-md transition-colors"
+                        className="px-3 py-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-text rounded-lg transition-colors"
                       >
                         {lang === 'tr' ? 'SRT / VTT aç' : 'Open SRT / VTT'}
                       </button>
                       <button
                         type="button"
-                        onClick={() => setInspectorTab('voiceover')}
-                        className="px-3 py-2 text-xs font-medium bg-[#18181E] hover:bg-[#22222C] border border-[#2C2C38] text-[#D4D4D8] rounded-md transition-colors"
+                        onClick={() => openInspectorTab('voiceover')}
+                        className="px-3 py-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-text rounded-lg transition-colors"
                       >
-                        {lang === 'tr' ? 'Seslendirme' : 'Voiceover'}
+                        {lang === 'tr' ? 'Dublaj' : 'Dubbing'}
                       </button>
                     </div>
                   </div>
@@ -5908,166 +8515,449 @@ export default function App() {
                   style={{ left: `${splitCompareX * 100}%` }}
                   className="absolute top-0 bottom-0 -translate-x-1/2 w-5 cursor-ew-resize z-20 flex items-center justify-center"
                 >
-                  <div className="w-6 h-6 rounded-full bg-[#111114] border border-[#E5A93C] text-[#E5A93C] flex items-center justify-center shadow-lg">
+                  <div className="w-6 h-6 rounded-full bg-cc-surface border border-[#E5A93C] text-amber-600 dark:text-amber-400 flex items-center justify-center shadow-lg">
                     <Columns2 className="w-3 h-3" />
                   </div>
                 </div>
               )}
 
-              {/* Interactive Harfiyen / Editroom Vertical & Free Crop Reframe Overlay */}
-              {cropOverlayOpen && (
-                <div className="absolute inset-0 z-20 pointer-events-none">
-                  <div
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      setOverlayDrag({
-                        kind: 'crop-pan',
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        initFocalX: project.cropFrame.focalX,
-                        initFocalY: project.cropFrame.focalY,
-                      });
-                    }}
-                    className="pointer-events-auto absolute inset-2 border-2 border-[#E5A93C] cursor-move"
-                  >
-                    <div className="absolute inset-x-0 top-1/3 border-t border-[#E5A93C]/35" />
-                    <div className="absolute inset-x-0 top-2/3 border-t border-[#E5A93C]/35" />
-                    <div className="absolute inset-y-0 left-1/3 border-l border-[#E5A93C]/35" />
-                    <div className="absolute inset-y-0 left-2/3 border-l border-[#E5A93C]/35" />
+              {/* Interactive Smart & Manual Kadraj / Reframe Overlay */}
+              {cropOverlayOpen && (() => {
+                const evalCropNow = evaluateCropFocalAtTime(project.cropFrame, currentTime);
+                const activeOv = (project.cropFrame.manualOverrides || []).find(
+                  (ov) => currentTime >= ov.startTime && currentTime <= ov.endTime
+                );
+                const pinNormX =
+                  evalCropNow.targetNormX != null
+                    ? evalCropNow.targetNormX
+                    : Math.max(0.06, Math.min(0.94, 0.5 - project.cropFrame.focalX * 0.42));
+                const pinNormY =
+                  evalCropNow.targetNormY != null
+                    ? evalCropNow.targetNormY
+                    : Math.max(0.08, Math.min(0.92, 0.38 - project.cropFrame.focalY * 0.36));
 
+                const saveSceneOverride = (
+                  mode: ManualFramingOverride['framingMode'],
+                  overridePatch?: Partial<ManualFramingOverride>
+                ) => {
+                  const activeV1 = project.clips.find(
+                    (c) =>
+                      c.trackId === 'V1' &&
+                      currentTime >= c.startTime &&
+                      currentTime <= c.startTime + c.duration
+                  );
+                  const segStart = activeV1
+                    ? Number(activeV1.startTime.toFixed(2))
+                    : Math.max(0, Number((currentTime - 1.5).toFixed(2)));
+                  const segEnd = activeV1
+                    ? Number((activeV1.startTime + activeV1.duration).toFixed(2))
+                    : Number((currentTime + 4.5).toFixed(2));
+                  const nextOv: ManualFramingOverride = {
+                    id: activeOv?.id ?? `ov_${Date.now()}`,
+                    startTime: segStart,
+                    endTime: segEnd,
+                    targetNormX: overridePatch?.targetNormX ?? Number(pinNormX.toFixed(3)),
+                    targetNormY: overridePatch?.targetNormY ?? Number(pinNormY.toFixed(3)),
+                    zoom: overridePatch?.zoom ?? Number(evalCropNow.zoom.toFixed(2)),
+                    framingMode: mode,
+                    label:
+                      overridePatch?.label ??
+                      (mode === 'duo_fit'
+                        ? lang === 'tr'
+                          ? '2 Kişi Sığdır'
+                          : 'Duo Fit'
+                        : mode === 'single_center'
+                          ? lang === 'tr'
+                            ? 'Tek Kişi Ortala'
+                            : 'Single Center'
+                          : lang === 'tr'
+                            ? 'Manuel Kadraj'
+                            : 'Manual Frame'),
+                  };
+                  commitProject(
+                    (prev) => {
+                      const prevOvs = (prev.cropFrame.manualOverrides || []).filter(
+                        (o) => o.id !== nextOv.id && !(o.startTime === segStart && o.endTime === segEnd)
+                      );
+                      return {
+                        ...prev,
+                        cropFrame: {
+                          ...prev.cropFrame,
+                          focalX: 0,
+                          focalY: 0,
+                          zoom: 1,
+                          manualOverrides: [...prevOvs, nextOv].sort((a, b) => a.startTime - b.startTime),
+                        },
+                      };
+                    },
+                    true
+                  );
+                  showToast(
+                    lang === 'tr'
+                      ? `Sahne kadrajı kaydedildi (${formatTimecode(segStart)} – ${formatTimecode(segEnd)}).`
+                      : `Scene framing saved (${formatTimecode(segStart)} – ${formatTimecode(segEnd)}).`
+                  );
+                };
+
+                const framingBadgeText =
+                  evalCropNow.isManualOverride
+                    ? lang === 'tr'
+                      ? 'Sahne Kilidi (Manuel)'
+                      : 'Scene Override'
+                    : evalCropNow.framingMode === 'duo_fit'
+                      ? lang === 'tr'
+                        ? 'Akıllı: 2 Kişi Sığdırıldı'
+                        : 'Smart: 2-Person Fit'
+                      : evalCropNow.framingMode === 'single_center' &&
+                          project.cropFrame.trackingMode !== 'off'
+                        ? lang === 'tr'
+                          ? 'Akıllı: Tek Kişi Ortalandı'
+                          : 'Smart: Single Centered'
+                        : lang === 'tr'
+                          ? 'Manuel Kadraj'
+                          : 'Manual Framing';
+
+                return (
+                  <div className="absolute inset-0 z-20 pointer-events-none">
                     <div
                       onMouseDown={(e) => {
                         e.stopPropagation();
                         setOverlayDrag({
-                          kind: 'crop-scale',
+                          kind: 'crop-pan',
                           startX: e.clientX,
                           startY: e.clientY,
-                          initZoom: project.cropFrame.zoom,
-                          initFreeW: project.cropFrame.freeWidthRatio,
-                          initFreeH: project.cropFrame.freeHeightRatio,
+                          initFocalX: project.cropFrame.focalX,
+                          initFocalY: project.cropFrame.focalY,
+                          activeOverrideId: activeOv?.id,
+                          initNormX: activeOv?.targetNormX,
+                          initNormY: activeOv?.targetNormY,
                         });
                       }}
-                      title={lang === 'tr' ? 'Yakınlaştırmak / boyutlandırmak için sürükleyin' : 'Drag to zoom / resize'}
-                      className="absolute -bottom-1.5 -right-1.5 w-4 h-4 bg-[#E5A93C] border border-[#09090B] rounded-xs cursor-nwse-resize"
-                    />
-                  </div>
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        const box = stageBoxRef.current;
+                        if (!box) return;
+                        const rect = box.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) return;
+                        // Click-to-focus: move focal point toward the clicked point on stage
+                        const clickRelX = (e.clientX - rect.left) / rect.width;
+                        const clickRelY = (e.clientY - rect.top) / rect.height;
+                        const shiftX = (0.5 - clickRelX) * 0.75;
+                        const shiftY = (0.4 - clickRelY) * 0.65;
+                        if (activeOv) {
+                          const nx = Math.max(0.05, Math.min(0.95, Number((activeOv.targetNormX - shiftX * 0.5).toFixed(3))));
+                          const ny = Math.max(0.08, Math.min(0.92, Number((activeOv.targetNormY - shiftY * 0.5).toFixed(3))));
+                          saveSceneOverride('manual', { targetNormX: nx, targetNormY: ny });
+                        } else {
+                          const nextFX = Math.max(-1, Math.min(1, Number((project.cropFrame.focalX + shiftX).toFixed(2))));
+                          const nextFY = Math.max(-1, Math.min(1, Number((project.cropFrame.focalY + shiftY).toFixed(2))));
+                          commitProject((prev) => ({
+                            ...prev,
+                            cropFrame: { ...prev.cropFrame, focalX: nextFX, focalY: nextFY },
+                          }));
+                        }
+                      }}
+                      onWheel={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const delta = e.deltaY < 0 ? 0.06 : -0.06;
+                        const baseZ = activeOv ? activeOv.zoom : project.cropFrame.zoom;
+                        const nextZ = Math.max(0.6, Math.min(2.8, Number((baseZ + delta).toFixed(2))));
+                        if (activeOv) {
+                          commitProject(
+                            (prev) => ({
+                              ...prev,
+                              cropFrame: {
+                                ...prev.cropFrame,
+                                manualOverrides: (prev.cropFrame.manualOverrides || []).map((ov) =>
+                                  ov.id === activeOv.id ? { ...ov, zoom: nextZ } : ov
+                                ),
+                              },
+                            }),
+                            false
+                          );
+                        } else {
+                          commitProject(
+                            (prev) => ({
+                              ...prev,
+                              cropFrame: { ...prev.cropFrame, zoom: nextZ },
+                            }),
+                            false
+                          );
+                        }
+                      }}
+                      title={
+                        lang === 'tr'
+                          ? 'Görüntüyü taşımak için sürükleyin · Odaklamak için çift tıklayın · Yakınlaştırmak için fare tekerleği'
+                          : 'Drag to pan · Double-click to refocus · Scroll to zoom'
+                      }
+                      className="pointer-events-auto absolute inset-2 border-2 border-[#E5A93C] cursor-move"
+                    >
+                      <div className="absolute inset-x-0 top-1/3 border-t border-[#E5A93C]/35" />
+                      <div className="absolute inset-x-0 top-2/3 border-t border-[#E5A93C]/35" />
+                      <div className="absolute inset-y-0 left-1/3 border-l border-[#E5A93C]/35" />
+                      <div className="absolute inset-y-0 left-2/3 border-l border-[#E5A93C]/35" />
 
-                  <div className="pointer-events-auto absolute top-3 right-3 flex flex-wrap items-center gap-1 bg-[#111114]/92 border border-[#2E2E38] rounded px-2 py-1 text-[10px]">
-                    {(['9:16', '4:5', '1:1', '16:9'] as AspectRatio[]).map((ar) => (
+                      {/* Visual Focus Point Crosshair Indicator */}
+                      <div
+                        style={{
+                          left: `${Math.max(8, Math.min(92, pinNormX * 100))}%`,
+                          top: `${Math.max(10, Math.min(90, pinNormY * 100))}%`,
+                        }}
+                        className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex items-center justify-center"
+                      >
+                        <div className="w-7 h-7 rounded-full border-2 border-[#E5A93C] bg-[#E5A93C]/15 flex items-center justify-center shadow">
+                          <div className="w-1.5 h-1.5 rounded-full bg-[#E5A93C]" />
+                        </div>
+                      </div>
+
+                      <div
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          setOverlayDrag({
+                            kind: 'crop-scale',
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            initZoom: activeOv ? activeOv.zoom : project.cropFrame.zoom,
+                            initFreeW: project.cropFrame.freeWidthRatio,
+                            initFreeH: project.cropFrame.freeHeightRatio,
+                            activeOverrideId: activeOv?.id,
+                          });
+                        }}
+                        title={
+                          lang === 'tr'
+                            ? 'Yakınlaştırmak / boyutlandırmak için sürükleyin'
+                            : 'Drag to zoom / resize'
+                        }
+                        className="absolute -bottom-1.5 -right-1.5 w-4 h-4 bg-[#E5A93C] border border-[#09090B] rounded-xs cursor-nwse-resize"
+                      />
+                    </div>
+
+                    {/* Top Crop Toolbar */}
+                    <div className="pointer-events-auto absolute top-3 right-3 left-3 flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="bg-cc-surface border border-cc-strong rounded px-2 py-1 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                        {framingBadgeText} · {Math.round(evalCropNow.zoom * 100)}%
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1 bg-cc-surface border border-cc-strong rounded px-2 py-1 text-[10px]">
+                        {(['9:16', '4:5', '1:1', '16:9'] as AspectRatio[]).map((ar) => (
+                          <button
+                            key={ar}
+                            type="button"
+                            onClick={() =>
+                              commitProject((prev) => ({
+                                ...prev,
+                                aspectRatio: ar,
+                                cropFrame: {
+                                  ...prev.cropFrame,
+                                  fitMode: ar === '9:16' ? 'fill' : prev.cropFrame.fitMode,
+                                },
+                              }))
+                            }
+                            className={`px-1.5 py-0.5 font-mono rounded ${
+                              project.aspectRatio === ar
+                                ? 'bg-cc-hover text-amber-600 dark:text-amber-400 font-semibold'
+                                : 'text-cc-muted hover:text-cc-text'
+                            }`}
+                          >
+                            {ar}
+                          </button>
+                        ))}
+                        <span className="text-[#3A3A44]">|</span>
+                        {[
+                          { label: lang === 'tr' ? 'Sol' : 'L', x: 0.65 },
+                          { label: lang === 'tr' ? 'Ort' : 'C', x: 0 },
+                          { label: lang === 'tr' ? 'Sağ' : 'R', x: -0.65 },
+                        ].map((fp) => (
+                          <button
+                            key={fp.label}
+                            type="button"
+                            onClick={() =>
+                              commitProject((prev) => ({
+                                ...prev,
+                                cropFrame: { ...prev.cropFrame, focalX: fp.x },
+                              }))
+                            }
+                            className={`px-1 py-0.5 rounded ${
+                              Math.abs(project.cropFrame.focalX - fp.x) < 0.1
+                                ? 'bg-cc-hover text-cc-text'
+                                : 'text-cc-muted hover:text-cc-text'
+                            }`}
+                          >
+                            {fp.label}
+                          </button>
+                        ))}
+                        <span className="text-[#3A3A44]">|</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitProject((prev) => ({
+                              ...prev,
+                              cropFrame: {
+                                ...prev.cropFrame,
+                                zoom: Math.max(0.6, Number((prev.cropFrame.zoom - 0.1).toFixed(2))),
+                              },
+                            }))
+                          }
+                          className="px-1 py-0.5 rounded text-cc-muted hover:text-cc-text font-mono"
+                          title={lang === 'tr' ? 'Uzaklaştır (Geniş kadraj)' : 'Zoom out'}
+                        >
+                          −
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitProject((prev) => ({
+                              ...prev,
+                              cropFrame: {
+                                ...prev.cropFrame,
+                                zoom: Math.min(2.8, Number((prev.cropFrame.zoom + 0.1).toFixed(2))),
+                              },
+                            }))
+                          }
+                          className="px-1 py-0.5 rounded text-cc-muted hover:text-cc-text font-mono"
+                          title={lang === 'tr' ? 'Yakınlaştır' : 'Zoom in'}
+                        >
+                          +
+                        </button>
+                        <span className="text-[#3A3A44]">|</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitProject((prev) => ({
+                              ...prev,
+                              cropFrame: { ...prev.cropFrame, fitMode: 'fill' },
+                            }))
+                          }
+                          className={`px-1.5 py-0.5 rounded ${
+                            project.cropFrame.fitMode === 'fill'
+                              ? 'bg-[#E5A93C] text-[#09090B] font-semibold'
+                              : 'text-cc-muted hover:text-cc-text'
+                          }`}
+                        >
+                          {t(lang, 'fitModeFill')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitProject((prev) => ({
+                              ...prev,
+                              cropFrame: { ...prev.cropFrame, fitMode: 'fit' },
+                            }))
+                          }
+                          className={`px-1.5 py-0.5 rounded ${
+                            project.cropFrame.fitMode === 'fit'
+                              ? 'bg-[#E5A93C] text-[#09090B] font-semibold'
+                              : 'text-cc-muted hover:text-cc-text'
+                          }`}
+                        >
+                          {t(lang, 'fitModeFit')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitProject((prev) => ({
+                              ...prev,
+                              cropFrame: {
+                                ...prev.cropFrame,
+                                focalX: 0,
+                                focalY: 0,
+                                zoom: 1,
+                                fitMode: 'fill',
+                              },
+                            }))
+                          }
+                          className="p-0.5 text-cc-muted hover:text-cc-text"
+                          title={lang === 'tr' ? 'Kaydırmayı Sıfırla' : 'Reset Pan & Zoom'}
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCropOverlayOpen(false)}
+                          className="px-1.5 py-0.5 rounded bg-cc-hover text-cc-text"
+                        >
+                          OK
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Bottom Manual Correction & Smart Single/Duo Framing Action Bar */}
+                    <div className="pointer-events-auto absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-wrap items-center justify-center gap-1.5 bg-cc-surface border border-cc-strong rounded-md px-2.5 py-1.5 text-[10px] shadow-xl max-w-[94%]">
                       <button
-                        key={ar}
                         type="button"
                         onClick={() =>
-                          commitProject((prev) => ({
-                            ...prev,
-                            aspectRatio: ar,
-                            cropFrame: {
-                              ...prev.cropFrame,
-                              fitMode: ar === '9:16' ? 'fill' : prev.cropFrame.fitMode,
-                            },
-                          }))
+                          saveSceneOverride('single_center', {
+                            targetNormX: pinNormX,
+                            targetNormY: Math.min(0.42, pinNormY),
+                            zoom: 1.0,
+                          })
                         }
-                        className={`px-1.5 py-0.5 font-mono rounded ${
-                          project.aspectRatio === ar
-                            ? 'bg-[#2A2A34] text-[#E5A93C] font-semibold'
-                            : 'text-[#A1A1AA] hover:text-white'
-                        }`}
+                        className="px-2 py-1 rounded bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-text whitespace-nowrap"
                       >
-                        {ar}
+                        {lang === 'tr' ? 'Tek Kişi Ortala' : 'Center Single'}
                       </button>
-                    ))}
-                    <span className="text-[#3A3A44]">|</span>
-                    {(
-                      [
-                        { label: lang === 'tr' ? 'Sol' : 'L', x: -0.5 },
-                        { label: lang === 'tr' ? 'Ort' : 'C', x: 0 },
-                        { label: lang === 'tr' ? 'Sağ' : 'R', x: 0.5 },
-                      ]
-                    ).map((fp) => (
                       <button
-                        key={fp.label}
                         type="button"
                         onClick={() =>
-                          commitProject((prev) => ({
-                            ...prev,
-                            cropFrame: { ...prev.cropFrame, focalX: fp.x },
-                          }))
+                          saveSceneOverride('duo_fit', {
+                            targetNormX: 0.5,
+                            targetNormY: 0.38,
+                            zoom: 0.72,
+                          })
                         }
-                        className={`px-1 py-0.5 rounded ${
-                          Math.abs(project.cropFrame.focalX - fp.x) < 0.08
-                            ? 'bg-[#2A2A34] text-white'
-                            : 'text-[#A1A1AA] hover:text-white'
-                        }`}
+                        className="px-2 py-1 rounded bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-sky-700 dark:text-sky-300 whitespace-nowrap"
                       >
-                        {fp.label}
+                        {lang === 'tr' ? '2 Kişi Sığdır' : 'Fit 2 People'}
                       </button>
-                    ))}
-                    <span className="text-[#3A3A44]">|</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        commitProject((prev) => ({
-                          ...prev,
-                          cropFrame: { ...prev.cropFrame, fitMode: 'fill' },
-                        }))
-                      }
-                      className={`px-1.5 py-0.5 rounded ${
-                        project.cropFrame.fitMode === 'fill'
-                          ? 'bg-[#E5A93C] text-[#09090B] font-semibold'
-                          : 'text-[#A1A1AA] hover:text-white'
-                      }`}
-                    >
-                      {t(lang, 'fitModeFill')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        commitProject((prev) => ({
-                          ...prev,
-                          cropFrame: { ...prev.cropFrame, fitMode: 'fit' },
-                        }))
-                      }
-                      className={`px-1.5 py-0.5 rounded ${
-                        project.cropFrame.fitMode === 'fit'
-                          ? 'bg-[#E5A93C] text-[#09090B] font-semibold'
-                          : 'text-[#A1A1AA] hover:text-white'
-                      }`}
-                    >
-                      {t(lang, 'fitModeFit')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        commitProject((prev) => ({
-                          ...prev,
-                          cropFrame: { ...DEFAULT_CROP_FRAME },
-                        }))
-                      }
-                      className="p-0.5 text-[#A1A1AA] hover:text-white"
-                      title="Reset"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCropOverlayOpen(false)}
-                      className="px-1.5 py-0.5 rounded bg-[#27272E] text-white"
-                    >
-                      OK
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => saveSceneOverride('manual')}
+                        className="px-2 py-1 rounded bg-[#E5A93C] hover:bg-[#F5BA4D] text-[#09090B] font-semibold whitespace-nowrap"
+                      >
+                        {lang === 'tr' ? 'Bu Sahneye Kilitle' : 'Lock This Scene'}
+                      </button>
+                      {activeOv && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            commitProject(
+                              (prev) => ({
+                                ...prev,
+                                cropFrame: {
+                                  ...prev.cropFrame,
+                                  manualOverrides: (prev.cropFrame.manualOverrides || []).filter(
+                                    (o) => o.id !== activeOv.id
+                                  ),
+                                },
+                              }),
+                              true
+                            );
+                            showToast(
+                              lang === 'tr'
+                                ? 'Sahne kadraj kilidi kaldırıldı (AI takip devrede).'
+                                : 'Scene framing lock removed.'
+                            );
+                          }}
+                          className="px-2 py-1 rounded bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-50 dark:bg-rose-950/50 border border-[#5B212A] text-rose-700 dark:text-rose-300 whitespace-nowrap"
+                        >
+                          {lang === 'tr' ? 'Kilidi Kaldır' : 'Remove Lock'}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
 
             {/* Floating Director Overlay & Scoreboard OCR Control Panel */}
             {directorPanelOpen && (
               <div
                 onMouseDown={(e) => e.stopPropagation()}
-                className="absolute bottom-3 right-3 w-[320px] bg-[#131318]/95 backdrop-blur-md border border-[#2D2D38] rounded-xl shadow-2xl p-3 z-40 space-y-2.5 text-xs"
+                className="absolute bottom-3 right-3 w-[320px] bg-cc-surface backdrop-blur-md border border-cc-strong rounded-xl shadow-2xl p-3 z-40 space-y-2.5 text-xs"
               >
-                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#24242D]">
-                  <div className="flex items-center gap-1.5 font-semibold text-[#F4F4F5]">
+                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-cc-border">
+                  <div className="flex items-center gap-1.5 font-semibold text-cc-text">
                     <Clapperboard className="w-3.5 h-3.5 text-[#38BDF8]" />
                     <span>
                       {lang === 'tr' ? 'Yönetmen & Skorboard OCR' : 'Director & Scoreboard OCR'}
@@ -6076,19 +8966,19 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setDirectorPanelOpen(false)}
-                    className="p-0.5 text-[#8E8E98] hover:text-white rounded"
+                    className="p-0.5 text-cc-muted hover:text-cc-text rounded"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
 
                 {/* Director Overlay Toggle + Scene Cut Detector */}
-                <div className="flex items-center justify-between gap-2 bg-[#1A1A22] border border-[#262630] rounded-lg px-2.5 py-2">
+                <div className="flex items-center justify-between gap-2 bg-cc-subtle border border-cc-border rounded-lg px-2.5 py-2">
                   <div>
-                    <p className="text-[11px] font-semibold text-[#F4F4F5]">
+                    <p className="text-[11px] font-semibold text-cc-text">
                       {lang === 'tr' ? 'Yönetmen Görünümü (HUD)' : 'Director Overlay HUD'}
                     </p>
-                    <p className="text-[10px] text-[#8E8E98]">
+                    <p className="text-[10px] text-cc-muted">
                       {lang === 'tr'
                         ? 'Sahneler, yüz noktaları & dikey timeline çizgileri'
                         : 'Scenes, face points & vertical timeline lines'}
@@ -6099,8 +8989,8 @@ export default function App() {
                     onClick={() => setDirectorOverlayEnabled((v) => !v)}
                     className={`px-2.5 py-1 rounded text-[10px] font-semibold border transition-colors ${
                       directorOverlayEnabled
-                        ? 'bg-[#0F273B] border-[#38BDF8] text-[#7DD3FC]'
-                        : 'bg-[#121216] border-[#2C2C35] text-[#8E8E98]'
+                        ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-sky-700 dark:text-sky-300'
+                        : 'bg-cc-surface border-cc-strong text-cc-muted'
                     }`}
                   >
                     {directorOverlayEnabled ? (lang === 'tr' ? 'AÇIK' : 'ON') : lang === 'tr' ? 'KAPALI' : 'OFF'}
@@ -6111,7 +9001,7 @@ export default function App() {
                   type="button"
                   disabled={isScanningScenes}
                   onClick={() => void handleDetectDirectorScenes()}
-                  className="w-full py-1.5 px-2.5 rounded-lg bg-[#1A1A22] hover:bg-[#22222C] border border-[#2C2C36] text-[#E4E4E7] text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-secondary text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
                 >
                   <Clapperboard className="w-3.5 h-3.5 text-[#A78BFA]" />
                   {isScanningScenes
@@ -6122,12 +9012,12 @@ export default function App() {
                 </button>
 
                 {/* Match Highlight Analyzer (HarfiyenEngine + Periodic Scoreboard OCR) */}
-                <div className="pt-1.5 border-t border-[#24242D] space-y-2">
+                <div className="pt-1.5 border-t border-cc-border space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
                       <ScanLine className="w-3.5 h-3.5 text-[#F59E0B]" />
-                      <span className="text-[11px] font-semibold text-[#F4F4F5]">
-                        {lang === 'tr' ? 'Maç Özeti Analizörü (OCR + Harfiyen)' : 'Match Highlight Analyzer (OCR + Harfiyen)'}
+                      <span className="text-[11px] font-semibold text-cc-text">
+                        {lang === 'tr' ? 'Maç Özeti Analizörü (OCR + ClipCut)' : 'Match Highlight Analyzer (OCR + ClipCut)'}
                       </span>
                     </div>
                     <button
@@ -6137,8 +9027,8 @@ export default function App() {
                       }
                       className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
                         ocrConfig.enabled
-                          ? 'bg-[#261E0F] border-[#F59E0B] text-[#FCD34D]'
-                          : 'bg-[#121216] border-[#2C2C35] text-[#8E8E98]'
+                          ? 'bg-amber-50 dark:bg-amber-950/50 border-[#F59E0B] text-amber-700 dark:text-amber-300'
+                          : 'bg-cc-surface border-cc-strong text-cc-muted'
                       }`}
                     >
                       {ocrConfig.enabled
@@ -6150,10 +9040,10 @@ export default function App() {
                           : 'LIVE OFF'}
                     </button>
                   </div>
-                  <p className="text-[10px] text-[#8E8E98] leading-snug">
+                  <p className="text-[10px] text-cc-muted leading-snug">
                     {lang === 'tr'
-                      ? 'Gol, penaltı ve kırmızı kart anlarını OCR + Harfiyen ile tespit edip -5sn / +15sn Highlight aralığı oluşturur.'
-                      : 'Detects goals, penalties & red cards via OCR + Harfiyen and builds -5s / +15s Highlight ranges.'}
+                      ? 'Gol, penaltı ve kırmızı kart anlarını OCR + ClipCut ile tespit edip -5sn / +15sn Highlight aralığı oluşturur.'
+                      : 'Detects goals, penalties & red cards via OCR + ClipCut and builds -5s / +15s Highlight ranges.'}
                   </p>
 
                   {/* Corner ROI Selector */}
@@ -6175,8 +9065,8 @@ export default function App() {
                         }}
                         className={`py-1 text-[10px] rounded border transition-colors ${
                           ocrConfig.corner === c.id
-                            ? 'bg-[#261E0F] border-[#F59E0B] text-[#FCD34D] font-semibold'
-                            : 'bg-[#18181E] border-[#262630] text-[#8E8E98] hover:text-white'
+                            ? 'bg-amber-50 dark:bg-amber-950/50 border-[#F59E0B] text-amber-700 dark:text-amber-300 font-semibold'
+                            : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text'
                         }`}
                       >
                         {lang === 'tr' ? c.tr : c.en}
@@ -6186,7 +9076,7 @@ export default function App() {
 
                   {/* Interval Selector */}
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] text-[#8E8E98]">
+                    <span className="text-[10px] text-cc-muted">
                       {lang === 'tr' ? 'Okuma Aralığı:' : 'Scan Interval:'}
                     </span>
                     <div className="flex items-center gap-1">
@@ -6197,8 +9087,8 @@ export default function App() {
                           onClick={() => setOcrConfig((prev) => ({ ...prev, intervalSec: sec }))}
                           className={`px-2 py-0.5 text-[10px] font-mono rounded border ${
                             ocrConfig.intervalSec === sec
-                              ? 'bg-[#22222C] border-[#F59E0B] text-[#FCD34D]'
-                              : 'bg-[#18181E] border-[#262630] text-[#8E8E98]'
+                              ? 'bg-cc-hover border-[#F59E0B] text-amber-700 dark:text-amber-300'
+                              : 'bg-cc-subtle border-cc-border text-cc-muted'
                           }`}
                         >
                           {sec}s
@@ -6223,8 +9113,8 @@ export default function App() {
                   </button>
 
                   {lastOcrReading?.visible && (
-                    <div className="px-2 py-1.5 rounded bg-[#181820] border border-[#262632] flex items-center justify-between text-[10px] font-mono">
-                      <span className="text-[#A1A1AA]">
+                    <div className="px-2 py-1.5 rounded bg-cc-subtle border border-[#262632] flex items-center justify-between text-[10px] font-mono">
+                      <span className="text-cc-muted">
                         {lang === 'tr' ? 'Son Skorboard:' : 'Last Scoreboard:'}
                       </span>
                       <span className="text-[#10B981] font-bold">
@@ -6236,7 +9126,7 @@ export default function App() {
                   )}
 
                   {ocrError && (
-                    <p className="text-[10px] text-[#FCA5A5] bg-[#2A1416] border border-[#5B2026] rounded px-2 py-1">
+                    <p className="text-[10px] text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-[#5B2026] rounded px-2 py-1">
                       {ocrError}
                     </p>
                   )}
@@ -6244,7 +9134,7 @@ export default function App() {
                   {/* Quick Highlight Jump Chips + 1-Click Highlight Reel Builder */}
                   {project.markers.some((m) => m.kind === 'highlight' || Boolean(m.eventType)) && (
                     <div className="space-y-1.5 pt-1">
-                      <p className="text-[10px] font-semibold text-[#8E8E98]">
+                      <p className="text-[10px] font-semibold text-cc-muted">
                         {lang === 'tr'
                           ? 'Yakalanan Highlight Aralıkları (-5sn / +15sn):'
                           : 'Captured Highlight Ranges (-5s / +15s):'}
@@ -6258,14 +9148,14 @@ export default function App() {
                               type="button"
                               onClick={() => handleSeek(mk.time)}
                               style={{ borderColor: mk.color || '#10B981' }}
-                              className="px-1.5 py-0.5 rounded bg-[#181820] border text-[10px] font-mono text-[#E4E4E7] hover:bg-[#24242E] flex items-center gap-1"
+                              className="px-1.5 py-0.5 rounded bg-cc-subtle border text-[10px] font-mono text-cc-secondary hover:bg-cc-hover flex items-center gap-1"
                             >
                               <span
                                 style={{ backgroundColor: mk.color || '#10B981' }}
                                 className="w-1.5 h-1.5 rounded-full shrink-0"
                               />
                               <span>{mk.label}</span>
-                              <span className="text-[#8E8E98]">
+                              <span className="text-cc-muted">
                                 {mk.endTime && mk.endTime > mk.time
                                   ? `(${mk.time.toFixed(0)}s→${mk.endTime.toFixed(0)}s)`
                                   : `(${mk.time.toFixed(1)}s)`}
@@ -6276,7 +9166,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={handleBuildHighlightReelFromMarkers}
-                        className="w-full py-1.5 px-2.5 rounded-lg bg-[#13261F] hover:bg-[#19352A] border border-[#10B981]/60 text-[#6EE7B7] font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-colors"
+                        className="w-full py-1.5 px-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-50 dark:bg-emerald-950/50 border border-[#10B981]/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-colors"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
                         {lang === 'tr'
@@ -6290,28 +9180,65 @@ export default function App() {
             )}
 
             {toast && (
-              <div className="absolute bottom-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 bg-[#18181E] border border-[#32323D] rounded-md text-xs text-[#F4F4F5] shadow-lg pointer-events-none z-30">
+              <div className="absolute bottom-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 bg-cc-subtle border border-cc-strong rounded-md text-xs text-cc-text shadow-lg pointer-events-none z-30">
                 {toast}
               </div>
             )}
           </div>
 
-          {/* Precision Transport Bar with Editroom CC Toggle & Master Playback Volume */}
-          <div className="h-11 px-3.5 border-t border-[#242429] bg-[#111114] flex items-center justify-between gap-2.5 shrink-0 select-none overflow-x-auto no-scrollbar">
-            {/* Left: Timecode + FPS + Master Volume */}
+          {/* Precision Transport Bar with Compact Hover-Upward Option Popovers */}
+          <div className="h-11 px-3.5 border-t border-cc-border bg-cc-surface flex items-center justify-between gap-2.5 shrink-0 select-none overflow-visible relative z-30">
+            {/* Left: Timecode + Hover-Upward FPS Selector + Master Volume */}
             <div className="flex items-center gap-2 shrink-0">
-              <span className="font-mono text-xs font-medium tabular-nums text-[#F4F4F5]">
+              <span className="font-mono text-xs font-medium tabular-nums text-cc-text">
                 {formatTimecode(currentTime, project.fps)}
               </span>
-              <button
-                type="button"
-                onClick={() =>
-                  commitProject((prev) => ({ ...prev, fps: prev.fps === 30 ? 60 : 30 }))
-                }
-                className="text-[11px] font-mono tabular-nums text-[#8E8E98] hover:text-white px-1.5 py-0.5 rounded bg-[#18181C] border border-[#242429]"
-              >
-                {project.fps} fps
-              </button>
+
+              {/* FPS Hover-Upward Popover */}
+              <div className="relative group/stage-fps">
+                <button
+                  type="button"
+                  onClick={() =>
+                    commitProject((prev) => ({ ...prev, fps: prev.fps === 30 ? 60 : 30 }))
+                  }
+                  className="flex items-center gap-1 text-[11px] font-mono tabular-nums text-cc-muted hover:text-cc-text px-1.5 py-0.5 rounded bg-cc-subtle border border-cc-border hover:border-cc-strong transition-colors"
+                >
+                  <span>{project.fps} fps</span>
+                  <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/stage-fps:text-amber-600 dark:text-amber-400 transition-colors" />
+                </button>
+                <div className="absolute bottom-full left-0 pb-1.5 hidden group-hover/stage-fps:block group-focus-within/stage-fps:block z-50">
+                  <div className="w-36 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1 space-y-0.5">
+                    <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                      {lang === 'tr' ? 'Kare Hızı (FPS)' : 'Frame Rate'}
+                    </div>
+                    {(
+                      [
+                        { fps: 24, descTr: 'Sinema', descEn: 'Cinema' },
+                        { fps: 25, descTr: 'Yayın PAL', descEn: 'PAL' },
+                        { fps: 30, descTr: 'Standart', descEn: 'Standard' },
+                        { fps: 60, descTr: 'Akıcı', descEn: 'Smooth' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.fps}
+                        type="button"
+                        onClick={() => commitProject((prev) => ({ ...prev, fps: opt.fps }))}
+                        className={`w-full flex items-center justify-between px-2 py-1 text-[11px] rounded transition-colors ${
+                          project.fps === opt.fps
+                            ? 'bg-cc-hover text-cc-text font-semibold'
+                            : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                        }`}
+                      >
+                        <span className="font-mono">{opt.fps} fps</span>
+                        <span className="flex items-center gap-1 text-[10px] text-cc-muted">
+                          {lang === 'tr' ? opt.descTr : opt.descEn}
+                          {project.fps === opt.fps && <Check className="w-3 h-3 text-amber-600 dark:text-amber-400" />}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
 
               {/* Master Playback Volume Slider */}
               <div className="flex items-center gap-1 pl-1">
@@ -6319,7 +9246,7 @@ export default function App() {
                   type="button"
                   onClick={() => handleChangeMasterVolume(masterVolume > 0 ? 0 : 1)}
                   title={lang === 'tr' ? 'Ana ses seviyesi' : 'Master volume'}
-                  className="p-1 text-[#A1A1AA] hover:text-white rounded"
+                  className="p-1 text-cc-muted hover:text-cc-text rounded"
                 >
                   {masterVolume === 0 ? (
                     <VolumeX className="w-3.5 h-3.5 text-[#E5484D]" />
@@ -6344,50 +9271,50 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSeek(0)}
-                className="p-1.5 text-[#A1A1AA] hover:text-white rounded hover:bg-[#1E1E24] transition-colors"
+                className="p-1.5 text-cc-muted hover:text-cc-text rounded hover:bg-cc-subtle transition-colors"
               >
                 <SkipBack className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
                 onClick={() => handleSeek(currentTimeRef.current - 1 / project.fps)}
-                className="p-1.5 text-[#A1A1AA] hover:text-white rounded hover:bg-[#1E1E24] transition-colors"
+                className="p-1.5 text-cc-muted hover:text-cc-text rounded hover:bg-cc-subtle transition-colors"
               >
                 <StepBack className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
                 onClick={togglePlayback}
-                className="mx-1 w-8 h-8 flex items-center justify-center rounded-md bg-[#F4F4F5] hover:bg-white text-[#09090B] transition-colors"
+                className="mx-1 w-8 h-8 flex items-center justify-center rounded-full bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text shadow-xs transition-colors"
               >
                 {isPlaying ? (
-                  <Pause className="w-4 h-4 fill-current" />
+                  <Pause className="w-3.5 h-3.5 fill-current" />
                 ) : (
-                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                  <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
                 )}
               </button>
               <button
                 type="button"
                 onClick={() => handleSeek(currentTimeRef.current + 1 / project.fps)}
-                className="p-1.5 text-[#A1A1AA] hover:text-white rounded hover:bg-[#1E1E24] transition-colors"
+                className="p-1.5 text-cc-muted hover:text-cc-text rounded hover:bg-cc-subtle transition-colors"
               >
                 <StepForward className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
                 onClick={() => handleSeek(totalDuration)}
-                className="p-1.5 text-[#A1A1AA] hover:text-white rounded hover:bg-[#1E1E24] transition-colors"
+                className="p-1.5 text-cc-muted hover:text-cc-text rounded hover:bg-cc-subtle transition-colors"
               >
                 <SkipForward className="w-3.5 h-3.5" />
               </button>
               {playbackRate !== 1 && (
-                <span className="ml-1 text-[11px] font-mono tabular-nums text-[#E5A93C]">
+                <span className="ml-1 text-[11px] font-mono tabular-nums text-amber-600 dark:text-amber-400">
                   {playbackRate}×
                 </span>
               )}
             </div>
 
-            {/* Right: CC Toggle + Aspect Ratios + Crop + Before/After + Safe Margins + PNG Frame Grab */}
+            {/* Right: CC Toggle + HUD + Hover-Upward Aspect Ratios & View Options */}
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
@@ -6403,8 +9330,8 @@ export default function App() {
                 title={lang === 'tr' ? 'Ekranda altyazıları göster / gizle (CC)' : 'Toggle captions (CC)'}
                 className={`flex items-center gap-1 px-1.5 py-1 text-[10px] font-mono font-bold rounded border transition-colors ${
                   project.captionStyle.showCaptions !== false
-                    ? 'bg-[#22222A] border-[#60A5FA] text-[#60A5FA]'
-                    : 'bg-[#18181C] border-[#242429] text-[#71717A] hover:text-white'
+                    ? 'bg-cc-hover border-[#60A5FA] text-cc-accent-ink'
+                    : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text'
                 }`}
               >
                 <Subtitles className="w-3 h-3" />
@@ -6422,87 +9349,175 @@ export default function App() {
                 }
                 className={`flex items-center gap-1 px-1.5 py-1 text-[10px] font-mono font-bold rounded border transition-colors ${
                   directorOverlayEnabled || ocrConfig.enabled || directorPanelOpen
-                    ? 'bg-[#0F2133] border-[#38BDF8] text-[#7DD3FC]'
-                    : 'bg-[#18181C] border-[#242429] text-[#8E8E98] hover:text-white'
+                    ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-sky-700 dark:text-sky-300'
+                    : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text'
                 }`}
               >
                 <Clapperboard className="w-3 h-3" />
                 {lang === 'tr' ? 'HUD' : 'DIR'}
               </button>
 
-              <div className="flex items-center bg-[#18181C] border border-[#242429] rounded p-0.5">
-                {(['16:9', '9:16', '4:5', '1:1', 'free'] as AspectRatio[]).map((ar) => (
-                  <button
-                    key={ar}
-                    type="button"
-                    onClick={() => commitProject((prev) => ({ ...prev, aspectRatio: ar }))}
-                    className={`px-1.5 py-0.5 text-[10px] font-mono rounded transition-colors ${
-                      project.aspectRatio === ar
-                        ? 'bg-[#2A2A34] text-white'
-                        : 'text-[#8E8E98] hover:text-white'
-                    }`}
-                  >
-                    {ar === 'free' ? (lang === 'tr' ? 'Serbest' : 'Free') : ar}
-                  </button>
-                ))}
+              {/* Hover-Upward Screen Aspect Ratio & Crop Selector */}
+              <div className="relative group/stage-aspect">
+                <button
+                  type="button"
+                  onClick={() => setCropOverlayOpen((v) => !v)}
+                  title={
+                    lang === 'tr'
+                      ? 'Ekran Ölçeği (Üzerine gelerek seçin · Tıkla: Kadraj Kutusu)'
+                      : 'Aspect Ratio (Hover to select · Click: Crop Overlay)'
+                  }
+                  className={`flex items-center gap-1 px-2 py-1 text-[10px] font-mono font-semibold rounded border transition-colors ${
+                    cropOverlayOpen
+                      ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C] text-amber-700 dark:text-amber-300'
+                      : 'bg-cc-subtle border-cc-border text-cc-secondary hover:border-cc-strong'
+                  }`}
+                >
+                  <Crop className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    {project.aspectRatio === 'free'
+                      ? lang === 'tr'
+                        ? 'Serbest'
+                        : 'Free'
+                      : project.aspectRatio}
+                  </span>
+                  <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/stage-aspect:text-amber-600 dark:text-amber-400 transition-colors" />
+                </button>
+                <div className="absolute bottom-full right-0 pb-1.5 hidden group-hover/stage-aspect:block group-focus-within/stage-aspect:block z-50">
+                  <div className="w-48 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5">
+                    <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                      {lang === 'tr' ? 'Ekran Ölçeği' : 'Aspect Ratio'}
+                    </div>
+                    {(
+                      [
+                        { id: '16:9' as AspectRatio, labelTr: '16:9 Yatay', labelEn: '16:9 Landscape', box: 'w-4 h-2.5' },
+                        { id: '9:16' as AspectRatio, labelTr: '9:16 Dikey', labelEn: '9:16 Vertical', box: 'w-2.5 h-4' },
+                        { id: '4:5' as AspectRatio, labelTr: '4:5 Sosyal', labelEn: '4:5 Portrait', box: 'w-3 h-3.5' },
+                        { id: '1:1' as AspectRatio, labelTr: '1:1 Kare', labelEn: '1:1 Square', box: 'w-3 h-3' },
+                        { id: 'free' as AspectRatio, labelTr: 'Serbest', labelEn: 'Free', box: 'w-3.5 h-3 border-dashed' },
+                      ]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => commitProject((prev) => ({ ...prev, aspectRatio: opt.id }))}
+                        className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 text-[11px] rounded transition-colors ${
+                          project.aspectRatio === opt.id
+                            ? 'bg-cc-hover text-cc-text font-semibold'
+                            : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <span className="w-4 flex items-center justify-center">
+                            <span
+                              className={`inline-block rounded-[2px] border ${opt.box} ${
+                                project.aspectRatio === opt.id
+                                  ? 'border-[#E5A93C] bg-[#E5A93C]/20'
+                                  : 'border-[#71717A]'
+                              }`}
+                            />
+                          </span>
+                          <span>{lang === 'tr' ? opt.labelTr : opt.labelEn}</span>
+                        </span>
+                        {project.aspectRatio === opt.id && (
+                          <Check className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                        )}
+                      </button>
+                    ))}
+                    <div className="my-1 border-t border-cc-border" />
+                    <button
+                      type="button"
+                      onClick={() => setCropOverlayOpen((v) => !v)}
+                      className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
+                        cropOverlayOpen
+                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
+                          : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Crop className="w-3 h-3" />
+                        {lang === 'tr' ? 'Kadraj Kutusu (C)' : 'Crop Overlay (C)'}
+                      </span>
+                      <span className="text-[9px] font-mono">
+                        {cropOverlayOpen ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setCropOverlayOpen((v) => !v)}
-                title={t(lang, 'toggleCropOverlay')}
-                className={`p-1.5 rounded border transition-colors ${
-                  cropOverlayOpen
-                    ? 'bg-[#22222A] border-[#E5A93C] text-[#E5A93C]'
-                    : 'bg-[#18181C] border-[#242429] text-[#8E8E98] hover:text-white'
-                }`}
-              >
-                <Crop className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setSplitCompare((v) => !v)}
-                title={`${t(lang, 'beforeAfter')} (\\)`}
-                className={`p-1.5 rounded border transition-colors ${
-                  splitCompare
-                    ? 'bg-[#22222A] border-[#E5A93C] text-[#E5A93C]'
-                    : 'bg-[#18181C] border-[#242429] text-[#8E8E98] hover:text-white'
-                }`}
-              >
-                <Columns2 className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowSafeMargins((v) => !v)}
-                title={t(lang, 'safeMargins')}
-                className={`p-1.5 rounded border transition-colors ${
-                  showSafeMargins
-                    ? 'bg-[#22222A] border-[#E5A93C] text-[#E5A93C]'
-                    : 'bg-[#18181C] border-[#242429] text-[#8E8E98] hover:text-white'
-                }`}
-              >
-                <Frame className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleExportFramePng}
-                title={t(lang, 'exportFramePng')}
-                className="p-1.5 rounded border bg-[#18181C] border-[#242429] text-[#8E8E98] hover:text-white transition-colors"
-              >
-                <Camera className="w-3.5 h-3.5" />
-              </button>
+              {/* Hover-Upward Preview View & Frame Capture Options */}
+              <div className="relative group/stage-view">
+                <button
+                  type="button"
+                  className={`flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded border transition-colors ${
+                    splitCompare || showSafeMargins
+                      ? 'bg-cc-hover border-[#E5A93C] text-amber-600 dark:text-amber-400'
+                      : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text hover:border-cc-strong'
+                  }`}
+                >
+                  <Frame className="w-3 h-3" />
+                  <span>{lang === 'tr' ? 'Görünüm' : 'View'}</span>
+                  <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/stage-view:text-amber-600 dark:text-amber-400 transition-colors" />
+                </button>
+                <div className="absolute bottom-full right-0 pb-1.5 hidden group-hover/stage-view:block group-focus-within/stage-view:block z-50">
+                  <div className="w-48 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5">
+                    <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                      {lang === 'tr' ? 'Önizleme Seçenekleri' : 'Preview Options'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSplitCompare((v) => !v)}
+                      className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
+                        splitCompare
+                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
+                          : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Columns2 className="w-3 h-3" />
+                        {t(lang, 'beforeAfter')}
+                      </span>
+                      <span className="text-[9px] font-mono text-cc-muted">\</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowSafeMargins((v) => !v)}
+                      className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
+                        showSafeMargins
+                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
+                          : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Frame className="w-3 h-3" />
+                        {t(lang, 'safeMargins')}
+                      </span>
+                      {showSafeMargins && <Check className="w-3 h-3 text-amber-600 dark:text-amber-400" />}
+                    </button>
+                    <div className="my-1 border-t border-cc-border" />
+                    <button
+                      type="button"
+                      onClick={handleExportFramePng}
+                      className="w-full flex items-center gap-1.5 px-2 py-1.5 text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text rounded transition-colors"
+                    >
+                      <Camera className="w-3 h-3 text-sky-700 dark:text-sky-300" />
+                      {t(lang, 'exportFramePng')}
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </section>
 
-        {/* Right: Harfiyen & Editroom 5-Tab Inspector (Görünüm | Metin | Seslendirme | Kurgu | Ses) */}
+        {/* Right: CapCut Collapsible Inspector Drawer + Persistent Right Icon Rail */}
         <InspectorPanel
           lang={lang}
           activeTab={inspectorTab}
           onTabChange={setInspectorTab}
+          isOpen={rightDrawerOpen}
+          onToggleOpen={setRightDrawerOpen}
           aspectRatio={project.aspectRatio}
           onChangeAspectRatio={(ar) => {
             commitProject((prev) => {
@@ -6564,6 +9579,9 @@ export default function App() {
           faceTrackStage={faceTrackStage}
           onRunFaceTracking={(modeOverride) => void handleRunFaceTracking(modeOverride)}
           onClearFaceTracking={handleClearFaceTracking}
+          currentTime={currentTime}
+          captions={project.captions}
+          translatedCaptions={project.translatedCaptions}
           captionsCount={project.captions.length}
           translatedCaptionsCount={project.translatedCaptions.length}
           existingTranscriptText={project.captions
@@ -6571,6 +9589,9 @@ export default function App() {
             .map((w) => w.text)
             .join(' ')}
           existingTranslationText={project.translatedCaptions.map((w) => w.text).join(' ')}
+          onUpdateOriginalSegment={handleUpdateOriginalSegment}
+          onUpdateTranslatedSegment={handleUpdateTranslatedSegment}
+          onRetranslateSegment={handleRetranslateSegment}
           captionStyle={project.captionStyle}
           onUpdateCaptionStyle={(patch: Partial<CaptionStyle>) =>
             commitProject((prev) => ({
@@ -6604,7 +9625,11 @@ export default function App() {
             commitProject((prev) => ({
               ...prev,
               captions: prev.captions.map((w) => {
-                const bad = isProfaneWord(w.text, prev.captionStyle.customProfanity);
+                const bad = isProfaneWord(
+                  w.text,
+                  prev.captionStyle.customProfanity,
+                  settings.profanitySensitivity
+                );
                 if (bad) count++;
                 return bad ? { ...w, censored: true } : w;
               }),
@@ -6635,6 +9660,9 @@ export default function App() {
           isDiarizing={isDiarizing}
           onRunDiarization={(count) => void handleDiarizeSpeakers(count)}
           onRenameSpeaker={handleRenameSpeaker}
+          onUpdateSpeaker={handleUpdateSpeaker}
+          onCloneSpeakerFromVideo={handleCloneSpeakerFromVideo}
+          onSeek={handleSeek}
           onApplyNumberRule={handleApplyNumberRule}
           onCleanFillersAndRetakes={handleCleanFillersAndRetakes}
           onImportSrtVtt={(file) => void handleImportSrtVtt(file)}
@@ -6656,6 +9684,15 @@ export default function App() {
           isLiveDictating={isLiveDictating}
           onToggleLiveDictate={handleToggleLiveDictate}
           onAddVoiceoverToTimeline={handleAddVoiceoverToTimeline}
+          onRegisterGeneratedAudio={handleRegisterGeneratedAudio}
+          dubProviders={dubProviders}
+          isDubbingTranscript={isDubbingTranscript}
+          dubbingProgress={dubbingProgress}
+          dubbingError={dubbingError}
+          dubbedPreviewUrl={dubbedPreviewUrl}
+          dubbedMeta={dubbedMeta}
+          onDubFullTranscript={(opts) => void handleDubFullTranscript(opts)}
+          onCancelFullTranscriptDub={handleCancelFullTranscriptDub}
           assets={assets}
           mountedFolderName={mountedFolderName}
           onImportFiles={handleImportFiles}
@@ -6735,7 +9772,99 @@ export default function App() {
         onSetOutPoint={handleSetOutPoint}
         onClearInOut={handleClearInOut}
         onAddTrack={handleAddTrack}
+        onDropAssetAtTimeline={handleDropAssetOnTimeline}
+        onDropEffectOnClip={(clipId, effectId) => {
+          handleUpdateClip(
+            clipId,
+            {
+              videoEffect: effectId,
+              videoEffectIntensity: 0.78,
+            },
+            true
+          );
+          showToast(
+            lang === 'tr'
+              ? `Efekt klibe bırakıldı: ${getVideoEffectLabel(effectId, lang)}`
+              : `Effect dropped on clip: ${getVideoEffectLabel(effectId, lang)}`
+          );
+        }}
+        onDropTransitionOnClip={(clipId, transition, target, durationSec) => {
+          const patch: Partial<TimelineClip> = { transitionDuration: durationSec };
+          if (target === 'in') patch.transitionIn = transition;
+          else if (target === 'out') patch.transitionOut = transition;
+          else {
+            patch.transitionIn = transition;
+            patch.transitionOut = transition;
+          }
+          handleUpdateClip(clipId, patch, true);
+          showToast(
+            lang === 'tr'
+              ? `Geçiş klibe eklendi (${target === 'in' ? 'Giriş' : target === 'out' ? 'Çıkış' : 'Çift'}, ${durationSec.toFixed(2)}s)`
+              : `Transition dropped (${target.toUpperCase()}, ${durationSec.toFixed(2)}s)`
+          );
+        }}
+        onOpenTransitionPanelForClip={(clipId) => {
+          setSelectedClipId(clipId);
+          setLeftRailTab('transitions');
+          setLeftDrawerOpen(true);
+        }}
+        onOpenEffectPanelForClip={(clipId) => {
+          setSelectedClipId(clipId);
+          setLeftRailTab('effects');
+          setLeftDrawerOpen(true);
+        }}
+        onClearClipTransition={(clipId, edge) => {
+          const patch: Partial<TimelineClip> =
+            edge === 'in'
+              ? { transitionIn: 'none' }
+              : edge === 'out'
+                ? { transitionOut: 'none' }
+                : { transitionIn: 'none', transitionOut: 'none' };
+          handleUpdateClip(clipId, patch, true);
+          showToast(
+            lang === 'tr'
+              ? edge === 'in'
+                ? 'Giriş geçişi kaldırıldı.'
+                : edge === 'out'
+                  ? 'Çıkış geçişi kaldırıldı.'
+                  : 'Klibin geçişleri kaldırıldı.'
+              : edge === 'in'
+                ? 'In transition removed.'
+                : edge === 'out'
+                  ? 'Out transition removed.'
+                  : 'Clip transitions cleared.'
+          );
+        }}
+        onClearClipEffect={(clipId) => {
+          handleUpdateClip(clipId, { videoEffect: 'none' }, true);
+          showToast(lang === 'tr' ? 'Video efekti kaldırıldı.' : 'Video effect removed.');
+        }}
         onUpdateClip={handleUpdateClip}
+        onUpdateClipsBatch={handleUpdateClipsBatch}
+        onToggleLinkClip={handleToggleLinkClip}
+        onAddTextLayerAtTime={(timeSec) => handleAddTextLayer(undefined, timeSec)}
+        onAddSolidLayerAtTime={(timeSec) => handleAddSolidLayer(undefined, timeSec)}
+        onAddMarkerAtTime={(timeSec) => handleAddMarkerAtPlayhead(undefined, timeSec)}
+        onToggleCaptionCut={(wordId) =>
+          commitProject((prev) => ({
+            ...prev,
+            captions: prev.captions.map((w) =>
+              w.id === wordId ? { ...w, cut: !w.cut } : w
+            ),
+          }))
+        }
+        onToggleCaptionCensor={(wordId) =>
+          commitProject((prev) => ({
+            ...prev,
+            captions: prev.captions.map((w) =>
+              w.id === wordId ? { ...w, censored: !w.censored } : w
+            ),
+          }))
+        }
+        onOpenClipInspector={(clipId) => {
+          setSelectedClipId(clipId);
+          setInspectorTab('edit');
+        }}
         onUpdateTrack={handleUpdateTrack}
         onToggleTrackMute={(trackId) =>
           commitProject((prev) => ({
@@ -6830,7 +9959,7 @@ export default function App() {
         ollamaReachable={ollamaReachable}
         ollamaVia={ollamaVia}
         isLoadingOllamaModels={isLoadingOllamaModels}
-        onRefreshOllamaModels={() => void refreshOllamaModels()}
+        onRefreshOllamaModels={handleManualRefreshOllama}
         isApplying={isMagicApplying}
         lastSummary={magicSummary}
         lastError={magicError}
@@ -6853,7 +9982,7 @@ export default function App() {
         ollamaReachable={ollamaReachable}
         ollamaVia={ollamaVia}
         isLoadingOllamaModels={isLoadingOllamaModels}
-        onRefreshOllamaModels={() => void refreshOllamaModels()}
+        onRefreshOllamaModels={handleManualRefreshOllama}
         sceneAnalyses={sceneAnalyses}
         isAnalyzingVideo={isAnalyzingVideo}
         onAnalyzeVideo={(mode) => void handleAnalyzeVideo(mode)}
@@ -6864,17 +9993,22 @@ export default function App() {
           void handleGenerateAutoEditPlan(params, useLocalOnly)
         }
         onApplyPlan={handleApplyAutoEditPlan}
-      />
-
-      <VoiceoverStudioModal
-        lang={lang}
-        isOpen={voiceoverOpen}
-        onClose={() => setVoiceoverOpen(false)}
-        existingTranscript={project.captions
-          .filter((w) => !w.cut)
-          .map((w) => w.text)
-          .join(' ')}
-        onAddVoiceoverToTimeline={handleAddVoiceoverToTimeline}
+        assets={assets}
+        viralCandidates={viralCandidates}
+        isScanningViral={isScanningViral}
+        viralScanProgress={viralScanProgress}
+        viralScanStage={viralScanStage}
+        viralError={viralError}
+        viralRatingsCount={viralRatingsCount}
+        onScanViralClips={(opts) => void handleScanViralClips(opts)}
+        onRateViralClip={handleRateViralClip}
+        onUpdateViralHook={handleUpdateViralHook}
+        onApplyViralClip={handleApplyViralClip}
+        onBuildViralReel={handleBuildViralReel}
+        onPreviewSeek={(sec) => {
+          handleSeek(sec);
+          setTrailerOpen(false);
+        }}
       />
 
       <ExportModal
@@ -6886,49 +10020,129 @@ export default function App() {
         isRendering={isRendering}
         renderProgress={renderProgress}
         renderStage={renderStage}
+        sourceLangCode={settings.transcriptionLang}
+        translationLangCode={settings.targetTranslationLang}
         onExportVideo={handleExportVideo}
         onExportAudioWav={handleExportAudioWav}
         onExportFramePng={handleExportFramePng}
-        onExportSrt={async () => {
-          const srt = exportToSRT(
-            project.captions,
-            project.captionStyle.wordsPerLine,
-            project.captionStyle.censorMode,
-            project.speakers
-          );
+        onExportSrt={async (channel) => {
+          const baseName = project.name.replace(/\s+/g, '_');
+          const trTag = settings.targetTranslationLang || 'ceviri';
+          const srt =
+            channel === 'dual'
+              ? exportDualSubtitles(
+                  project.captions,
+                  project.translatedCaptions,
+                  'srt',
+                  project.captionStyle.wordsPerLine,
+                  project.captionStyle.censorMode,
+                  project.speakers
+                )
+              : exportToSRT(
+                  channel === 'translation' ? project.translatedCaptions : project.captions,
+                  project.captionStyle.wordsPerLine,
+                  project.captionStyle.censorMode,
+                  project.speakers
+                );
+          const suffix =
+            channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
           await saveBlobToDisk(
             new Blob([srt], { type: 'text/plain;charset=utf-8' }),
-            `${project.name.replace(/\s+/g, '_')}.srt`,
+            `${baseName}${suffix}.srt`,
             'text/plain'
           );
-          showToast('SRT dışa aktarıldı.');
-        }}
-        onExportVtt={async () => {
-          const vtt = exportToVTT(
-            project.captions,
-            project.captionStyle.wordsPerLine,
-            project.captionStyle.censorMode,
-            project.speakers
+          showToast(
+            channel === 'translation'
+              ? lang === 'tr'
+                ? `Çeviri SRT (${trTag.toUpperCase()}) dışa aktarıldı.`
+                : `Translation SRT (${trTag.toUpperCase()}) exported.`
+              : channel === 'dual'
+                ? lang === 'tr'
+                  ? 'Çift dil SRT dışa aktarıldı.'
+                  : 'Bilingual SRT exported.'
+                : lang === 'tr'
+                  ? 'Transkript SRT dışa aktarıldı.'
+                  : 'Transcript SRT exported.'
           );
+        }}
+        onExportVtt={async (channel) => {
+          const baseName = project.name.replace(/\s+/g, '_');
+          const trTag = settings.targetTranslationLang || 'ceviri';
+          const vtt =
+            channel === 'dual'
+              ? exportDualSubtitles(
+                  project.captions,
+                  project.translatedCaptions,
+                  'vtt',
+                  project.captionStyle.wordsPerLine,
+                  project.captionStyle.censorMode,
+                  project.speakers
+                )
+              : exportToVTT(
+                  channel === 'translation' ? project.translatedCaptions : project.captions,
+                  project.captionStyle.wordsPerLine,
+                  project.captionStyle.censorMode,
+                  project.speakers
+                );
+          const suffix =
+            channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
           await saveBlobToDisk(
             new Blob([vtt], { type: 'text/vtt;charset=utf-8' }),
-            `${project.name.replace(/\s+/g, '_')}.vtt`,
+            `${baseName}${suffix}.vtt`,
             'text/vtt'
           );
-          showToast('WebVTT dışa aktarıldı.');
-        }}
-        onExportTxt={async () => {
-          const txt = exportToPlainText(
-            project.captions,
-            project.captionStyle.censorMode,
-            project.speakers
+          showToast(
+            channel === 'translation'
+              ? lang === 'tr'
+                ? `Çeviri WebVTT (${trTag.toUpperCase()}) dışa aktarıldı.`
+                : `Translation WebVTT (${trTag.toUpperCase()}) exported.`
+              : channel === 'dual'
+                ? lang === 'tr'
+                  ? 'Çift dil WebVTT dışa aktarıldı.'
+                  : 'Bilingual WebVTT exported.'
+                : lang === 'tr'
+                  ? 'Transkript WebVTT dışa aktarıldı.'
+                  : 'Transcript WebVTT exported.'
           );
+        }}
+        onExportTxt={async (channel) => {
+          const baseName = project.name.replace(/\s+/g, '_');
+          const trTag = settings.targetTranslationLang || 'ceviri';
+          const txt =
+            channel === 'dual'
+              ? exportDualSubtitles(
+                  project.captions,
+                  project.translatedCaptions,
+                  'txt',
+                  project.captionStyle.wordsPerLine,
+                  project.captionStyle.censorMode,
+                  project.speakers
+                )
+              : exportToPlainText(
+                  channel === 'translation' ? project.translatedCaptions : project.captions,
+                  project.captionStyle.censorMode,
+                  project.speakers
+                );
+          const suffix =
+            channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
           await saveBlobToDisk(
             new Blob([txt], { type: 'text/plain;charset=utf-8' }),
-            `${project.name.replace(/\s+/g, '_')}.txt`,
+            `${baseName}${suffix}.txt`,
             'text/plain'
           );
-          showToast('TXT transkript dışa aktarıldı.');
+          showToast(
+            channel === 'translation'
+              ? lang === 'tr'
+                ? `Çeviri TXT (${trTag.toUpperCase()}) dışa aktarıldı.`
+                : `Translation TXT (${trTag.toUpperCase()}) exported.`
+              : channel === 'dual'
+                ? lang === 'tr'
+                  ? 'Çift dil TXT dışa aktarıldı.'
+                  : 'Bilingual TXT exported.'
+                : lang === 'tr'
+                  ? 'Transkript TXT dışa aktarıldı.'
+                  : 'Transcript TXT exported.'
+          );
         }}
         onExportFcpxml={() => void handleExportFcpxml()}
         onExportPremiereXml={() => void handleExportPremiereXml()}
@@ -6972,7 +10186,7 @@ export default function App() {
         ollamaReachable={ollamaReachable}
         ollamaVia={ollamaVia}
         isLoadingOllamaModels={isLoadingOllamaModels}
-        onRefreshOllamaModels={() => void refreshOllamaModels()}
+        onRefreshOllamaModels={handleManualRefreshOllama}
         savedProjects={savedProjects}
         onLoadProject={(proj) => {
           commitProject(() => normalizeLoadedProject(proj, lang));

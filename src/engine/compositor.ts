@@ -98,7 +98,14 @@ export function buildCssFilterFromColor(color: ColorGrade): string {
   contrast = Math.max(0.2, Math.min(2.5, contrast));
   saturate = Math.max(0, Math.min(2.8, saturate));
 
-  return `brightness(${brightness.toFixed(3)}) contrast(${contrast.toFixed(3)}) saturate(${saturate.toFixed(3)}) sepia(${sepia.toFixed(3)}) hue-rotate(${hueRotate.toFixed(1)}deg) grayscale(${grayscale})`;
+  const parts: string[] = [];
+  if (Math.abs(brightness - 1) > 0.004) parts.push(`brightness(${brightness.toFixed(3)})`);
+  if (Math.abs(contrast - 1) > 0.004) parts.push(`contrast(${contrast.toFixed(3)})`);
+  if (Math.abs(saturate - 1) > 0.004) parts.push(`saturate(${saturate.toFixed(3)})`);
+  if (sepia > 0.004) parts.push(`sepia(${sepia.toFixed(3)})`);
+  if (Math.abs(hueRotate) > 0.2) parts.push(`hue-rotate(${hueRotate.toFixed(1)}deg)`);
+  if (grayscale > 0) parts.push(`grayscale(${grayscale})`);
+  return parts.length > 0 ? parts.join(' ') : 'none';
 }
 
 export function computeFadeCurve(rawP: number, curve: FadeCurve = 'ease_in_out'): number {
@@ -159,6 +166,7 @@ export interface CompositorInput {
     planTitle?: string;
   };
   showSafeMargins: boolean;
+  previewOnlyGuides?: boolean;
   splitCompare?: boolean;
   splitCompareX?: number; // 0..1
 }
@@ -244,12 +252,16 @@ function drawVisualLayersPass(
 
     let alpha = clip.transform.opacity;
     let slideOffsetX = 0;
+    let slideOffsetY = 0;
     let wipeProgressX = 1;
     let wipeProgressY = 1;
+    let splitRevealProgress = 1;
     let irisRadiusRatio = -1;
     let dipBlackOverlay = 0;
     let dipWhiteOverlay = 0;
+    let flashBurnOverlay = 0;
     let transScale = 1;
+    let transRotationDeg = 0;
     let transBlurPx = 0;
     let glitchIntensity = 0;
 
@@ -260,7 +272,7 @@ function drawVisualLayersPass(
       alpha *= computeFadeCurve(remaining / clip.fadeOut, curve);
     }
 
-    // Advanced Editroom Transition-IN Engine (14 types)
+    // Advanced Editroom Transition-IN Engine (18 types)
     if (clip.transitionIn !== 'none' && localTime < transDur) {
       const p = computeFadeCurve(localTime / transDur, curve);
       const inv = 1 - p;
@@ -274,6 +286,10 @@ function drawVisualLayersPass(
         case 'dip_white':
           dipWhiteOverlay = Math.max(dipWhiteOverlay, inv);
           break;
+        case 'flash_burn':
+          flashBurnOverlay = Math.max(flashBurnOverlay, inv);
+          transScale *= 1 + inv * 0.1;
+          break;
         case 'slide_left':
           slideOffsetX += inv * width;
           break;
@@ -285,6 +301,9 @@ function drawVisualLayersPass(
           break;
         case 'wipe_vertical':
           wipeProgressY = Math.min(wipeProgressY, p);
+          break;
+        case 'split_reveal':
+          splitRevealProgress = Math.min(splitRevealProgress, p);
           break;
         case 'zoom_in':
           transScale *= 1 + inv * 0.65;
@@ -299,6 +318,18 @@ function drawVisualLayersPass(
           slideOffsetX += inv * inv * width * 0.85;
           transBlurPx = Math.max(transBlurPx, inv * 16);
           break;
+        case 'spin_zoom':
+          transRotationDeg += inv * 38;
+          transScale *= 1 + inv * 0.58;
+          transBlurPx = Math.max(transBlurPx, inv * 10);
+          alpha *= Math.min(1, p * 1.45);
+          break;
+        case 'shake_cut':
+          slideOffsetX += Math.sin(localTime * 95) * inv * width * 0.048;
+          slideOffsetY += Math.cos(localTime * 115) * inv * height * 0.042;
+          transScale *= 1 + inv * 0.14;
+          transBlurPx = Math.max(transBlurPx, inv * 5);
+          break;
         case 'blur_dissolve':
           transBlurPx = Math.max(transBlurPx, inv * 22);
           alpha *= p;
@@ -312,7 +343,7 @@ function drawVisualLayersPass(
       }
     }
 
-    // Advanced Editroom Transition-OUT Engine (14 types)
+    // Advanced Editroom Transition-OUT Engine (18 types)
     if (clip.transitionOut !== 'none' && remaining < transDur) {
       const p = computeFadeCurve(remaining / transDur, curve);
       const inv = 1 - p;
@@ -326,6 +357,10 @@ function drawVisualLayersPass(
         case 'dip_white':
           dipWhiteOverlay = Math.max(dipWhiteOverlay, inv);
           break;
+        case 'flash_burn':
+          flashBurnOverlay = Math.max(flashBurnOverlay, inv);
+          transScale *= 1 + inv * 0.1;
+          break;
         case 'slide_left':
           slideOffsetX -= inv * width;
           break;
@@ -337,6 +372,9 @@ function drawVisualLayersPass(
           break;
         case 'wipe_vertical':
           wipeProgressY = Math.min(wipeProgressY, p);
+          break;
+        case 'split_reveal':
+          splitRevealProgress = Math.min(splitRevealProgress, p);
           break;
         case 'zoom_in':
           transScale *= 1 + inv * 0.55;
@@ -351,6 +389,18 @@ function drawVisualLayersPass(
           slideOffsetX -= inv * inv * width * 0.85;
           transBlurPx = Math.max(transBlurPx, inv * 16);
           break;
+        case 'spin_zoom':
+          transRotationDeg -= inv * 38;
+          transScale *= 1 + inv * 0.52;
+          transBlurPx = Math.max(transBlurPx, inv * 10);
+          alpha *= Math.min(1, p * 1.4);
+          break;
+        case 'shake_cut':
+          slideOffsetX += Math.sin(remaining * 95) * inv * width * 0.048;
+          slideOffsetY += Math.cos(remaining * 115) * inv * height * 0.042;
+          transScale *= 1 + inv * 0.14;
+          transBlurPx = Math.max(transBlurPx, inv * 5);
+          break;
         case 'blur_dissolve':
           transBlurPx = Math.max(transBlurPx, inv * 22);
           alpha *= p;
@@ -364,6 +414,48 @@ function drawVisualLayersPass(
       }
     }
 
+    // Real-Time Clip Video Effects Engine (14 popular CapCut/Premiere effects)
+    const fxId = clip.videoEffect ?? 'none';
+    const fxInt = Math.max(0.1, Math.min(1, clip.videoEffectIntensity ?? 0.7));
+    let fxOffsetX = 0;
+    let fxOffsetY = 0;
+    let fxScale = 1;
+    let fxRotDeg = 0;
+    let fxBlurPx = 0;
+    let fxCssFilterExtra = '';
+
+    if (fxId === 'shake') {
+      fxOffsetX = (Math.sin(localTime * 42) * 0.65 + Math.cos(localTime * 73) * 0.35) * width * 0.026 * fxInt;
+      fxOffsetY = (Math.cos(localTime * 49) * 0.65 + Math.sin(localTime * 81) * 0.35) * height * 0.022 * fxInt;
+      fxRotDeg = Math.sin(localTime * 36) * 2.2 * fxInt;
+      fxScale = 1 + 0.09 * fxInt;
+    } else if (fxId === 'zoom_pulse') {
+      const pulse = Math.pow(Math.abs(Math.sin(localTime * Math.PI * 1.85)), 3);
+      fxScale = 1 + pulse * 0.16 * fxInt;
+    } else if (fxId === 'blur_focus') {
+      fxBlurPx = 11 * fxInt;
+    } else if (fxId === 'motion_sway') {
+      fxOffsetX = Math.sin(localTime * 2.1) * width * 0.02 * fxInt;
+      fxOffsetY = Math.cos(localTime * 1.6) * height * 0.014 * fxInt;
+      fxRotDeg = Math.sin(localTime * 1.8) * 2.4 * fxInt;
+      fxScale = 1 + 0.075 * fxInt;
+    } else if (fxId === 'flash_strobe') {
+      const wave = Math.sin(localTime * Math.PI * 6.5);
+      if (wave > 0.55) {
+        fxCssFilterExtra += ` brightness(${(1 + 0.45 * fxInt).toFixed(2)}) contrast(${(1 + 0.18 * fxInt).toFixed(2)})`;
+      } else if (wave < -0.55) {
+        dipBlackOverlay = Math.max(dipBlackOverlay, 0.72 * fxInt);
+      }
+    } else if (fxId === 'dreamy_glow') {
+      fxCssFilterExtra += ` brightness(${(1 + 0.12 * fxInt).toFixed(2)}) saturate(${(1 + 0.16 * fxInt).toFixed(2)})`;
+    } else if (fxId === 'rgb_glitch') {
+      const burst = Math.sin(localTime * 7.5) > 0.35 ? 0.9 * fxInt : 0.28 * fxInt;
+      glitchIntensity = Math.max(glitchIntensity, burst);
+    } else if (fxId === 'vhs_retro') {
+      fxCssFilterExtra += ` sepia(${(0.24 * fxInt).toFixed(2)}) contrast(${(1 + 0.08 * fxInt).toFixed(2)}) saturate(${(1 - 0.16 * fxInt).toFixed(2)})`;
+      fxOffsetX = Math.sin(localTime * 29) > 0.9 ? Math.sin(localTime * 110) * 6 * fxInt : 0;
+    }
+
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
 
@@ -375,6 +467,12 @@ function drawVisualLayersPass(
     if (wipeProgressY < 1) {
       ctx.beginPath();
       ctx.rect(0, 0, width, height * wipeProgressY);
+      ctx.clip();
+    }
+    if (splitRevealProgress < 1) {
+      const revW = width * splitRevealProgress;
+      ctx.beginPath();
+      ctx.rect((width - revW) / 2, 0, revW, height);
       ctx.clip();
     }
     if (irisRadiusRatio >= 0 && irisRadiusRatio < 1) {
@@ -404,26 +502,27 @@ function drawVisualLayersPass(
     const panY = useOverflowPan ? 0 : effFocalY * height * 0.35;
 
     ctx.translate(
-      width / 2 + clip.transform.x + slideOffsetX + glitchJitterX + panX,
-      height / 2 + clip.transform.y + panY
+      width / 2 + clip.transform.x + slideOffsetX + fxOffsetX + glitchJitterX + panX,
+      height / 2 + clip.transform.y + slideOffsetY + fxOffsetY + panY
     );
-    ctx.rotate((clip.transform.rotation * Math.PI) / 180);
+    ctx.rotate(((clip.transform.rotation + transRotationDeg + fxRotDeg) * Math.PI) / 180);
     ctx.scale(
-      clip.transform.scale * effZoom * transScale,
-      clip.transform.scale * effZoom * transScale
+      clip.transform.scale * effZoom * transScale * fxScale,
+      clip.transform.scale * effZoom * transScale * fxScale
     );
     ctx.translate(-width / 2, -height / 2);
 
     const baseFilter = applyColorGrade ? buildCssFilterFromColor(clip.color) : 'none';
-    const blurPart = transBlurPx > 0.3 ? ` blur(${transBlurPx.toFixed(1)}px)` : '';
+    const totalBlurPx = Math.max(transBlurPx, fxBlurPx);
+    const blurPart = totalBlurPx > 0.3 ? ` blur(${totalBlurPx.toFixed(1)}px)` : '';
     const glitchPart =
       glitchIntensity > 0.05
         ? ` hue-rotate(${Math.round(Math.sin(currentTime * 140) * glitchIntensity * 75)}deg) contrast(${(1 + glitchIntensity * 0.45).toFixed(2)})`
         : '';
     ctx.filter =
       baseFilter === 'none'
-        ? (blurPart + glitchPart).trim() || 'none'
-        : `${baseFilter}${blurPart}${glitchPart}`;
+        ? (blurPart + glitchPart + fxCssFilterExtra).trim() || 'none'
+        : `${baseFilter}${blurPart}${glitchPart}${fxCssFilterExtra}`;
 
     if (applyColorGrade && clip.color.lut === 'custom' && clip.color.customLutId && customLuts) {
       activeCustomLut = customLuts.get(clip.color.customLutId);
@@ -441,28 +540,94 @@ function drawVisualLayersPass(
       ctx.fillRect(0, 0, width, height);
     } else if (clip.type === 'text' && clip.textConfig) {
       const cfg = clip.textConfig;
-      const scaledSize = Math.round((cfg.fontSize / 1080) * height * 1.3);
+      const baseDim = Math.min(width, height);
+      const maxBoxW = width * 0.82;
+      let scaledSize = Math.max(18, Math.min(78, Math.round((cfg.fontSize / 1080) * baseDim * 1.08)));
+
       ctx.filter = blurPart.trim() || 'none';
-      ctx.font = `${cfg.fontWeight} ${scaledSize}px "${cfg.fontFamily}", "Plus Jakarta Sans", sans-serif`;
       ctx.textAlign = cfg.align;
       ctx.textBaseline = 'middle';
-      const tx = cfg.align === 'left' ? width * 0.1 : cfg.align === 'right' ? width * 0.9 : width / 2;
-      const ty = height * 0.5;
-      const textW = ctx.measureText(cfg.content).width;
 
-      if (cfg.bgColor && cfg.bgColor !== 'transparent') {
-        const bx = cfg.align === 'left' ? tx - 20 : cfg.align === 'right' ? tx - textW - 20 : tx - textW / 2 - 20;
+      // Multi-line word wrap constrained cleanly inside 82% of canvas width (max 3 lines)
+      const wrapLines = (fontPx: number): string[] => {
+        ctx.font = `${cfg.fontWeight} ${fontPx}px "${cfg.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+        const rawWords = cfg.content.trim().split(/\s+/).filter(Boolean);
+        if (rawWords.length === 0) return [];
+        const lines: string[] = [];
+        let cur = '';
+        for (const w of rawWords) {
+          const candidate = cur ? `${cur} ${w}` : w;
+          if (cur && ctx.measureText(candidate).width > maxBoxW) {
+            lines.push(cur);
+            cur = w;
+          } else {
+            cur = candidate;
+          }
+        }
+        if (cur) lines.push(cur);
+        return lines;
+      };
+
+      let lines = wrapLines(scaledSize);
+      while (
+        scaledSize > 18 &&
+        (lines.length > 3 || lines.some((ln) => ctx.measureText(ln).width > maxBoxW))
+      ) {
+        scaledSize = Math.max(18, scaledSize - 3);
+        lines = wrapLines(scaledSize);
+      }
+      if (lines.length > 3) {
+        lines = [lines[0], lines[1], `${lines.slice(2).join(' ').slice(0, 26).trim()}…`];
+      }
+
+      ctx.font = `${cfg.fontWeight} ${scaledSize}px "${cfg.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+      const tx = cfg.align === 'left' ? width * 0.09 : cfg.align === 'right' ? width * 0.91 : width / 2;
+      const ty = height * 0.5;
+      const lineHeight = Math.round(scaledSize * 1.24);
+      const maxLineW = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln).width), 0);
+      const subtextSize = Math.max(12, Math.round(scaledSize * 0.44));
+      const subtextBlockH = cfg.subtext ? subtextSize * 1.45 : 0;
+      const totalTextH = lines.length * lineHeight + subtextBlockH;
+
+      if (cfg.bgColor && cfg.bgColor !== 'transparent' && lines.length > 0) {
+        const padX = Math.round(scaledSize * 0.65);
+        const padY = Math.round(scaledSize * 0.36);
+        const boxW = Math.min(width * 0.9, maxLineW + padX * 2);
+        const boxH = totalTextH + padY * 2;
+        const bx =
+          cfg.align === 'left'
+            ? tx - padX
+            : cfg.align === 'right'
+              ? tx - boxW + padX
+              : tx - boxW / 2;
+        const by = ty - boxH / 2;
+
+        ctx.save();
         ctx.fillStyle = cfg.bgColor;
-        roundRect(ctx, bx, ty - scaledSize * 0.72, textW + 40, scaledSize * 1.44, 10);
+        roundRect(ctx, bx, by, boxW, boxH, 12);
         ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+        ctx.lineWidth = 1.5;
+        roundRect(ctx, bx, by, boxW, boxH, 12);
+        ctx.stroke();
+        ctx.restore();
       }
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.65)';
+      ctx.shadowBlur = 8;
+      ctx.shadowOffsetY = 2;
       ctx.fillStyle = cfg.color;
-      ctx.fillText(cfg.content, tx, ty);
+      const firstLineY = ty - totalTextH / 2 + lineHeight / 2;
+      lines.forEach((ln, idx) => {
+        ctx.fillText(ln, tx, firstLineY + idx * lineHeight);
+      });
       if (cfg.subtext) {
-        ctx.font = `500 ${Math.round(scaledSize * 0.42)}px "${cfg.fontFamily}", sans-serif`;
-        ctx.fillStyle = 'rgba(244,244,245,0.78)';
-        ctx.fillText(cfg.subtext, tx, ty + scaledSize * 0.9);
+        ctx.font = `600 ${subtextSize}px "${cfg.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+        ctx.fillStyle = 'rgba(244,244,245,0.86)';
+        ctx.fillText(cfg.subtext, tx, firstLineY + lines.length * lineHeight + subtextSize * 0.15);
       }
+      ctx.restore();
     } else if (clipAsset && clipMediaEl) {
       const mediaW =
         clipMediaEl instanceof HTMLVideoElement
@@ -495,7 +660,11 @@ function drawVisualLayersPass(
           mediaPanX = Math.max(-maxPanX, Math.min(maxPanX, effFocalX * maxPanX));
         }
         if (evaluatedCrop.targetNormY != null) {
-          const desiredPanY = (0.4 - evaluatedCrop.targetNormY) * drawH;
+          const isPortraitCanvas = height > width;
+          const targetAnchorY = isPortraitCanvas
+            ? (cropFrame.smoothingParams?.verticalHeadroom ?? 0.35)
+            : 0.42;
+          const desiredPanY = (targetAnchorY - evaluatedCrop.targetNormY) * drawH;
           mediaPanY = Math.max(-maxPanY, Math.min(maxPanY, desiredPanY));
         } else {
           mediaPanY = Math.max(-maxPanY, Math.min(maxPanY, effFocalY * maxPanY));
@@ -509,10 +678,145 @@ function drawVisualLayersPass(
         primaryMediaRect = { drawX, drawY, drawW, drawH, effZoom };
       }
 
-      try {
-        ctx.drawImage(clipMediaEl, drawX, drawY, drawW, drawH);
+      const vLayout = clip.trackId === 'V1' && height > width ? cropFrame.verticalLayout : undefined;
 
-        // Digital Glitch RGB Slice Overlay when glitch_cut transition is active
+      try {
+        if (vLayout === 'blurred_fill') {
+          // Blurred full-bleed background + crisp centered sharp video on top
+          ctx.save();
+          const bgScale = Math.max(width / mediaW, height / mediaH) * 1.08;
+          const bgW = mediaW * bgScale;
+          const bgH = mediaH * bgScale;
+          ctx.filter = `${ctx.filter === 'none' ? '' : `${ctx.filter} `}blur(26px) brightness(0.62)`.trim();
+          ctx.drawImage(clipMediaEl, (width - bgW) / 2, (height - bgH) / 2, bgW, bgH);
+          ctx.restore();
+
+          const fitScale = Math.min(width / mediaW, height / mediaH);
+          const fgW = mediaW * fitScale;
+          const fgH = mediaH * fitScale;
+          ctx.drawImage(clipMediaEl, (width - fgW) / 2, (height - fgH) / 2, fgW, fgH);
+        } else if (vLayout === 'split_top_face' || vLayout === 'split_bottom_face') {
+          // Split-screen 9:16: Face/Speaker crop in 42% panel + main content in 58% panel
+          const faceH = Math.round(height * 0.42);
+          const mainH = height - faceH;
+          const faceY = vLayout === 'split_top_face' ? 0 : mainH;
+          const mainY = vLayout === 'split_top_face' ? faceH : 0;
+
+          // 1. Main content pane (fit-cover centered)
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, mainY, width, mainH);
+          ctx.clip();
+          const mScale = Math.max(width / mediaW, mainH / mediaH);
+          const mW = mediaW * mScale;
+          const mH = mediaH * mScale;
+          ctx.drawImage(clipMediaEl, (width - mW) / 2, mainY + (mainH - mH) / 2, mW, mH);
+          ctx.restore();
+
+          // 2. Face / Speaker zoomed pane (tracks active face or chosen facecamCorner)
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, faceY, width, faceH);
+          ctx.clip();
+          const fFocusX =
+            evaluatedCrop.targetNormX ??
+            (cropFrame.facecamCorner?.includes('left')
+              ? 0.22
+              : cropFrame.facecamCorner?.includes('right')
+                ? 0.78
+                : 0.5 + effFocalX * 0.35);
+          const fFocusY =
+            evaluatedCrop.targetNormY ??
+            (cropFrame.facecamCorner?.includes('top')
+              ? 0.24
+              : cropFrame.facecamCorner?.includes('bottom')
+                ? 0.76
+                : 0.36 + effFocalY * 0.25);
+          const fScale = Math.max(width / mediaW, faceH / mediaH) * 1.45;
+          const fW = mediaW * fScale;
+          const fH = mediaH * fScale;
+          const fX = Math.max(width - fW, Math.min(0, width / 2 - fFocusX * fW));
+          const fY = faceY + Math.max(faceH - fH, Math.min(0, faceH / 2 - fFocusY * fH));
+          ctx.drawImage(clipMediaEl, fX, fY, fW, fH);
+          ctx.restore();
+
+          // Subtle crisp divider line between panes
+          ctx.save();
+          ctx.fillStyle = 'rgba(229, 169, 60, 0.7)';
+          ctx.fillRect(0, vLayout === 'split_top_face' ? faceH - 2 : mainH - 2, width, 3);
+          ctx.restore();
+        } else if (vLayout === 'pip_circle') {
+          // Full-bleed main video + circular facecam PiP overlay in top-right
+          ctx.drawImage(clipMediaEl, drawX, drawY, drawW, drawH);
+
+          const radius = Math.round(Math.min(width, height) * 0.17);
+          const cx = width - radius - Math.round(width * 0.06);
+          const cy = Math.round(height * 0.14) + radius;
+          const fFocusX = evaluatedCrop.targetNormX ?? 0.5;
+          const fFocusY = evaluatedCrop.targetNormY ?? 0.34;
+          const pipZoom = 1.85;
+          const pScale = Math.max((radius * 2) / mediaW, (radius * 2) / mediaH) * pipZoom;
+          const pW = mediaW * pScale;
+          const pH = mediaH * pScale;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+          ctx.closePath();
+          ctx.clip();
+          ctx.drawImage(clipMediaEl, cx - fFocusX * pW, cy - fFocusY * pH, pW, pH);
+          ctx.restore();
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+          ctx.lineWidth = Math.max(3, Math.round(width * 0.006));
+          ctx.strokeStyle = '#E5A93C';
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          // Smart Duo-Fit / Manual Wide-Fit (< 1.0x zoom): draw soft blurred ambient backdrop so edges stay clean
+          if (effZoom < 0.995 && clip.trackId === 'V1') {
+            ctx.save();
+            ctx.translate(width / 2, height / 2);
+            ctx.scale(1 / Math.max(0.45, effZoom), 1 / Math.max(0.45, effZoom));
+            ctx.translate(-width / 2, -height / 2);
+            const bgScale = Math.max(width / mediaW, height / mediaH) * 1.06;
+            const bgW = mediaW * bgScale;
+            const bgH = mediaH * bgScale;
+            ctx.filter = 'blur(22px) brightness(0.48)';
+            ctx.drawImage(clipMediaEl, (width - bgW) / 2, (height - bgH) / 2, bgW, bgH);
+            ctx.restore();
+          }
+          ctx.drawImage(clipMediaEl, drawX, drawY, drawW, drawH);
+        }
+
+        // Mirror Split symmetrical reflection effect
+        if (fxId === 'mirror_split') {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(width / 2, 0, width / 2, height);
+          ctx.clip();
+          ctx.translate(width, 0);
+          ctx.scale(-1, 1);
+          ctx.drawImage(clipMediaEl, drawX, drawY, drawW, drawH);
+          ctx.restore();
+        }
+
+        // Chromatic Aberration RGB prism split overlay
+        if (fxId === 'chromatic_aberration') {
+          const shift = Math.max(4, Math.round(width * 0.011 * fxInt));
+          ctx.save();
+          ctx.globalCompositeOperation = 'screen';
+          ctx.globalAlpha = 0.28 * fxInt;
+          ctx.filter = 'hue-rotate(155deg) saturate(2.2)';
+          ctx.drawImage(clipMediaEl, drawX - shift, drawY, drawW, drawH);
+          ctx.filter = 'hue-rotate(-145deg) saturate(2.2)';
+          ctx.drawImage(clipMediaEl, drawX + shift, drawY, drawW, drawH);
+          ctx.restore();
+        }
+
+        // Digital Glitch RGB Slice Overlay when glitch_cut transition or rgb_glitch effect is active
         if (glitchIntensity > 0.08) {
           ctx.save();
           ctx.globalAlpha = glitchIntensity * 0.5;
@@ -542,6 +846,80 @@ function drawVisualLayersPass(
 
     ctx.filter = 'none';
 
+    // Post-frame Video Effect Overlays (Glow, Light Leak, CRT Scanlines, VHS, Vignette, Cinema Bars)
+    if (fxId === 'dreamy_glow') {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const glowGrad = ctx.createRadialGradient(
+        width * 0.5,
+        height * 0.45,
+        width * 0.05,
+        width * 0.5,
+        height * 0.45,
+        Math.max(width, height) * 0.65
+      );
+      glowGrad.addColorStop(0, `rgba(255, 244, 214, ${(0.28 * fxInt).toFixed(3)})`);
+      glowGrad.addColorStop(0.55, `rgba(255, 214, 153, ${(0.12 * fxInt).toFixed(3)})`);
+      glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = glowGrad;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+    } else if (fxId === 'light_leak') {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const sweepX = width * (0.2 + 0.6 * (0.5 + 0.5 * Math.sin(localTime * 1.4)));
+      const leakGrad = ctx.createRadialGradient(
+        sweepX,
+        height * 0.25,
+        width * 0.04,
+        sweepX,
+        height * 0.35,
+        Math.max(width, height) * 0.65
+      );
+      leakGrad.addColorStop(0, `rgba(255, 168, 76, ${(0.52 * fxInt).toFixed(3)})`);
+      leakGrad.addColorStop(0.45, `rgba(244, 63, 94, ${(0.28 * fxInt).toFixed(3)})`);
+      leakGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = leakGrad;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+    } else if (fxId === 'crt_scanlines' || fxId === 'vhs_retro') {
+      ctx.save();
+      const step = Math.max(3, Math.round(height / 160));
+      ctx.fillStyle = `rgba(0,0,0,${(fxId === 'crt_scanlines' ? 0.26 * fxInt : 0.14 * fxInt).toFixed(3)})`;
+      for (let y = 0; y < height; y += step * 2) {
+        ctx.fillRect(0, y, width, step);
+      }
+      if (fxId === 'vhs_retro') {
+        const trackY = ((localTime * 90) % height);
+        ctx.fillStyle = `rgba(255,255,255,${(0.11 * fxInt).toFixed(3)})`;
+        ctx.fillRect(0, trackY, width, Math.max(4, Math.round(height * 0.012)));
+      }
+      ctx.restore();
+    }
+
+    if (fxId === 'vignette_focus' || fxId === 'vhs_retro') {
+      const vExtra = fxId === 'vignette_focus' ? 0.84 * fxInt : 0.42 * fxInt;
+      const rad = ctx.createRadialGradient(
+        width / 2,
+        height / 2,
+        Math.min(width, height) * 0.22,
+        width / 2,
+        height / 2,
+        Math.max(width, height) * 0.68
+      );
+      rad.addColorStop(0, 'rgba(0,0,0,0)');
+      rad.addColorStop(1, `rgba(0,0,0,${vExtra.toFixed(3)})`);
+      ctx.fillStyle = rad;
+      ctx.fillRect(0, 0, width, height);
+    }
+
+    if (fxId === 'cinema_bars') {
+      const barH = Math.round(height * 0.115 * fxInt);
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, width, barH);
+      ctx.fillRect(0, height - barH, width, barH);
+    }
+
     if (applyColorGrade && clip.color.vignette > 0) {
       const vStrength = (clip.color.vignette / 100) * 0.78;
       const rad = ctx.createRadialGradient(
@@ -565,6 +943,24 @@ function drawVisualLayersPass(
     if (dipWhiteOverlay > 0) {
       ctx.fillStyle = `rgba(255,255,255,${dipWhiteOverlay.toFixed(3)})`;
       ctx.fillRect(0, 0, width, height);
+    }
+    if (flashBurnOverlay > 0) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const burnGrad = ctx.createRadialGradient(
+        width * 0.5,
+        height * 0.5,
+        width * 0.05,
+        width * 0.5,
+        height * 0.5,
+        Math.max(width, height) * 0.75
+      );
+      burnGrad.addColorStop(0, `rgba(255, 250, 235, ${Math.min(1, flashBurnOverlay * 1.15).toFixed(3)})`);
+      burnGrad.addColorStop(0.5, `rgba(255, 148, 56, ${(flashBurnOverlay * 0.82).toFixed(3)})`);
+      burnGrad.addColorStop(1, `rgba(234, 88, 12, ${(flashBurnOverlay * 0.45).toFixed(3)})`);
+      ctx.fillStyle = burnGrad;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
     }
 
     ctx.restore();
@@ -775,6 +1171,60 @@ export function renderStudioFrame(input: CompositorInput): void {
     ctx.strokeRect(width * 0.05, height * 0.05, width * 0.9, height * 0.9);
     ctx.strokeStyle = 'rgba(229, 169, 60, 0.28)';
     ctx.strokeRect(width * 0.1, height * 0.1, width * 0.8, height * 0.8);
+    ctx.restore();
+  }
+
+  // Clean, intuitive TikTok / Reels / Shorts Safe-Zone Guide (preview canvas ONLY — never burned into exports)
+  if (input.previewOnlyGuides && input.cropFrame?.showSafeZones && height > width) {
+    ctx.save();
+    const safeX = width * 0.05;
+    const safeY = height * 0.12;
+    const safeW = width * 0.78;
+    const safeH = height * 0.65;
+
+    // 1. Crisp dashed green safe box where faces & captions stay completely visible
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
+    ctx.setLineDash([7, 5]);
+    ctx.lineWidth = Math.max(1.5, width * 0.0025);
+    ctx.strokeRect(safeX, safeY, safeW, safeH);
+    ctx.setLineDash([]);
+
+    // Compact readable pill badge at top-left of safe box
+    const fontSize = Math.max(11, Math.round(width * 0.022));
+    ctx.font = `600 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
+    const badgeText = 'Güvenli Alan · Yüz & Altyazı';
+    const textW = ctx.measureText(badgeText).width;
+    const padX = fontSize * 0.55;
+    const padY = fontSize * 0.35;
+    ctx.fillStyle = 'rgba(9, 9, 11, 0.72)';
+    ctx.fillRect(safeX + 8, safeY + 8, textW + padX * 2, fontSize + padY * 2);
+    ctx.fillStyle = '#6EE7B7';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(badgeText, safeX + 8 + padX, safeY + 8 + padY);
+
+    // 2. Subtle ghost TikTok/Reels right-side buttons (so users immediately see why the right margin exists)
+    const btnX = width * 0.915;
+    const btnR = Math.max(10, width * 0.032);
+    const btnYs = [height * 0.54, height * 0.63, height * 0.72];
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
+    ctx.fillStyle = 'rgba(9, 9, 11, 0.32)';
+    ctx.lineWidth = Math.max(1.2, width * 0.002);
+    for (const by of btnYs) {
+      ctx.beginPath();
+      ctx.arc(btnX, by, btnR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 3. Subtle bottom-left account / description placeholder bars
+    const descY = height * 0.82;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
+    ctx.fillRect(safeX, descY, width * 0.36, Math.max(6, height * 0.01));
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.fillRect(safeX, descY + height * 0.025, width * 0.58, Math.max(5, height * 0.008));
+    ctx.fillRect(safeX, descY + height * 0.045, width * 0.44, Math.max(5, height * 0.008));
+
     ctx.restore();
   }
 

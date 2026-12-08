@@ -3,6 +3,7 @@ import {
   Activity,
   AudioLines,
   AudioWaveform,
+  ChevronRight,
   ClipboardCopy,
   ClipboardPaste,
   Columns2,
@@ -21,6 +22,7 @@ import {
   Palette,
   Play,
   Plus,
+  RefreshCw,
   Replace,
   RotateCcw,
   ScanFace,
@@ -48,6 +50,7 @@ import {
   CaptionAnimation,
   CaptionDisplayMode,
   CaptionStyle,
+  CaptionWord,
   CensorMode,
   ColorGrade,
   CropFrame,
@@ -77,15 +80,43 @@ import {
 } from '../types/studio';
 import { t } from '../i18n/translations';
 import { HARFIYEN_CAPTION_THEMES } from '../engine/trailerTemplateEngine';
-import { HARFIYEN_TRANSLATION_MODELS, SUPPORTED_LANGUAGES } from '../engine/localModelEngine';
+import {
+  groupCaptionWordsIntoPhrases,
+  HARFIYEN_TRANSLATION_MODELS,
+  SUPPORTED_LANGUAGES,
+} from '../engine/localModelEngine';
 import { formatTimecode } from '../engine/harfiyenEngine';
+import {
+  DUB_EMOTIONS,
+  DUB_PROVIDER_MODELS,
+  DubbingProgress,
+  DubEmotionId,
+  DubProviderId,
+  DubProviderStatusInfo,
+  DubSynthesisOptions,
+  DubTonePreset,
+  EDGE_VOICE_PRESETS,
+  ELEVENLABS_VOICE_PRESETS,
+  OPENAI_VOICE_PRESETS,
+  OriginalAudioHandling,
+  synthesizeDubSegment,
+  TtsVoiceName,
+} from '../engine/transcriptDubbingEngine';
 
-export type InspectorTab = 'appearance' | 'text' | 'voiceover' | 'edit' | 'audio';
+export type InspectorTab =
+  | 'appearance'
+  | 'text'
+  | 'transitions'
+  | 'voiceover'
+  | 'edit'
+  | 'audio';
 
 interface InspectorPanelProps {
   lang: Language;
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
+  isOpen?: boolean;
+  onToggleOpen?: (open: boolean) => void;
   // Aspect & Framing / Face Tracking
   aspectRatio: AspectRatio;
   onChangeAspectRatio: (ar: AspectRatio) => void;
@@ -99,10 +130,21 @@ interface InspectorPanelProps {
   onRunFaceTracking: (modeOverride?: Exclude<CameraTrackMode, 'off'>) => void;
   onClearFaceTracking: () => void;
   // Captions & Dual Subtitle Style
+  currentTime?: number;
+  captions?: CaptionWord[];
+  translatedCaptions?: CaptionWord[];
   captionsCount: number;
   translatedCaptionsCount: number;
   existingTranscriptText: string;
   existingTranslationText: string;
+  onUpdateOriginalSegment?: (startTime: number, endTime: number, newText: string) => void;
+  onUpdateTranslatedSegment?: (startTime: number, endTime: number, newText: string) => void;
+  onRetranslateSegment?: (segment: {
+    startTime: number;
+    endTime: number;
+    sourceText: string;
+    currentTranslation?: string;
+  }) => Promise<void>;
   captionStyle: CaptionStyle;
   onUpdateCaptionStyle: (patch: Partial<CaptionStyle>) => void;
   customFonts: string[];
@@ -130,6 +172,9 @@ interface InspectorPanelProps {
   isDiarizing: boolean;
   onRunDiarization: (speakerCount: number) => void;
   onRenameSpeaker: (speakerId: string, name: string) => void;
+  onUpdateSpeaker?: (speakerId: string, patch: Partial<SpeakerProfile>) => void;
+  onCloneSpeakerFromVideo?: (speakerId: string) => Promise<void> | void;
+  onSeek?: (sec: number) => void;
   onApplyNumberRule: (mode: 'tdk' | 'digits') => void;
   onCleanFillersAndRetakes: () => void;
   onImportSrtVtt: (file: File) => void;
@@ -137,7 +182,8 @@ interface InspectorPanelProps {
   onUpdateLogoOverlay: (patch: Partial<LogoOverlayConfig>) => void;
   onUploadLogo: (file: File) => void;
   onClearLogo: () => void;
-  // Voiceover & Microphone
+  // Dubbing & Microphone
+  dubProviders?: DubProviderStatusInfo[];
   isRecordingMic: boolean;
   micRecordSeconds: number;
   micInputLevel: number;
@@ -151,7 +197,25 @@ interface InspectorPanelProps {
     title: string;
     spokenText: string;
     syncCaptions: boolean;
+    existingAssetId?: string;
   }) => Promise<void>;
+  onRegisterGeneratedAudio?: (payload: {
+    blob: Blob;
+    title: string;
+  }) => Promise<MediaAsset | null>;
+  isDubbingTranscript?: boolean;
+  dubbingProgress?: DubbingProgress | null;
+  dubbingError?: string | null;
+  dubbedPreviewUrl?: string | null;
+  dubbedMeta?: string;
+  onDubFullTranscript?: (
+    opts: DubSynthesisOptions & {
+      source: 'original' | 'translation';
+      autoMultiSpeaker: boolean;
+      originalAudioHandling: OriginalAudioHandling;
+    }
+  ) => void;
+  onCancelFullTranscriptDub?: () => void;
   // Media Bin, Color/LUT, Transitions, Speed/Transform (Edit tab)
   assets: MediaAsset[];
   mountedFolderName: string | null;
@@ -205,22 +269,137 @@ const RAMP_OPTIONS: Array<{ id: SpeedRampPreset; labelTr: string; labelEn: strin
   { id: 'flash_fast', labelTr: 'Hızlı Atak', labelEn: 'Flash Fast', path: 'M 4 26 Q 16 6, 56 6' },
 ];
 
-const TRANSITION_OPTIONS: Array<{ id: TransitionType; labelTr: string; labelEn: string }> = [
-  { id: 'none', labelTr: 'Yok', labelEn: 'None' },
-  { id: 'cross_dissolve', labelTr: 'Çapraz Erime', labelEn: 'Cross Dissolve' },
-  { id: 'dip_black', labelTr: 'Siyaha Düşüş', labelEn: 'Dip to Black' },
-  { id: 'dip_white', labelTr: 'Beyaza Flaş', labelEn: 'Dip to White' },
-  { id: 'slide_left', labelTr: 'Sola Kaydır', labelEn: 'Slide Left' },
-  { id: 'slide_right', labelTr: 'Sağa Kaydır', labelEn: 'Slide Right' },
-  { id: 'wipe', labelTr: 'Yatay Süpürme', labelEn: 'Horizontal Wipe' },
-  { id: 'wipe_vertical', labelTr: 'Dikey Süpürme', labelEn: 'Vertical Wipe' },
-  { id: 'zoom_in', labelTr: 'Yakınlaşma', labelEn: 'Zoom In' },
-  { id: 'zoom_out', labelTr: 'Uzaklaşma', labelEn: 'Zoom Out' },
-  { id: 'whip_pan', labelTr: 'Hızlı Pan', labelEn: 'Whip Pan' },
-  { id: 'blur_dissolve', labelTr: 'Bulanık Erime', labelEn: 'Blur Dissolve' },
-  { id: 'glitch_cut', labelTr: 'Glitch Kesim', labelEn: 'Glitch Cut' },
-  { id: 'iris_circle', labelTr: 'İris Daire', labelEn: 'Iris Circle' },
+type TransitionCategory = 'all' | 'dissolve' | 'wipe' | 'dynamic';
+
+const TRANSITION_OPTIONS: Array<{
+  id: TransitionType;
+  labelTr: string;
+  labelEn: string;
+  category: Exclude<TransitionCategory, 'all'>;
+  accent: string;
+}> = [
+  { id: 'none', labelTr: 'Yok (Keskin)', labelEn: 'None (Cut)', category: 'dissolve', accent: '#71717A' },
+  { id: 'cross_dissolve', labelTr: 'Çapraz Erime', labelEn: 'Cross Dissolve', category: 'dissolve', accent: '#E5A93C' },
+  { id: 'dip_black', labelTr: 'Siyaha Düşüş', labelEn: 'Dip to Black', category: 'dissolve', accent: '#52525B' },
+  { id: 'dip_white', labelTr: 'Beyaza Flaş', labelEn: 'Dip to White', category: 'dissolve', accent: '#F4F4F5' },
+  { id: 'blur_dissolve', labelTr: 'Bulanık Erime', labelEn: 'Blur Dissolve', category: 'dissolve', accent: '#93C5FD' },
+  { id: 'wipe', labelTr: 'Yatay Süpürme', labelEn: 'Horizontal Wipe', category: 'wipe', accent: '#38BDF8' },
+  { id: 'wipe_vertical', labelTr: 'Dikey Süpürme', labelEn: 'Vertical Wipe', category: 'wipe', accent: '#38BDF8' },
+  { id: 'slide_left', labelTr: 'Sola Kaydır', labelEn: 'Slide Left', category: 'wipe', accent: '#2FB37E' },
+  { id: 'slide_right', labelTr: 'Sağa Kaydır', labelEn: 'Slide Right', category: 'wipe', accent: '#2FB37E' },
+  { id: 'zoom_in', labelTr: 'Yakınlaşma', labelEn: 'Zoom In', category: 'dynamic', accent: '#C084FC' },
+  { id: 'zoom_out', labelTr: 'Uzaklaşma', labelEn: 'Zoom Out', category: 'dynamic', accent: '#C084FC' },
+  { id: 'whip_pan', labelTr: 'Hızlı Pan', labelEn: 'Whip Pan', category: 'dynamic', accent: '#F59E0B' },
+  { id: 'glitch_cut', labelTr: 'Glitch Kesim', labelEn: 'Glitch Cut', category: 'dynamic', accent: '#FB7185' },
+  { id: 'iris_circle', labelTr: 'İris Daire', labelEn: 'Iris Circle', category: 'dynamic', accent: '#34D399' },
+  { id: 'flash_burn', labelTr: 'Film Yanığı', labelEn: 'Film Burn', category: 'dissolve', accent: '#F97316' },
+  { id: 'spin_zoom', labelTr: 'Dönüşlü Zoom', labelEn: 'Spin Zoom', category: 'dynamic', accent: '#A855F7' },
+  { id: 'shake_cut', labelTr: 'Sarsıntı Kesim', labelEn: 'Shake Cut', category: 'dynamic', accent: '#EC4899' },
+  { id: 'split_reveal', labelTr: 'Bölünmüş Açılış', labelEn: 'Split Reveal', category: 'wipe', accent: '#06B6D4' },
 ];
+
+function TransitionSwatch({ type }: { type: TransitionType }) {
+  switch (type) {
+    case 'cross_dissolve':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-gradient-to-r from-[#3B82F6]/80 via-[#E5A93C]/65 to-[#10B981]/80 shrink-0" />
+      );
+    case 'dip_black':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-gradient-to-r from-[#3B82F6]/70 via-[#050507] to-[#3B82F6]/70 shrink-0" />
+      );
+    case 'dip_white':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-gradient-to-r from-[#3B82F6]/65 via-white to-[#3B82F6]/65 shrink-0" />
+      );
+    case 'blur_dissolve':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-gradient-to-r from-[#6366F1]/75 via-[#93C5FD]/40 to-[#38BDF8]/75 shrink-0" />
+      );
+    case 'wipe':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] flex shrink-0">
+          <div className="w-1/2 h-full bg-[#38BDF8]/75 border-r border-white/80" />
+          <div className="w-1/2 h-full bg-cc-subtle" />
+        </div>
+      );
+    case 'wipe_vertical':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] flex flex-col shrink-0">
+          <div className="h-1/2 w-full bg-[#38BDF8]/75 border-b border-white/80" />
+          <div className="h-1/2 w-full bg-cc-subtle" />
+        </div>
+      );
+    case 'slide_left':
+    case 'slide_right':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-emerald-50 dark:bg-emerald-950/50 flex items-center justify-center text-[10px] font-mono text-emerald-700 dark:text-emerald-300 shrink-0">
+          {type === 'slide_left' ? '←' : '→'}
+        </div>
+      );
+    case 'zoom_in':
+    case 'zoom_out':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-violet-50 dark:bg-violet-950/50 flex items-center justify-center shrink-0">
+          <div
+            className={`rounded-xs border border-[#C084FC] ${
+              type === 'zoom_in' ? 'w-4 h-3 bg-[#C084FC]/30' : 'w-2.5 h-2 bg-[#C084FC]/20'
+            }`}
+          />
+        </div>
+      );
+    case 'whip_pan':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-amber-50 dark:bg-amber-950/50 flex flex-col justify-center gap-0.5 px-1 shrink-0">
+          <div className="h-0.5 w-full bg-[#F59E0B] rounded-full" />
+          <div className="h-0.5 w-3/4 bg-[#F59E0B]/60 rounded-full" />
+        </div>
+      );
+    case 'glitch_cut':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-rose-50 dark:bg-rose-950/50 flex flex-col justify-center gap-0.5 px-0.5 shrink-0">
+          <div className="h-0.5 w-4 bg-[#FB7185] ml-1" />
+          <div className="h-0.5 w-5 bg-[#38BDF8]" />
+          <div className="h-0.5 w-3 bg-[#FACC15] ml-2" />
+        </div>
+      );
+    case 'iris_circle':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-emerald-50 dark:bg-emerald-950/50 flex items-center justify-center shrink-0">
+          <div className="w-3 h-3 rounded-full border border-[#34D399] bg-[#34D399]/25" />
+        </div>
+      );
+    case 'flash_burn':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-gradient-to-r from-[#EA580C]/80 via-[#FDE047] to-[#DC2626]/80 shrink-0" />
+      );
+    case 'spin_zoom':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-purple-50 dark:bg-purple-950/50 flex items-center justify-center text-[10px] font-bold text-purple-600 dark:text-purple-300 shrink-0">
+          ↻
+        </div>
+      );
+    case 'shake_cut':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-pink-50 dark:bg-pink-950/50 flex items-center justify-center text-[9px] font-mono font-bold text-pink-600 dark:text-pink-300 shrink-0">
+          ⚡
+        </div>
+      );
+    case 'split_reveal':
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] flex shrink-0">
+          <div className="w-1/2 h-full bg-[#06B6D4]/75 border-r border-white" />
+          <div className="w-1/2 h-full bg-[#06B6D4]/35" />
+        </div>
+      );
+    default:
+      return (
+        <div className="w-7 h-5 rounded-sm overflow-hidden border border-[#2F2F3B] bg-cc-surface flex items-center justify-center text-[9px] font-mono text-cc-muted shrink-0">
+          —
+        </div>
+      );
+  }
+}
 
 const FADE_CURVE_OPTIONS: Array<{ id: FadeCurve; labelTr: string; labelEn: string; path: string }> = [
   { id: 'linear', labelTr: 'Doğrusal', labelEn: 'Linear', path: 'M 4 24 L 56 6' },
@@ -246,14 +425,15 @@ const VOICES: Array<{ id: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'; tr: 
   { id: 'Zephyr', tr: 'Zephyr · Sıcak', en: 'Zephyr · Warm' },
 ];
 
-function base64ToWavBlob(b64: string, mimeType = 'audio/wav'): Blob {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mimeType });
-}
+const DUB_PROVIDER_TABS: Array<{ id: DubProviderId; labelTr: string; labelEn: string }> = [
+  { id: 'edge', labelTr: 'Edge TR (Ücretsiz)', labelEn: 'Edge Neural (Free)' },
+  { id: 'harfiyen_local', labelTr: 'Türkçe Yerel (EMA)', labelEn: 'Turkish Local (EMA)' },
+  { id: 'gemini', labelTr: 'Gemini TTS', labelEn: 'Gemini TTS' },
+  { id: 'voxcpm2', labelTr: 'VoxCPM2 (Klon)', labelEn: 'VoxCPM2 (Clone)' },
+  { id: 'openai', labelTr: 'OpenAI TTS', labelEn: 'OpenAI TTS' },
+  { id: 'elevenlabs', labelTr: 'ElevenLabs', labelEn: 'ElevenLabs' },
+  { id: 'fishaudio', labelTr: 'Fish AI', labelEn: 'Fish AI' },
+];
 
 function SliderRow({
   label,
@@ -275,8 +455,8 @@ function SliderRow({
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between text-[11px]">
-        <span className="text-[#A1A1AA]">{label}</span>
-        <span className="font-mono tabular-nums text-[#E4E4E7]">{display ?? value}</span>
+        <span className="text-cc-muted">{label}</span>
+        <span className="font-mono tabular-nums text-cc-secondary">{display ?? value}</span>
       </div>
       <input
         type="range"
@@ -295,6 +475,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   lang,
   activeTab,
   onTabChange,
+  isOpen = true,
+  onToggleOpen,
   aspectRatio,
   onChangeAspectRatio,
   cropFrame,
@@ -306,10 +488,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   faceTrackStage,
   onRunFaceTracking,
   onClearFaceTracking,
+  currentTime = 0,
+  captions = [],
+  translatedCaptions = [],
   captionsCount,
   translatedCaptionsCount,
   existingTranscriptText,
   existingTranslationText,
+  onUpdateOriginalSegment,
+  onUpdateTranslatedSegment,
+  onRetranslateSegment,
   captionStyle,
   onUpdateCaptionStyle,
   customFonts,
@@ -335,6 +523,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   isDiarizing,
   onRunDiarization,
   onRenameSpeaker,
+  onUpdateSpeaker,
+  onCloneSpeakerFromVideo,
+  onSeek,
   onApplyNumberRule,
   onCleanFillersAndRetakes,
   onImportSrtVtt,
@@ -342,6 +533,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateLogoOverlay,
   onUploadLogo,
   onClearLogo,
+  dubProviders = [],
   isRecordingMic,
   micRecordSeconds,
   micInputLevel,
@@ -351,6 +543,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   isLiveDictating,
   onToggleLiveDictate,
   onAddVoiceoverToTimeline,
+  onRegisterGeneratedAudio,
+  isDubbingTranscript = false,
+  dubbingProgress = null,
+  dubbingError = null,
+  dubbedPreviewUrl = null,
+  dubbedMeta = '',
+  onDubFullTranscript,
+  onCancelFullTranscriptDub,
   assets,
   mountedFolderName,
   onImportFiles,
@@ -390,13 +590,48 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [findTerm, setFindTerm] = useState('');
   const [replaceTerm, setReplaceTerm] = useState('');
   const [diarizeCount, setDiarizeCount] = useState<number>(0);
-  const [editSubSection, setEditSubSection] = useState<'transitions' | 'color' | 'speed' | 'media'>('transitions');
+  const [trSegmentFilter, setTrSegmentFilter] = useState('');
+  const [selectedSegIdx, setSelectedSegIdx] = useState<number | null>(null);
+  const [srcSegmentDrafts, setSrcSegmentDrafts] = useState<Record<string, string>>({});
+  const [trSegmentDrafts, setTrSegmentDrafts] = useState<Record<string, string>>({});
+  const [retranslatingSegKey, setRetranslatingSegKey] = useState<string | null>(null);
+  const segDebounceRef = useRef<Record<string, number>>({});
+  const [editSubSection, setEditSubSection] = useState<'color' | 'speed' | 'media'>('color');
+  const [transitionTarget, setTransitionTarget] = useState<'in' | 'out' | 'both'>('in');
+  const [transitionCategory, setTransitionCategory] = useState<TransitionCategory>('all');
 
-  // Inline Harfiyen Voiceover Studio state
+  const refAudioInputRef = useRef<HTMLInputElement>(null);
+
+  // Inline Multi-Provider Dubbing Studio state
+  const [dubProvider, setDubProvider] = useState<DubProviderId>('edge');
+  const [dubModel, setDubModel] = useState<string>(DUB_PROVIDER_MODELS.edge[0].id);
+  const [dubEmotion, setDubEmotion] = useState<DubEmotionId>('neutral');
+  const [dubCustomStyle, setDubCustomStyle] = useState('');
   const [voMode, setVoMode] = useState<'single' | 'dual'>('single');
-  const [voTone, setVoTone] = useState<'deep' | 'normal' | 'bright'>('normal');
-  const [voVoice, setVoVoice] = useState<'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'>('Kore');
-  const [voSecondVoice, setVoSecondVoice] = useState<'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'>('Puck');
+  const [voTone, setVoTone] = useState<DubTonePreset>('normal');
+  const [voVoice, setVoVoice] = useState<TtsVoiceName>('Kore');
+  const [voSecondVoice, setVoSecondVoice] = useState<TtsVoiceName>('Puck');
+  const [edgeVoiceId, setEdgeVoiceId] = useState<string>(EDGE_VOICE_PRESETS[0].id);
+  const [openaiVoiceId, setOpenaiVoiceId] = useState<string>(OPENAI_VOICE_PRESETS[0].id);
+  const [cloningSpeakerId, setCloningSpeakerId] = useState<string | null>(null);
+  // VoxCPM2 local/tunnel + zero-shot voice cloning
+  const [voxcpm2BaseUrl, setVoxcpm2BaseUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem('clipcut_voxcpm2_url') || 'http://127.0.0.1:8000';
+    } catch {
+      return 'http://127.0.0.1:8000';
+    }
+  });
+  const [refAudioBase64, setRefAudioBase64] = useState<string>('');
+  const [refAudioName, setRefAudioName] = useState<string>('');
+  // ElevenLabs
+  const [elevenVoiceId, setElevenVoiceId] = useState<string>(ELEVENLABS_VOICE_PRESETS[0].id);
+  const [elevenCustomId, setElevenCustomId] = useState<string>('');
+  const [elevenStability, setElevenStability] = useState<number>(0.45);
+  const [elevenStyle, setElevenStyle] = useState<number>(0.25);
+  // Fish Audio
+  const [fishReferenceId, setFishReferenceId] = useState<string>('');
+
   const [voText, setVoText] = useState('');
   const [voSecondText, setVoSecondText] = useState('');
   const [voSyncCaptions, setVoSyncCaptions] = useState(true);
@@ -404,7 +639,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [voError, setVoError] = useState<string | null>(null);
   const [voBlob, setVoBlob] = useState<Blob | null>(null);
   const [voUrl, setVoUrl] = useState<string | null>(null);
+  const [voAssetId, setVoAssetId] = useState<string | null>(null);
   const [voBrowserSpeaking, setVoBrowserSpeaking] = useState(false);
+
+  // Full-Transcript Time-Aligned Dubbing controls
+  const [dubSource, setDubSource] = useState<'original' | 'translation'>('original');
+  const [dubOriginalAudio, setDubOriginalAudio] = useState<OriginalAudioHandling>('mute');
+  const [dubAutoMultiSpeaker, setDubAutoMultiSpeaker] = useState(true);
 
   useEffect(() => {
     return () => {
@@ -412,13 +653,277 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     };
   }, [voUrl]);
 
-  const tabs: Array<{ id: InspectorTab; label: string }> = [
-    { id: 'appearance', label: lang === 'tr' ? 'Görünüm' : 'Look' },
-    { id: 'text', label: lang === 'tr' ? 'Metin' : 'Text' },
-    { id: 'voiceover', label: lang === 'tr' ? 'Seslendirme' : 'Voiceover' },
-    { id: 'edit', label: lang === 'tr' ? 'Kurgu' : 'Edit' },
-    { id: 'audio', label: lang === 'tr' ? 'Ses' : 'Audio' },
+  const handleSelectDubProvider = (next: DubProviderId) => {
+    setDubProvider(next);
+    const list = DUB_PROVIDER_MODELS[next];
+    if (list && list.length > 0) {
+      setDubModel(list[0].id);
+    }
+    if (next !== 'gemini') {
+      setVoMode('single');
+    }
+    setVoError(null);
+  };
+
+  const handleUploadInlineRefAudio = (file: File | null) => {
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) {
+      setVoError(
+        lang === 'tr'
+          ? 'Referans ses en fazla 8 MB olmalıdır (5-15 sn temiz kayıt önerilir).'
+          : 'Reference audio must be under 8 MB (5-15s clean clip recommended).'
+      );
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setRefAudioBase64(reader.result);
+        setRefAudioName(file.name);
+        setVoError(null);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const buildCurrentDubOptions = (): DubSynthesisOptions => ({
+    provider: dubProvider,
+    model: dubModel,
+    voiceName: voVoice,
+    secondVoiceName: voSecondVoice,
+    edgeVoiceId,
+    openaiVoiceId,
+    tone: voTone,
+    emotion: dubEmotion,
+    customStyle: dubCustomStyle.trim() || undefined,
+    voxcpm2BaseUrl: voxcpm2BaseUrl.trim() || undefined,
+    refAudioBase64: refAudioBase64 || undefined,
+    elevenVoiceId: elevenCustomId.trim() || elevenVoiceId,
+    stability: elevenStability,
+    similarityBoost: 0.78,
+    styleExaggeration: elevenStyle,
+    fishReferenceId: fishReferenceId.trim() || undefined,
+  });
+
+  const getSpeakerVoiceKey = (spk: SpeakerProfile): string => {
+    if (spk.dubProvider === 'voxcpm2' && spk.cloneRefAudioBase64) return 'voxcpm2:clone';
+    const prov = spk.dubProvider || 'edge';
+    const vid = spk.dubVoiceId || 'tr-TR-AhmetNeural';
+    return `${prov}:${vid}`;
+  };
+
+  const handleAssignSpeakerVoice = (speakerId: string, compositeVal: string) => {
+    if (!onUpdateSpeaker) return;
+    if (compositeVal === 'auto') {
+      onUpdateSpeaker(speakerId, { dubProvider: undefined, dubVoiceId: undefined });
+      return;
+    }
+    const idx = compositeVal.indexOf(':');
+    if (idx < 0) return;
+    const prov = compositeVal.slice(0, idx) as SpeakerProfile['dubProvider'];
+    const vid = compositeVal.slice(idx + 1);
+    onUpdateSpeaker(speakerId, {
+      dubProvider: prov,
+      dubVoiceId: vid === 'clone' ? undefined : vid,
+    });
+  };
+
+  const handleUploadSpeakerRefWav = (speakerId: string, file: File | null) => {
+    if (!file || !onUpdateSpeaker) return;
+    if (file.size > 8 * 1024 * 1024) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        onUpdateSpeaker(speakerId, {
+          dubProvider: 'voxcpm2',
+          cloneRefAudioBase64: reader.result,
+          cloneRefAudioName: file.name,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const renderSpeakerVoiceCard = (spk: SpeakerProfile) => {
+    const isCloning = cloningSpeakerId === spk.id;
+    return (
+      <div
+        key={spk.id}
+        className="bg-cc-surface border border-cc-border rounded p-2 space-y-1.5"
+      >
+        <div className="flex items-center gap-1.5">
+          <span
+            className="w-2.5 h-2.5 rounded-full shrink-0"
+            style={{ backgroundColor: spk.color }}
+          />
+          <input
+            value={spk.name}
+            onChange={(e) => onRenameSpeaker(spk.id, e.target.value)}
+            className="flex-1 min-w-0 bg-cc-canvas border border-cc-strong rounded px-1.5 py-0.5 text-[11px] font-medium text-cc-text focus:outline-none focus:border-[#E5A93C]"
+          />
+          {spk.cloneRefAudioBase64 && (
+            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-[#2FB37E]/50 text-emerald-700 dark:text-emerald-300 shrink-0">
+              {lang === 'tr' ? 'Klon' : 'Clone'}
+            </span>
+          )}
+        </div>
+
+        {onUpdateSpeaker && (
+          <select
+            value={getSpeakerVoiceKey(spk)}
+            onChange={(e) => handleAssignSpeakerVoice(spk.id, e.target.value)}
+            className="w-full bg-cc-canvas border border-[#282830] rounded px-1.5 py-1 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+          >
+            <option value="auto">
+              {lang === 'tr' ? 'Otomatik (Seçili Dublaj Motoru)' : 'Auto (Selected Dubbing Engine)'}
+            </option>
+            {spk.cloneRefAudioBase64 && (
+              <option value="voxcpm2:clone">
+                ★ VoxCPM2 · {spk.cloneRefAudioName || (lang === 'tr' ? 'Klonlanmış Ses' : 'Cloned Voice')}
+              </option>
+            )}
+            <optgroup label={lang === 'tr' ? 'Edge TR / Neural (Ücretsiz)' : 'Edge Neural (Free)'}>
+              {EDGE_VOICE_PRESETS.map((v) => (
+                <option key={`edge:${v.id}`} value={`edge:${v.id}`}>
+                  Edge · {lang === 'tr' ? v.tr : v.en}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label={lang === 'tr' ? 'Türkçe Yerel ONNX (Tarayıcı)' : 'Turkish Local ONNX'}>
+              <option value="harfiyen_local:ema-lightning-tr">
+                {lang === 'tr' ? 'EMA Lightning 48kHz · Türkçe Yerel' : 'EMA Lightning 48kHz · TR Local'}
+              </option>
+              <option value="harfiyen_local:supertonic-onnx">
+                Supertonic ONNX · Multilingual
+              </option>
+            </optgroup>
+            <optgroup label="Gemini TTS">
+              {VOICES.map((v) => (
+                <option key={`gemini:${v.id}`} value={`gemini:${v.id}`}>
+                  Gemini · {lang === 'tr' ? v.tr : v.en}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="OpenAI TTS">
+              {OPENAI_VOICE_PRESETS.slice(0, 6).map((v) => (
+                <option key={`openai:${v.id}`} value={`openai:${v.id}`}>
+                  OpenAI · {lang === 'tr' ? v.tr : v.en}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="ElevenLabs">
+              {ELEVENLABS_VOICE_PRESETS.map((v) => (
+                <option key={`elevenlabs:${v.id}`} value={`elevenlabs:${v.id}`}>
+                  ElevenLabs · {lang === 'tr' ? v.tr : v.en}
+                </option>
+              ))}
+            </optgroup>
+          </select>
+        )}
+
+        <div className="flex items-center gap-1">
+          {onCloneSpeakerFromVideo && (
+            <button
+              type="button"
+              disabled={isCloning}
+              onClick={async () => {
+                setCloningSpeakerId(spk.id);
+                try {
+                  await onCloneSpeakerFromVideo(spk.id);
+                } finally {
+                  setCloningSpeakerId(null);
+                }
+              }}
+              className="flex-1 flex items-center justify-center gap-1 py-1 px-1.5 text-[10px] font-medium bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-50 dark:bg-amber-950/50 border border-[#E5A93C]/40 text-[#FDE68A] rounded transition-colors disabled:opacity-50"
+            >
+              {isCloning ? (
+                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+              ) : (
+                <AudioWaveform className="w-2.5 h-2.5" />
+              )}
+              {lang === 'tr' ? 'Videodan Klonla' : 'Clone From Video'}
+            </button>
+          )}
+          {onUpdateSpeaker && (
+            <label className="inline-flex items-center gap-1 py-1 px-1.5 text-[10px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-secondary rounded cursor-pointer shrink-0">
+              <Upload className="w-2.5 h-2.5 text-cc-accent-ink" />
+              <span>WAV</span>
+              <input
+                type="file"
+                accept="audio/*"
+                className="hidden"
+                onChange={(e) => {
+                  handleUploadSpeakerRefWav(spk.id, e.target.files?.[0] ?? null);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          )}
+          {spk.cloneRefAudioBase64 && onUpdateSpeaker && (
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSpeaker(spk.id, {
+                  cloneRefAudioBase64: undefined,
+                  cloneRefAudioName: undefined,
+                  dubProvider: 'edge',
+                })
+              }
+              title={lang === 'tr' ? 'Klonu Kaldır' : 'Clear Clone'}
+              className="p-1 bg-rose-50 dark:bg-rose-950/50 border border-[#5C242B] text-rose-700 dark:text-rose-300 rounded shrink-0"
+            >
+              <X className="w-2.5 h-2.5" />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const tabs: Array<{
+    id: InspectorTab;
+    label: string;
+    fullTitle: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      id: 'appearance',
+      label: lang === 'tr' ? 'Temel' : 'Basic',
+      fullTitle: lang === 'tr' ? 'Temel & Akıllı Kadraj' : 'Basic & Smart Framing',
+      icon: <SlidersHorizontal className="w-[17px] h-[17px]" />,
+    },
+    {
+      id: 'text',
+      label: lang === 'tr' ? 'Metin' : 'Text',
+      fullTitle: lang === 'tr' ? 'Metin & Canlı Altyazı' : 'Text & Live Subtitles',
+      icon: <Type className="w-[17px] h-[17px]" />,
+    },
+    {
+      id: 'voiceover',
+      label: lang === 'tr' ? 'Dublaj' : 'Dubbing',
+      fullTitle: lang === 'tr' ? 'AI Dublaj & Ses Klonlama' : 'AI Dubbing & Cloning',
+      icon: <Mic className="w-[17px] h-[17px]" />,
+    },
+    {
+      id: 'transitions',
+      label: lang === 'tr' ? 'Geçiş' : 'Fade',
+      fullTitle: lang === 'tr' ? 'Geçişler & Solmalar' : 'Transitions & Fades',
+      icon: <Sparkles className="w-[17px] h-[17px]" />,
+    },
+    {
+      id: 'edit',
+      label: lang === 'tr' ? 'Kurgu' : 'Edit',
+      fullTitle: lang === 'tr' ? 'Hız, Renk & LUT' : 'Speed, Color & LUT',
+      icon: <Palette className="w-[17px] h-[17px]" />,
+    },
+    {
+      id: 'audio',
+      label: lang === 'tr' ? 'Ses' : 'Audio',
+      fullTitle: lang === 'tr' ? 'Ses & Kanal Mikseri' : 'Audio & Track Mixer',
+      icon: <Volume2 className="w-[17px] h-[17px]" />,
+    },
   ];
+  const activeTabMeta = tabs.find((tb) => tb.id === activeTab) ?? tabs[0];
 
   const updateColor = (patch: Partial<ColorGrade>) => {
     if (!selectedClip) return;
@@ -451,47 +956,43 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     if (!content) {
       setVoError(
         lang === 'tr'
-          ? 'Önce seslendirilecek bir metin yazın veya transkriptten alın.'
-          : 'Write script text or load from transcript first.'
+          ? 'Önce dublaj yapılacak bir metin yazın veya transkriptten alın.'
+          : 'Write dubbing script text or load from transcript first.'
       );
       return;
     }
     setVoGenerating(true);
     setVoError(null);
     try {
-      const style =
-        voTone === 'deep'
-          ? 'Deep, rich, low-pitched broadcast voiceover'
-          : voTone === 'bright'
-            ? 'Crisp, bright, energetic creator narration'
-            : 'Natural, balanced, studio-clear narrator';
-      const resp = await fetch('/api/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: content,
-          secondText: voMode === 'dual' ? voSecondText.trim() : '',
-          mode: voMode,
-          voiceName: voVoice,
-          secondVoiceName: voSecondVoice,
-          style,
-          speakerOneName: lang === 'tr' ? 'Sunucu' : 'Host',
-          speakerTwoName: lang === 'tr' ? 'Konuk' : 'Guest',
-        }),
+      const result = await synthesizeDubSegment({
+        text: content,
+        secondText: dubProvider === 'gemini' && voMode === 'dual' ? voSecondText.trim() : '',
+        mode: dubProvider === 'gemini' ? voMode : 'single',
+        speakerOneName: lang === 'tr' ? 'Sunucu' : 'Host',
+        speakerTwoName: lang === 'tr' ? 'Konuk' : 'Guest',
+        options: buildCurrentDubOptions(),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'TTS failed');
-      const blob = base64ToWavBlob(data.audioBase64 as string, data.mimeType || 'audio/wav');
       if (voUrl) URL.revokeObjectURL(voUrl);
-      setVoBlob(blob);
-      setVoUrl(URL.createObjectURL(blob));
+      setVoBlob(result.blob);
+      setVoUrl(URL.createObjectURL(result.blob));
+      const ext = result.blob.type.includes('mpeg') ? 'mp3' : 'wav';
+      const generatedTitle = `ClipCut_Dublaj_${dubProvider}_${new Date().toTimeString().slice(0, 5).replace(':', '')}.${ext}`;
+      if (onRegisterGeneratedAudio) {
+        const regAsset = await onRegisterGeneratedAudio({
+          blob: result.blob,
+          title: generatedTitle,
+        });
+        setVoAssetId(regAsset?.id ?? null);
+      } else {
+        setVoAssetId(null);
+      }
     } catch (err: unknown) {
       setVoError(
         err instanceof Error
           ? err.message
           : lang === 'tr'
-            ? 'Seslendirme üretilemedi.'
-            : 'Voiceover generation failed.'
+            ? 'Dublaj üretilemedi.'
+            : 'Dubbing generation failed.'
       );
     } finally {
       setVoGenerating(false);
@@ -501,54 +1002,61 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const handleInsertVoiceover = async () => {
     if (!voBlob) return;
     const spoken =
-      voMode === 'dual' && voSecondText.trim()
+      dubProvider === 'gemini' && voMode === 'dual' && voSecondText.trim()
         ? `${(voText || existingTranscriptText).trim()} ${voSecondText.trim()}`
         : (voText || existingTranscriptText).trim();
+    const ext = voBlob.type.includes('mpeg') ? 'mp3' : 'wav';
     await onAddVoiceoverToTimeline({
       wavBlob: voBlob,
-      title: `Harfiyen_Ses_${voVoice}_${new Date().toTimeString().slice(0, 5).replace(':', '')}.wav`,
+      title: `ClipCut_Dublaj_${dubProvider}_${new Date().toTimeString().slice(0, 5).replace(':', '')}.${ext}`,
       spokenText: spoken,
       syncCaptions: voSyncCaptions,
+      existingAssetId: voAssetId ?? undefined,
     });
   };
 
   const displayMode: CaptionDisplayMode = captionStyle.displayMode ?? 'dual';
 
   return (
-    <aside className="w-[336px] shrink-0 bg-[#111114] border-l border-[#242429] flex flex-col min-h-0 select-none">
-      {/* Harfiyen-Style Top Tab Bar */}
-      <div className="p-2 border-b border-[#242429] flex items-center gap-0.5 overflow-x-auto no-scrollbar shrink-0">
-        {tabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => onTabChange(tab.id)}
-            className={`flex-1 py-1.5 px-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-              activeTab === tab.id
-                ? 'bg-[#222228] text-[#F4F4F5]'
-                : 'text-[#8E8E98] hover:text-[#F4F4F5]'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
+    <div className="flex shrink-0 min-h-0 select-none z-20">
+      {/* Collapsible Inspector Drawer (328px, hidden by default until right rail icon clicked) */}
+      {isOpen && (
+        <aside className="w-[328px] shrink-0 bg-cc-surface border-l border-cc-border flex flex-col min-h-0">
+          {/* Clean CapCut Drawer Header */}
+          <div className="px-3.5 py-2.5 border-b border-cc-border flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-cc-accent-ink shrink-0">{activeTabMeta.icon}</span>
+              <h2 className="text-[13px] font-semibold tracking-tight text-cc-text truncate">
+                {activeTabMeta.fullTitle}
+              </h2>
+            </div>
+            {onToggleOpen && (
+              <button
+                type="button"
+                onClick={() => onToggleOpen(false)}
+                title={lang === 'tr' ? 'Denetçiyi daralt' : 'Collapse inspector'}
+                className="p-1 rounded-md text-cc-muted hover:text-cc-text hover:bg-cc-subtle transition-colors shrink-0"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            )}
+          </div>
 
-      {/* Inspector Scroll Body */}
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+          {/* Inspector Scroll Body */}
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
         {/* ==================== TAB 1: GÖRÜNÜM (KADRAJ, YÜZ TAKİBİ, ALTYAZI STİLİ) ==================== */}
         {activeTab === 'appearance' && (
           <div className="space-y-4">
             {/* Kadraj & Dikey Kırpma + MediaPipe BlazeFace Face/Speaker Tracking */}
-            <div className="space-y-2.5 bg-[#16161A] border border-[#242429] rounded-md p-3">
+            <div className="space-y-2.5 bg-cc-surface border border-cc-border rounded-md p-3">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#F4F4F5]">
+                <span className="text-[11px] font-semibold text-cc-text">
                   {t(lang, 'cropAndFraming')}
                 </span>
                 <button
                   type="button"
                   onClick={() => onUpdateCropFrame({ ...DEFAULT_CROP_FRAME })}
-                  className="text-[10px] text-[#8E8E98] hover:text-white"
+                  className="text-[10px] text-cc-muted hover:text-cc-text"
                 >
                   {t(lang, 'reset')}
                 </button>
@@ -562,8 +1070,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onClick={() => onChangeAspectRatio(ar)}
                     className={`py-1 text-[10px] font-mono rounded border transition-colors ${
                       aspectRatio === ar
-                        ? 'bg-[#22222A] border-[#E5A93C] text-white font-semibold'
-                        : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text font-semibold'
+                        : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                     }`}
                   >
                     {ar === 'free' ? (lang === 'tr' ? 'Srb' : 'Free') : ar}
@@ -571,14 +1079,60 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ))}
               </div>
 
+              {aspectRatio === '9:16' && (
+                <div className="space-y-1.5 pt-1 border-t border-cc-border">
+                  <p className="text-[10px] font-medium text-cc-muted">
+                    {lang === 'tr' ? '9:16 Dikey Düzen' : '9:16 Vertical Layout'}
+                  </p>
+                  <div className="grid grid-cols-2 gap-1">
+                    {(
+                      [
+                        { id: 'auto_speaker', tr: 'Aktif Konuşmacı', en: 'Active Speaker' },
+                        { id: 'blurred_fill', tr: 'Bulanık Dolgu', en: 'Blurred Fill' },
+                        { id: 'split_top_face', tr: 'Üst Yüz / Alt İçerik', en: 'Top Face Split' },
+                        { id: 'split_bottom_face', tr: 'Alt Yüz / Üst İçerik', en: 'Bottom Face Split' },
+                        { id: 'pip_circle', tr: 'Yuvarlak PiP', en: 'Circle PiP' },
+                      ] as const
+                    ).map((preset) => {
+                      const active = (cropFrame.verticalLayout ?? 'auto_speaker') === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => onUpdateCropFrame({ verticalLayout: preset.id })}
+                          className={`py-1 px-1.5 text-[10px] font-medium rounded border transition-colors truncate ${
+                            active
+                              ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                              : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                          }`}
+                        >
+                          {lang === 'tr' ? preset.tr : preset.en}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <label className="flex items-center gap-2 text-[11px] text-cc-secondary cursor-pointer pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={!!cropFrame.showSafeZones}
+                      onChange={(e) => onUpdateCropFrame({ showSafeZones: e.target.checked })}
+                      className="accent-[#34D399]"
+                    />
+                    {lang === 'tr'
+                      ? 'Güvenli Çerçeve Rehberi (Yalnızca Önizleme)'
+                      : 'Safe-Frame Guide (Preview Only)'}
+                  </label>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
                   onClick={() => onUpdateCropFrame({ fitMode: 'fill' })}
                   className={`py-1.5 text-[11px] font-medium rounded border transition-colors ${
                     cropFrame.fitMode === 'fill'
-                      ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                      : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                      ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                      : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                   }`}
                 >
                   {t(lang, 'fitModeFill')}
@@ -588,8 +1142,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   onClick={() => onUpdateCropFrame({ fitMode: 'fit' })}
                   className={`py-1.5 text-[11px] font-medium rounded border transition-colors ${
                     cropFrame.fitMode === 'fit'
-                      ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                      : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                      ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                      : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                   }`}
                 >
                   {t(lang, 'fitModeFit')}
@@ -602,7 +1156,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 className={`w-full flex items-center justify-center gap-1.5 py-1.5 text-[11px] font-medium rounded border transition-colors ${
                   cropOverlayOpen
                     ? 'bg-[#E5A93C] border-[#E5A93C] text-[#09090B] font-semibold'
-                    : 'bg-[#1B1B21] border-[#2A2A32] text-[#E4E4E7] hover:bg-[#24242C]'
+                    : 'bg-cc-subtle border-cc-border text-cc-secondary hover:bg-cc-hover'
                 }`}
               >
                 <Crop className="w-3.5 h-3.5" />
@@ -630,7 +1184,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <SliderRow
                 label={lang === 'tr' ? 'Kadraj Yakınlaşma' : 'Crop Zoom'}
                 value={cropFrame.zoom}
-                min={1}
+                min={0.6}
                 max={2.5}
                 step={0.02}
                 display={`${cropFrame.zoom.toFixed(2)}×`}
@@ -638,11 +1192,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               />
 
               {/* Real MediaPipe BlazeFace Neural Face & Speaker Tracking */}
-              <div className="pt-2.5 mt-2 border-t border-[#242429] space-y-2">
+              <div className="pt-2.5 mt-2 border-t border-cc-border space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <ScanFace className="w-3.5 h-3.5 text-[#2FB37E]" />
-                    <span className="text-[11px] font-semibold text-[#F4F4F5]">
+                    <span className="text-[11px] font-semibold text-cc-text">
                       {lang === 'tr' ? 'Yüz & Konuşan Kamera Takibi' : 'Face & Speaker Camera Track'}
                     </span>
                   </div>
@@ -650,7 +1204,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <button
                       type="button"
                       onClick={onClearFaceTracking}
-                      className="text-[10px] text-[#8E8E98] hover:text-[#FCA5A5]"
+                      className="text-[10px] text-cc-muted hover:text-rose-700 dark:text-rose-300"
                     >
                       {lang === 'tr' ? 'Sıfırla' : 'Clear'}
                     </button>
@@ -671,8 +1225,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onClick={() => onUpdateCropFrame({ trackingMode: m.id })}
                       className={`py-1 text-[10px] font-medium rounded border transition-colors ${
                         cropFrame.trackingMode === m.id
-                          ? 'bg-[#172821] border-[#2FB37E] text-[#6EE7B7]'
-                          : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#2FB37E] text-emerald-700 dark:text-emerald-300'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                       }`}
                     >
                       {lang === 'tr' ? m.tr : m.en}
@@ -699,8 +1253,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }
                       className={`py-1 text-[10px] font-medium rounded border transition-colors ${
                         cropFrame.trackingSmoothing === sm.id
-                          ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                          : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                          ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                       }`}
                     >
                       {lang === 'tr' ? sm.tr : sm.en}
@@ -723,8 +1277,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     });
 
                   return (
-                    <div className="space-y-1.5 bg-[#111114] border border-[#242429] rounded p-2">
-                      <div className="flex items-center justify-between text-[10px] text-[#A1A1AA]">
+                    <div className="space-y-1.5 bg-cc-surface border border-cc-border rounded p-2">
+                      <div className="flex items-center justify-between text-[10px] text-cc-muted">
                         <span className="font-semibold">
                           {lang === 'tr'
                             ? 'Kamera Yumuşatma Parametreleri'
@@ -737,7 +1291,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               smoothingParams: { ...basePreset },
                             })
                           }
-                          className="text-[9px] text-[#8E8E98] hover:text-white"
+                          className="text-[9px] text-cc-muted hover:text-cc-text"
                         >
                           {lang === 'tr' ? 'Varsayılan' : 'Reset'}
                         </button>
@@ -745,35 +1299,35 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <SliderRow
                         label={lang === 'tr' ? 'Yumuşatma (Alpha)' : 'Smoothing (Alpha)'}
                         value={sp.alpha}
-                        min={0.06}
-                        max={0.85}
+                        min={0.05}
+                        max={0.75}
                         step={0.02}
                         display={`${Math.round(sp.alpha * 100)}%`}
                         onChange={(v) => patchSmoothing({ alpha: v })}
                       />
                       <SliderRow
-                        label={lang === 'tr' ? 'Ölü Bölge (Deadzone)' : 'Deadzone'}
+                        label={lang === 'tr' ? 'Tripod Kilidi / Ölü Bölge' : 'Tripod Lock / Deadband'}
                         value={sp.deadzone}
-                        min={0.002}
-                        max={0.08}
-                        step={0.002}
+                        min={0.005}
+                        max={0.12}
+                        step={0.005}
                         display={`${(sp.deadzone * 100).toFixed(1)}%`}
                         onChange={(v) => patchSmoothing({ deadzone: v })}
                       />
                       <SliderRow
                         label={lang === 'tr' ? 'Maks. Pan Hızı' : 'Max Pan Speed'}
                         value={sp.maxPanSpeed}
-                        min={0.2}
+                        min={0.12}
                         max={1.6}
-                        step={0.05}
+                        step={0.04}
                         display={`${sp.maxPanSpeed.toFixed(2)}×`}
                         onChange={(v) => patchSmoothing({ maxPanSpeed: v })}
                       />
                       <SliderRow
-                        label={lang === 'tr' ? 'Konuşan Bekleme' : 'Speaker Hold'}
+                        label={lang === 'tr' ? 'Anti-Flip-Flop Bekleme' : 'Anti-Flip-Flop Hold'}
                         value={sp.speakerHoldSec}
-                        min={0.3}
-                        max={2.5}
+                        min={0.5}
+                        max={4.0}
                         step={0.1}
                         display={`${sp.speakerHoldSec.toFixed(1)}s`}
                         onChange={(v) => patchSmoothing({ speakerHoldSec: v })}
@@ -781,7 +1335,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <SliderRow
                         label={lang === 'tr' ? '9:16 Göz Hizası' : '9:16 Headroom'}
                         value={sp.verticalHeadroom}
-                        min={0.26}
+                        min={0.24}
                         max={0.46}
                         step={0.01}
                         display={`${Math.round(sp.verticalHeadroom * 100)}%`}
@@ -799,7 +1353,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       cropFrame.trackingMode === 'off' ? 'active_speaker' : cropFrame.trackingMode
                     )
                   }
-                  className="w-full flex items-center justify-center gap-1.5 py-1.5 text-[11px] font-semibold rounded border border-[#2FB37E]/60 bg-[#13261F] hover:bg-[#19352A] disabled:opacity-50 text-[#6EE7B7] transition-colors"
+                  className="w-full flex items-center justify-center gap-1.5 py-1.5 text-[11px] font-semibold rounded border border-[#2FB37E]/60 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-50 dark:bg-emerald-950/50 disabled:opacity-50 text-emerald-700 dark:text-emerald-300 transition-colors"
                 >
                   {isScanningFaceTrack ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -815,23 +1369,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
                 {isScanningFaceTrack && (
                   <div className="space-y-1">
-                    <div className="h-1.5 bg-[#09090B] rounded overflow-hidden">
+                    <div className="h-1.5 bg-cc-canvas rounded overflow-hidden">
                       <div
                         className="h-full bg-[#2FB37E] transition-all duration-150"
                         style={{ width: `${Math.max(5, Math.round(faceTrackProgress * 100))}%` }}
                       />
                     </div>
-                    <p className="text-[10px] font-mono text-[#8E8E98] truncate">{faceTrackStage}</p>
+                    <p className="text-[10px] font-mono text-cc-muted truncate">{faceTrackStage}</p>
                   </div>
                 )}
 
                 {cropFrame.focalTrack.length > 0 && !isScanningFaceTrack && (
-                  <div className="space-y-1 bg-[#111114] border border-[#242429] rounded px-2 py-1.5 text-[10px]">
-                    <div className="flex items-center justify-between text-[#A1A1AA]">
+                  <div className="space-y-1 bg-cc-surface border border-cc-border rounded px-2 py-1.5 text-[10px]">
+                    <div className="flex items-center justify-between text-cc-muted">
                       <span className="font-mono text-[#2FB37E]">
                         {cropFrame.focalTrack.length} {lang === 'tr' ? 'kamera noktası' : 'pts'}
                       </span>
-                      <label className="flex items-center gap-1.5 cursor-pointer text-[#D4D4D8]">
+                      <label className="flex items-center gap-1.5 cursor-pointer text-cc-secondary">
                         <input
                           type="checkbox"
                           checked={cropFrame.showTrackingOverlay}
@@ -844,20 +1398,70 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       </label>
                     </div>
                     {cropFrame.trackingEngineLabel && (
-                      <p className="font-mono text-[#71717A] truncate">
+                      <p className="font-mono text-cc-muted truncate">
                         {cropFrame.trackingEngineLabel}
                       </p>
                     )}
+                  </div>
+                )}
+
+                {/* Saved Manual Scene Framing Overrides */}
+                {(cropFrame.manualOverrides?.length ?? 0) > 0 && (
+                  <div className="space-y-1 bg-cc-surface border border-[#E5A93C]/40 rounded p-2">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="font-semibold text-[#FDE68A]">
+                        {lang === 'tr'
+                          ? `Manuel Sahne Kilitleri (${cropFrame.manualOverrides!.length})`
+                          : `Manual Scene Locks (${cropFrame.manualOverrides!.length})`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateCropFrame({ manualOverrides: [] })}
+                        className="text-[9px] text-cc-muted hover:text-rose-700 dark:text-rose-300"
+                      >
+                        {lang === 'tr' ? 'Tümünü Sil' : 'Clear All'}
+                      </button>
+                    </div>
+                    <div className="space-y-1 max-h-28 overflow-y-auto">
+                      {cropFrame.manualOverrides!.map((ov) => (
+                        <div
+                          key={ov.id}
+                          className="flex items-center justify-between gap-1 text-[10px] bg-cc-subtle border border-[#272730] rounded px-1.5 py-1"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onSeek?.(ov.startTime + 0.05)}
+                            className="flex-1 text-left font-mono text-cc-secondary hover:text-amber-600 dark:text-amber-400 truncate"
+                          >
+                            {formatTimecode(ov.startTime)}–{formatTimecode(ov.endTime)} ·{' '}
+                            {ov.zoom.toFixed(2)}×
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateCropFrame({
+                                manualOverrides: (cropFrame.manualOverrides ?? []).filter(
+                                  (m) => m.id !== ov.id
+                                ),
+                              })
+                            }
+                            className="text-cc-muted hover:text-rose-700 dark:text-rose-300 p-0.5"
+                          >
+                            <Trash2 className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
             </div>
 
             {/* Dual Subtitle Display Mode (Original + Translation simultaneously on video) */}
-            <div className="space-y-2 bg-[#16161A] border border-[#242429] rounded-md p-3">
+            <div className="space-y-2 bg-cc-surface border border-cc-border rounded-md p-3">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
-                  <Languages className="w-3.5 h-3.5 text-[#60A5FA]" />
+                <span className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
+                  <Languages className="w-3.5 h-3.5 text-cc-accent-ink" />
                   {lang === 'tr' ? 'Ekranda Altyazı Görünümü' : 'On-Screen Subtitle Mode'}
                 </span>
                 <input
@@ -865,7 +1469,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   title={lang === 'tr' ? 'Çeviri satırı rengi' : 'Translation line color'}
                   value={captionStyle.translationColor || '#93C5FD'}
                   onChange={(e) => onUpdateCaptionStyle({ translationColor: e.target.value })}
-                  className="w-7 h-5 rounded bg-[#111114] border border-[#2C2C35] cursor-pointer"
+                  className="w-7 h-5 rounded bg-cc-surface border border-cc-strong cursor-pointer"
                 />
               </div>
               <div className="grid grid-cols-3 gap-1">
@@ -882,8 +1486,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onClick={() => onUpdateCaptionStyle({ displayMode: mode.id })}
                     className={`py-1.5 px-1 text-[10px] font-medium rounded border transition-colors ${
                       displayMode === mode.id
-                        ? 'bg-[#22222A] border-[#60A5FA] text-white font-semibold'
-                        : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                        ? 'bg-cc-hover border-[#60A5FA] text-cc-text font-semibold'
+                        : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                     }`}
                   >
                     {lang === 'tr' ? mode.tr : mode.en}
@@ -891,7 +1495,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ))}
               </div>
 
-              <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-[#D4D4D8]">
+              <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-cc-secondary">
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
@@ -914,10 +1518,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Harfiyen Scene Mode: Subtitles / Kinetic Typography (5x5) & Procedural Auras (4x5) */}
-            <div className="space-y-2.5 bg-[#16161A] border border-[#242429] rounded-md p-3">
+            <div className="space-y-2.5 bg-cc-surface border border-cc-border rounded-md p-3">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-[#E5A93C]" />
+                <span className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                   {lang === 'tr' ? 'Sahne, Kinetik & Auralar' : 'Scene, Kinetic & Auras'}
                 </span>
               </div>
@@ -936,8 +1540,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onClick={() => onUpdateCaptionStyle({ sceneMode: sm.id })}
                     className={`py-1.5 px-1 text-[10px] font-medium rounded border transition-colors ${
                       (captionStyle.sceneMode ?? 'subtitles') === sm.id
-                        ? 'bg-[#22222A] border-[#E5A93C] text-white font-semibold'
-                        : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text font-semibold'
+                        : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                     }`}
                   >
                     {lang === 'tr' ? sm.tr : sm.en}
@@ -946,8 +1550,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               {(captionStyle.sceneMode ?? 'subtitles') === 'kinetic' && (
-                <div className="space-y-2 pt-1 border-t border-[#242429]">
-                  <p className="text-[10px] text-[#8E8E98]">
+                <div className="space-y-2 pt-1 border-t border-cc-border">
+                  <p className="text-[10px] text-cc-muted">
                     {lang === 'tr' ? 'Kinetik Tipografi Stili' : 'Kinetic Style'}
                   </p>
                   <div className="grid grid-cols-5 gap-1">
@@ -966,8 +1570,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={() => onUpdateCaptionStyle({ kineticStyle: ks.id })}
                         className={`py-1 text-[10px] font-medium rounded border transition-colors ${
                           (captionStyle.kineticStyle ?? 'poster') === ks.id
-                            ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                            : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                            ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                            : 'bg-cc-surface border-cc-border text-cc-muted'
                         }`}
                       >
                         {lang === 'tr' ? ks.tr : ks.en}
@@ -990,8 +1594,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={() => onUpdateCaptionStyle({ kineticPalette: kp.id })}
                         className={`py-1 px-1 flex items-center justify-center gap-1 text-[10px] rounded border transition-colors ${
                           (captionStyle.kineticPalette ?? 'obsidian') === kp.id
-                            ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                            : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                            ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                            : 'bg-cc-surface border-cc-border text-cc-muted'
                         }`}
                       >
                         <span
@@ -1005,8 +1609,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               )}
 
-              <div className="space-y-1.5 pt-1 border-t border-[#242429]">
-                <p className="text-[10px] text-[#8E8E98]">
+              <div className="space-y-1.5 pt-1 border-t border-cc-border">
+                <p className="text-[10px] text-cc-muted">
                   {lang === 'tr' ? 'Arka Plan / Ses Tepkili Aura' : 'Background / Audio Aura'}
                 </p>
                 <div className="grid grid-cols-3 gap-1">
@@ -1026,8 +1630,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onClick={() => onUpdateCaptionStyle({ bgMode: bg.id })}
                       className={`py-1 text-[10px] font-medium rounded border transition-colors ${
                         (captionStyle.bgMode ?? 'video') === bg.id
-                          ? 'bg-[#22222A] border-[#60A5FA] text-white'
-                          : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                          ? 'bg-cc-hover border-[#60A5FA] text-cc-text'
+                          : 'bg-cc-surface border-cc-border text-cc-muted'
                       }`}
                     >
                       {lang === 'tr' ? bg.tr : bg.en}
@@ -1052,8 +1656,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={() => onUpdateCaptionStyle({ auraPalette: ap.id })}
                         className={`py-1 px-1 flex items-center justify-center gap-1 text-[10px] rounded border transition-colors ${
                           (captionStyle.auraPalette ?? 'gece') === ap.id
-                            ? 'bg-[#22222A] border-[#60A5FA] text-white'
-                            : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                            ? 'bg-cc-hover border-[#60A5FA] text-cc-text'
+                            : 'bg-cc-surface border-cc-border text-cc-muted'
                         }`}
                       >
                         <span
@@ -1070,8 +1674,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
             {/* Harfiyen Altyazı Temaları */}
             <div className="space-y-2">
-              <p className="text-[11px] font-medium text-[#D4D4D8] flex items-center gap-1.5">
-                <SlidersHorizontal className="w-3 h-3 text-[#E5A93C]" />
+              <p className="text-[11px] font-medium text-cc-secondary flex items-center gap-1.5">
+                <SlidersHorizontal className="w-3 h-3 text-amber-600 dark:text-amber-400" />
                 {lang === 'tr' ? 'Altyazı Temaları' : 'Caption Themes'}
               </p>
               <div className="grid grid-cols-2 gap-1.5">
@@ -1084,18 +1688,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onClick={() => onUpdateCaptionStyle(theme.patch)}
                       className={`p-2 rounded border text-left transition-colors space-y-1 ${
                         isActive
-                          ? 'bg-[#1D1D24] border-[#E5A93C]'
-                          : 'bg-[#16161A] border-[#242429] hover:border-[#3A3A46]'
+                          ? 'bg-cc-subtle border-[#E5A93C]'
+                          : 'bg-cc-surface border-cc-border hover:border-[#3A3A46]'
                       }`}
                     >
                       <div
                         style={{ backgroundColor: theme.previewBg }}
                         className="h-6 rounded px-1.5 flex items-center justify-center gap-1 text-[10px] font-bold tracking-tight overflow-hidden"
                       >
-                        <span style={{ color: theme.previewText }}>Harf</span>
-                        <span style={{ color: theme.previewAccent }}>iyen</span>
+                        <span style={{ color: theme.previewText }}>Clip</span>
+                        <span style={{ color: theme.previewAccent }}>Cut</span>
                       </div>
-                      <p className="text-[10px] font-medium text-[#D4D4D8] truncate">
+                      <p className="text-[10px] font-medium text-cc-secondary truncate">
                         {lang === 'tr' ? theme.labelTr : theme.labelEn}
                       </p>
                     </button>
@@ -1105,15 +1709,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Typography, Animation, Colors, Stroke & Box */}
-            <div className="space-y-3 pt-2 border-t border-[#242429]">
+            <div className="space-y-3 pt-2 border-t border-cc-border">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-[#D4D4D8]">
+                <span className="text-[11px] font-medium text-cc-secondary">
                   {t(lang, 'fontFamily')}
                 </span>
                 <button
                   type="button"
                   onClick={() => fontInputRef.current?.click()}
-                  className="flex items-center gap-1 text-[11px] text-[#E5A93C] hover:text-[#F5C15C]"
+                  className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400 hover:text-[#F5C15C]"
                 >
                   <Upload className="w-3 h-3" />
                   {t(lang, 'uploadFont')}
@@ -1135,7 +1739,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <select
                 value={captionStyle.fontFamily}
                 onChange={(e) => onUpdateCaptionStyle({ fontFamily: e.target.value })}
-                className="w-full bg-[#16161A] border border-[#27272E] rounded px-2.5 py-1.5 text-xs text-[#F4F4F5] focus:outline-none focus:border-[#3B82F6]"
+                className="w-full bg-cc-surface border border-cc-border rounded px-2.5 py-1.5 text-xs text-cc-text focus:outline-none focus:border-[#3B82F6]"
               >
                 {allFonts.map((f) => (
                   <option key={f} value={f}>
@@ -1145,7 +1749,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </select>
 
               <div className="grid grid-cols-2 gap-2">
-                <div className="grid grid-cols-3 gap-0.5 bg-[#16161A] border border-[#242429] rounded p-0.5">
+                <div className="grid grid-cols-3 gap-0.5 bg-cc-surface border border-cc-border rounded p-0.5">
                   {(
                     [
                       { id: 'none', label: 'Aa' },
@@ -1159,15 +1763,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onClick={() => onUpdateCaptionStyle({ textTransform: c.id })}
                       className={`py-1 text-[10px] font-mono rounded ${
                         captionStyle.textTransform === c.id
-                          ? 'bg-[#2A2A34] text-white font-semibold'
-                          : 'text-[#8E8E98]'
+                          ? 'bg-cc-hover text-cc-text font-semibold'
+                          : 'text-cc-muted'
                       }`}
                     >
                       {c.label}
                     </button>
                   ))}
                 </div>
-                <div className="grid grid-cols-3 gap-0.5 bg-[#16161A] border border-[#242429] rounded p-0.5">
+                <div className="grid grid-cols-3 gap-0.5 bg-cc-surface border border-cc-border rounded p-0.5">
                   {(
                     [
                       { id: 'left', tr: 'Sol', en: 'L' },
@@ -1181,8 +1785,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onClick={() => onUpdateCaptionStyle({ textAlign: al.id })}
                       className={`py-1 text-[10px] rounded ${
                         captionStyle.textAlign === al.id
-                          ? 'bg-[#2A2A34] text-white font-semibold'
-                          : 'text-[#8E8E98]'
+                          ? 'bg-cc-hover text-cc-text font-semibold'
+                          : 'text-cc-muted'
                       }`}
                     >
                       {lang === 'tr' ? al.tr : al.en}
@@ -1240,8 +1844,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onClick={() => onUpdateCaptionStyle({ animation: anim.id })}
                     className={`py-1.5 text-[10px] font-medium rounded border transition-colors ${
                       captionStyle.animation === anim.id
-                        ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                        : 'bg-[#16161A] border-[#242429] text-[#8E8E98]'
+                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                        : 'bg-cc-surface border-cc-border text-cc-muted'
                     }`}
                   >
                     {anim.label}
@@ -1250,31 +1854,31 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               <div className="grid grid-cols-3 gap-2">
-                <label className="space-y-1 text-[10px] text-[#A1A1AA]">
+                <label className="space-y-1 text-[10px] text-cc-muted">
                   <span className="block truncate">{t(lang, 'textColor')}</span>
                   <input
                     type="color"
                     value={captionStyle.textColor}
                     onChange={(e) => onUpdateCaptionStyle({ textColor: e.target.value })}
-                    className="w-full h-7 rounded bg-[#16161A] border border-[#27272E] cursor-pointer"
+                    className="w-full h-7 rounded bg-cc-surface border border-cc-border cursor-pointer"
                   />
                 </label>
-                <label className="space-y-1 text-[10px] text-[#A1A1AA]">
+                <label className="space-y-1 text-[10px] text-cc-muted">
                   <span className="block truncate">{t(lang, 'activeColor')}</span>
                   <input
                     type="color"
                     value={captionStyle.activeColor}
                     onChange={(e) => onUpdateCaptionStyle({ activeColor: e.target.value })}
-                    className="w-full h-7 rounded bg-[#16161A] border border-[#27272E] cursor-pointer"
+                    className="w-full h-7 rounded bg-cc-surface border border-cc-border cursor-pointer"
                   />
                 </label>
-                <label className="space-y-1 text-[10px] text-[#A1A1AA]">
+                <label className="space-y-1 text-[10px] text-cc-muted">
                   <span className="block truncate">{lang === 'tr' ? 'Kenarlık' : 'Stroke'}</span>
                   <input
                     type="color"
                     value={captionStyle.strokeColor}
                     onChange={(e) => onUpdateCaptionStyle({ strokeColor: e.target.value })}
-                    className="w-full h-7 rounded bg-[#16161A] border border-[#27272E] cursor-pointer"
+                    className="w-full h-7 rounded bg-cc-surface border border-cc-border cursor-pointer"
                   />
                 </label>
               </div>
@@ -1289,7 +1893,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onChange={(v) => onUpdateCaptionStyle({ strokeWidth: v })}
               />
 
-              <label className="flex items-center justify-between text-xs text-[#D4D4D8] cursor-pointer">
+              <label className="flex items-center justify-between text-xs text-cc-secondary cursor-pointer">
                 <span>{t(lang, 'captionBgBox')}</span>
                 <input
                   type="checkbox"
@@ -1328,7 +1932,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               )}
 
-              <label className="flex items-center justify-between text-xs text-[#D4D4D8] cursor-pointer">
+              <label className="flex items-center justify-between text-xs text-cc-secondary cursor-pointer">
                 <span>{t(lang, 'captionShadow')}</span>
                 <input
                   type="checkbox"
@@ -1340,9 +1944,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Harfiyen Logo / Watermark Overlay */}
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-2.5">
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
                   <FileImage className="w-3.5 h-3.5 text-[#2FB37E]" />
                   {lang === 'tr' ? 'Logo Yerleşimi' : 'Logo Overlay'}
                 </span>
@@ -1350,7 +1954,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => logoInputRef.current?.click()}
-                    className="text-[10px] font-medium text-[#60A5FA] hover:underline flex items-center gap-1"
+                    className="text-[10px] font-medium text-cc-accent-ink hover:underline flex items-center gap-1"
                   >
                     <Upload className="w-3 h-3" />
                     {lang === 'tr' ? 'Logo Yükle' : 'Upload'}
@@ -1359,7 +1963,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <button
                       type="button"
                       onClick={onClearLogo}
-                      className="text-[10px] text-[#8E8E98] hover:text-[#FCA5A5]"
+                      className="text-[10px] text-cc-muted hover:text-rose-700 dark:text-rose-300"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -1387,9 +1991,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <img
                         src={logoOverlay.dataUrl}
                         alt="logo"
-                        className="w-7 h-7 object-contain rounded bg-[#0E0E12] border border-[#2A2A32] p-0.5 shrink-0"
+                        className="w-7 h-7 object-contain rounded bg-cc-surface border border-cc-border p-0.5 shrink-0"
                       />
-                      <span className="text-[11px] text-[#D4D4D8] truncate">
+                      <span className="text-[11px] text-cc-secondary truncate">
                         {logoOverlay.name || (lang === 'tr' ? 'Logo' : 'Logo')}
                       </span>
                     </div>
@@ -1415,8 +2019,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={() => onUpdateLogoOverlay({ position: c.id })}
                         className={`py-1 text-[10px] rounded border transition-colors ${
                           logoOverlay.position === c.id
-                            ? 'bg-[#22222A] border-[#2FB37E] text-white'
-                            : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                            ? 'bg-cc-hover border-[#2FB37E] text-cc-text'
+                            : 'bg-cc-surface border-cc-border text-cc-muted'
                         }`}
                       >
                         {lang === 'tr' ? c.tr : c.en}
@@ -1441,7 +2045,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   />
                 </div>
               ) : (
-                <p className="text-[10px] text-[#8E8E98]">
+                <p className="text-[10px] text-cc-muted">
                   {lang === 'tr'
                     ? 'PNG, SVG veya WebP logo yükleyip videonun köşesine sabitleyin.'
                     : 'Upload PNG, SVG or WebP logo to pin to any corner.'}
@@ -1455,13 +2059,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {activeTab === 'text' && (
           <div className="space-y-4">
             {/* Harfiyen Subtitle Translation (Simultaneous T2 Channel) */}
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-2.5">
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
-                  <Languages className="w-3.5 h-3.5 text-[#60A5FA]" />
+                <span className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
+                  <Languages className="w-3.5 h-3.5 text-cc-accent-ink" />
                   {lang === 'tr' ? 'Çeviri (Eşzamanlı T2 Kanalı)' : 'Translation (Simultaneous T2)'}
                 </span>
-                <span className="text-[10px] font-mono text-[#8E8E98]">
+                <span className="text-[10px] font-mono text-cc-muted">
                   {(transcriptionLang === 'auto' ? 'OTO' : transcriptionLang.toUpperCase())} →{' '}
                   {targetTranslationLang.toUpperCase()}
                 </span>
@@ -1469,7 +2073,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
-                  <span className="text-[10px] text-[#8E8E98]">
+                  <span className="text-[10px] text-cc-muted">
                     {lang === 'tr' ? 'Hedef Dil' : 'Target Lang'}
                   </span>
                   <select
@@ -1477,7 +2081,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onChange={(e) =>
                       onChangeTargetTranslationLang(e.target.value as TargetLangCode)
                     }
-                    className="w-full bg-[#0E0E12] border border-[#2C2C35] rounded px-2 py-1.5 text-[11px] text-[#F4F4F5] focus:outline-none focus:border-[#3B82F6]"
+                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#3B82F6]"
                   >
                     {SUPPORTED_LANGUAGES.map((l) => (
                       <option key={l.code} value={l.code}>
@@ -1488,7 +2092,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
 
                 <div className="space-y-1">
-                  <span className="text-[10px] text-[#8E8E98]">
+                  <span className="text-[10px] text-cc-muted">
                     {lang === 'tr' ? 'Çeviri Motoru' : 'Engine'}
                   </span>
                   <select
@@ -1496,7 +2100,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onChange={(e) =>
                       onChangeTranslationModel(e.target.value as TranslationModelId)
                     }
-                    className="w-full bg-[#0E0E12] border border-[#2C2C35] rounded px-2 py-1.5 text-[11px] text-[#F4F4F5] focus:outline-none focus:border-[#3B82F6]"
+                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#3B82F6]"
                   >
                     {HARFIYEN_TRANSLATION_MODELS.map((tm) => (
                       <option key={tm.id} value={tm.id}>
@@ -1530,7 +2134,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     type="button"
                     onClick={onClearTranslatedCaptions}
                     title={lang === 'tr' ? 'Çeviriyi Temizle' : 'Clear Translation'}
-                    className="p-2 bg-[#1F1F26] hover:bg-[#2A2A34] border border-[#2F2F38] text-[#A1A1AA] hover:text-[#FCA5A5] rounded-md"
+                    className="p-2 bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-muted hover:text-rose-700 dark:text-rose-300 rounded-md"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -1538,7 +2142,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               {isTranslating && (
-                <div className="h-1.5 bg-[#09090B] rounded-full overflow-hidden">
+                <div className="h-1.5 bg-cc-canvas rounded-full overflow-hidden">
                   <div
                     className="h-full bg-[#60A5FA] transition-all duration-150"
                     style={{ width: `${Math.max(8, translateProgress)}%` }}
@@ -1546,16 +2150,334 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               )}
 
-              <p className="text-[10px] text-[#8E8E98] leading-snug">
+              <p className="text-[10px] text-cc-muted leading-snug">
                 {lang === 'tr'
                   ? 'Çeviri orijinal transkripti silmez; T1 (Transkript) ve T2 (Çeviri) zaman çizelgesinde ve videoda eşzamanlı görünür.'
                   : 'Translation preserves the original transcript; T1 and T2 appear simultaneously on timeline and video.'}
               </p>
+
+              {/* Selected Segment Live Editor (T1 Transcript + T2 Translation) & Segment List with AI Refresh */}
+              {captions.length > 0 && (onUpdateOriginalSegment || onUpdateTranslatedSegment) && (() => {
+                const phraseSegments = groupCaptionWordsIntoPhrases(captions.filter((w) => !w.cut));
+                if (phraseSegments.length === 0) return null;
+
+                const allSegments = phraseSegments.map((seg, idx) => {
+                  const matchedTrWords = translatedCaptions.filter((tw) => {
+                    if (tw.cut) return false;
+                    const mid = (tw.startTime + tw.endTime) * 0.5;
+                    return mid >= seg.startTime - 0.12 && mid <= seg.endTime + 0.12;
+                  });
+                  const trText = matchedTrWords.map((w) => w.text).join(' ').trim();
+                  return {
+                    key: `${idx}_${seg.startTime.toFixed(2)}_${seg.endTime.toFixed(2)}`,
+                    index: idx,
+                    startTime: seg.startTime,
+                    endTime: seg.endTime,
+                    sourceText: seg.text,
+                    trText,
+                  };
+                });
+
+                // Resolve selected segment: manual click or whichever segment is under the playhead
+                const playheadIdx = allSegments.findIndex(
+                  (s) => currentTime >= s.startTime - 0.15 && currentTime <= s.endTime + 0.15
+                );
+                const activeIdx =
+                  selectedSegIdx !== null && selectedSegIdx >= 0 && selectedSegIdx < allSegments.length
+                    ? selectedSegIdx
+                    : playheadIdx >= 0
+                      ? playheadIdx
+                      : 0;
+                const activeSeg = allSegments[activeIdx];
+
+                const scheduleAutoCommit = (
+                  timerKey: string,
+                  fn: () => void,
+                  delayMs = 260
+                ) => {
+                  const existing = segDebounceRef.current[timerKey];
+                  if (existing) window.clearTimeout(existing);
+                  segDebounceRef.current[timerKey] = window.setTimeout(() => {
+                    delete segDebounceRef.current[timerKey];
+                    fn();
+                  }, delayMs);
+                };
+
+                const triggerAiRefresh = async (seg: (typeof allSegments)[number]) => {
+                  if (!onRetranslateSegment) return;
+                  setRetranslatingSegKey(seg.key);
+                  setTrSegmentDrafts((prev) => {
+                    const copy = { ...prev };
+                    delete copy[seg.key];
+                    return copy;
+                  });
+                  try {
+                    await onRetranslateSegment({
+                      startTime: seg.startTime,
+                      endTime: seg.endTime,
+                      sourceText: srcSegmentDrafts[seg.key] ?? seg.sourceText,
+                      currentTranslation: seg.trText,
+                    });
+                  } finally {
+                    setRetranslatingSegKey(null);
+                  }
+                };
+
+                const query = trSegmentFilter.trim().toLocaleLowerCase('tr-TR');
+                const matchedSegments = allSegments.filter(
+                  (s) =>
+                    !query ||
+                    s.sourceText.toLocaleLowerCase('tr-TR').includes(query) ||
+                    s.trText.toLocaleLowerCase('tr-TR').includes(query)
+                );
+
+                const activeSrcVal =
+                  srcSegmentDrafts[activeSeg.key] !== undefined
+                    ? srcSegmentDrafts[activeSeg.key]
+                    : activeSeg.sourceText;
+                const activeTrVal =
+                  trSegmentDrafts[activeSeg.key] !== undefined
+                    ? trSegmentDrafts[activeSeg.key]
+                    : activeSeg.trText;
+                const activeRefreshing = retranslatingSegKey === activeSeg.key;
+
+                return (
+                  <div className="pt-2.5 border-t border-cc-border space-y-2.5">
+                    {/* Selected Segment Direct Auto-Sync Editor */}
+                    <div className="bg-cc-surface border border-[#3B82F6]/45 rounded-md p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[10.5px] font-semibold text-cc-text">
+                          {lang === 'tr'
+                            ? `Seçili Segment (#${activeIdx + 1}/${allSegments.length})`
+                            : `Selected Segment (#${activeIdx + 1}/${allSegments.length})`}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={activeIdx <= 0}
+                            onClick={() => {
+                              const prevIdx = Math.max(0, activeIdx - 1);
+                              setSelectedSegIdx(prevIdx);
+                              onSeek?.(allSegments[prevIdx].startTime);
+                            }}
+                            className="px-1.5 py-0.5 text-[10px] bg-cc-subtle hover:bg-cc-hover disabled:opacity-35 text-cc-secondary rounded"
+                          >
+                            ‹
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSeek?.(activeSeg.startTime)}
+                            className="text-[9.5px] font-mono text-amber-600 dark:text-amber-400 tabular-nums px-1"
+                          >
+                            {formatTimecode(activeSeg.startTime)}–{formatTimecode(activeSeg.endTime)}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={activeIdx >= allSegments.length - 1}
+                            onClick={() => {
+                              const nextIdx = Math.min(allSegments.length - 1, activeIdx + 1);
+                              setSelectedSegIdx(nextIdx);
+                              onSeek?.(allSegments[nextIdx].startTime);
+                            }}
+                            className="px-1.5 py-0.5 text-[10px] bg-cc-subtle hover:bg-cc-hover disabled:opacity-35 text-cc-secondary rounded"
+                          >
+                            ›
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* T1 Transcript Live Textarea */}
+                      {onUpdateOriginalSegment && (
+                        <div className="space-y-0.5">
+                          <span className="text-[9.5px] font-mono text-cc-muted">
+                            {lang === 'tr'
+                              ? `T1 · Transkript (${transcriptionLang === 'auto' ? 'OTO' : transcriptionLang.toUpperCase()})`
+                              : `T1 · Transcript (${transcriptionLang.toUpperCase()})`}
+                          </span>
+                          <textarea
+                            rows={2}
+                            value={activeSrcVal}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              setSrcSegmentDrafts((prev) => ({ ...prev, [activeSeg.key]: next }));
+                              scheduleAutoCommit(`src_${activeSeg.key}`, () => {
+                                onUpdateOriginalSegment(activeSeg.startTime, activeSeg.endTime, next);
+                              });
+                            }}
+                            onBlur={() => {
+                              const val = srcSegmentDrafts[activeSeg.key];
+                              if (val !== undefined) {
+                                setSrcSegmentDrafts((prev) => {
+                                  const c = { ...prev };
+                                  delete c[activeSeg.key];
+                                  return c;
+                                });
+                                onUpdateOriginalSegment(activeSeg.startTime, activeSeg.endTime, val);
+                              }
+                            }}
+                            className="w-full resize-none bg-cc-canvas border border-[#2A2A34] focus:border-[#E5A93C] rounded px-2 py-1 text-[11px] text-cc-text focus:outline-none leading-snug"
+                          />
+                        </div>
+                      )}
+
+                      {/* T2 Translation Live Textarea + AI Refresh Icon */}
+                      {onUpdateTranslatedSegment && (
+                        <div className="space-y-0.5">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[9.5px] font-mono text-sky-700 dark:text-sky-300">
+                              {lang === 'tr'
+                                ? `T2 · Çeviri (${targetTranslationLang.toUpperCase()})`
+                                : `T2 · Translation (${targetTranslationLang.toUpperCase()})`}
+                            </span>
+                            {onRetranslateSegment && (
+                              <button
+                                type="button"
+                                disabled={activeRefreshing}
+                                onClick={() => void triggerAiRefresh(activeSeg)}
+                                title={
+                                  lang === 'tr'
+                                    ? 'AI (Gemini / Ollama) ile bu segmenti yeniden çevir'
+                                    : 'Re-translate this segment with AI (Gemini / Ollama)'
+                                }
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[9.5px] text-cc-accent-ink hover:text-cc-text bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-50 dark:bg-sky-950/50 border border-[#2C4570] rounded transition-colors disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`w-2.5 h-2.5 ${activeRefreshing ? 'animate-spin' : ''}`}
+                                />
+                                {lang === 'tr' ? 'Yeniden Çevir' : 'Re-translate'}
+                              </button>
+                            )}
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={activeTrVal}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              setTrSegmentDrafts((prev) => ({ ...prev, [activeSeg.key]: next }));
+                              scheduleAutoCommit(`tr_${activeSeg.key}`, () => {
+                                onUpdateTranslatedSegment(
+                                  activeSeg.startTime,
+                                  activeSeg.endTime,
+                                  next
+                                );
+                              });
+                            }}
+                            onBlur={() => {
+                              const val = trSegmentDrafts[activeSeg.key];
+                              if (val !== undefined) {
+                                setTrSegmentDrafts((prev) => {
+                                  const c = { ...prev };
+                                  delete c[activeSeg.key];
+                                  return c;
+                                });
+                                onUpdateTranslatedSegment(
+                                  activeSeg.startTime,
+                                  activeSeg.endTime,
+                                  val
+                                );
+                              }
+                            }}
+                            placeholder={
+                              lang === 'tr'
+                                ? 'Çeviri yazın (otomatik kaydedilir) veya ↻ ile AI çevirsin...'
+                                : 'Type translation (auto-saves) or click ↻ for AI...'
+                            }
+                            className="w-full resize-none bg-cc-canvas border border-[#2A2A34] focus:border-[#3B82F6] rounded px-2 py-1 text-[11px] text-sky-700 dark:text-sky-300 placeholder:text-[#52525B] focus:outline-none leading-snug"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* All Segments Quick List with Per-Segment AI Refresh */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold text-cc-muted">
+                          {lang === 'tr'
+                            ? `Tüm Segmentler (${allSegments.length})`
+                            : `All Segments (${allSegments.length})`}
+                        </span>
+                        <span className="text-[9.5px] text-cc-muted">
+                          {lang === 'tr' ? 'Seç · ↻ AI Çevir' : 'Select · ↻ AI'}
+                        </span>
+                      </div>
+
+                      {allSegments.length > 5 && (
+                        <input
+                          type="text"
+                          value={trSegmentFilter}
+                          onChange={(e) => setTrSegmentFilter(e.target.value)}
+                          placeholder={
+                            lang === 'tr' ? 'Segmentlerde ara...' : 'Filter segments...'
+                          }
+                          className="w-full bg-cc-surface border border-cc-border focus:border-[#3B82F6] rounded px-2 py-1 text-[10.5px] text-cc-text placeholder:text-cc-muted focus:outline-none"
+                        />
+                      )}
+
+                      <div className="space-y-1 max-h-56 overflow-y-auto pr-0.5">
+                        {matchedSegments.map((seg) => {
+                          const isSelected = seg.index === activeIdx;
+                          const isRefreshing = retranslatingSegKey === seg.key;
+                          return (
+                            <div
+                              key={seg.key}
+                              onClick={() => {
+                                setSelectedSegIdx(seg.index);
+                                onSeek?.(seg.startTime);
+                              }}
+                              className={`rounded p-1.5 border cursor-pointer transition-colors space-y-0.5 ${
+                                isSelected
+                                  ? 'bg-sky-50 dark:bg-sky-950/50 border-[#3B82F6]'
+                                  : 'bg-cc-surface border-cc-border hover:border-cc-strong'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[9px] font-mono text-cc-muted tabular-nums">
+                                  #{seg.index + 1} · {formatTimecode(seg.startTime)}–
+                                  {formatTimecode(seg.endTime)}
+                                </span>
+                                {onRetranslateSegment && (
+                                  <button
+                                    type="button"
+                                    disabled={isRefreshing}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedSegIdx(seg.index);
+                                      void triggerAiRefresh(seg);
+                                    }}
+                                    title={
+                                      lang === 'tr'
+                                        ? 'AI (Gemini / Ollama) ile yeniden çevir'
+                                        : 'AI re-translate segment'
+                                    }
+                                    className="p-0.5 text-cc-accent-ink hover:text-cc-text hover:bg-sky-50 dark:bg-sky-950/50 rounded transition-colors disabled:opacity-50"
+                                  >
+                                    <RefreshCw
+                                      className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`}
+                                    />
+                                  </button>
+                                )}
+                              </div>
+                              <p className="text-[10px] text-cc-muted truncate">
+                                {srcSegmentDrafts[seg.key] ?? seg.sourceText}
+                              </p>
+                              {(trSegmentDrafts[seg.key] ?? seg.trText) && (
+                                <p className="text-[10.5px] text-sky-700 dark:text-sky-300 truncate">
+                                  {trSegmentDrafts[seg.key] ?? seg.trText}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Timing & Audio Sync Fine Offset + Jump Cut Silences */}
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-2.5">
-              <p className="text-[11px] font-semibold text-[#F4F4F5]">
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
+              <p className="text-[11px] font-semibold text-cc-text">
                 {lang === 'tr' ? 'Zamanlama & Ses Senkronu' : 'Timing & Audio Sync'}
               </p>
 
@@ -1566,7 +2488,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     type="button"
                     disabled={captionsCount === 0}
                     onClick={() => onShiftCaptions(delta)}
-                    className="py-1.5 text-[11px] font-mono bg-[#111114] hover:bg-[#22222A] disabled:opacity-40 border border-[#27272E] text-[#E4E4E7] rounded transition-colors"
+                    className="py-1.5 text-[11px] font-mono bg-cc-surface hover:bg-cc-hover disabled:opacity-40 border border-cc-border text-cc-secondary rounded transition-colors"
                   >
                     {delta > 0 ? `+${delta}s` : `${delta}s`}
                   </button>
@@ -1577,7 +2499,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   onClick={onJumpCutSilences}
-                  className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] text-[#E5A93C] rounded transition-colors whitespace-nowrap"
+                  className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-amber-600 dark:text-amber-400 rounded transition-colors whitespace-nowrap"
                 >
                   <Scissors className="w-3 h-3 shrink-0" />
                   {t(lang, 'jumpCutSilences')}
@@ -1590,7 +2512,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       ? 'Ses dalga formundaki yüksek sesli bölümleri zaman çizelgesinde düzenlenebilir blok olarak işaretler'
                       : 'Marks loud audio intervals as editable blocks on the timeline'
                   }
-                  className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] text-[#D4D4D8] rounded transition-colors whitespace-nowrap"
+                  className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-secondary rounded transition-colors whitespace-nowrap"
                 >
                   <AudioWaveform className="w-3 h-3 shrink-0" />
                   {lang === 'tr' ? 'Ses Aralıklarını İşaretle' : 'Mark Speech Spans'}
@@ -1598,7 +2520,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               <div className="flex items-center justify-between pt-1">
-                <label className="flex items-center gap-1.5 text-[11px] text-[#D4D4D8] cursor-pointer">
+                <label className="flex items-center gap-1.5 text-[11px] text-cc-secondary cursor-pointer">
                   <input
                     type="checkbox"
                     checked={captionStyle.autoPunctuate}
@@ -1612,7 +2534,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <button
                     type="button"
                     onClick={onAddWord}
-                    className="text-[11px] text-[#60A5FA] hover:underline"
+                    className="text-[11px] text-cc-accent-ink hover:underline"
                   >
                     + {t(lang, 'addWord')}
                   </button>
@@ -1620,7 +2542,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <button
                       type="button"
                       onClick={onClearCaptions}
-                      className="text-[11px] text-[#8E8E98] hover:text-[#E5484D]"
+                      className="text-[11px] text-cc-muted hover:text-[#E5484D]"
                     >
                       {t(lang, 'clearCaptions')}
                     </button>
@@ -1630,16 +2552,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Harfiyen Speaker Diarization */}
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-2.5">
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-[#E5A93C]" />
+                <span className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
+                  <Users className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                   {lang === 'tr' ? 'Konuşmacıları Ayır' : 'Speaker Diarization'}
                 </span>
                 <select
                   value={diarizeCount}
                   onChange={(e) => setDiarizeCount(parseInt(e.target.value, 10))}
-                  className="bg-[#0E0E12] border border-[#2C2C35] rounded px-1.5 py-0.5 text-[10px] text-[#F4F4F5]"
+                  className="bg-cc-surface border border-cc-strong rounded px-1.5 py-0.5 text-[10px] text-cc-text"
                 >
                   <option value={0}>{lang === 'tr' ? 'Otomatik' : 'Auto'}</option>
                   <option value={2}>2</option>
@@ -1651,9 +2573,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 type="button"
                 disabled={isDiarizing || captionsCount === 0}
                 onClick={() => onRunDiarization(diarizeCount)}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-medium bg-[#1F1F26] hover:bg-[#2A2A34] disabled:opacity-40 border border-[#2F2F38] text-[#F4F4F5] rounded transition-colors"
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 border border-cc-strong text-cc-text rounded transition-colors"
               >
-                {isDiarizing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Users className="w-3.5 h-3.5 text-[#E5A93C]" />}
+                {isDiarizing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Users className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />}
                 {isDiarizing
                   ? lang === 'tr'
                     ? 'Ses tınısı analiz ediliyor...'
@@ -1665,26 +2587,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
               {speakers.length > 0 && (
                 <div className="space-y-1.5 pt-1">
-                  {speakers.map((spk) => (
-                    <div key={spk.id} className="flex items-center gap-1.5">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: spk.color }}
-                      />
-                      <input
-                        value={spk.name}
-                        onChange={(e) => onRenameSpeaker(spk.id, e.target.value)}
-                        className="flex-1 bg-[#0E0E12] border border-[#2C2C35] rounded px-2 py-1 text-[11px] text-[#F4F4F5] focus:outline-none focus:border-[#E5A93C]"
-                      />
-                    </div>
-                  ))}
+                  {speakers.map((spk) => renderSpeakerVoiceCard(spk))}
                 </div>
               )}
             </div>
 
             {/* Smart Retake & Filler Cleaner + Turkish Number Rules + SRT/VTT Import */}
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-2">
-              <p className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2">
+              <p className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-[#2FB37E]" />
                 {lang === 'tr' ? 'Akıllı Temizlik, Sayılar & SRT' : 'Smart Clean, Numbers & SRT'}
               </p>
@@ -1693,7 +2603,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 type="button"
                 disabled={captionsCount === 0}
                 onClick={onCleanFillersAndRetakes}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-[11px] font-medium bg-[#182420] hover:bg-[#1F302A] disabled:opacity-40 border border-[#2B5948] text-[#6EE7B7] rounded transition-colors"
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-[11px] font-medium bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-50 dark:bg-emerald-950/50 disabled:opacity-40 border border-[#2B5948] text-emerald-700 dark:text-emerald-300 rounded transition-colors"
               >
                 <Scissors className="w-3 h-3 shrink-0" />
                 {lang === 'tr' ? 'Tekrar Çekim & Dolgu Temizle (ııı/eee)' : 'Clean Fillers & Repeated Takes'}
@@ -1704,7 +2614,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   disabled={captionsCount === 0}
                   onClick={() => onApplyNumberRule('tdk')}
-                  className="py-1.5 px-2 text-[10px] font-medium bg-[#111114] hover:bg-[#1F1F26] disabled:opacity-40 border border-[#27272E] text-[#D4D4D8] rounded transition-colors"
+                  className="py-1.5 px-2 text-[10px] font-medium bg-cc-surface hover:bg-cc-subtle disabled:opacity-40 border border-cc-border text-cc-secondary rounded transition-colors"
                 >
                   {lang === 'tr' ? 'TDK (1–9 Yazı / 10+)' : 'Style (1–9 Words)'}
                 </button>
@@ -1712,7 +2622,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   disabled={captionsCount === 0}
                   onClick={() => onApplyNumberRule('digits')}
-                  className="py-1.5 px-2 text-[10px] font-medium bg-[#111114] hover:bg-[#1F1F26] disabled:opacity-40 border border-[#27272E] text-[#D4D4D8] rounded transition-colors"
+                  className="py-1.5 px-2 text-[10px] font-medium bg-cc-surface hover:bg-cc-subtle disabled:opacity-40 border border-cc-border text-cc-secondary rounded transition-colors"
                 >
                   {lang === 'tr' ? 'Hepsi Rakam (1, 2, 3)' : 'All Digits (1, 2, 3)'}
                 </button>
@@ -1721,9 +2631,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <button
                 type="button"
                 onClick={() => srtInputRef.current?.click()}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] text-[#D4D4D8] rounded transition-colors"
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-secondary rounded transition-colors"
               >
-                <Upload className="w-3 h-3 text-[#60A5FA]" />
+                <Upload className="w-3 h-3 text-cc-accent-ink" />
                 {lang === 'tr' ? 'SRT / VTT Altyazı İçe Aktar' : 'Import SRT / VTT Subtitles'}
               </button>
               <input
@@ -1742,9 +2652,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Find & Replace */}
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-2">
-              <p className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
-                <Replace className="w-3.5 h-3.5 text-[#E5A93C]" />
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2">
+              <p className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
+                <Replace className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                 {lang === 'tr' ? 'Bul & Değiştir' : 'Find & Replace'}
               </p>
               <div className="grid grid-cols-2 gap-1.5">
@@ -1752,13 +2662,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   value={findTerm}
                   onChange={(e) => setFindTerm(e.target.value)}
                   placeholder={lang === 'tr' ? 'Bul' : 'Find'}
-                  className="w-full bg-[#0E0E12] border border-[#2C2C35] rounded px-2 py-1.5 text-xs text-[#F4F4F5] focus:outline-none focus:border-[#3B82F6]"
+                  className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-xs text-cc-text focus:outline-none focus:border-[#3B82F6]"
                 />
                 <input
                   value={replaceTerm}
                   onChange={(e) => setReplaceTerm(e.target.value)}
                   placeholder={lang === 'tr' ? 'Değiştir' : 'Replace'}
-                  className="w-full bg-[#0E0E12] border border-[#2C2C35] rounded px-2 py-1.5 text-xs text-[#F4F4F5] focus:outline-none focus:border-[#3B82F6]"
+                  className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-xs text-cc-text focus:outline-none focus:border-[#3B82F6]"
                 />
               </div>
               <button
@@ -1769,23 +2679,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   setFindTerm('');
                   setReplaceTerm('');
                 }}
-                className="w-full py-1.5 text-xs font-medium bg-[#1F1F26] hover:bg-[#2A2A34] disabled:opacity-40 border border-[#2F2F38] text-[#F4F4F5] rounded transition-colors"
+                className="w-full py-1.5 text-xs font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 border border-cc-strong text-cc-text rounded transition-colors"
               >
                 {lang === 'tr' ? 'Tümünü Değiştir' : 'Replace All'}
               </button>
             </div>
 
             {/* Harfiyen Bleep & Censorship */}
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-2.5">
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
                   <ShieldAlert className="w-3.5 h-3.5 text-[#E5484D]" />
                   {lang === 'tr' ? 'Sansür & Bip Ayarları' : 'Bleep & Censorship'}
                 </span>
                 <button
                   type="button"
                   onClick={onAutoScanProfanity}
-                  className="text-[11px] font-medium text-[#E5A93C] hover:underline"
+                  className="text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:underline"
                 >
                   {t(lang, 'autoBleepScan')}
                 </button>
@@ -1807,8 +2717,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onClick={() => onUpdateCaptionStyle({ censorMode: mode.id })}
                     className={`py-1.5 px-2.5 text-xs rounded border text-left transition-colors ${
                       captionStyle.censorMode === mode.id
-                        ? 'bg-[#26181A] border-[#E5484D] text-white'
-                        : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                        ? 'bg-rose-50 dark:bg-rose-950/50 border-[#E5484D] text-white'
+                        : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                     }`}
                   >
                     {mode.label}
@@ -1816,7 +2726,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ))}
               </div>
 
-              <label className="flex items-center justify-between text-xs text-[#D4D4D8] cursor-pointer pt-1">
+              <label className="flex items-center justify-between text-xs text-cc-secondary cursor-pointer pt-1">
                 <span>{t(lang, 'bleepSound')}</span>
                 <input
                   type="checkbox"
@@ -1842,8 +2752,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={() => onUpdateCaptionStyle({ bleepSoundType: bt.id })}
                         className={`py-1 text-[10px] font-medium rounded border transition-colors ${
                           captionStyle.bleepSoundType === bt.id
-                            ? 'bg-[#26181A] border-[#E5484D] text-white'
-                            : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                            ? 'bg-rose-50 dark:bg-rose-950/50 border-[#E5484D] text-white'
+                            : 'bg-cc-surface border-cc-border text-cc-muted'
                         }`}
                       >
                         {lang === 'tr' ? bt.tr : bt.en}
@@ -1865,8 +2775,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
 
               {/* Custom Profanity Dictionary */}
-              <div className="pt-2 border-t border-[#242429] space-y-2">
-                <p className="text-[11px] font-medium text-[#D4D4D8]">
+              <div className="pt-2 border-t border-cc-border space-y-2">
+                <p className="text-[11px] font-medium text-cc-secondary">
                   {lang === 'tr' ? 'Özel Bip Sözlüğü' : 'Custom Bleep Words'}
                 </p>
                 <div className="flex items-center gap-1.5">
@@ -1885,7 +2795,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }
                     }}
                     placeholder={lang === 'tr' ? 'Kelime ekle...' : 'Add word...'}
-                    className="flex-1 bg-[#0E0E12] border border-[#2C2C35] rounded px-2 py-1 text-xs text-[#F4F4F5] focus:outline-none"
+                    className="flex-1 bg-cc-surface border border-cc-strong rounded px-2 py-1 text-xs text-cc-text focus:outline-none"
                   />
                   <button
                     type="button"
@@ -1899,7 +2809,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }
                       setNewBleepWord('');
                     }}
-                    className="p-1.5 bg-[#222228] hover:bg-[#2E2E38] text-white rounded"
+                    className="p-1.5 bg-cc-hover hover:bg-cc-hover text-cc-text rounded"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
@@ -1915,7 +2825,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             customProfanity: captionStyle.customProfanity.filter((item) => item !== w),
                           })
                         }
-                        className="flex items-center gap-1 px-2 py-0.5 bg-[#231417] border border-[#5C242B] text-[#FCA5A5] rounded"
+                        className="flex items-center gap-1 px-2 py-0.5 bg-rose-50 dark:bg-rose-950/50 border border-[#5C242B] text-rose-700 dark:text-rose-300 rounded"
                       >
                         <span>{w}</span>
                         <X className="w-2.5 h-2.5" />
@@ -1928,101 +2838,198 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         )}
 
-        {/* ==================== TAB 3: SESLENDİRME (HARFİYEN INLINE VOICEOVER + MIC) ==================== */}
+        {/* ==================== TAB 3: DUBLAJ / DUBBING (MULTI-PROVIDER AI DUBBING + EMOTION + MIC) ==================== */}
         {activeTab === 'voiceover' && (
-          <div className="space-y-4">
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-3">
-              <div className="space-y-1">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
-                  {lang === 'tr' ? 'SESLENDİRME' : 'VOICEOVER'}
-                </p>
-                <p className="text-[11px] text-[#8E8E98] leading-relaxed">
-                  {lang === 'tr'
-                    ? 'Transkript veya çeviri metnini stüdyo sesiyle yeniden okuyun; üretilen 24kHz WAV kaydı doğrudan A1 kanalına yerleşir.'
-                    : 'Re-voice your transcript or translation with studio AI narration and drop 24kHz WAV straight onto A1.'}
-                </p>
-              </div>
-
-              {/* Single vs Dual Speaker */}
-              <div className="grid grid-cols-2 gap-1 bg-[#111114] border border-[#242429] rounded p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setVoMode('single')}
-                  className={`flex items-center justify-center gap-1 py-1 text-[11px] font-medium rounded transition-colors ${
-                    voMode === 'single' ? 'bg-[#2A2A34] text-white' : 'text-[#8E8E98]'
-                  }`}
-                >
-                  <Volume2 className="w-3 h-3" />
-                  {lang === 'tr' ? 'Tek Konuşmacı' : 'Single'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVoMode('dual')}
-                  className={`flex items-center justify-center gap-1 py-1 text-[11px] font-medium rounded transition-colors ${
-                    voMode === 'dual' ? 'bg-[#2A2A34] text-white' : 'text-[#8E8E98]'
-                  }`}
-                >
-                  <Users className="w-3 h-3" />
-                  {lang === 'tr' ? 'Çift (Podcast)' : 'Dual'}
-                </button>
-              </div>
-
-              {/* Harfiyen Tone Selector: Kalın | Normal | İnce */}
-              <div className="space-y-1">
-                <span className="text-[11px] text-[#A1A1AA]">
-                  {lang === 'tr' ? 'Ton' : 'Tone'}
+          <div className="space-y-3.5">
+            {/* MULTI-PROVIDER ENGINE, MODEL & EMOTION TRANSFER CARD */}
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-cc-text">
+                  {lang === 'tr' ? 'DUBLAJ MOTORU & DUYGU' : 'DUBBING ENGINE & EMOTION'}
                 </span>
-                <div className="grid grid-cols-3 gap-1">
-                  {(
-                    [
-                      { id: 'deep' as const, tr: 'Kalın', en: 'Deep' },
-                      { id: 'normal' as const, tr: 'Normal', en: 'Normal' },
-                      { id: 'bright' as const, tr: 'İnce', en: 'Bright' },
-                    ]
-                  ).map((tn) => (
+                <span className="text-[10px] font-mono text-amber-600 dark:text-amber-400 uppercase">
+                  {dubProvider}
+                </span>
+              </div>
+
+              {/* Provider selector: Edge TR | Türkçe Yerel (EMA) | Gemini | VoxCPM2 | OpenAI | ElevenLabs | Fish AI */}
+              <div className="grid grid-cols-2 gap-1">
+                {DUB_PROVIDER_TABS.map((p) => {
+                  const status = dubProviders.find((s) => s.id === p.id);
+                  const active = dubProvider === p.id;
+                  const ready =
+                    p.id === 'harfiyen_local' || p.id === 'edge' || p.id === 'voxcpm2'
+                      ? true
+                      : status
+                        ? status.configured
+                        : p.id === 'gemini';
+                  return (
                     <button
-                      key={tn.id}
+                      key={p.id}
                       type="button"
-                      onClick={() => setVoTone(tn.id)}
-                      className={`py-1.5 text-[11px] font-medium rounded border transition-colors ${
-                        voTone === tn.id
-                          ? 'bg-[#22222A] border-[#3B82F6] text-white'
-                          : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                      onClick={() => handleSelectDubProvider(p.id)}
+                      className={`flex items-center justify-between px-2 py-1.5 text-[10.5px] font-medium rounded border transition-colors ${
+                        active
+                          ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                       }`}
                     >
-                      {lang === 'tr' ? tn.tr : tn.en}
+                      <span className="truncate">{lang === 'tr' ? p.labelTr : p.labelEn}</span>
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          ready ? 'bg-[#34D399]' : 'bg-[#F59E0B]/70'
+                        }`}
+                      />
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
 
-              {/* Voice Character Select */}
+              {/* Model selector */}
               <div className="space-y-1">
-                <span className="text-[11px] text-[#A1A1AA]">
-                  {lang === 'tr' ? 'Ses Karakteri' : 'Voice'}
+                <span className="text-[10px] text-cc-muted">
+                  {lang === 'tr' ? 'Model' : 'Model'}
                 </span>
                 <select
-                  value={voVoice}
-                  onChange={(e) => setVoVoice(e.target.value as typeof voVoice)}
-                  className="w-full bg-[#0E0E12] border border-[#2C2C35] rounded px-2.5 py-1.5 text-xs text-[#F4F4F5] focus:outline-none focus:border-[#3B82F6]"
+                  value={dubModel}
+                  onChange={(e) => setDubModel(e.target.value)}
+                  className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
                 >
-                  {VOICES.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {lang === 'tr' ? v.tr : v.en}
+                  {(DUB_PROVIDER_MODELS[dubProvider] ?? []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {lang === 'tr' ? m.labelTr : m.labelEn}
                     </option>
                   ))}
                 </select>
               </div>
 
-              {voMode === 'dual' && (
-                <div className="space-y-1">
-                  <span className="text-[11px] text-[#A1A1AA]">
-                    {lang === 'tr' ? '2. Konuşmacı Sesi' : 'Speaker 2 Voice'}
+              {/* Emotion Transfer Chips */}
+              <div className="space-y-1">
+                <span className="text-[10px] text-cc-muted">
+                  {lang === 'tr' ? 'Duygu Aktarımı' : 'Emotion Transfer'}
+                </span>
+                <div className="grid grid-cols-4 gap-1">
+                  {DUB_EMOTIONS.map((emo) => {
+                    const active = dubEmotion === emo.id;
+                    return (
+                      <button
+                        key={emo.id}
+                        type="button"
+                        onClick={() => setDubEmotion(emo.id)}
+                        className={`py-1 px-1 text-[10px] font-medium rounded border truncate transition-colors ${
+                          active
+                            ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C] text-[#FDE68A]'
+                            : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                        }`}
+                        title={lang === 'tr' ? emo.tr : emo.en}
+                      >
+                        {(lang === 'tr' ? emo.tr : emo.en).split(' / ')[0]}
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  type="text"
+                  value={dubCustomStyle}
+                  onChange={(e) => setDubCustomStyle(e.target.value)}
+                  placeholder={
+                    lang === 'tr'
+                      ? 'Özel duygu / üslup notu (örn. maç spikeri, nefes nefese)...'
+                      : 'Custom emotion/delivery note (e.g. sports caster, breathless)...'
+                  }
+                  className="w-full bg-cc-surface border border-cc-border focus:border-[#E5A93C] rounded px-2 py-1 text-[11px] text-cc-text placeholder:text-cc-muted focus:outline-none"
+                />
+              </div>
+
+              {/* Provider-specific settings */}
+              {dubProvider === 'harfiyen_local' && (
+                <div className="space-y-1.5 pt-1 border-t border-cc-border">
+                  <p className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-[#2FB37E]/35 rounded px-2 py-1.5 leading-snug">
+                    {lang === 'tr'
+                      ? 'EMA Lightning 48kHz Türkçe nöral modeli (ONNX/WebGPU) doğrudan tarayıcınızda çalışır — API anahtarı gerektirmez. İlk kullanımda model indirilir ve tarayıcı önbelleğinde saklanır.'
+                      : 'EMA Lightning 48kHz Turkish neural model (ONNX/WebGPU) runs locally in your browser — no API key required. Cached automatically after first download.'}
+                  </p>
+                </div>
+              )}
+
+              {dubProvider === 'edge' && (
+                <div className="space-y-1.5 pt-1 border-t border-cc-border">
+                  <span className="text-[10px] text-cc-muted">
+                    {lang === 'tr' ? 'Türkçe / Çok Dilli Nöral Ses' : 'Neural Voice'}
                   </span>
                   <select
-                    value={voSecondVoice}
-                    onChange={(e) => setVoSecondVoice(e.target.value as typeof voSecondVoice)}
-                    className="w-full bg-[#0E0E12] border border-[#2C2C35] rounded px-2.5 py-1.5 text-xs text-[#F4F4F5] focus:outline-none focus:border-[#3B82F6]"
+                    value={edgeVoiceId}
+                    onChange={(e) => setEdgeVoiceId(e.target.value)}
+                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
+                  >
+                    {EDGE_VOICE_PRESETS.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {lang === 'tr' ? v.tr : v.en}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[10px] text-cc-muted leading-snug">
+                    {lang === 'tr'
+                      ? 'API anahtarı olmadan yüksek kaliteli Türkçe (Ahmet / Emel) ve çok dilli nöral dublaj üretir.'
+                      : 'Free neural Turkish (Ahmet / Emel) and multilingual dubbing with zero API key setup.'}
+                  </p>
+                </div>
+              )}
+
+              {dubProvider === 'openai' && (
+                <div className="space-y-1.5 pt-1 border-t border-cc-border">
+                  <span className="text-[10px] text-cc-muted">
+                    {lang === 'tr' ? 'OpenAI Ses Karakteri' : 'OpenAI Voice'}
+                  </span>
+                  <select
+                    value={openaiVoiceId}
+                    onChange={(e) => setOpenaiVoiceId(e.target.value)}
+                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
+                  >
+                    {OPENAI_VOICE_PRESETS.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {lang === 'tr' ? v.tr : v.en}
+                      </option>
+                    ))}
+                  </select>
+                  {!dubProviders.find((p) => p.id === 'openai')?.configured && (
+                    <p className="text-[10px] text-[#FDE68A] bg-[#E5A93C]/10 border border-[#E5A93C]/30 rounded px-2 py-1">
+                      {lang === 'tr'
+                        ? 'Sunucuda OPENAI_API_KEY tanımlı değil (Settings > Secrets).'
+                        : 'Set OPENAI_API_KEY in server Settings > Secrets.'}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {dubProvider === 'gemini' && (
+                <div className="space-y-2 pt-1 border-t border-cc-border">
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'deep' as const, tr: 'Kalın', en: 'Deep' },
+                        { id: 'normal' as const, tr: 'Normal', en: 'Normal' },
+                        { id: 'bright' as const, tr: 'İnce', en: 'Bright' },
+                      ]
+                    ).map((tn) => (
+                      <button
+                        key={tn.id}
+                        type="button"
+                        onClick={() => setVoTone(tn.id)}
+                        className={`py-1 text-[10px] font-medium rounded border transition-colors ${
+                          voTone === tn.id
+                            ? 'bg-cc-hover border-[#3B82F6] text-cc-text'
+                            : 'bg-cc-surface border-cc-border text-cc-muted'
+                        }`}
+                      >
+                        {lang === 'tr' ? tn.tr : tn.en}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    value={voVoice}
+                    onChange={(e) => setVoVoice(e.target.value as TtsVoiceName)}
+                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#3B82F6]"
                   >
                     {VOICES.map((v) => (
                       <option key={v.id} value={v.id}>
@@ -2033,24 +3040,435 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               )}
 
+              {dubProvider === 'voxcpm2' && (
+                <div className="space-y-2 pt-1 border-t border-cc-border">
+                  <div className="space-y-1">
+                    <span className="text-[10px] text-cc-muted">
+                      {lang === 'tr'
+                        ? 'VoxCPM2 Sunucu Adresi (vLLM-Omni / Tünel)'
+                        : 'VoxCPM2 Endpoint (vLLM-Omni / Tunnel)'}
+                    </span>
+                    <input
+                      type="text"
+                      value={voxcpm2BaseUrl}
+                      onChange={(e) => {
+                        setVoxcpm2BaseUrl(e.target.value);
+                        try {
+                          localStorage.setItem('clipcut_voxcpm2_url', e.target.value);
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                      placeholder="http://127.0.0.1:8000"
+                      className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1 text-[11px] font-mono text-cc-text focus:outline-none focus:border-[#E5A93C]"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={refAudioInputRef}
+                      type="file"
+                      accept="audio/*"
+                      className="hidden"
+                      onChange={(e) => handleUploadInlineRefAudio(e.target.files?.[0] ?? null)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => refAudioInputRef.current?.click()}
+                      className="flex-1 flex items-center justify-center gap-1 py-1.5 px-2 text-[10px] font-medium bg-cc-subtle hover:bg-cc-subtle border border-cc-strong text-cc-secondary rounded truncate"
+                    >
+                      <Upload className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span className="truncate">
+                        {refAudioName
+                          ? refAudioName
+                          : lang === 'tr'
+                            ? 'Ses Klonlama Referansı (Opsiyonel)'
+                            : 'Voice Clone Ref Audio (Optional)'}
+                      </span>
+                    </button>
+                    {refAudioBase64 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRefAudioBase64('');
+                          setRefAudioName('');
+                        }}
+                        className="p-1.5 bg-rose-50 dark:bg-rose-950/50 border border-[#5C242B] text-rose-700 dark:text-rose-300 rounded"
+                        title={lang === 'tr' ? 'Referansı Kaldır' : 'Remove Reference'}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-cc-muted leading-snug">
+                    {lang === 'tr'
+                      ? 'VoxCPM2 duygu komutlarını "(duygu) metin" şeklinde doğal işler. Başlatma: vllm serve openbmb/VoxCPM2 --omni --port 8000'
+                      : 'VoxCPM2 natively renders emotion via "(emotion) text" + zero-shot ref_audio cloning.'}
+                  </p>
+                </div>
+              )}
+
+              {dubProvider === 'elevenlabs' && (
+                <div className="space-y-2 pt-1 border-t border-cc-border">
+                  <select
+                    value={elevenVoiceId}
+                    onChange={(e) => setElevenVoiceId(e.target.value)}
+                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
+                  >
+                    {ELEVENLABS_VOICE_PRESETS.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {lang === 'tr' ? v.tr : v.en}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={elevenCustomId}
+                    onChange={(e) => setElevenCustomId(e.target.value)}
+                    placeholder={
+                      lang === 'tr'
+                        ? 'Özel ElevenLabs Voice ID (opsiyonel)'
+                        : 'Custom ElevenLabs Voice ID (optional)'
+                    }
+                    className="w-full bg-cc-surface border border-cc-border rounded px-2 py-1 text-[11px] font-mono text-cc-text placeholder:text-cc-muted focus:outline-none"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <SliderRow
+                      label={lang === 'tr' ? 'Kararlılık' : 'Stability'}
+                      value={elevenStability}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      display={elevenStability.toFixed(2)}
+                      onChange={setElevenStability}
+                    />
+                    <SliderRow
+                      label={lang === 'tr' ? 'Duygu Vurgusu' : 'Style'}
+                      value={elevenStyle}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      display={elevenStyle.toFixed(2)}
+                      onChange={setElevenStyle}
+                    />
+                  </div>
+                  {!dubProviders.find((p) => p.id === 'elevenlabs')?.configured && (
+                    <p className="text-[10px] text-[#FDE68A] bg-[#E5A93C]/10 border border-[#E5A93C]/30 rounded px-2 py-1">
+                      {lang === 'tr'
+                        ? 'Sunucuda ELEVENLABS_API_KEY tanımlı değil (Settings > Secrets).'
+                        : 'Set ELEVENLABS_API_KEY in server Settings > Secrets.'}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {dubProvider === 'fishaudio' && (
+                <div className="space-y-2 pt-1 border-t border-cc-border">
+                  <input
+                    type="text"
+                    value={fishReferenceId}
+                    onChange={(e) => setFishReferenceId(e.target.value)}
+                    placeholder={
+                      lang === 'tr'
+                        ? 'Fish Audio Model / Reference ID (opsiyonel)'
+                        : 'Fish Audio Reference ID (optional)'
+                    }
+                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1 text-[11px] font-mono text-cc-text placeholder:text-cc-muted focus:outline-none focus:border-[#E5A93C]"
+                  />
+                  <p className="text-[10px] text-cc-muted leading-snug">
+                    {lang === 'tr'
+                      ? 'Seçili duygu [excited], [whisper], [sad] gibi Fish Audio etiketlerine otomatik dönüştürülür.'
+                      : 'Selected emotion maps to native Fish Audio tags like [excited], [whisper], [sad].'}
+                  </p>
+                  {!dubProviders.find((p) => p.id === 'fishaudio')?.configured && (
+                    <p className="text-[10px] text-[#FDE68A] bg-[#E5A93C]/10 border border-[#E5A93C]/30 rounded px-2 py-1">
+                      {lang === 'tr'
+                        ? 'Sunucuda FISH_AUDIO_API_KEY tanımlı değil (Settings > Secrets).'
+                        : 'Set FISH_AUDIO_API_KEY in server Settings > Secrets.'}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* FULL-TRANSCRIPT TIME-ALIGNED DUBBING CARD */}
+            {onDubFullTranscript && (
+              <div className="bg-cc-surface border border-[#E5A93C]/50 rounded-md p-3 space-y-2.5">
+                <div className="space-y-0.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                    {lang === 'tr' ? 'TÜM TRANSKRİPTİ DUBLAJLA' : 'DUB FULL TRANSCRIPT'}
+                  </p>
+                  <p className="text-[11px] text-cc-muted leading-snug">
+                    {lang === 'tr'
+                      ? 'Her cümleyi zaman koduna kilitleyerek seçili motor ve duyguyla tüm transkripti/çeviriyi A1 kanalına dublajlar.'
+                      : 'Dubs every sentence locked to its video timestamp onto Track A1 using the selected engine & emotion.'}
+                  </p>
+                </div>
+
+                {/* Source selector: Original Transcript vs Translation */}
+                <div className="grid grid-cols-2 gap-1 bg-cc-surface border border-cc-border rounded p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setDubSource('original')}
+                    className={`py-1 px-1.5 text-[11px] font-medium rounded transition-colors ${
+                      dubSource === 'original' ? 'bg-cc-hover text-cc-text' : 'text-cc-muted'
+                    }`}
+                  >
+                    {lang === 'tr'
+                      ? `Transkript (${captionsCount})`
+                      : `Transcript (${captionsCount})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={translatedCaptionsCount === 0}
+                    onClick={() => setDubSource('translation')}
+                    className={`py-1 px-1.5 text-[11px] font-medium rounded transition-colors disabled:opacity-40 ${
+                      dubSource === 'translation' ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300' : 'text-cc-muted'
+                    }`}
+                  >
+                    {lang === 'tr'
+                      ? `Çeviri (${translatedCaptionsCount})`
+                      : `Translation (${translatedCaptionsCount})`}
+                  </button>
+                </div>
+
+                {/* Original video audio handling: Mute | Duck 15% | Keep */}
+                <div className="space-y-1">
+                  <span className="text-[10px] text-cc-muted">
+                    {lang === 'tr' ? 'Orijinal Video Sesi' : 'Original Video Audio'}
+                  </span>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'mute' as const, tr: 'Sustur', en: 'Mute' },
+                        { id: 'duck' as const, tr: 'Kıs (%15)', en: 'Duck 15%' },
+                        { id: 'keep' as const, tr: 'Koru', en: 'Keep' },
+                      ]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setDubOriginalAudio(opt.id)}
+                        className={`py-1 text-[10px] font-medium rounded border transition-colors ${
+                          dubOriginalAudio === opt.id
+                            ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                            : 'bg-cc-surface border-cc-border text-cc-muted'
+                        }`}
+                      >
+                        {lang === 'tr' ? opt.tr : opt.en}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Per-speaker voice assignment & video voice cloning directly inside Dubbing tab */}
+                <div className="space-y-1.5 pt-1 border-t border-cc-border">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[10px] font-semibold text-cc-secondary flex items-center gap-1">
+                      <Users className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                      {lang === 'tr'
+                        ? `Konuşmacı Ses Ataması & Klon (${speakers.length})`
+                        : `Speaker Voices & Cloning (${speakers.length})`}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isDiarizing || captionsCount === 0}
+                      onClick={() => onRunDiarization(0)}
+                      className="text-[10px] text-amber-600 dark:text-amber-400 hover:underline disabled:opacity-40"
+                    >
+                      {isDiarizing
+                        ? lang === 'tr'
+                          ? 'Ayrıştırılıyor...'
+                          : 'Detecting...'
+                        : lang === 'tr'
+                          ? 'Konuşmacıları Tespit Et'
+                          : 'Detect Speakers'}
+                    </button>
+                  </div>
+                  {speakers.length > 0 && (
+                    <div className="space-y-1.5">
+                      {speakers.map((spk) => renderSpeakerVoiceCard(spk))}
+                    </div>
+                  )}
+                  {speakers.length > 1 && (
+                    <label className="flex items-center gap-1.5 text-[10.5px] text-cc-secondary cursor-pointer pt-0.5">
+                      <input
+                        type="checkbox"
+                        checked={dubAutoMultiSpeaker}
+                        onChange={(e) => setDubAutoMultiSpeaker(e.target.checked)}
+                        className="accent-[#E5A93C]"
+                      />
+                      {lang === 'tr'
+                        ? `${speakers.length} konuşmacıya otomatik ayrı ses uygula`
+                        : `Auto-assign distinct voices to ${speakers.length} speakers`}
+                    </label>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={
+                      isDubbingTranscript ||
+                      (dubSource === 'original' ? captionsCount === 0 : translatedCaptionsCount === 0)
+                    }
+                    onClick={() =>
+                      onDubFullTranscript({
+                        ...buildCurrentDubOptions(),
+                        source: dubSource,
+                        autoMultiSpeaker: dubAutoMultiSpeaker,
+                        originalAudioHandling: dubOriginalAudio,
+                      })
+                    }
+                    className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#E5A93C] hover:bg-[#F5C15C] disabled:opacity-40 text-[#09090B] rounded-md transition-colors"
+                  >
+                    {isDubbingTranscript ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <AudioLines className="w-3.5 h-3.5" />
+                    )}
+                    {isDubbingTranscript
+                      ? lang === 'tr'
+                        ? 'Dublaj Üretiliyor...'
+                        : 'Dubbing Transcript...'
+                      : lang === 'tr'
+                        ? `Tümünü Dublajla (${dubProvider})`
+                        : `Dub All Lines (${dubProvider})`}
+                  </button>
+                  {isDubbingTranscript && onCancelFullTranscriptDub && (
+                    <button
+                      type="button"
+                      onClick={onCancelFullTranscriptDub}
+                      className="px-2.5 py-2 text-[11px] font-medium bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-50 dark:bg-rose-950/50 border border-[#5C242B] text-rose-700 dark:text-rose-300 rounded-md"
+                    >
+                      {lang === 'tr' ? 'İptal' : 'Cancel'}
+                    </button>
+                  )}
+                </div>
+
+                {isDubbingTranscript && dubbingProgress && (
+                  <div className="space-y-1 bg-cc-surface border border-cc-border rounded p-2">
+                    <div className="flex items-center justify-between text-[10px] text-cc-secondary">
+                      <span className="truncate">{dubbingProgress.stage}</span>
+                      <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400 shrink-0 ml-1">
+                        {Math.round(
+                          (dubbingProgress.completed / Math.max(1, dubbingProgress.total)) * 100
+                        )}
+                        %
+                      </span>
+                    </div>
+                    <div className="h-1 bg-cc-subtle rounded overflow-hidden">
+                      <div
+                        className="h-full bg-[#E5A93C] transition-all duration-200"
+                        style={{
+                          width: `${Math.max(
+                            6,
+                            Math.round(
+                              (dubbingProgress.completed / Math.max(1, dubbingProgress.total)) * 100
+                            )
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    {dubbingProgress.currentText && (
+                      <p className="text-[10px] text-cc-muted truncate">
+                        “{dubbingProgress.currentText}”
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {dubbingError && (
+                  <p className="text-[11px] text-rose-700 dark:text-rose-300 bg-[#E5484D]/10 border border-[#E5484D]/35 rounded px-2 py-1.5">
+                    {dubbingError}
+                  </p>
+                )}
+
+                {dubbedPreviewUrl && !isDubbingTranscript && (
+                  <div className="bg-cc-surface border border-[#2FB37E]/40 rounded p-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-1 text-[10px]">
+                      <span className="text-emerald-700 dark:text-emerald-300 font-medium truncate">
+                        {dubbedMeta || (lang === 'tr' ? 'A1 Dublaj Hazır' : 'A1 Dub Ready')}
+                      </span>
+                      <a
+                        href={dubbedPreviewUrl}
+                        download={`ClipCut_Dublaj_${dubProvider}.wav`}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 bg-cc-subtle border border-cc-strong text-cc-secondary rounded shrink-0"
+                      >
+                        <Download className="w-2.5 h-2.5" />
+                        WAV
+                      </a>
+                    </div>
+                    <audio src={dubbedPreviewUrl} controls className="w-full h-7" />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* CUSTOM SCRIPT DUBBING CARD */}
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-cc-muted">
+                {lang === 'tr' ? 'SERBEST METİN DUBLAJI' : 'CUSTOM SCRIPT DUBBING'}
+              </p>
+
+              {/* Single vs Dual Speaker (Gemini) */}
+              {dubProvider === 'gemini' && (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-1 bg-cc-surface border border-cc-border rounded p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setVoMode('single')}
+                      className={`flex items-center justify-center gap-1 py-1 text-[11px] font-medium rounded transition-colors ${
+                        voMode === 'single' ? 'bg-cc-hover text-cc-text' : 'text-cc-muted'
+                      }`}
+                    >
+                      <Volume2 className="w-3 h-3" />
+                      {lang === 'tr' ? 'Tek Konuşmacı' : 'Single'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVoMode('dual')}
+                      className={`flex items-center justify-center gap-1 py-1 text-[11px] font-medium rounded transition-colors ${
+                        voMode === 'dual' ? 'bg-cc-hover text-cc-text' : 'text-cc-muted'
+                      }`}
+                    >
+                      <Users className="w-3 h-3" />
+                      {lang === 'tr' ? 'Çift (Podcast)' : 'Dual'}
+                    </button>
+                  </div>
+                  {voMode === 'dual' && (
+                    <select
+                      value={voSecondVoice}
+                      onChange={(e) => setVoSecondVoice(e.target.value as TtsVoiceName)}
+                      className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#3B82F6]"
+                    >
+                      {VOICES.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {lang === 'tr' ? `2. Ses · ${v.tr}` : `Voice 2 · ${v.en}`}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+
               {/* Quick Fill from Transcript or Translation */}
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   disabled={!existingTranscriptText.trim()}
                   onClick={() => setVoText(existingTranscriptText.trim())}
-                  className="flex-1 flex items-center justify-center gap-1 py-1 px-2 text-[10px] font-medium bg-[#18181C] hover:bg-[#22222A] disabled:opacity-40 border border-[#27272E] text-[#D4D4D8] rounded"
+                  className="flex-1 flex items-center justify-center gap-1 py-1 px-2 text-[10px] font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 border border-cc-border text-cc-secondary rounded"
                 >
-                  <FileText className="w-3 h-3 text-[#E5A93C]" />
+                  <FileText className="w-3 h-3 text-amber-600 dark:text-amber-400" />
                   {lang === 'tr' ? 'Transkripti Al' : 'Use Transcript'}
                 </button>
                 <button
                   type="button"
                   disabled={!existingTranslationText.trim()}
                   onClick={() => setVoText(existingTranslationText.trim())}
-                  className="flex-1 flex items-center justify-center gap-1 py-1 px-2 text-[10px] font-medium bg-[#18181C] hover:bg-[#22222A] disabled:opacity-40 border border-[#27272E] text-[#93C5FD] rounded"
+                  className="flex-1 flex items-center justify-center gap-1 py-1 px-2 text-[10px] font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 border border-cc-border text-sky-700 dark:text-sky-300 rounded"
                 >
-                  <Languages className="w-3 h-3 text-[#60A5FA]" />
+                  <Languages className="w-3 h-3 text-cc-accent-ink" />
                   {lang === 'tr' ? 'Çeviriyi Al' : 'Use Translation'}
                 </button>
               </div>
@@ -2061,19 +3479,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onChange={(e) => setVoText(e.target.value)}
                 placeholder={
                   lang === 'tr'
-                    ? 'Seslendirilecek metni yazın veya yukarıdan transkripti alın...'
-                    : 'Type voiceover script or load from transcript above...'
+                    ? 'Dublaj metnini yazın veya yukarıdan transkripti alın...'
+                    : 'Type dubbing script or load from transcript above...'
                 }
-                className="w-full bg-[#0E0E12] border border-[#2C2C35] focus:border-[#3B82F6] rounded p-2.5 text-xs text-[#F4F4F5] placeholder:text-[#5A5A64] focus:outline-none resize-none"
+                className="w-full bg-cc-surface border border-cc-strong focus:border-[#3B82F6] rounded p-2.5 text-xs text-cc-text placeholder:text-cc-muted focus:outline-none resize-none"
               />
 
-              {voMode === 'dual' && (
+              {dubProvider === 'gemini' && voMode === 'dual' && (
                 <textarea
                   rows={2}
                   value={voSecondText}
                   onChange={(e) => setVoSecondText(e.target.value)}
                   placeholder={lang === 'tr' ? '2. konuşmacı yanıtı...' : 'Speaker 2 response...'}
-                  className="w-full bg-[#0E0E12] border border-[#2C2C35] focus:border-[#3B82F6] rounded p-2 text-xs text-[#F4F4F5] placeholder:text-[#5A5A64] focus:outline-none resize-none"
+                  className="w-full bg-cc-surface border border-cc-strong focus:border-[#3B82F6] rounded p-2 text-xs text-cc-text placeholder:text-cc-muted focus:outline-none resize-none"
                 />
               )}
 
@@ -2081,7 +3499,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   onClick={handleBrowserSpeak}
-                  className="flex items-center justify-center gap-1 px-2.5 py-2 text-[11px] font-medium bg-[#18181C] hover:bg-[#22222A] border border-[#27272E] text-[#D4D4D8] rounded-md"
+                  className="flex items-center justify-center gap-1 px-2.5 py-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-secondary rounded-md"
                 >
                   {voBrowserSpeaking ? (
                     <Square className="w-3 h-3 fill-current text-[#E5484D]" />
@@ -2106,21 +3524,21 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       ? 'Üretiliyor...'
                       : 'Generating...'
                     : lang === 'tr'
-                      ? 'Seslendir (WAV)'
-                      : 'Voiceover (WAV)'}
+                      ? 'Dublaj Üret'
+                      : 'Generate Dub'}
                 </button>
               </div>
 
               {voError && (
-                <p className="text-[11px] text-[#FCA5A5] bg-[#E5484D]/10 border border-[#E5484D]/35 rounded px-2 py-1.5">
+                <p className="text-[11px] text-rose-700 dark:text-rose-300 bg-[#E5484D]/10 border border-[#E5484D]/35 rounded px-2 py-1.5">
                   {voError}
                 </p>
               )}
 
               {voUrl && voBlob && (
-                <div className="bg-[#111114] border border-[#3B82F6]/50 rounded p-2.5 space-y-2">
+                <div className="bg-cc-surface border border-[#3B82F6]/50 rounded p-2.5 space-y-2">
                   <audio src={voUrl} controls className="w-full h-8" />
-                  <label className="flex items-center gap-1.5 text-[11px] text-[#D4D4D8] cursor-pointer">
+                  <label className="flex items-center gap-1.5 text-[11px] text-cc-secondary cursor-pointer">
                     <input
                       type="checkbox"
                       checked={voSyncCaptions}
@@ -2132,11 +3550,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <div className="flex items-center gap-1.5">
                     <a
                       href={voUrl}
-                      download={`Harfiyen_${voVoice}.wav`}
-                      className="flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] bg-[#1F1F26] border border-[#2F2F38] text-[#D4D4D8] rounded"
+                      download={`ClipCut_Dublaj_${dubProvider}.${voBlob.type.includes('mpeg') ? 'mp3' : 'wav'}`}
+                      className="flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] bg-cc-subtle border border-cc-strong text-cc-secondary rounded"
                     >
                       <Download className="w-3 h-3" />
-                      WAV
+                      {voBlob.type.includes('mpeg') ? 'MP3' : 'WAV'}
                     </a>
                     <button
                       type="button"
@@ -2144,7 +3562,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       className="flex-1 flex items-center justify-center gap-1 py-1.5 text-[11px] font-semibold bg-[#E5A93C] hover:bg-[#F5C15C] text-[#09090B] rounded"
                     >
                       <Plus className="w-3.5 h-3.5" />
-                      {lang === 'tr' ? "A1 Kanalına Ekle" : 'Add to Track A1'}
+                      {lang === 'tr' ? 'A1 Kanalına Ekle' : 'Add to Track A1'}
                     </button>
                   </div>
                 </div>
@@ -2152,8 +3570,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Microphone Recording & Live Dictation */}
-            <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-2.5">
-              <p className="text-[11px] font-semibold text-[#F4F4F5]">
+            <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
+              <p className="text-[11px] font-semibold text-cc-text">
                 {lang === 'tr' ? 'Mikrofon Kaydı & Canlı Dikte' : 'Microphone & Live Dictation'}
               </p>
               <div className="grid grid-cols-2 gap-1.5">
@@ -2163,7 +3581,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   className={`flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-medium rounded border transition-colors ${
                     isRecordingMic
                       ? 'bg-[#E5484D] border-[#E5484D] text-white'
-                      : 'bg-[#1F1F26] hover:bg-[#2A2A34] border-[#2F2F38] text-[#F4F4F5]'
+                      : 'bg-cc-subtle hover:bg-cc-hover border-cc-strong text-cc-text'
                   }`}
                 >
                   {isRecordingMic ? (
@@ -2183,14 +3601,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   onClick={onToggleLiveDictate}
                   className={`flex items-center justify-center gap-1.5 py-2 px-2 text-xs font-medium rounded border transition-colors ${
                     isLiveDictating
-                      ? 'bg-[#E5484D]/20 border-[#E5484D] text-[#FCA5A5]'
-                      : 'bg-[#1F1F26] hover:bg-[#2A2A34] border-[#2F2F38] text-[#F4F4F5]'
+                      ? 'bg-[#E5484D]/20 border-[#E5484D] text-rose-700 dark:text-rose-300'
+                      : 'bg-cc-subtle hover:bg-cc-hover border-cc-strong text-cc-text'
                   }`}
                 >
                   {isLiveDictating ? (
                     <MicOff className="w-3.5 h-3.5" />
                   ) : (
-                    <Mic className="w-3.5 h-3.5 text-[#60A5FA]" />
+                    <Mic className="w-3.5 h-3.5 text-cc-accent-ink" />
                   )}
                   {isLiveDictating ? t(lang, 'stopDictate') : t(lang, 'liveDictateLocal')}
                 </button>
@@ -2198,7 +3616,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
               {isRecordingMic && (
                 <div className="space-y-1">
-                  <div className="h-1.5 bg-[#09090B] rounded-full overflow-hidden">
+                  <div className="h-1.5 bg-cc-canvas rounded-full overflow-hidden">
                     <div
                       className="h-full bg-[#E5484D] transition-all duration-75"
                       style={{
@@ -2206,13 +3624,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }}
                     />
                   </div>
-                  <p className="text-[10px] font-mono text-[#FCA5A5]">
+                  <p className="text-[10px] font-mono text-rose-700 dark:text-rose-300">
                     {lang === 'tr' ? 'REC · A1 kanalına kaydediliyor...' : 'REC · Recording to A1...'}
                   </p>
                 </div>
               )}
 
-              <label className="flex items-center gap-1.5 text-[11px] text-[#A1A1AA] cursor-pointer">
+              <label className="flex items-center gap-1.5 text-[11px] text-cc-muted cursor-pointer">
                 <input
                   type="checkbox"
                   checked={autoTranscribeAfterRecord}
@@ -2227,14 +3645,375 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         )}
 
-        {/* ==================== TAB 4: KURGU (14 GEÇİŞ + FADE EĞRİLERİ, RENK/LUT, HIZ, MEDYA) ==================== */}
+        {/* ==================== TAB 3: GEÇİŞLER (DEDICATED TRANSITIONS TAB — START / END / BOTH) ==================== */}
+        {activeTab === 'transitions' &&
+          (() => {
+            const getLabel = (trId: TransitionType) => {
+              const found = TRANSITION_OPTIONS.find((o) => o.id === trId);
+              if (!found) return trId;
+              return lang === 'tr' ? found.labelTr : found.labelEn;
+            };
+            const filteredTransitions =
+              transitionCategory === 'all'
+                ? TRANSITION_OPTIONS
+                : TRANSITION_OPTIONS.filter(
+                    (o) => o.id === 'none' || o.category === transitionCategory
+                  );
+
+            if (!selectedClip || selectedClip.type === 'audio') {
+              return (
+                <div className="bg-cc-surface border border-cc-border rounded-md p-5 text-center space-y-2">
+                  <Sparkles className="w-5 h-5 text-amber-600 dark:text-amber-400 mx-auto opacity-80" />
+                  <p className="text-xs font-medium text-cc-secondary">
+                    {lang === 'tr' ? 'Video Geçişleri' : 'Video Transitions'}
+                  </p>
+                  <p className="text-[11px] text-cc-muted leading-relaxed">
+                    {lang === 'tr'
+                      ? 'Giriş veya çıkış geçişi uygulamak için zaman çizelgesinden bir video, görsel, metin veya solid klibi seçin.'
+                      : 'Select a video, image, text, or solid clip on the timeline to apply Start (In) and End (Out) transitions.'}
+                  </p>
+                </div>
+              );
+            }
+
+            const applyTransitionChoice = (trId: TransitionType) => {
+              if (transitionTarget === 'in') {
+                onUpdateClip(selectedClip.id, { transitionIn: trId });
+              } else if (transitionTarget === 'out') {
+                onUpdateClip(selectedClip.id, { transitionOut: trId });
+              } else {
+                onUpdateClip(selectedClip.id, { transitionIn: trId, transitionOut: trId });
+              }
+            };
+
+            return (
+              <div className="space-y-4">
+                {/* Active Selected Clip & Current Start / End Transition Summary */}
+                <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-semibold text-cc-text truncate">
+                        {selectedClip.name}
+                      </p>
+                      <p className="text-[10px] font-mono text-cc-muted">
+                        {selectedClip.trackId} · {selectedClip.duration.toFixed(1)}s
+                      </p>
+                    </div>
+                    {(selectedClip.transitionIn !== 'none' ||
+                      selectedClip.transitionOut !== 'none') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateClip(selectedClip.id, {
+                            transitionIn: 'none',
+                            transitionOut: 'none',
+                            fadeIn: 0,
+                            fadeOut: 0,
+                          })
+                        }
+                        className="flex items-center gap-1 px-2 py-1 text-[10px] text-cc-muted hover:text-cc-text bg-cc-subtle border border-cc-strong rounded transition-colors shrink-0"
+                      >
+                        <RotateCcw className="w-2.5 h-2.5" />
+                        {t(lang, 'reset')}
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Visual Clip Endpoints Diagram (Start In <-> End Out) */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setTransitionTarget('in')}
+                      className={`p-2 rounded border text-left transition-colors ${
+                        transitionTarget === 'in'
+                          ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C] text-white'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:border-[#3A3A46]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[9px] font-mono uppercase tracking-wider">
+                        <span className="text-amber-600 dark:text-amber-400">
+                          {lang === 'tr' ? 'BAŞLANGIÇ (IN)' : 'START (IN)'}
+                        </span>
+                        {selectedClip.transitionIn !== 'none' && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUpdateClip(selectedClip.id, { transitionIn: 'none' });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.stopPropagation();
+                                onUpdateClip(selectedClip.id, { transitionIn: 'none' });
+                              }
+                            }}
+                            className="text-cc-muted hover:text-rose-700 dark:text-rose-300 px-0.5"
+                          >
+                            ×
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] font-medium truncate mt-0.5 text-cc-text">
+                        {getLabel(selectedClip.transitionIn)}
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setTransitionTarget('out')}
+                      className={`p-2 rounded border text-left transition-colors ${
+                        transitionTarget === 'out'
+                          ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-white'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:border-[#3A3A46]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[9px] font-mono uppercase tracking-wider">
+                        <span className="text-[#38BDF8]">
+                          {lang === 'tr' ? 'BİTİŞ (OUT)' : 'END (OUT)'}
+                        </span>
+                        {selectedClip.transitionOut !== 'none' && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUpdateClip(selectedClip.id, { transitionOut: 'none' });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.stopPropagation();
+                                onUpdateClip(selectedClip.id, { transitionOut: 'none' });
+                              }
+                            }}
+                            className="text-cc-muted hover:text-rose-700 dark:text-rose-300 px-0.5"
+                          >
+                            ×
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] font-medium truncate mt-0.5 text-cc-text">
+                        {getLabel(selectedClip.transitionOut)}
+                      </p>
+                    </button>
+                  </div>
+
+                  {/* Target Application Mode: Start / End / Both Ends */}
+                  <div className="grid grid-cols-3 gap-1 bg-cc-surface border border-cc-border rounded p-0.5">
+                    {(
+                      [
+                        { id: 'in' as const, tr: 'Başlangıç', en: 'Start (In)' },
+                        { id: 'out' as const, tr: 'Bitiş', en: 'End (Out)' },
+                        { id: 'both' as const, tr: 'Her İki Uç', en: 'Both Ends' },
+                      ]
+                    ).map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => setTransitionTarget(mode.id)}
+                        className={`py-1 text-[10px] font-medium rounded transition-colors ${
+                          transitionTarget === mode.id
+                            ? mode.id === 'out'
+                              ? 'bg-[#38BDF8] text-[#09090B] font-semibold'
+                              : 'bg-[#E5A93C] text-[#09090B] font-semibold'
+                            : 'text-cc-muted hover:text-cc-text'
+                        }`}
+                      >
+                        {lang === 'tr' ? mode.tr : mode.en}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Categorized Visual Transition Picker */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[11px] font-semibold text-cc-secondary">
+                      {lang === 'tr' ? 'Geçiş Kütüphanesi' : 'Transition Library'}
+                    </span>
+                    <div className="flex items-center gap-0.5 bg-cc-surface border border-cc-border rounded p-0.5">
+                      {(
+                        [
+                          { id: 'all' as TransitionCategory, tr: 'Tümü', en: 'All' },
+                          { id: 'dissolve' as TransitionCategory, tr: 'Erime', en: 'Dissolve' },
+                          { id: 'wipe' as TransitionCategory, tr: 'Süpürme', en: 'Wipe' },
+                          { id: 'dynamic' as TransitionCategory, tr: 'Dinamik', en: 'Dynamic' },
+                        ]
+                      ).map((cat) => (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setTransitionCategory(cat.id)}
+                          className={`px-1.5 py-0.5 text-[9px] font-medium rounded transition-colors ${
+                            transitionCategory === cat.id
+                              ? 'bg-cc-hover text-cc-text'
+                              : 'text-cc-muted hover:text-cc-text'
+                          }`}
+                        >
+                          {lang === 'tr' ? cat.tr : cat.en}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {filteredTransitions.map((tr) => {
+                      const activeIn = selectedClip.transitionIn === tr.id;
+                      const activeOut = selectedClip.transitionOut === tr.id;
+                      const isActiveForTarget =
+                        transitionTarget === 'in'
+                          ? activeIn
+                          : transitionTarget === 'out'
+                            ? activeOut
+                            : activeIn && activeOut;
+
+                      return (
+                        <button
+                          key={tr.id}
+                          type="button"
+                          onClick={() => applyTransitionChoice(tr.id)}
+                          className={`p-2 rounded-md border text-left transition-colors flex items-center gap-2 relative ${
+                            isActiveForTarget
+                              ? transitionTarget === 'out'
+                                ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-white'
+                                : 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C] text-white'
+                              : 'bg-cc-surface border-cc-border text-cc-secondary hover:border-[#3A3A46]'
+                          }`}
+                        >
+                          <TransitionSwatch type={tr.id} />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[11px] font-medium truncate">
+                              {lang === 'tr' ? tr.labelTr : tr.labelEn}
+                            </p>
+                            {tr.id !== 'none' && (activeIn || activeOut) && (
+                              <div className="flex items-center gap-1 mt-0.5">
+                                {activeIn && (
+                                  <span className="text-[8px] font-mono font-bold px-1 rounded bg-[#E5A93C] text-[#09090B]">
+                                    IN
+                                  </span>
+                                )}
+                                {activeOut && (
+                                  <span className="text-[8px] font-mono font-bold px-1 rounded bg-[#38BDF8] text-[#09090B]">
+                                    OUT
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Transition Duration & Fade Curve */}
+                <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                      {lang === 'tr' ? 'Geçiş Süresi & Eğri' : 'Transition Timing & Curve'}
+                    </span>
+                    <span className="text-[10px] font-mono text-amber-600 dark:text-amber-400">
+                      {(selectedClip.transitionDuration ?? 0.55).toFixed(2)}s
+                    </span>
+                  </div>
+
+                  <SliderRow
+                    label={lang === 'tr' ? 'Geçiş Süresi' : 'Transition Duration'}
+                    value={selectedClip.transitionDuration ?? 0.55}
+                    min={0.15}
+                    max={2.5}
+                    step={0.05}
+                    display={`${(selectedClip.transitionDuration ?? 0.55).toFixed(2)}s`}
+                    onChange={(v) => onUpdateClip(selectedClip.id, { transitionDuration: v })}
+                  />
+
+                  <div className="space-y-1.5">
+                    <span className="text-[10px] text-cc-muted">
+                      {lang === 'tr' ? 'Geçiş Eğrisi (Fade Curve)' : 'Transition Fade Curve'}
+                    </span>
+                    <div className="grid grid-cols-4 gap-1">
+                      {FADE_CURVE_OPTIONS.map((fc) => {
+                        const active = (selectedClip.fadeCurve ?? 'ease_in_out') === fc.id;
+                        return (
+                          <button
+                            key={fc.id}
+                            type="button"
+                            onClick={() => onUpdateClip(selectedClip.id, { fadeCurve: fc.id })}
+                            className={`p-1.5 rounded border text-center transition-colors ${
+                              active
+                                ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                                : 'bg-cc-surface border-cc-border text-cc-muted'
+                            }`}
+                          >
+                            <svg viewBox="0 0 60 28" className="w-full h-5 mb-0.5">
+                              <path
+                                d={fc.path}
+                                fill="none"
+                                stroke={active ? '#E5A93C' : '#71717A'}
+                                strokeWidth="2.2"
+                                strokeLinecap="round"
+                              />
+                            </svg>
+                            <span className="text-[9px] block truncate">
+                              {lang === 'tr' ? fc.labelTr : fc.labelEn}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Opacity Fades + Batch Apply to All V1 */}
+                <div className="space-y-3 pt-2 border-t border-cc-border">
+                  <SliderRow
+                    label={t(lang, 'videoFadeIn')}
+                    value={selectedClip.fadeIn}
+                    min={0}
+                    max={2.5}
+                    step={0.1}
+                    display={`${selectedClip.fadeIn.toFixed(1)}s`}
+                    onChange={(v) => onUpdateClip(selectedClip.id, { fadeIn: v })}
+                  />
+                  <SliderRow
+                    label={t(lang, 'videoFadeOut')}
+                    value={selectedClip.fadeOut}
+                    min={0}
+                    max={2.5}
+                    step={0.1}
+                    display={`${selectedClip.fadeOut.toFixed(1)}s`}
+                    onChange={(v) => onUpdateClip(selectedClip.id, { fadeOut: v })}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onApplyTransitionToAllV1(
+                        selectedClip.transitionIn,
+                        selectedClip.transitionOut,
+                        selectedClip.transitionDuration ?? 0.55,
+                        selectedClip.fadeCurve ?? 'ease_in_out'
+                      )
+                    }
+                    className="w-full py-2 px-3 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-amber-600 dark:text-amber-400 rounded-md transition-colors"
+                  >
+                    {lang === 'tr'
+                      ? 'Bu Geçişi Tüm V1 Kliplerine Uygula'
+                      : 'Apply Transition to All V1 Clips'}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+        {/* ==================== TAB 4: KURGU (RENK/LUT, HIZ, MEDYA) ==================== */}
         {activeTab === 'edit' && (
           <div className="space-y-4">
             {/* Compact Sub-Pill Selector for Editroom NLE Tools */}
-            <div className="grid grid-cols-4 gap-1 bg-[#16161A] border border-[#242429] rounded p-0.5">
+            <div className="grid grid-cols-3 gap-1 bg-cc-surface border border-cc-border rounded p-0.5">
               {(
                 [
-                  { id: 'transitions' as const, tr: 'Geçişler', en: 'FX' },
                   { id: 'color' as const, tr: 'Renk', en: 'Color' },
                   { id: 'speed' as const, tr: 'Hız', en: 'Speed' },
                   { id: 'media' as const, tr: `Medya (${assets.length})`, en: `Media (${assets.length})` },
@@ -2246,8 +4025,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   onClick={() => setEditSubSection(sub.id)}
                   className={`py-1 text-[10px] font-medium rounded transition-colors truncate ${
                     editSubSection === sub.id
-                      ? 'bg-[#2A2A34] text-white font-semibold'
-                      : 'text-[#8E8E98] hover:text-white'
+                      ? 'bg-cc-hover text-cc-text font-semibold'
+                      : 'text-cc-muted hover:text-cc-text'
                   }`}
                 >
                   {lang === 'tr' ? sub.tr : sub.en}
@@ -2255,168 +4034,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               ))}
             </div>
 
-            {/* SUB 1: EDITROOM 14 ADVANCED TRANSITIONS + CUSTOM FADE CURVES + BATCH APPLY */}
-            {editSubSection === 'transitions' && (
-              <>
-                {!selectedClip || selectedClip.type === 'audio' ? (
-                  <p className="text-xs text-[#8E8E98] leading-relaxed py-8 text-center">
-                    {t(lang, 'noClipSelected')}
-                  </p>
-                ) : (
-                  <div className="space-y-4">
-                    {/* Transition Duration & Fade Curve */}
-                    <div className="bg-[#16161A] border border-[#242429] rounded-md p-3 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-semibold text-[#F4F4F5] flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5 text-[#E5A93C]" />
-                          {lang === 'tr' ? 'Geçiş Süresi & Eğri' : 'Transition Timing & Curve'}
-                        </span>
-                        <span className="text-[10px] font-mono text-[#E5A93C]">
-                          {(selectedClip.transitionDuration ?? 0.55).toFixed(2)}s
-                        </span>
-                      </div>
-
-                      <SliderRow
-                        label={lang === 'tr' ? 'Geçiş Süresi' : 'Transition Duration'}
-                        value={selectedClip.transitionDuration ?? 0.55}
-                        min={0.15}
-                        max={2.5}
-                        step={0.05}
-                        display={`${(selectedClip.transitionDuration ?? 0.55).toFixed(2)}s`}
-                        onChange={(v) => onUpdateClip(selectedClip.id, { transitionDuration: v })}
-                      />
-
-                      <div className="space-y-1.5">
-                        <span className="text-[10px] text-[#A1A1AA]">
-                          {lang === 'tr' ? 'Editroom Fade Eğrisi' : 'Editroom Fade Curve'}
-                        </span>
-                        <div className="grid grid-cols-4 gap-1">
-                          {FADE_CURVE_OPTIONS.map((fc) => {
-                            const active = (selectedClip.fadeCurve ?? 'ease_in_out') === fc.id;
-                            return (
-                              <button
-                                key={fc.id}
-                                type="button"
-                                onClick={() => onUpdateClip(selectedClip.id, { fadeCurve: fc.id })}
-                                className={`p-1.5 rounded border text-center transition-colors ${
-                                  active
-                                    ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                                    : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
-                                }`}
-                              >
-                                <svg viewBox="0 0 60 28" className="w-full h-5 mb-0.5">
-                                  <path
-                                    d={fc.path}
-                                    fill="none"
-                                    stroke={active ? '#E5A93C' : '#71717A'}
-                                    strokeWidth="2.2"
-                                    strokeLinecap="round"
-                                  />
-                                </svg>
-                                <span className="text-[9px] block truncate">
-                                  {lang === 'tr' ? fc.labelTr : fc.labelEn}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Transition In (14 presets) */}
-                    <div className="space-y-2">
-                      <label className="text-[11px] font-medium text-[#D4D4D8] block">
-                        {t(lang, 'transitionIn')} (14)
-                      </label>
-                      <div className="grid grid-cols-2 gap-1">
-                        {TRANSITION_OPTIONS.map((tr) => (
-                          <button
-                            key={tr.id}
-                            type="button"
-                            onClick={() => onUpdateClip(selectedClip.id, { transitionIn: tr.id })}
-                            className={`py-1.5 px-2 text-[11px] rounded border text-left truncate transition-colors ${
-                              selectedClip.transitionIn === tr.id
-                                ? 'bg-[#22222A] border-[#E5A93C] text-white font-medium'
-                                : 'bg-[#16161A] border-[#242429] text-[#8E8E98] hover:text-white'
-                            }`}
-                          >
-                            {lang === 'tr' ? tr.labelTr : tr.labelEn}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Transition Out (14 presets) */}
-                    <div className="space-y-2 pt-2 border-t border-[#242429]">
-                      <label className="text-[11px] font-medium text-[#D4D4D8] block">
-                        {t(lang, 'transitionOut')} (14)
-                      </label>
-                      <div className="grid grid-cols-2 gap-1">
-                        {TRANSITION_OPTIONS.map((tr) => (
-                          <button
-                            key={tr.id}
-                            type="button"
-                            onClick={() => onUpdateClip(selectedClip.id, { transitionOut: tr.id })}
-                            className={`py-1.5 px-2 text-[11px] rounded border text-left truncate transition-colors ${
-                              selectedClip.transitionOut === tr.id
-                                ? 'bg-[#22222A] border-[#38BDF8] text-white font-medium'
-                                : 'bg-[#16161A] border-[#242429] text-[#8E8E98] hover:text-white'
-                            }`}
-                          >
-                            {lang === 'tr' ? tr.labelTr : tr.labelEn}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Opacity Fades + Batch Apply to All V1 */}
-                    <div className="space-y-3 pt-2 border-t border-[#242429]">
-                      <SliderRow
-                        label={t(lang, 'videoFadeIn')}
-                        value={selectedClip.fadeIn}
-                        min={0}
-                        max={2.5}
-                        step={0.1}
-                        display={`${selectedClip.fadeIn.toFixed(1)}s`}
-                        onChange={(v) => onUpdateClip(selectedClip.id, { fadeIn: v })}
-                      />
-                      <SliderRow
-                        label={t(lang, 'videoFadeOut')}
-                        value={selectedClip.fadeOut}
-                        min={0}
-                        max={2.5}
-                        step={0.1}
-                        display={`${selectedClip.fadeOut.toFixed(1)}s`}
-                        onChange={(v) => onUpdateClip(selectedClip.id, { fadeOut: v })}
-                      />
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onApplyTransitionToAllV1(
-                            selectedClip.transitionIn,
-                            selectedClip.transitionOut,
-                            selectedClip.transitionDuration ?? 0.55,
-                            selectedClip.fadeCurve ?? 'ease_in_out'
-                          )
-                        }
-                        className="w-full py-2 px-3 text-xs font-medium bg-[#1F1F26] hover:bg-[#2A2A34] border border-[#2F2F38] text-[#E5A93C] rounded-md transition-colors"
-                      >
-                        {lang === 'tr'
-                          ? 'Bu Geçişi Tüm V1 Kliplerine Uygula'
-                          : 'Apply Transition to All V1 Clips'}
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </>
-            )}
-
             {/* SUB 2: COLOR GRADING & .CUBE LUT */}
             {editSubSection === 'color' && (
               <>
                 {!selectedClip || selectedClip.type === 'audio' ? (
-                  <p className="text-xs text-[#8E8E98] leading-relaxed py-8 text-center">
+                  <p className="text-xs text-cc-muted leading-relaxed py-8 text-center">
                     {t(lang, 'noClipSelected')}
                   </p>
                 ) : (
@@ -2425,7 +4047,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <button
                         type="button"
                         onClick={onCopyGrade}
-                        className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded text-[#D4D4D8]"
+                        className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded text-cc-secondary"
                       >
                         <ClipboardCopy className="w-3 h-3" />
                         {t(lang, 'copyGrade')}
@@ -2434,7 +4056,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         type="button"
                         disabled={!copiedGrade}
                         onClick={onPasteGrade}
-                        className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium bg-[#18181C] hover:bg-[#222228] disabled:opacity-40 border border-[#27272E] rounded text-[#D4D4D8]"
+                        className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 border border-cc-border rounded text-cc-secondary"
                       >
                         <ClipboardPaste className="w-3 h-3" />
                         {t(lang, 'pasteGrade')}
@@ -2444,8 +4066,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={onToggleSplitCompare}
                         className={`flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium rounded border ${
                           splitCompare
-                            ? 'bg-[#22222A] border-[#E5A93C] text-[#E5A93C]'
-                            : 'bg-[#18181C] border-[#27272E] text-[#D4D4D8]'
+                            ? 'bg-cc-hover border-[#E5A93C] text-amber-600 dark:text-amber-400'
+                            : 'bg-cc-subtle border-cc-border text-cc-secondary'
                         }`}
                       >
                         <Columns2 className="w-3 h-3" />
@@ -2456,7 +4078,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={() =>
                           onUpdateClip(selectedClip.id, { color: { ...DEFAULT_COLOR_GRADE } })
                         }
-                        className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded text-[#8E8E98]"
+                        className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded text-cc-muted"
                       >
                         <RotateCcw className="w-3 h-3" />
                         {t(lang, 'reset')}
@@ -2465,11 +4087,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
-                        <p className="text-[11px] font-medium text-[#D4D4D8]">{t(lang, 'lutPreset')}</p>
+                        <p className="text-[11px] font-medium text-cc-secondary">{t(lang, 'lutPreset')}</p>
                         <button
                           type="button"
                           onClick={() => lutInputRef.current?.click()}
-                          className="flex items-center gap-1 text-[11px] text-[#E5A93C]"
+                          className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
                         >
                           <Upload className="w-3 h-3" />
                           {t(lang, 'importCubeLut')}
@@ -2496,8 +4118,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             onClick={() => updateColor({ lut: lut.id, customLutId: undefined })}
                             className={`py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
                               selectedClip.color.lut === lut.id
-                                ? 'bg-[#22222A] border-[#E5A93C] text-[#F4F4F5]'
-                                : 'bg-[#16161A] border-[#242429] text-[#8E8E98]'
+                                ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                                : 'bg-cc-surface border-cc-border text-cc-muted'
                             }`}
                           >
                             {lut.label}
@@ -2511,8 +4133,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             className={`py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
                               selectedClip.color.lut === 'custom' &&
                               selectedClip.color.customLutId === clut.id
-                                ? 'bg-[#22222A] border-[#E5A93C] text-[#F4F4F5]'
-                                : 'bg-[#16161A] border-[#242429] text-[#A1A1AA]'
+                                ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                                : 'bg-cc-surface border-cc-border text-cc-muted'
                             }`}
                           >
                             .cube · {clut.name}
@@ -2521,7 +4143,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       </div>
                     </div>
 
-                    <div className="space-y-3 pt-2 border-t border-[#242429]">
+                    <div className="space-y-3 pt-2 border-t border-cc-border">
                       <SliderRow
                         label={t(lang, 'exposure')}
                         value={selectedClip.color.exposure}
@@ -2589,14 +4211,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             {editSubSection === 'speed' && (
               <>
                 {!selectedClip ? (
-                  <p className="text-xs text-[#8E8E98] leading-relaxed py-8 text-center">
+                  <p className="text-xs text-cc-muted leading-relaxed py-8 text-center">
                     {t(lang, 'noClipSelected')}
                   </p>
                 ) : (
                   <div className="space-y-4">
                     {selectedClip.type === 'text' && selectedClip.textConfig && (
-                      <div className="space-y-2 bg-[#16161A] border border-[#242429] rounded-md p-3">
-                        <p className="text-[11px] font-semibold text-[#60A5FA]">
+                      <div className="space-y-2 bg-cc-surface border border-cc-border rounded-md p-3">
+                        <p className="text-[11px] font-semibold text-cc-accent-ink">
                           {lang === 'tr' ? 'Metin Katmanı' : 'Title Layer'}
                         </p>
                         <input
@@ -2606,7 +4228,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               textConfig: { ...selectedClip.textConfig!, content: e.target.value },
                             })
                           }
-                          className="w-full bg-[#0E0E12] border border-[#2C2C35] rounded px-2.5 py-1.5 text-xs text-[#F4F4F5]"
+                          className="w-full bg-cc-surface border border-cc-strong rounded px-2.5 py-1.5 text-xs text-cc-text"
                         />
                         <input
                           value={selectedClip.textConfig.subtext ?? ''}
@@ -2616,14 +4238,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               textConfig: { ...selectedClip.textConfig!, subtext: e.target.value },
                             })
                           }
-                          className="w-full bg-[#0E0E12] border border-[#2C2C35] rounded px-2.5 py-1.5 text-xs text-[#D4D4D8]"
+                          className="w-full bg-cc-surface border border-cc-strong rounded px-2.5 py-1.5 text-xs text-cc-secondary"
                         />
                       </div>
                     )}
 
                     {selectedClip.type === 'solid' && selectedClip.solidConfig && (
-                      <div className="space-y-2 bg-[#16161A] border border-[#242429] rounded-md p-3">
-                        <p className="text-[11px] font-semibold text-[#E5A93C]">
+                      <div className="space-y-2 bg-cc-surface border border-cc-border rounded-md p-3">
+                        <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
                           {lang === 'tr' ? 'Düz Renk Katmanı' : 'Solid Layer'}
                         </p>
                         <div className="grid grid-cols-2 gap-2">
@@ -2635,7 +4257,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                 solidConfig: { ...selectedClip.solidConfig!, color: e.target.value },
                               })
                             }
-                            className="w-full h-7 rounded bg-[#0E0E12] border border-[#2C2C35]"
+                            className="w-full h-7 rounded bg-cc-surface border border-cc-strong"
                           />
                           <input
                             type="color"
@@ -2648,7 +4270,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                 },
                               })
                             }
-                            className="w-full h-7 rounded bg-[#0E0E12] border border-[#2C2C35]"
+                            className="w-full h-7 rounded bg-cc-surface border border-cc-strong"
                           />
                         </div>
                       </div>
@@ -2672,8 +4294,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           onClick={() => onUpdateClip(selectedClip.id, { speed: spd })}
                           className={`py-1 text-[11px] font-mono rounded border ${
                             Math.abs(selectedClip.speed - spd) < 0.01
-                              ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                              : 'bg-[#16161A] border-[#242429] text-[#8E8E98]'
+                              ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                              : 'bg-cc-surface border-cc-border text-cc-muted'
                           }`}
                         >
                           {spd}×
@@ -2689,8 +4311,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         }
                         className={`py-1.5 px-2 text-[11px] font-medium rounded border ${
                           selectedClip.reversed
-                            ? 'bg-[#22222A] border-[#E5A93C] text-[#E5A93C]'
-                            : 'bg-[#16161A] border-[#242429] text-[#D4D4D8]'
+                            ? 'bg-cc-hover border-[#E5A93C] text-amber-600 dark:text-amber-400'
+                            : 'bg-cc-surface border-cc-border text-cc-secondary'
                         }`}
                       >
                         {t(lang, 'reverseClip')}
@@ -2700,8 +4322,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onClick={onToggleFreezeFrame}
                         className={`flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium rounded border ${
                           selectedClip.frozenAt != null
-                            ? 'bg-[#162536] border-[#60A5FA] text-[#93C5FD]'
-                            : 'bg-[#16161A] border-[#242429] text-[#D4D4D8]'
+                            ? 'bg-sky-50 dark:bg-sky-950/50 border-[#60A5FA] text-sky-700 dark:text-sky-300'
+                            : 'bg-cc-surface border-cc-border text-cc-secondary'
                         }`}
                       >
                         <Snowflake className="w-3 h-3" />
@@ -2719,8 +4341,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           onClick={() => onUpdateClip(selectedClip.id, { speedRamp: ramp.id })}
                           className={`p-2 rounded border text-left ${
                             selectedClip.speedRamp === ramp.id
-                              ? 'bg-[#22222A] border-[#E5A93C] text-[#F4F4F5]'
-                              : 'bg-[#16161A] border-[#242429] text-[#8E8E98]'
+                              ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                              : 'bg-cc-surface border-cc-border text-cc-muted'
                           }`}
                         >
                           <svg viewBox="0 0 60 32" className="w-full h-5 mb-1">
@@ -2740,9 +4362,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </div>
 
                     {selectedClip.type !== 'audio' && (
-                      <div className="space-y-2.5 pt-2 border-t border-[#242429]">
+                      <div className="space-y-2.5 pt-2 border-t border-cc-border">
                         <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-medium text-[#D4D4D8]">
+                          <span className="text-[11px] font-medium text-cc-secondary">
                             {lang === 'tr' ? 'Dönüşüm' : 'Transform'}
                           </span>
                           <button
@@ -2750,7 +4372,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             onClick={() =>
                               onUpdateClip(selectedClip.id, { transform: { ...DEFAULT_TRANSFORM } })
                             }
-                            className="text-[10px] text-[#8E8E98] hover:text-white"
+                            className="text-[10px] text-cc-muted hover:text-cc-text"
                           >
                             {t(lang, 'reset')}
                           </button>
@@ -2831,7 +4453,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => mediaInputRef.current?.click()}
-                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium bg-[#1B1B21] hover:bg-[#25252D] text-[#F4F4F5] border border-[#2A2A32] rounded-md"
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover text-cc-text border border-cc-border rounded-md"
                   >
                     <Upload className="w-3.5 h-3.5" />
                     {t(lang, 'importFiles')}
@@ -2839,7 +4461,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <button
                     type="button"
                     onClick={onMountFolder}
-                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium bg-[#1B1B21] hover:bg-[#25252D] text-[#F4F4F5] border border-[#2A2A32] rounded-md"
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover text-cc-text border border-cc-border rounded-md"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
                     {t(lang, 'localFolder')}
@@ -2847,17 +4469,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <button
                     type="button"
                     onClick={onAddTextLayer}
-                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium bg-[#18181C] hover:bg-[#222228] text-[#D4D4D8] border border-[#27272E] rounded-md"
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover text-cc-secondary border border-cc-border rounded-md"
                   >
-                    <Type className="w-3.5 h-3.5 text-[#60A5FA]" />
+                    <Type className="w-3.5 h-3.5 text-cc-accent-ink" />
                     {t(lang, 'addTextLayer')}
                   </button>
                   <button
                     type="button"
                     onClick={onAddSolidLayer}
-                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium bg-[#18181C] hover:bg-[#222228] text-[#D4D4D8] border border-[#27272E] rounded-md"
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover text-cc-secondary border border-cc-border rounded-md"
                   >
-                    <Palette className="w-3.5 h-3.5 text-[#E5A93C]" />
+                    <Palette className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                     {t(lang, 'addSolidLayer')}
                   </button>
                   <input
@@ -2876,14 +4498,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
 
                 {mountedFolderName && (
-                  <p className="text-[11px] text-[#8E8E98] truncate">
+                  <p className="text-[11px] text-cc-muted truncate">
                     {lang === 'tr' ? 'Klasör:' : 'Folder:'}{' '}
-                    <span className="text-[#F4F4F5]">{mountedFolderName}</span>
+                    <span className="text-cc-text">{mountedFolderName}</span>
                   </p>
                 )}
 
                 {assets.length === 0 ? (
-                  <div className="py-8 px-3 text-center border border-dashed border-[#27272E] rounded-md text-[11px] text-[#8E8E98]">
+                  <div className="py-8 px-3 text-center border border-dashed border-cc-border rounded-md text-[11px] text-cc-muted">
                     {t(lang, 'emptyMediaDesc')}
                   </div>
                 ) : (
@@ -2891,10 +4513,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     {assets.map((asset) => (
                       <div
                         key={asset.id}
-                        className="bg-[#16161A] border border-[#242429] rounded-md p-2 space-y-1.5"
+                        draggable
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData('application/x-clipcut-asset', asset.id);
+                          e.dataTransfer.setData('text/plain', `clipcut-asset:${asset.id}`);
+                          e.dataTransfer.effectAllowed = 'copy';
+                        }}
+                        className="bg-cc-surface border border-cc-border rounded-md p-2 space-y-1.5 cursor-grab active:cursor-grabbing hover:border-cc-accent transition-colors"
                       >
                         <div className="flex items-center gap-2">
-                          <div className="w-12 h-8 shrink-0 rounded bg-[#09090B] border border-[#242429] overflow-hidden flex items-center justify-center">
+                          <div className="w-12 h-8 shrink-0 rounded bg-cc-canvas border border-cc-border overflow-hidden flex items-center justify-center">
                             {asset.thumbnailUrl ? (
                               <img
                                 src={asset.thumbnailUrl}
@@ -2903,26 +4531,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               />
                             ) : asset.type === 'audio' ? (
                               <FileAudio className="w-4 h-4 text-[#2FB37E]" />
+                            ) : asset.type === 'subtitle' ? (
+                              <FileText className="w-4 h-4 text-cc-accent-ink" />
                             ) : asset.type === 'image' ? (
                               <FileImage className="w-4 h-4 text-[#3B82F6]" />
                             ) : (
-                              <FileVideo className="w-4 h-4 text-[#E5A93C]" />
+                              <FileVideo className="w-4 h-4 text-amber-600 dark:text-amber-400" />
                             )}
                           </div>
                           <div className="flex-1 min-w-0">
-                            <p className="text-xs font-medium text-[#F4F4F5] truncate">
+                            <p className="text-xs font-medium text-cc-text truncate">
                               {asset.name}
                             </p>
-                            <p className="text-[10px] font-mono text-[#8E8E98]">
-                              {formatTimecode(asset.duration, 30)}
+                            <p className="text-[10px] font-mono text-cc-muted">
+                              {asset.type === 'subtitle'
+                                ? `${asset.subtitleTrack || 'T1'} · ${(asset.subtitleWords?.length ?? 0)} ${lang === 'tr' ? 'kelime' : 'words'}`
+                                : formatTimecode(asset.duration, 30)}
                             </p>
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5 pt-1 border-t border-[#222228]">
+                        <div className="flex items-center gap-1.5 pt-1 border-t border-cc-border">
                           <button
                             type="button"
                             onClick={() => onAddAssetToTimeline(asset)}
-                            className="flex-1 flex items-center justify-center gap-1 py-1 text-[11px] text-[#D4D4D8] hover:text-white hover:bg-[#26262E] rounded"
+                            className="flex-1 flex items-center justify-center gap-1 py-1 text-[11px] text-cc-secondary hover:text-cc-text hover:bg-cc-hover rounded"
                           >
                             <Plus className="w-3 h-3" />
                             {t(lang, 'addToTimeline')}
@@ -2930,7 +4562,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           <button
                             type="button"
                             onClick={() => onDeleteAsset(asset.id)}
-                            className="p-1 text-[#71717A] hover:text-[#E5484D] rounded"
+                            className="p-1 text-cc-muted hover:text-[#E5484D] rounded"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -2949,16 +4581,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <div className="space-y-4">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#D4D4D8] font-medium">Master Output</span>
-                <span className="font-mono tabular-nums text-[#8E8E98]">
+                <span className="text-cc-secondary font-medium">Master Output</span>
+                <span className="font-mono tabular-nums text-cc-muted">
                   {audioLevel > 0.01 ? `${(20 * Math.log10(audioLevel)).toFixed(1)} dB` : '-∞ dB'}
                 </span>
               </div>
-              <div className="space-y-1 bg-[#0B0B0E] p-2 rounded border border-[#242429]">
+              <div className="space-y-1 bg-cc-canvas p-2 rounded border border-cc-border">
                 {[0, 1].map((ch) => {
                   const pct = Math.min(100, Math.round(audioLevel * (ch === 0 ? 100 : 94)));
                   return (
-                    <div key={ch} className="h-1.5 w-full bg-[#1C1C22] rounded-sm overflow-hidden">
+                    <div key={ch} className="h-1.5 w-full bg-cc-subtle rounded-sm overflow-hidden">
                       <div
                         className="h-full transition-all duration-75"
                         style={{
@@ -2972,25 +4604,25 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
             </div>
 
-            <div className="space-y-1.5 pt-2 border-t border-[#242429]">
+            <div className="space-y-1.5 pt-2 border-t border-cc-border">
               <button
                 type="button"
                 onClick={onCutToBeat}
-                className="w-full flex items-center justify-between py-2 px-3 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded text-[#E5A93C]"
+                className="w-full flex items-center justify-between py-2 px-3 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded text-amber-600 dark:text-amber-400"
               >
                 <span className="flex items-center gap-1.5">
                   <Music className="w-3.5 h-3.5" />
                   {t(lang, 'cutToBeat')}
                 </span>
                 {detectedBpm && (
-                  <span className="font-mono text-[10px] text-[#A1A1AA]">{detectedBpm} BPM</span>
+                  <span className="font-mono text-[10px] text-cc-muted">{detectedBpm} BPM</span>
                 )}
               </button>
 
               <button
                 type="button"
                 onClick={onAutoBalanceAudio}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded text-[#D4D4D8]"
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded text-cc-secondary"
               >
                 <Activity className="w-3.5 h-3.5 text-[#2FB37E]" />
                 {t(lang, 'autoBalanceAudio')}
@@ -3000,17 +4632,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   onClick={onDetachAudio}
-                  className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded text-[#D4D4D8]"
+                  className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded text-cc-secondary"
                 >
-                  <Scissors className="w-3.5 h-3.5 text-[#60A5FA]" />
+                  <Scissors className="w-3.5 h-3.5 text-cc-accent-ink" />
                   {t(lang, 'detachAudio')}
                 </button>
               )}
             </div>
 
             {selectedClip && (
-              <div className="space-y-3 pt-3 border-t border-[#242429]">
-                <p className="text-[11px] font-medium text-[#D4D4D8] truncate">
+              <div className="space-y-3 pt-3 border-t border-cc-border">
+                <p className="text-[11px] font-medium text-cc-secondary truncate">
                   {selectedClip.name}
                 </p>
                 <SliderRow
@@ -3043,8 +4675,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
             )}
 
-            <div className="space-y-2 pt-3 border-t border-[#242429]">
-              <p className="text-[11px] font-medium text-[#D4D4D8]">{t(lang, 'loudnessTarget')}</p>
+            <div className="space-y-2 pt-3 border-t border-cc-border">
+              <p className="text-[11px] font-medium text-cc-secondary">{t(lang, 'loudnessTarget')}</p>
               <div className="grid grid-cols-3 gap-1.5">
                 {([-14, -16, -23] as const).map((lufs) => (
                   <button
@@ -3053,8 +4685,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onClick={() => onChangeTargetLufs(lufs)}
                     className={`py-1.5 px-2 text-[11px] font-mono rounded border ${
                       targetLufs === lufs
-                        ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                        : 'bg-[#16161A] border-[#242429] text-[#8E8E98]'
+                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                        : 'bg-cc-surface border-cc-border text-cc-muted'
                     }`}
                   >
                     {lufs} LUFS
@@ -3063,17 +4695,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
             </div>
 
-            <div className="space-y-2.5 pt-3 border-t border-[#242429]">
-              <p className="text-[11px] font-medium text-[#D4D4D8]">{t(lang, 'trackMixer')}</p>
+            <div className="space-y-2.5 pt-3 border-t border-cc-border">
+              <p className="text-[11px] font-medium text-cc-secondary">{t(lang, 'trackMixer')}</p>
               {tracks
                 .filter((tr) => tr.type !== 'caption' && tr.type !== 'translation')
                 .map((tr) => (
                   <div
                     key={tr.id}
-                    className="bg-[#16161A] border border-[#242429] rounded p-2.5 space-y-2"
+                    className="bg-cc-surface border border-cc-border rounded p-2.5 space-y-2"
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-[#E4E4E7]">
+                      <span className="text-xs font-medium text-cc-secondary">
                         {tr.id} · {tr.name}
                       </span>
                       <div className="flex items-center gap-1">
@@ -3083,7 +4715,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           className={`p-1 rounded text-[10px] ${
                             tr.muted
                               ? 'bg-[#E5484D] text-white'
-                              : 'text-[#8E8E98] bg-[#222228]'
+                              : 'text-cc-muted bg-cc-hover'
                           }`}
                         >
                           {tr.muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
@@ -3094,7 +4726,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
                             tr.solo
                               ? 'bg-[#E5A93C] text-[#09090B] font-semibold'
-                              : 'text-[#8E8E98] bg-[#222228]'
+                              : 'text-cc-muted bg-cc-hover'
                           }`}
                         >
                           S
@@ -3115,7 +4747,44 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           </div>
         )}
-      </div>
-    </aside>
+          </div>
+        </aside>
+      )}
+
+      {/* Persistent CapCut Right Icon Rail (56px) */}
+      <nav
+        aria-label={lang === 'tr' ? 'Denetçi kenar çubuğu' : 'Inspector sidebar'}
+        className="w-[56px] shrink-0 bg-cc-surface border-l border-cc-border flex flex-col items-center py-2.5 px-1.5 gap-1"
+      >
+        {tabs.map((tab) => {
+          const isActive = isOpen && activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                if (isOpen && activeTab === tab.id && onToggleOpen) {
+                  onToggleOpen(false);
+                } else {
+                  onTabChange(tab.id);
+                  onToggleOpen?.(true);
+                }
+              }}
+              title={tab.fullTitle}
+              className={`w-full py-2 px-1 rounded-lg flex flex-col items-center justify-center gap-1 transition-colors ${
+                isActive
+                  ? 'bg-cc-accent-soft text-cc-accent-ink font-semibold'
+                  : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+              }`}
+            >
+              {tab.icon}
+              <span className="text-[10px] leading-tight whitespace-nowrap truncate max-w-full">
+                {tab.label}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+    </div>
   );
 };

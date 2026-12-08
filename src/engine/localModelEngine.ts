@@ -3,11 +3,13 @@ import {
   CaptionWord,
   ComputeDeviceMode,
   LocalModelId,
+  ProfanitySensitivity,
   TargetLangCode,
   TranscriptionLangCode,
   TranslationModelId,
 } from '../types/studio';
 import { isProfaneWord } from './harfiyenEngine';
+import { extractMp4AudioTrackTo16kPcm } from './mp4AudioStreamExtractor';
 
 export interface LanguageOptionSpec {
   code: TargetLangCode;
@@ -56,68 +58,94 @@ export interface LocalModelSpec {
 
 export const HARFIYEN_MODEL_SPECS: LocalModelSpec[] = [
   {
-    id: 'seda',
-    name: 'Seda (Kelime Zamanlı)',
-    hfModelId: 'onnx-community/whisper-base_timestamped',
-    sizeLabel: '~195 MB',
-    approxMb: 195,
-    requiresWebGpu: false,
-    languagesTr: 'Türkçe öncelikli · Gerçek kelime zamanlaması',
-    languagesEn: 'Turkish-first · True word-level timestamps',
-    descTr: 'Cross-attention kelime zaman damgalı (timestamped) varsayılan Harfiyen profili. WebGPU ve WASM uyumlu.',
-    descEn: 'Default Harfiyen profile exported with cross-attention word-level timestamps (WebGPU & WASM).',
-    recommendedForCpu: true,
+    id: 'whisper_large_v3_turbo',
+    name: 'Whisper Large v3 Turbo (ONNX)',
+    hfModelId: 'onnx-community/whisper-large-v3-turbo',
+    sizeLabel: '~820 MB',
+    approxMb: 820,
+    requiresWebGpu: true,
+    languagesTr: '99 Dil · Stüdyo doğruluk + yüksek hız',
+    languagesEn: '99 Languages · Studio accuracy + Turbo speed',
+    descTr: 'OpenAI Whisper Large v3 Turbo (809M, 4 decoder katmanı). Türkçe ve çok dilli zorlu kayıtlarda en yüksek yerel doğruluk; RTX/WebGPU için fp16+q4 optimize.',
+    descEn: 'OpenAI Whisper Large v3 Turbo (809M). Highest local Turkish & multilingual accuracy with fp16+q4 WebGPU optimization.',
+    recommendedForCpu: false,
+  },
+  {
+    id: 'whisper_medium',
+    name: 'Whisper Medium (ONNX)',
+    hfModelId: 'onnx-community/whisper-medium',
+    sizeLabel: '~520 MB',
+    approxMb: 520,
+    requiresWebGpu: true,
+    languagesTr: '99 Dil · Dengeli yüksek doğruluk',
+    languagesEn: '99 Languages · Balanced high accuracy',
+    descTr: 'Whisper Medium çok dilli yerel ONNX modeli. Small ile Large v3 Turbo arasında dengeli VRAM tüketimi ve güçlü Türkçe tanıma.',
+    descEn: 'Whisper Medium multilingual local ONNX model. Balanced VRAM footprint and strong accuracy between Small and Large v3 Turbo.',
+    recommendedForCpu: false,
   },
   {
     id: 'whisper_turbo',
-    name: 'Whisper Small Timestamped (ONNX)',
+    name: 'Whisper Small (Kelime Zamanlı)',
     hfModelId: 'onnx-community/whisper-small_timestamped',
     sizeLabel: '~460 MB',
     approxMb: 460,
     requiresWebGpu: true,
     languagesTr: '99 Dil · Yüksek doğruluk + kelime zamanı',
     languagesEn: '99 Languages · High accuracy + word timestamps',
-    descTr: 'Yüksek doğruluklu çok dilli konuşma tanıma ve gerçek kelime zaman damgası. Ekran kartı (WebGPU) için önerilir.',
-    descEn: 'High-accuracy multilingual ASR with native word-level timestamps. Recommended for WebGPU GPUs.',
+    descTr: 'Whisper Small yüksek doğruluklu çok dilli konuşma tanıma ve gerçek cross-attention kelime zaman damgası. Ekran kartı (WebGPU) için önerilir.',
+    descEn: 'Whisper Small multilingual ASR with native cross-attention word-level timestamps. Recommended for WebGPU GPUs.',
     recommendedForCpu: false,
   },
   {
+    id: 'seda',
+    name: 'Whisper Base (Kelime Zamanlı)',
+    hfModelId: 'onnx-community/whisper-base_timestamped',
+    sizeLabel: '~195 MB',
+    approxMb: 195,
+    requiresWebGpu: false,
+    languagesTr: '99 Dil · Varsayılan hızlı + kelime zamanı',
+    languagesEn: '99 Languages · Default fast + word timestamps',
+    descTr: 'Whisper Base cross-attention kelime zaman damgalı varsayılan ClipCut profili. Hem WebGPU hem WASM uyumlu hızlı model.',
+    descEn: 'Default Whisper Base profile exported with cross-attention word-level timestamps (WebGPU & WASM).',
+    recommendedForCpu: true,
+  },
+  {
     id: 'mihu',
-    name: 'Mihu (Ultra Hızlı)',
+    name: 'Whisper Tiny (Ultra Hızlı)',
     hfModelId: 'onnx-community/whisper-tiny_timestamped',
     sizeLabel: '~105 MB',
     approxMb: 105,
     requiresWebGpu: false,
     languagesTr: 'TR / EN · En düşük gecikme + kelime zamanı',
     languagesEn: 'TR / EN · Lowest latency + word timestamps',
-    descTr: 'Anlık taslak altyazı ve düşük RAM tüketimi için kuantalama (q8) odaklı en hızlı kelime zamanlı profil.',
-    descEn: 'Fastest quantized local profile with native word timestamps for minimal RAM usage.',
+    descTr: 'Whisper Tiny anlık taslak altyazı ve düşük RAM tüketimi için kuantalama (q8) odaklı en hızlı kelime zamanlı profil.',
+    descEn: 'Fastest quantized Whisper Tiny local profile with native word timestamps for minimal RAM usage.',
     recommendedForCpu: true,
   },
   {
     id: 'duyu',
-    name: 'Duyu (CPU / WASM Hafif)',
+    name: 'Whisper Tiny CPU / WASM (Hafif)',
     hfModelId: 'onnx-community/whisper-tiny_timestamped',
     sizeLabel: '~105 MB',
     approxMb: 105,
     requiresWebGpu: false,
     languagesTr: 'Ekran kartsız cihazlar · WASM kelime zamanı',
     languagesEn: 'No-GPU devices · WASM word timestamps',
-    descTr: 'WebGPU olmayan bilgisayarlarda kararlı çalışan saf WebAssembly (WASM) kelime zamanlı konuşma tanıma profili.',
-    descEn: 'Pure WebAssembly (WASM) word-timestamped ASR profile for systems without WebGPU.',
+    descTr: 'WebGPU olmayan bilgisayarlarda kararlı çalışan saf WebAssembly (WASM) Whisper Tiny konuşma tanıma profili.',
+    descEn: 'Pure WebAssembly (WASM) Whisper Tiny word-timestamped ASR profile for systems without WebGPU.',
     recommendedForCpu: true,
   },
   {
     id: 'gemini',
-    name: 'Gemini AI Hibrit (Sunucu)',
+    name: 'Gemini AI Hibrit (Bulut)',
     hfModelId: null,
     sizeLabel: '0 MB (Bulut)',
     approxMb: 0,
     requiresWebGpu: false,
-    languagesTr: '100+ Dil · En yüksek Türkçe noktalama',
-    languagesEn: '100+ Languages · Highest punctuation accuracy',
-    descTr: 'Yerel model indirmeden sunucu taraflı gemini-3.5-transcribe + gemini-4-hydrogen ile yüksek doğruluklu deşifre ve küfür tespiti.',
-    descEn: 'Zero local disk footprint using server-side gemini-3.5-transcribe + gemini-4-hydrogen for top Turkish/English accuracy.',
+    languagesTr: '100+ Dil · Bulut tabanlı noktalama',
+    languagesEn: '100+ Languages · Cloud punctuation accuracy',
+    descTr: 'Yerel model indirmeden sunucu taraflı Gemini ile deşifre ve küfür tespiti.',
+    descEn: 'Zero local disk footprint using server-side Gemini for high-accuracy transcription.',
     recommendedForCpu: true,
   },
 ];
@@ -197,8 +225,10 @@ export function clearLoadedPipelines(): void {
 
 export async function inspectCachedModels(): Promise<Record<LocalModelId, CachedModelStatus>> {
   const result: Record<LocalModelId, CachedModelStatus> = {
-    seda: { modelId: 'seda', cached: false, cachedBytes: 0 },
+    whisper_large_v3_turbo: { modelId: 'whisper_large_v3_turbo', cached: false, cachedBytes: 0 },
+    whisper_medium: { modelId: 'whisper_medium', cached: false, cachedBytes: 0 },
     whisper_turbo: { modelId: 'whisper_turbo', cached: false, cachedBytes: 0 },
+    seda: { modelId: 'seda', cached: false, cachedBytes: 0 },
     mihu: { modelId: 'mihu', cached: false, cachedBytes: 0 },
     duyu: { modelId: 'duyu', cached: false, cachedBytes: 0 },
     gemini: { modelId: 'gemini', cached: true, cachedBytes: 0 },
@@ -528,8 +558,38 @@ export async function loadLocalAsrPipeline(
   transformers.env.allowLocalModels = false;
   transformers.env.useBrowserCache = true;
 
-  const createPipe = async (dev: 'webgpu' | 'wasm') => {
-    const dtype = modelId === 'mihu' || modelId === 'duyu' ? 'q8' : dev === 'webgpu' ? 'fp32' : 'q8';
+  const isLargeTier = modelId === 'whisper_large_v3_turbo' || modelId === 'whisper_medium';
+
+  const detectShaderF16 = async (): Promise<boolean> => {
+    try {
+      const nav = navigator as unknown as {
+        gpu?: { requestAdapter: () => Promise<{ features?: { has: (f: string) => boolean } } | null> };
+      };
+      const adapter = await nav.gpu?.requestAdapter();
+      return Boolean(adapter?.features?.has('shader-f16'));
+    } catch {
+      return false;
+    }
+  };
+
+  const createPipe = async (dev: 'webgpu' | 'wasm', allowFp16 = true) => {
+    let dtype: string | Record<string, string>;
+    if (isLargeTier) {
+      if (dev === 'webgpu') {
+        dtype = {
+          encoder_model: allowFp16 ? 'fp16' : 'fp32',
+          decoder_model_merged: 'q4',
+        };
+      } else {
+        dtype = {
+          encoder_model: 'q8',
+          decoder_model_merged: 'q4',
+        };
+      }
+    } else {
+      dtype = modelId === 'mihu' || modelId === 'duyu' ? 'q8' : dev === 'webgpu' ? 'fp32' : 'q8';
+    }
+
     return (await transformers.pipeline(
       'automatic-speech-recognition',
       spec.hfModelId!,
@@ -552,13 +612,27 @@ export async function loadLocalAsrPipeline(
 
   let asr: AsrPipeline;
   let actualDevice: 'webgpu' | 'wasm' = preferredDevice;
+  const canUseFp16 = preferredDevice === 'webgpu' && isLargeTier ? await detectShaderF16() : false;
   try {
-    asr = await createPipe(preferredDevice);
+    asr = await createPipe(preferredDevice, canUseFp16);
   } catch (err) {
-    if (preferredDevice === 'webgpu' && computeDevice === 'auto') {
+    if (preferredDevice === 'webgpu' && isLargeTier && canUseFp16) {
+      try {
+        onProgress?.(10, 'WebGPU fp16 başarısız oldu, fp32+q4 deneniyor...');
+        asr = await createPipe('webgpu', false);
+      } catch (err2) {
+        if (computeDevice === 'auto') {
+          onProgress?.(10, 'WebGPU başlatılamadı, İşlemci (WASM) moduna geçiliyor...');
+          actualDevice = 'wasm';
+          asr = await createPipe('wasm', false);
+        } else {
+          throw err2;
+        }
+      }
+    } else if (preferredDevice === 'webgpu' && computeDevice === 'auto') {
       onProgress?.(10, 'WebGPU başlatılamadı, İşlemci (WASM) moduna geçiliyor...');
       actualDevice = 'wasm';
-      asr = await createPipe('wasm');
+      asr = await createPipe('wasm', false);
     } else {
       throw err;
     }
@@ -575,20 +649,261 @@ export interface SpeechSegmentWindow {
   endSec: number;
 }
 
+interface CachedAudio16kEntry {
+  pcm16: Int16Array;
+  fullDuration: number;
+}
+
+// In-memory 16kHz mono Int16 PCM cache (~1.9 MB/min) keyed by assetId / blob URL.
+// Prevents Chromium NotReadableError when a File handle expires while Whisper weights download.
+const cachedAudio16kMap = new Map<string, CachedAudio16kEntry>();
+const MAX_CACHED_AUDIO_ENTRIES = 6;
+const MAX_CACHED_AUDIO_SAMPLES = 16000 * 60 * 90; // up to 90 min mono (~172 MB Int16)
+
+function putCachedAudio16k(keys: Array<string | undefined>, entry: CachedAudio16kEntry): void {
+  if (entry.pcm16.length === 0 || entry.pcm16.length > MAX_CACHED_AUDIO_SAMPLES) return;
+  const validKeys = keys.filter((k): k is string => Boolean(k && k.trim()));
+  if (validKeys.length === 0) return;
+  while (cachedAudio16kMap.size >= MAX_CACHED_AUDIO_ENTRIES * 2) {
+    const oldestKey = cachedAudio16kMap.keys().next().value;
+    if (!oldestKey) break;
+    cachedAudio16kMap.delete(oldestKey);
+  }
+  for (const k of validKeys) {
+    cachedAudio16kMap.set(k, entry);
+  }
+}
+
+function getCachedAudio16k(keys: Array<string | undefined>): CachedAudio16kEntry | null {
+  for (const k of keys) {
+    if (k && cachedAudio16kMap.has(k)) {
+      return cachedAudio16kMap.get(k)!;
+    }
+  }
+  return null;
+}
+
+function float32ToInt16(input: Float32Array): Int16Array {
+  const out = new Int16Array(input.length);
+  for (let i = 0; i < input.length; i++) {
+    const s = Math.max(-1, Math.min(1, input[i]));
+    out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+  }
+  return out;
+}
+
+function int16SliceToFloat32(input: Int16Array, start: number, length: number): Float32Array {
+  const safeStart = Math.max(0, Math.min(input.length, start));
+  const safeLen = Math.max(0, Math.min(input.length - safeStart, length));
+  const out = new Float32Array(safeLen);
+  for (let i = 0; i < safeLen; i++) {
+    out[i] = input[safeStart + i] / 32768;
+  }
+  return out;
+}
+
+/**
+ * Downmix & cache an already-decoded AudioBuffer at 16kHz mono Int16 right when a file is imported,
+ * while the browser's OS file-read permission is fresh.
+ */
+export function cacheDecodedAudioBuffer16k(
+  assetId: string,
+  audioBuffer: AudioBuffer,
+  fallbackUrl?: string
+): void {
+  try {
+    const srcRate = audioBuffer.sampleRate;
+    const numChannels = audioBuffer.numberOfChannels;
+    const totalLen = audioBuffer.length;
+    if (totalLen === 0 || numChannels === 0) return;
+
+    const targetRate = 16000;
+    const ratio = srcRate / targetRate;
+    const targetLen = Math.max(1, Math.round(totalLen / ratio));
+    if (targetLen > MAX_CACHED_AUDIO_SAMPLES) return;
+
+    const channels: Float32Array[] = [];
+    for (let ch = 0; ch < numChannels; ch++) {
+      channels.push(audioBuffer.getChannelData(ch));
+    }
+    const scale = 1 / numChannels;
+    const pcm16 = new Int16Array(targetLen);
+
+    for (let i = 0; i < targetLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const nextIdx = Math.min(totalLen - 1, idx + 1);
+      const frac = pos - idx;
+      let sum = 0;
+      for (let ch = 0; ch < numChannels; ch++) {
+        const c = channels[ch];
+        sum += (c[idx] + (c[nextIdx] - c[idx]) * frac) * scale;
+      }
+      const clamped = Math.max(-1, Math.min(1, sum));
+      pcm16[i] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    }
+
+    putCachedAudio16k([assetId, fallbackUrl], {
+      pcm16,
+      fullDuration: audioBuffer.duration,
+    });
+  } catch {
+    // Non-fatal: transcription will still decode on demand
+  }
+}
+
+async function readBlobViaFileReader(blob: Blob): Promise<ArrayBuffer> {
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('FileReader did not return ArrayBuffer'));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error('FileReader read failed'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+async function readBlobArrayBufferResilient(
+  fileOrBlob: Blob,
+  fallbackUrl?: string
+): Promise<ArrayBuffer> {
+  let primaryErr: unknown = null;
+  try {
+    return await fileOrBlob.arrayBuffer();
+  } catch (err) {
+    primaryErr = err;
+  }
+
+  // Fallback 1: Sliced FileReader (works around stale Chromium Blob handle wrappers)
+  try {
+    return await readBlobViaFileReader(fileOrBlob.slice(0, fileOrBlob.size));
+  } catch {
+    // continue to fallback 2
+  }
+
+  // Fallback 2: Active blob: URL fetch
+  if (fallbackUrl) {
+    try {
+      const resp = await fetch(fallbackUrl);
+      if (resp.ok) {
+        return await resp.arrayBuffer();
+      }
+    } catch {
+      // continue to friendly error
+    }
+  }
+
+  const rawMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? '');
+  if (/NotReadableError|permission|could not be read/i.test(rawMsg)) {
+    throw new Error(
+      'Tarayıcı dosya okuma iznini kaybetti (NotReadableError). Dosya diskte taşındıysa/kilitlendiyse veya eski sekmeden kaldıysa videoyu yeniden içe aktarın — içe aktarıldığında ses otomatik belleğe alınır ve Whisper hatasız çalışır.'
+    );
+  }
+  throw primaryErr instanceof Error ? primaryErr : new Error(rawMsg || 'Ses dosyası okunamadı.');
+}
+
 export async function resampleTo16kMonoFloat32(
   fileOrBlob: Blob,
-  sliceRange?: { startSec?: number; durationSec?: number }
+  sliceRange?: {
+    startSec?: number;
+    durationSec?: number;
+    cacheKey?: string;
+    fallbackUrl?: string;
+  }
 ): Promise<{
   pcm: Float32Array;
   duration: number;
   fullDuration: number;
 }> {
-  const buf = await fileOrBlob.arrayBuffer();
+  const targetRate = 16000;
+
+  // Fast Path: Use in-memory 16kHz PCM cached at import time (immune to NotReadableError!)
+  const cached = getCachedAudio16k([sliceRange?.cacheKey, sliceRange?.fallbackUrl]);
+  if (cached) {
+    const fullDuration = cached.fullDuration;
+    const reqStart = Math.max(0, Math.min(fullDuration, sliceRange?.startSec ?? 0));
+    const available = Math.max(0.05, fullDuration - reqStart);
+    const reqDur =
+      sliceRange?.durationSec != null && sliceRange.durationSec > 0
+        ? Math.min(available, sliceRange.durationSec)
+        : available;
+    const startSample = Math.min(cached.pcm16.length - 1, Math.floor(reqStart * targetRate));
+    const sliceSamples = Math.max(
+      1,
+      Math.min(cached.pcm16.length - startSample, Math.round(reqDur * targetRate))
+    );
+    const pcm = int16SliceToFloat32(cached.pcm16, startSample, sliceSamples);
+    return {
+      pcm,
+      duration: pcm.length / targetRate,
+      fullDuration,
+    };
+  }
+
+  // Large-file Fast Path (> 80 MB, e.g. 90-minute 3-6 GB match MP4s):
+  // Never call file.arrayBuffer() on multi-GB files — stream ONLY the AAC audio track via file.slice()!
+  const LARGE_FILE_THRESHOLD = 80 * 1024 * 1024;
+  if (fileOrBlob.size > LARGE_FILE_THRESHOLD) {
+    try {
+      const streamed = await extractMp4AudioTrackTo16kPcm(fileOrBlob, {
+        startSec: sliceRange?.startSec,
+        durationSec: sliceRange?.durationSec,
+      });
+      if (streamed && streamed.pcm.length > 0) {
+        if (
+          !sliceRange?.startSec &&
+          !sliceRange?.durationSec &&
+          (sliceRange?.cacheKey || sliceRange?.fallbackUrl)
+        ) {
+          putCachedAudio16k([sliceRange.cacheKey, sliceRange.fallbackUrl], {
+            pcm16: float32ToInt16(streamed.pcm),
+            fullDuration: streamed.fullDuration,
+          });
+        }
+        return streamed;
+      }
+    } catch {
+      // Fall through to resilient reader if container isn't standard AAC MP4
+    }
+  }
+
+  let buf: ArrayBuffer;
+  try {
+    buf = await readBlobArrayBufferResilient(fileOrBlob, sliceRange?.fallbackUrl);
+  } catch (readErr) {
+    // Last-resort streaming MP4 fallback even for files <= 80 MB if direct arrayBuffer failed
+    try {
+      const streamed = await extractMp4AudioTrackTo16kPcm(fileOrBlob, {
+        startSec: sliceRange?.startSec,
+        durationSec: sliceRange?.durationSec,
+      });
+      if (streamed && streamed.pcm.length > 0) {
+        return streamed;
+      }
+    } catch {
+      // ignore and rethrow clear message below
+    }
+    throw readErr;
+  }
   const Ctx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new Ctx();
   const decoded = await ctx.decodeAudioData(buf.slice(0));
+
+  // Immediately cache full 16kHz mono PCM so future Whisper/Gemini runs never hit disk again
+  if (sliceRange?.cacheKey || sliceRange?.fallbackUrl) {
+    cacheDecodedAudioBuffer16k(
+      sliceRange.cacheKey || sliceRange.fallbackUrl!,
+      decoded,
+      sliceRange.fallbackUrl
+    );
+  }
+
   const fullDuration = decoded.duration;
   const srcRate = decoded.sampleRate;
   const numChannels = decoded.numberOfChannels;
@@ -614,7 +929,6 @@ export async function resampleTo16kMonoFloat32(
   }
   await ctx.close();
 
-  const targetRate = 16000;
   const targetLen = Math.max(1, Math.round((sliceSamples / srcRate) * targetRate));
   let pcm: Float32Array;
 
@@ -636,6 +950,14 @@ export async function resampleTo16kMonoFloat32(
     }
   } else {
     pcm = linearResampleMono(monoSlice, srcRate, targetRate);
+  }
+
+  // If this was a full-file decode without a prior cache entry, cache the resampled slice too
+  if (!sliceRange?.startSec && !sliceRange?.durationSec && (sliceRange?.cacheKey || sliceRange?.fallbackUrl)) {
+    putCachedAudio16k([sliceRange.cacheKey, sliceRange.fallbackUrl], {
+      pcm16: float32ToInt16(pcm),
+      fullDuration,
+    });
   }
 
   return {
@@ -804,6 +1126,7 @@ function distributeTokensIntoSpan(params: {
   speed: number;
   autoPunctuate: boolean;
   customProfanity: string[];
+  profanitySensitivity?: ProfanitySensitivity;
   idPrefix: string;
   pcm16k?: Float32Array;
 }): CaptionWord[] {
@@ -815,6 +1138,7 @@ function distributeTokensIntoSpan(params: {
     speed,
     autoPunctuate,
     customProfanity,
+    profanitySensitivity = 'medium',
     idPrefix,
     pcm16k,
   } = params;
@@ -906,7 +1230,7 @@ function distributeTokensIntoSpan(params: {
       text: cleaned[i],
       startTime: Number(tlStart.toFixed(2)),
       endTime: Number(Math.max(tlEnd, tlStart + 0.07).toFixed(2)),
-      censored: isProfaneWord(cleaned[i], customProfanity),
+      censored: isProfaneWord(cleaned[i], customProfanity, profanitySensitivity),
     });
   }
   return words;
@@ -915,12 +1239,15 @@ function distributeTokensIntoSpan(params: {
 export async function transcribeWithLocalOnnxModel(params: {
   modelId: LocalModelId;
   audioBlob: Blob;
+  cacheKey?: string;
+  fallbackUrl?: string;
   hasWebGpu: boolean;
   computeDevice?: ComputeDeviceMode;
   language: TranscriptionLangCode;
   accuracyMode: AccuracyMode;
   autoPunctuate: boolean;
   customProfanity: string[];
+  profanitySensitivity?: ProfanitySensitivity;
   timeOffsetSec: number;
   sourceOffsetSec?: number;
   clipDurationSec?: number;
@@ -930,12 +1257,15 @@ export async function transcribeWithLocalOnnxModel(params: {
   const {
     modelId,
     audioBlob,
+    cacheKey,
+    fallbackUrl,
     hasWebGpu,
     computeDevice = 'auto',
     language,
     accuracyMode,
     autoPunctuate,
     customProfanity,
+    profanitySensitivity = 'medium',
     timeOffsetSec,
     sourceOffsetSec = 0,
     clipDurationSec,
@@ -944,14 +1274,19 @@ export async function transcribeWithLocalOnnxModel(params: {
   } = params;
 
   const safeSpeed = Math.max(0.25, speed || 1);
-  const asr = await loadLocalAsrPipeline(modelId, hasWebGpu, onProgress, computeDevice);
-  onProgress?.(45, 'Ses 16kHz mono formatına çözülüyor ve klip aralığı kesiliyor...');
 
+  // Extract & cache 16kHz PCM FIRST while the browser's File read permission is fresh,
+  // before waiting potentially minutes for Whisper ONNX model weights to download!
+  onProgress?.(6, 'Ses 16kHz mono formatına çözülüyor ve belleğe alınıyor...');
   const sourceSliceDur = clipDurationSec != null && clipDurationSec > 0 ? clipDurationSec * safeSpeed : undefined;
   const { pcm, duration } = await resampleTo16kMonoFloat32(audioBlob, {
     startSec: sourceOffsetSec,
     durationSec: sourceSliceDur,
+    cacheKey,
+    fallbackUrl,
   });
+
+  const asr = await loadLocalAsrPipeline(modelId, hasWebGpu, onProgress, computeDevice);
 
   onProgress?.(55, 'Konuşma aralıkları (VAD) tespit ediliyor...');
   // Tight 10s speech windows prevent long-segment drift and give whisper_timestamped crisp boundaries
@@ -971,7 +1306,9 @@ export async function transcribeWithLocalOnnxModel(params: {
     }
   }
 
-  let timestampMode: 'word' | 'chunk' | 'none' = 'word';
+  const specForTs = HARFIYEN_MODEL_SPECS.find((m) => m.id === modelId);
+  let timestampMode: 'word' | 'chunk' | 'none' =
+    specForTs?.hfModelId && specForTs.hfModelId.includes('_timestamped') ? 'word' : 'chunk';
   const allWords: CaptionWord[] = [];
   const runStamp = Date.now();
 
@@ -1061,7 +1398,7 @@ export async function transcribeWithLocalOnnxModel(params: {
               text: tok,
               startTime: Number(tlStart.toFixed(2)),
               endTime: Number(Math.max(tlEnd, tlStart + 0.07).toFixed(2)),
-              censored: isProfaneWord(tok, customProfanity),
+              censored: isProfaneWord(tok, customProfanity, profanitySensitivity),
             });
           }
         } else {
@@ -1073,6 +1410,7 @@ export async function transcribeWithLocalOnnxModel(params: {
             speed: safeSpeed,
             autoPunctuate,
             customProfanity,
+            profanitySensitivity,
             idPrefix: `w_onnx_${runStamp}_${segIdx}_${ci}`,
             pcm16k: pcm,
           });
@@ -1088,6 +1426,7 @@ export async function transcribeWithLocalOnnxModel(params: {
         speed: safeSpeed,
         autoPunctuate,
         customProfanity,
+        profanitySensitivity,
         idPrefix: `w_onnx_${runStamp}_${segIdx}`,
         pcm16k: pcm,
       });

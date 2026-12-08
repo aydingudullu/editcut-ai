@@ -38,6 +38,11 @@ export interface SpeakerProfile {
   id: string;
   name: string;
   color: string;
+  dubProvider?: 'harfiyen_local' | 'edge' | 'gemini' | 'voxcpm2' | 'openai' | 'elevenlabs' | 'fishaudio';
+  dubVoiceId?: string;
+  dubEmotion?: string;
+  cloneRefAudioBase64?: string;
+  cloneRefAudioName?: string;
 }
 
 export type ClipKind = 'video' | 'audio' | 'image' | 'text' | 'solid';
@@ -62,16 +67,37 @@ export type TransitionType =
   | 'cross_dissolve'
   | 'dip_black'
   | 'dip_white'
+  | 'flash_burn'
   | 'slide_left'
   | 'slide_right'
   | 'wipe'
   | 'wipe_vertical'
+  | 'split_reveal'
   | 'zoom_in'
   | 'zoom_out'
   | 'whip_pan'
+  | 'spin_zoom'
+  | 'shake_cut'
   | 'blur_dissolve'
   | 'glitch_cut'
   | 'iris_circle';
+
+export type VideoEffectId =
+  | 'none'
+  | 'shake'
+  | 'zoom_pulse'
+  | 'blur_focus'
+  | 'motion_sway'
+  | 'flash_strobe'
+  | 'dreamy_glow'
+  | 'light_leak'
+  | 'rgb_glitch'
+  | 'chromatic_aberration'
+  | 'crt_scanlines'
+  | 'vhs_retro'
+  | 'cinema_bars'
+  | 'vignette_focus'
+  | 'mirror_split';
 
 export type FadeCurve = 'linear' | 'ease_in_out' | 'exponential' | 's_curve';
 
@@ -217,6 +243,36 @@ export interface AutoEditShotSpec {
   replayOverlay?: ReplayOverlaySpec;
 }
 
+export type VerticalLayoutPreset =
+  | 'auto_speaker'
+  | 'blurred_fill'
+  | 'split_top_face'
+  | 'split_bottom_face'
+  | 'pip_circle';
+
+export type ViralMixMode = 'balanced' | 'action' | 'dialogue';
+
+export interface ViralClipCandidate {
+  id: string;
+  assetId: string;
+  assetIndex: number;
+  startTime: number;
+  endTime: number;
+  durationSec: number;
+  title: string;
+  hookHeadline: string;
+  reason: string;
+  viralScore: number; // 0..100
+  audioEnergyScore: number; // 0..100
+  raisedVoiceScore: number; // 0..100
+  dialogueScore: number; // 0..100
+  peakDbDelta: number;
+  transcriptExcerpt: string;
+  suggestedLayout: VerticalLayoutPreset;
+  rating?: number; // 1..5 local preference calibration
+  scoredBy: string;
+}
+
 export interface AutoEditPlan {
   templateId: TrailerTemplateId;
   title: string;
@@ -226,11 +282,26 @@ export interface AutoEditPlan {
   captionPresetId: string;
   shots: AutoEditShotSpec[];
   matchInfo?: MatchBroadcastInfo;
+  generatedBy?: string;
+  isRuleBased?: boolean;
+  evidenceSummary?: {
+    keyframes: number;
+    markers: number;
+    transcriptLines: number;
+    sceneAnalyses: number;
+  };
 }
 
 export type ToolMode = 'select' | 'blade';
 
-export type LocalModelId = 'seda' | 'whisper_turbo' | 'mihu' | 'duyu' | 'gemini';
+export type LocalModelId =
+  | 'whisper_large_v3_turbo'
+  | 'whisper_medium'
+  | 'whisper_turbo'
+  | 'seda'
+  | 'mihu'
+  | 'duyu'
+  | 'gemini';
 
 export type ComputeDeviceMode = 'auto' | 'webgpu' | 'wasm';
 
@@ -256,6 +327,8 @@ export type TranslationModelId = 'nllb_200' | 'm2m100' | 'ai_cloud';
 
 export type AccuracyMode = 'fast' | 'balanced' | 'accurate';
 
+export type ProfanitySensitivity = 'low' | 'medium' | 'high';
+
 export type ExportResolution = '720p' | '1080p' | '4k';
 
 export type ExportFormat = 'mp4' | 'webm';
@@ -265,34 +338,34 @@ export type CameraTrackMode = 'off' | 'face' | 'active_speaker';
 export type CameraTrackSmoothing = 'cinematic' | 'balanced' | 'snappy';
 
 export interface CameraSmoothingParams {
-  alpha: number; // 0.06..0.85 (lower = silkier gimbal, higher = snappier lock)
-  deadzone: number; // 0.002..0.08 (normalized deadband to eliminate micro head jitter)
-  maxPanSpeed: number; // 0.15..1.6 (max normalized pan speed per second)
-  speakerHoldSec: number; // 0.25..2.5 (dwell time before switching speakers)
-  verticalHeadroom: number; // 0.26..0.46 (9:16 portrait eye-line vertical anchor)
+  alpha: number; // 0.06..0.75 (lower = silkier tripod/gimbal, higher = quicker follow)
+  deadzone: number; // 0.005..0.12 (normalized hysteresis deadband + tripod-lock tolerance)
+  maxPanSpeed: number; // 0.12..1.6 (max normalized pan speed per second)
+  speakerHoldSec: number; // 0.5..4.0 (minimum lock time before switching active speaker)
+  verticalHeadroom: number; // 0.24..0.46 (9:16 portrait eye-line vertical anchor)
 }
 
 export const SMOOTHING_PRESET_PARAMS: Record<CameraTrackSmoothing, CameraSmoothingParams> = {
   cinematic: {
-    alpha: 0.16,
-    deadzone: 0.028,
-    maxPanSpeed: 0.42,
-    speakerHoldSec: 1.25,
-    verticalHeadroom: 0.36,
+    alpha: 0.12,
+    deadzone: 0.055,
+    maxPanSpeed: 0.28,
+    speakerHoldSec: 2.4,
+    verticalHeadroom: 0.35,
   },
   balanced: {
-    alpha: 0.32,
-    deadzone: 0.015,
-    maxPanSpeed: 0.78,
-    speakerHoldSec: 0.85,
-    verticalHeadroom: 0.36,
+    alpha: 0.22,
+    deadzone: 0.04,
+    maxPanSpeed: 0.45,
+    speakerHoldSec: 1.8,
+    verticalHeadroom: 0.35,
   },
   snappy: {
-    alpha: 0.58,
-    deadzone: 0.006,
-    maxPanSpeed: 1.35,
-    speakerHoldSec: 0.45,
-    verticalHeadroom: 0.36,
+    alpha: 0.38,
+    deadzone: 0.022,
+    maxPanSpeed: 0.85,
+    speakerHoldSec: 1.1,
+    verticalHeadroom: 0.35,
   },
 };
 
@@ -309,23 +382,38 @@ export interface DetectedFaceBox {
   isActiveSpeaker: boolean;
 }
 
+export type SmartFramingMode = 'single_center' | 'duo_fit' | 'wide_fit' | 'manual';
+
+export interface ManualFramingOverride {
+  id: string;
+  startTime: number;
+  endTime: number;
+  targetNormX: number; // 0..1 normalized focal X inside source frame
+  targetNormY: number; // 0..1 normalized focal Y inside source frame
+  zoom: number; // 0.65..2.5 (< 1.0 = wide fit showing both speakers)
+  framingMode: SmartFramingMode;
+  label?: string;
+}
+
 export interface CameraTrackKeyframe {
   time: number; // timeline seconds
   focalX: number; // -1..1 manual/fallback focal
   focalY: number; // -1..1
-  targetNormX?: number; // exact normalized source X (0..1) of tracked face center
+  targetNormX?: number; // exact normalized source X (0..1) of tracked face center or duo midpoint
   targetNormY?: number; // exact normalized source Y (0..1) of tracked face eyes/head
-  zoom: number; // 1.0..2.2
+  zoom: number; // 0.65..2.2 (< 1.0 when smart duo-fit widens to keep 2 people in frame)
   activeSpeakerId: number | null;
   faces: DetectedFaceBox[];
   isSceneCut?: boolean; // resets smoother across hard camera cuts
+  framingMode?: SmartFramingMode;
+  duoSpanNorm?: number; // normalized horizontal span across 2 speakers (0..1) when framing duo
 }
 
 export interface CropFrame {
   fitMode: FitMode;
-  focalX: number; // -1 to 1 (pan inside frame)
+  focalX: number; // -1 to 1 (manual pan offset — works BOTH without tracking and as fine-tune over tracking!)
   focalY: number; // -1 to 1
-  zoom: number; // 1.0 to 3.0
+  zoom: number; // 0.65 to 3.0
   freeWidthRatio: number; // used when aspectRatio === 'free' (0.4..1.0)
   freeHeightRatio: number; // used when aspectRatio === 'free' (0.4..1.0)
   trackingMode: CameraTrackMode;
@@ -335,6 +423,10 @@ export interface CropFrame {
   trackingEngineLabel?: string;
   focalTrack: CameraTrackKeyframe[];
   rawFocalTrack?: CameraTrackKeyframe[]; // unsmoothed raw detections for instant live slider re-smoothing
+  manualOverrides?: ManualFramingOverride[]; // per-shot/time-range manual framing corrections
+  verticalLayout?: VerticalLayoutPreset; // NeonClipping-style 9:16 layout modes
+  facecamCorner?: ScoreboardCorner; // Facecam source corner for split-screen / PiP layouts
+  showSafeZones?: boolean; // TikTok / Reels / Shorts UI safe-zone preview guides
 }
 
 export interface CustomLut {
@@ -385,7 +477,8 @@ export interface SolidLayerConfig {
 export interface MediaAsset {
   id: string;
   name: string;
-  type: 'video' | 'audio' | 'image';
+  type: 'video' | 'audio' | 'image' | 'subtitle';
+  origin?: 'uploaded' | 'generated';
   url: string;
   duration: number;
   width: number;
@@ -394,7 +487,15 @@ export interface MediaAsset {
   sourcePath?: string;
   waveform: number[];
   thumbnailUrl?: string;
+  filmstrip?: Array<{ time: number; url: string }>;
+  subtitleTrack?: 'T1' | 'T2';
+  subtitleFormat?: 'srt' | 'vtt';
+  subtitleLang?: string;
+  subtitleWords?: CaptionWord[];
+  subtitleSpeakers?: SpeakerProfile[];
   file?: File;
+  capturedAtSec?: number;
+  capturedKind?: 'frame_capture';
   syntheticKind?: 'istanbul_night' | 'studio_interview' | 'kinetic_broll' | 'voiceover_demo';
 }
 
@@ -425,8 +526,11 @@ export interface TimelineClip {
   speedRamp: SpeedRampPreset;
   reversed?: boolean;
   frozenAt?: number | null; // if set, holds this source timestamp as freeze frame
-  audioMuted?: boolean; // set true after Detach Audio
+  audioMuted?: boolean; // set true after Detach Audio or when linked A1 clip handles audio
+  linkGroupId?: string; // shared ID linking Video (V1) and Audio (A1) clips to move/trim/split together until unlinked
   transform: TransformSettings;
+  videoEffect?: VideoEffectId;
+  videoEffectIntensity?: number; // 0.1..1.0 (default 0.7)
   transitionIn: TransitionType;
   transitionOut: TransitionType;
   transitionDuration?: number; // 0.15..2.5s (default 0.55s)
@@ -510,17 +614,18 @@ export interface CaptionStyle {
 
 export type ShortcutAction =
   | 'playPause'
+  | 'split'
+  | 'duplicateClip'
+  | 'deleteClip'
+  | 'rippleDelete'
   | 'selectTool'
   | 'bladeTool'
-  | 'split'
-  | 'rippleDelete'
   | 'marker'
   | 'markIn'
   | 'markOut'
   | 'cropToggle'
   | 'compareGrade'
   | 'freezeFrame'
-  | 'duplicateClip'
   | 'magicPanel'
   | 'saveProject';
 
@@ -564,6 +669,7 @@ export interface StudioSettings {
   selectedModel: LocalModelId;
   computeDevice: ComputeDeviceMode;
   accuracyMode: AccuracyMode;
+  profanitySensitivity: ProfanitySensitivity;
   transcriptionLang: TranscriptionLangCode;
   targetTranslationLang: TargetLangCode;
   translationModel: TranslationModelId;
@@ -578,7 +684,7 @@ export interface ProjectState {
   name: string;
   aspectRatio: AspectRatio;
   cropFrame: CropFrame;
-  fps: 30 | 60;
+  fps: 24 | 25 | 30 | 60;
   targetLufs: -23 | -16 | -14;
   tracks: TimelineTrack[];
   clips: TimelineClip[];
@@ -725,29 +831,41 @@ export const DEFAULT_CAPTION_STYLE: CaptionStyle = {
 
 export const DEFAULT_SHORTCUTS: ShortcutMap = {
   playPause: 'Space',
+  split: 's',
+  duplicateClip: 'Ctrl+d',
+  deleteClip: 'Delete',
+  rippleDelete: 'Shift+Delete',
   selectTool: 'v',
   bladeTool: 'b',
-  split: 's',
-  rippleDelete: 'Shift+Delete',
   marker: 'm',
   markIn: 'i',
   markOut: 'o',
   cropToggle: 'c',
   compareGrade: '\\',
   freezeFrame: 'f',
-  duplicateClip: 'Ctrl+d',
   magicPanel: 'Ctrl+k',
   saveProject: 'Ctrl+s',
 };
 
+export type LeftRailTab =
+  | 'media'
+  | 'prompt_edit'
+  | 'transcript'
+  | 'viral'
+  | 'audio'
+  | 'captions'
+  | 'effects'
+  | 'transitions';
+
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
-  theme: 'dark',
+  theme: 'light',
   aiProvider: 'gemini',
   ollamaModel: 'llama3.2-vision',
   ollamaBaseUrl: 'http://127.0.0.1:11434',
   selectedModel: 'seda',
   computeDevice: 'auto',
   accuracyMode: 'balanced',
+  profanitySensitivity: 'medium',
   transcriptionLang: 'auto',
   targetTranslationLang: 'en',
   translationModel: 'nllb_200',

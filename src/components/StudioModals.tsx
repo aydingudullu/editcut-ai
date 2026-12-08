@@ -6,7 +6,6 @@ import {
   Download,
   FileAudio,
   FileCode2,
-  FileText,
   Film,
   FolderOpen,
   Sparkles,
@@ -102,16 +101,16 @@ export const MagicModal: React.FC<MagicModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl bg-[#111114] border border-[#27272E] rounded-lg overflow-hidden shadow-2xl">
-        <div className="px-5 py-3.5 border-b border-[#242429] flex items-center justify-between">
+      <div className="w-full max-w-2xl bg-cc-surface border border-cc-border rounded-lg overflow-hidden shadow-2xl">
+        <div className="px-5 py-3.5 border-b border-cc-border flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-[#E5A93C]" />
-            <h2 className="text-sm font-semibold text-[#F4F4F5]">{t(lang, 'magicTitle')}</h2>
+            <Sparkles className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+            <h2 className="text-sm font-semibold text-cc-text">{t(lang, 'magicTitle')}</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 text-[#8E8E98] hover:text-white rounded transition-colors"
+            className="p-1 text-cc-muted hover:text-cc-text rounded transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -119,8 +118,8 @@ export const MagicModal: React.FC<MagicModalProps> = ({
 
         <div className="p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs text-[#A1A1AA] leading-relaxed">{t(lang, 'magicSubtitle')}</p>
-            <div className="flex items-center bg-[#18181C] border border-[#242429] rounded p-0.5 shrink-0">
+            <p className="text-xs text-cc-muted leading-relaxed">{t(lang, 'magicSubtitle')}</p>
+            <div className="flex items-center bg-cc-subtle border border-cc-border rounded p-0.5 shrink-0">
               {(
                 ['gemini', 'openai', 'claude', 'ollama'] as AiProviderId[]
               ).map((pid) => {
@@ -140,8 +139,8 @@ export const MagicModal: React.FC<MagicModalProps> = ({
                     onClick={() => onSelectProvider(pid)}
                     className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
                       activeProvider === pid
-                        ? 'bg-[#2A2A34] text-white'
-                        : 'text-[#8E8E98] hover:text-white'
+                        ? 'bg-cc-hover text-cc-text'
+                        : 'text-cc-muted hover:text-cc-text'
                     }`}
                     title={st?.defaultModel}
                   >
@@ -173,7 +172,7 @@ export const MagicModal: React.FC<MagicModalProps> = ({
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             placeholder={t(lang, 'magicPlaceholder')}
-            className="w-full bg-[#09090B] border border-[#27272E] focus:border-[#E5A93C] rounded-md p-3 text-sm text-[#F4F4F5] placeholder:text-[#5A5A64] focus:outline-none resize-none"
+            className="w-full bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded-md p-3 text-sm text-cc-text placeholder:text-cc-muted focus:outline-none resize-none"
           />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
@@ -182,7 +181,7 @@ export const MagicModal: React.FC<MagicModalProps> = ({
                 key={qp}
                 type="button"
                 onClick={() => setPrompt(qp)}
-                className="text-left text-[11px] text-[#A1A1AA] hover:text-[#F4F4F5] bg-[#16161A] hover:bg-[#1E1E24] border border-[#242429] rounded px-2.5 py-2 transition-colors leading-snug"
+                className="text-left text-[11px] text-cc-muted hover:text-cc-text bg-cc-surface hover:bg-cc-subtle border border-cc-border rounded px-2.5 py-2 transition-colors leading-snug"
               >
                 {qp}
               </button>
@@ -194,7 +193,7 @@ export const MagicModal: React.FC<MagicModalProps> = ({
               type="button"
               disabled={!prompt.trim() || isApplying}
               onClick={() => onRunLocal(prompt)}
-              className="px-3.5 py-2 text-xs font-medium bg-[#1B1B21] hover:bg-[#25252D] disabled:opacity-40 text-[#D4D4D8] border border-[#2A2A32] rounded-md transition-colors whitespace-nowrap"
+              className="px-3.5 py-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 text-cc-secondary border border-cc-border rounded-md transition-colors whitespace-nowrap"
             >
               {t(lang, 'magicLocalRun')}
             </button>
@@ -210,21 +209,21 @@ export const MagicModal: React.FC<MagicModalProps> = ({
           </div>
 
           {lastSummary && (
-            <div className="text-xs text-[#D4D4D8] bg-[#16201B] border border-[#234836] rounded px-3 py-2">
+            <div className="text-xs text-cc-secondary bg-emerald-50 dark:bg-emerald-950/50 border border-[#234836] rounded px-3 py-2">
               {lastSummary}
             </div>
           )}
           {lastError && (
-            <div className="text-xs text-[#FCA5A5] bg-[#241316] border border-[#5C242B] rounded px-3 py-2">
+            <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-[#5C242B] rounded px-3 py-2">
               {lastError}
             </div>
           )}
 
           {/* Editroom MCP & bashcut Bridge */}
-          <div className="pt-4 border-t border-[#242429] space-y-2">
+          <div className="pt-4 border-t border-cc-border space-y-2">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-[#D4D4D8]">
-                <Terminal className="w-3.5 h-3.5 text-[#8E8E98]" />
+              <div className="flex items-center gap-1.5 text-xs font-medium text-cc-secondary">
+                <Terminal className="w-3.5 h-3.5 text-cc-muted" />
                 {t(lang, 'mcpBridgeTitle')}
               </div>
               <button
@@ -234,14 +233,14 @@ export const MagicModal: React.FC<MagicModalProps> = ({
                   setCopiedMcp(true);
                   setTimeout(() => setCopiedMcp(false), 1800);
                 }}
-                className="flex items-center gap-1 text-[11px] text-[#8E8E98] hover:text-white transition-colors"
+                className="flex items-center gap-1 text-[11px] text-cc-muted hover:text-cc-text transition-colors"
               >
                 {copiedMcp ? <Check className="w-3 h-3 text-[#2FB37E]" /> : <Copy className="w-3 h-3" />}
                 {copiedMcp ? t(lang, 'copied') : 'Copy'}
               </button>
             </div>
-            <p className="text-[11px] text-[#8E8E98]">{t(lang, 'mcpBridgeDesc')}</p>
-            <pre className="bg-[#09090B] border border-[#242429] rounded p-2.5 text-[11px] font-mono text-[#A1A1AA] overflow-x-auto">
+            <p className="text-[11px] text-cc-muted">{t(lang, 'mcpBridgeDesc')}</p>
+            <pre className="bg-cc-canvas border border-cc-border rounded p-2.5 text-[11px] font-mono text-cc-muted overflow-x-auto">
               {mcpCurlSnippet}
             </pre>
           </div>
@@ -250,6 +249,9 @@ export const MagicModal: React.FC<MagicModalProps> = ({
     </div>
   );
 };
+
+export type SubtitleExportChannel = 'original' | 'translation' | 'dual';
+export type SubtitleExportFormat = 'srt' | 'vtt' | 'txt';
 
 /* ==================== EXPORT STUDIO MODAL (MP4 WEBCODECS + VERTICAL + IN/OUT + WAV + PNG) ==================== */
 interface ExportModalProps {
@@ -261,12 +263,14 @@ interface ExportModalProps {
   isRendering: boolean;
   renderProgress: number;
   renderStage: string;
+  sourceLangCode?: string;
+  translationLangCode?: string;
   onExportVideo: (format: ExportFormat, resolution: ExportResolution, useInOut: boolean) => void;
   onExportAudioWav: (useInOut: boolean) => void;
   onExportFramePng: () => void;
-  onExportSrt: () => void;
-  onExportVtt: () => void;
-  onExportTxt: () => void;
+  onExportSrt: (channel: SubtitleExportChannel) => void;
+  onExportVtt: (channel: SubtitleExportChannel) => void;
+  onExportTxt: (channel: SubtitleExportChannel) => void;
   onExportFcpxml: () => void;
   onExportPremiereXml: () => void;
   onExportProjectJson: () => void;
@@ -282,6 +286,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   isRendering,
   renderProgress,
   renderStage,
+  sourceLangCode,
+  translationLangCode,
   onExportVideo,
   onExportAudioWav,
   onExportFramePng,
@@ -298,6 +304,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [useInOut, setUseInOut] = useState(
     project.inOut.inPoint != null || project.inOut.outPoint != null
   );
+  const [subtitleChannel, setSubtitleChannel] = useState<SubtitleExportChannel>('original');
+  const [subtitleFormat, setSubtitleFormat] = useState<SubtitleExportFormat>('srt');
   const [copiedFfmpeg, setCopiedFfmpeg] = useState(false);
 
   if (!isOpen) return null;
@@ -306,19 +314,52 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const hasInOut = project.inOut.inPoint != null || project.inOut.outPoint != null;
   const ffmpegCmd = buildFfmpegExportCommand(project);
 
+  const originalWordCount = project.captions.filter((w) => !w.cut && w.text.trim()).length;
+  const translatedWordCount = project.translatedCaptions.filter((w) => !w.cut && w.text.trim()).length;
+  const hasOriginalCaptions = originalWordCount > 0;
+  const hasTranslatedCaptions = translatedWordCount > 0;
+
+  // Ensure selected channel stays valid if captions/translations were cleared
+  const effectiveChannel: SubtitleExportChannel =
+    subtitleChannel === 'translation' && !hasTranslatedCaptions
+      ? 'original'
+      : subtitleChannel === 'dual' && (!hasOriginalCaptions || !hasTranslatedCaptions)
+        ? hasTranslatedCaptions
+          ? 'translation'
+          : 'original'
+        : subtitleChannel;
+
+  const canExportSelectedSubtitle =
+    effectiveChannel === 'translation'
+      ? hasTranslatedCaptions
+      : effectiveChannel === 'dual'
+        ? hasOriginalCaptions && hasTranslatedCaptions
+        : hasOriginalCaptions;
+
+  const srcBadge =
+    sourceLangCode && sourceLangCode !== 'auto' ? sourceLangCode.toUpperCase() : 'T1';
+  const trBadge = translationLangCode ? translationLangCode.toUpperCase() : 'T2';
+
+  const handleTriggerSubtitleExport = () => {
+    if (!canExportSelectedSubtitle) return;
+    if (subtitleFormat === 'srt') onExportSrt(effectiveChannel);
+    else if (subtitleFormat === 'vtt') onExportVtt(effectiveChannel);
+    else onExportTxt(effectiveChannel);
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl max-h-[88vh] bg-[#111114] border border-[#27272E] rounded-lg overflow-hidden shadow-2xl flex flex-col">
-        <div className="px-5 py-3.5 border-b border-[#242429] flex items-center justify-between shrink-0">
+      <div className="w-full max-w-2xl max-h-[88vh] bg-cc-surface border border-cc-border rounded-lg overflow-hidden shadow-2xl flex flex-col">
+        <div className="px-5 py-3.5 border-b border-cc-border flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
-            <Film className="w-4 h-4 text-[#E5A93C]" />
-            <h2 className="text-sm font-semibold text-[#F4F4F5]">{t(lang, 'exportTitle')}</h2>
+            <Film className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+            <h2 className="text-sm font-semibold text-cc-text">{t(lang, 'exportTitle')}</h2>
           </div>
           <button
             type="button"
             disabled={isRendering}
             onClick={onClose}
-            className="p-1 text-[#8E8E98] hover:text-white rounded transition-colors disabled:opacity-40"
+            className="p-1 text-cc-muted hover:text-cc-text rounded transition-colors disabled:opacity-40"
           >
             <X className="w-4 h-4" />
           </button>
@@ -326,8 +367,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
           {/* Sequence & Dimensions Metadata */}
-          <div className="flex flex-wrap items-center gap-2 text-xs text-[#8E8E98] font-mono tabular-nums">
-            <span className="text-[#F4F4F5] font-sans font-medium">{project.name}</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-cc-muted font-mono tabular-nums">
+            <span className="text-cc-text font-sans font-medium">{project.name}</span>
             <span aria-hidden="true">·</span>
             <span>{project.aspectRatio} ({dims.width}×{dims.height})</span>
             <span aria-hidden="true">·</span>
@@ -339,11 +380,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
 
           {/* Primary Video Render Card */}
-          <div className="bg-[#16161A] border border-[#242429] rounded-md p-4 space-y-3.5">
+          <div className="bg-cc-surface border border-cc-border rounded-md p-4 space-y-3.5">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {/* Format Selector */}
               <div className="space-y-1.5">
-                <p className="text-[11px] font-medium text-[#D4D4D8]">
+                <p className="text-[11px] font-medium text-cc-secondary">
                   {lang === 'tr' ? 'Video Formatı' : 'Video Format'}
                 </p>
                 <div className="grid grid-cols-2 gap-1.5">
@@ -353,8 +394,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     onClick={() => setFormat('mp4')}
                     className={`py-1.5 px-2 text-xs font-medium rounded border transition-colors ${
                       format === 'mp4'
-                        ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                        : 'bg-[#111114] border-[#242429] text-[#8E8E98] disabled:opacity-35'
+                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                        : 'bg-cc-surface border-cc-border text-cc-muted disabled:opacity-35'
                     }`}
                   >
                     MP4 (WebCodecs)
@@ -364,8 +405,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     onClick={() => setFormat('webm')}
                     className={`py-1.5 px-2 text-xs font-medium rounded border transition-colors ${
                       format === 'webm'
-                        ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                        : 'bg-[#111114] border-[#242429] text-[#8E8E98]'
+                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                        : 'bg-cc-surface border-cc-border text-cc-muted'
                     }`}
                   >
                     WebM (VP9)
@@ -375,10 +416,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
               {/* Resolution Selector */}
               <div className="space-y-1.5">
-                <p className="text-[11px] font-medium text-[#D4D4D8]">
+                <p className="text-[11px] font-medium text-cc-secondary">
                   {lang === 'tr' ? 'Çözünürlük' : 'Resolution'}
                   {project.aspectRatio === '9:16' && (
-                    <span className="ml-1.5 text-[10px] text-[#E5A93C]">
+                    <span className="ml-1.5 text-[10px] text-amber-600 dark:text-amber-400">
                       (9:16 → 1080p önerilir)
                     </span>
                   )}
@@ -391,8 +432,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       onClick={() => setResolution(res)}
                       className={`py-1.5 text-xs font-mono rounded border transition-colors ${
                         resolution === res
-                          ? 'bg-[#22222A] border-[#E5A93C] text-white'
-                          : 'bg-[#111114] border-[#242429] text-[#8E8E98] hover:text-white'
+                          ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
                       }`}
                     >
                       {res.toUpperCase()}
@@ -403,7 +444,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
 
             {hasInOut && (
-              <label className="flex items-center gap-2 text-xs text-[#D4D4D8] cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-cc-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={useInOut}
@@ -417,10 +458,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             )}
 
             <div className="flex items-center justify-between gap-4 pt-1">
-              <p className="text-[11px] text-[#8E8E98]">
+              <p className="text-[11px] text-cc-muted">
                 {lang === 'tr'
-                  ? 'Renk/.cube LUT, dikey kadraj, Harfiyen kinetik altyazı, ses miksajı ve 1 kHz bip tonu doğrudan tarayıcıda işlenir.'
-                  : 'Renders color/.cube LUT, vertical crop, Harfiyen kinetic captions, audio mix, and 1 kHz bleep locally in browser.'}
+                  ? 'Renk/.cube LUT, dikey kadraj, ClipCut kinetik altyazı, ses miksajı ve 1 kHz bip tonu doğrudan tarayıcıda işlenir.'
+                  : 'Renders color/.cube LUT, vertical crop, ClipCut kinetic captions, audio mix, and 1 kHz bleep locally in browser.'}
               </p>
               <button
                 type="button"
@@ -434,13 +475,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
             {isRendering && (
               <div className="space-y-1">
-                <div className="h-1.5 bg-[#09090B] rounded-full overflow-hidden">
+                <div className="h-1.5 bg-cc-canvas rounded-full overflow-hidden">
                   <div
                     className="h-full bg-[#E5A93C] transition-all duration-150"
                     style={{ width: `${Math.round(renderProgress * 100)}%` }}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#A1A1AA]">
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-cc-muted">
                   <span className="truncate">{renderStage}</span>
                   <span>{Math.round(renderProgress * 100)}%</span>
                 </div>
@@ -448,12 +489,181 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             )}
           </div>
 
-          {/* Audio-Only WAV, PNG Frame Grab, Subtitles & Project Exports */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          {/* Dedicated Subtitle Export Section (Transcript T1 / Translation T2 / Dual T1+T2 + SRT/VTT/TXT) */}
+          <div className="bg-cc-surface border border-cc-border rounded-md p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Subtitles className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                <h3 className="text-xs font-semibold text-cc-text">
+                  {lang === 'tr' ? 'Altyazı Dışa Aktarım' : 'Subtitle Export'}
+                </h3>
+              </div>
+              <span className="text-[10px] font-mono text-cc-muted">
+                {hasTranslatedCaptions
+                  ? lang === 'tr'
+                    ? `T1: ${originalWordCount} · T2 (${trBadge}): ${translatedWordCount}`
+                    : `T1: ${originalWordCount} · T2 (${trBadge}): ${translatedWordCount}`
+                  : lang === 'tr'
+                    ? `T1: ${originalWordCount} kelime`
+                    : `T1: ${originalWordCount} words`}
+              </span>
+            </div>
+
+            {/* Channel / Language Radio Selection */}
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-cc-secondary">
+                {lang === 'tr' ? 'Altyazı Kanalı / Dili' : 'Subtitle Track / Language'}
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                <label
+                  className={`flex items-center gap-2 px-2.5 py-2 rounded border text-xs transition-colors ${
+                    !hasOriginalCaptions
+                      ? 'opacity-40 cursor-not-allowed bg-cc-surface border-cc-border text-cc-muted'
+                      : effectiveChannel === 'original'
+                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text cursor-pointer'
+                        : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="export-subtitle-channel"
+                    value="original"
+                    checked={effectiveChannel === 'original'}
+                    disabled={!hasOriginalCaptions}
+                    onChange={() => setSubtitleChannel('original')}
+                    className="accent-[#E5A93C]"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-medium truncate">
+                      {lang === 'tr' ? `Transkript (${srcBadge})` : `Transcript (${srcBadge})`}
+                    </div>
+                    <div className="text-[10px] text-cc-muted font-mono">
+                      {lang === 'tr' ? `T1 · ${originalWordCount} kelime` : `T1 · ${originalWordCount} words`}
+                    </div>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-center gap-2 px-2.5 py-2 rounded border text-xs transition-colors ${
+                    !hasTranslatedCaptions
+                      ? 'opacity-40 cursor-not-allowed bg-cc-surface border-cc-border text-cc-muted'
+                      : effectiveChannel === 'translation'
+                        ? 'bg-sky-50 dark:bg-sky-950/50 border-[#60A5FA] text-white cursor-pointer'
+                        : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="export-subtitle-channel"
+                    value="translation"
+                    checked={effectiveChannel === 'translation'}
+                    disabled={!hasTranslatedCaptions}
+                    onChange={() => setSubtitleChannel('translation')}
+                    className="accent-[#60A5FA]"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-medium truncate">
+                      {lang === 'tr' ? `Çeviri (${trBadge})` : `Translation (${trBadge})`}
+                    </div>
+                    <div className="text-[10px] text-cc-muted font-mono truncate">
+                      {hasTranslatedCaptions
+                        ? lang === 'tr'
+                          ? `T2 · ${translatedWordCount} kelime`
+                          : `T2 · ${translatedWordCount} words`
+                        : lang === 'tr'
+                          ? 'Henüz çeviri yok'
+                          : 'No translation yet'}
+                    </div>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-center gap-2 px-2.5 py-2 rounded border text-xs transition-colors ${
+                    !hasOriginalCaptions || !hasTranslatedCaptions
+                      ? 'opacity-40 cursor-not-allowed bg-cc-surface border-cc-border text-cc-muted'
+                      : effectiveChannel === 'dual'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#2FB37E] text-white cursor-pointer'
+                        : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="export-subtitle-channel"
+                    value="dual"
+                    checked={effectiveChannel === 'dual'}
+                    disabled={!hasOriginalCaptions || !hasTranslatedCaptions}
+                    onChange={() => setSubtitleChannel('dual')}
+                    className="accent-[#2FB37E]"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-medium truncate">
+                      {lang === 'tr' ? 'Çift Dil (T1 + T2)' : 'Bilingual (T1 + T2)'}
+                    </div>
+                    <div className="text-[10px] text-cc-muted font-mono truncate">
+                      {lang === 'tr' ? 'Alt alta iki satır' : 'Stacked 2-line cues'}
+                    </div>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            {/* Format selector + Export button */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: 'srt', label: 'SRT (.srt)' },
+                    { id: 'vtt', label: 'WebVTT (.vtt)' },
+                    { id: 'txt', label: 'TXT (.txt)' },
+                  ] as Array<{ id: SubtitleExportFormat; label: string }>
+                ).map((fmt) => (
+                  <button
+                    key={fmt.id}
+                    type="button"
+                    onClick={() => setSubtitleFormat(fmt.id)}
+                    className={`px-2.5 py-1.5 text-xs font-mono rounded border transition-colors ${
+                      subtitleFormat === fmt.id
+                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                        : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                    }`}
+                  >
+                    {fmt.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                disabled={!canExportSelectedSubtitle}
+                onClick={handleTriggerSubtitleExport}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-[#E5A93C] hover:bg-[#F5C15C] disabled:opacity-40 text-[#09090B] rounded-md transition-colors whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {lang === 'tr'
+                  ? `${
+                      effectiveChannel === 'translation'
+                        ? `Çeviri (${trBadge})`
+                        : effectiveChannel === 'dual'
+                          ? 'Çift Dil'
+                          : 'Transkript'
+                    } .${subtitleFormat.toUpperCase()} İndir`
+                  : `Export ${
+                      effectiveChannel === 'translation'
+                        ? `Translation (${trBadge})`
+                        : effectiveChannel === 'dual'
+                          ? 'Bilingual'
+                          : 'Transcript'
+                    } .${subtitleFormat.toUpperCase()}`}
+              </button>
+            </div>
+          </div>
+
+          {/* Audio-Only WAV, PNG Frame Grab & Project Bundle */}
+          <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
               onClick={() => onExportAudioWav(useInOut && hasInOut)}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded-md text-cc-secondary transition-colors whitespace-nowrap"
             >
               <FileAudio className="w-3.5 h-3.5 text-[#2FB37E]" />
               {t(lang, 'exportAudioWav')}
@@ -461,39 +671,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <button
               type="button"
               onClick={onExportFramePng}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded-md text-cc-secondary transition-colors whitespace-nowrap"
             >
-              <Camera className="w-3.5 h-3.5 text-[#60A5FA]" />
+              <Camera className="w-3.5 h-3.5 text-cc-accent-ink" />
               {t(lang, 'exportFramePng')}
             </button>
             <button
               type="button"
-              onClick={onExportSrt}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
-            >
-              <Subtitles className="w-3.5 h-3.5 text-[#E5A93C]" />
-              {t(lang, 'exportSrt')}
-            </button>
-            <button
-              type="button"
-              onClick={onExportVtt}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
-            >
-              <Subtitles className="w-3.5 h-3.5 text-[#60A5FA]" />
-              {t(lang, 'exportVtt')}
-            </button>
-            <button
-              type="button"
-              onClick={onExportTxt}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
-            >
-              <FileText className="w-3.5 h-3.5 text-[#A1A1AA]" />
-              {t(lang, 'exportTxt')}
-            </button>
-            <button
-              type="button"
               onClick={onExportProjectJson}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#18181C] hover:bg-[#222228] border border-[#27272E] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded-md text-cc-secondary transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5 text-[#2FB37E]" />
               {t(lang, 'exportProject')}
@@ -505,22 +691,22 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <button
               type="button"
               onClick={onExportFcpxml}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#16161B] hover:bg-[#202028] border border-[#2B2B36] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-cc-surface hover:bg-cc-subtle border border-cc-border rounded-md text-cc-secondary transition-colors whitespace-nowrap"
             >
-              <FileCode2 className="w-3.5 h-3.5 text-[#E5A93C]" />
+              <FileCode2 className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
               DaVinci / FCPX (.fcpxml)
             </button>
             <button
               type="button"
               onClick={onExportPremiereXml}
-              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-[#16161B] hover:bg-[#202028] border border-[#2B2B36] rounded-md text-[#E4E4E7] transition-colors whitespace-nowrap"
+              className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-cc-surface hover:bg-cc-subtle border border-cc-border rounded-md text-cc-secondary transition-colors whitespace-nowrap"
             >
               <FileCode2 className="w-3.5 h-3.5 text-[#A78BFA]" />
               Premiere Pro (.xml)
             </button>
           </div>
 
-          <label className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-[#16161A] hover:bg-[#1E1E24] border border-dashed border-[#2C2C36] rounded-md text-[#A1A1AA] hover:text-white transition-colors cursor-pointer">
+          <label className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-cc-surface hover:bg-cc-subtle border border-dashed border-cc-strong rounded-md text-cc-muted hover:text-cc-text transition-colors cursor-pointer">
             <FolderOpen className="w-3.5 h-3.5" />
             {lang === 'tr' ? 'Kayıtlı Proje İçe Aktar (.editroom.json)' : 'Import Project Bundle (.editroom.json)'}
             <input
@@ -538,10 +724,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </label>
 
           {/* Tauri / Native FFmpeg Sidecar Command */}
-          <div className="pt-3 border-t border-[#242429] space-y-2">
+          <div className="pt-3 border-t border-cc-border space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-[#D4D4D8] flex items-center gap-1.5">
-                <FileCode2 className="w-3.5 h-3.5 text-[#8E8E98]" />
+              <span className="text-xs font-medium text-cc-secondary flex items-center gap-1.5">
+                <FileCode2 className="w-3.5 h-3.5 text-cc-muted" />
                 {t(lang, 'exportFfmpeg')}
               </span>
               <button
@@ -551,13 +737,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   setCopiedFfmpeg(true);
                   setTimeout(() => setCopiedFfmpeg(false), 1800);
                 }}
-                className="flex items-center gap-1 text-[11px] text-[#E5A93C] hover:text-[#F5C15C]"
+                className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400 hover:text-[#F5C15C]"
               >
                 {copiedFfmpeg ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                 {copiedFfmpeg ? t(lang, 'copied') : 'Copy'}
               </button>
             </div>
-            <pre className="bg-[#09090B] border border-[#242429] rounded p-2.5 text-[11px] font-mono text-[#A1A1AA] overflow-x-auto whitespace-pre-wrap break-all">
+            <pre className="bg-cc-canvas border border-cc-border rounded p-2.5 text-[11px] font-mono text-cc-muted overflow-x-auto whitespace-pre-wrap break-all">
               {ffmpegCmd}
             </pre>
           </div>

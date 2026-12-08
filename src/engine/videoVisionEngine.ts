@@ -16,11 +16,27 @@ export interface SampledClipFrames {
   assetName: string;
   duration: number;
   framesBase64: string[];
+  frameTimestampsSec: number[];
   thumbnailDataUrl: string;
 }
 
 const SAMPLE_W = 384;
 const SAMPLE_H = 216;
+
+function buildSampleTimestamps(duration: number, framesPerClip: number): number[] {
+  const safeDur = Math.max(0.2, duration);
+  const count = Math.max(1, Math.min(12, Math.round(framesPerClip)));
+  if (count === 1) return [Number(Math.min(Math.max(0, safeDur - 0.1), safeDur * 0.35).toFixed(2))];
+  const startRatio = 0.08;
+  const endRatio = 0.92;
+  const times: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const ratio = startRatio + ((endRatio - startRatio) * i) / (count - 1);
+    const t = Math.min(Math.max(0, safeDur - 0.1), safeDur * ratio);
+    times.push(Number(t.toFixed(2)));
+  }
+  return times;
+}
 
 // Extract lightweight JPEG keyframes from real local videos, images, or synthetic studio clips
 export async function extractKeyframesForAssets(
@@ -39,6 +55,7 @@ export async function extractKeyframesForAssets(
 
   for (const asset of visualAssets) {
     const framesBase64: string[] = [];
+    const frameTimestampsSec: number[] = [];
     const el = mediaElements.get(asset.id);
 
     if (asset.syntheticKind) {
@@ -68,7 +85,7 @@ export async function extractKeyframesForAssets(
         audioFadeOut: 0,
       };
       const assetMap = new Map<string, MediaAsset>([[asset.id, asset]]);
-      const times = [asset.duration * 0.25, asset.duration * 0.7].slice(0, framesPerClip);
+      const times = buildSampleTimestamps(asset.duration || 5, framesPerClip);
       for (const t of times) {
         renderStudioFrame({
           ctx,
@@ -85,6 +102,7 @@ export async function extractKeyframesForAssets(
           showSafeMargins: false,
         });
         framesBase64.push(canvas.toDataURL('image/jpeg', 0.72));
+        frameTimestampsSec.push(t);
       }
     } else if (el instanceof HTMLImageElement) {
       ctx.fillStyle = '#050507';
@@ -92,6 +110,7 @@ export async function extractKeyframesForAssets(
       try {
         ctx.drawImage(el, 0, 0, SAMPLE_W, SAMPLE_H);
         framesBase64.push(canvas.toDataURL('image/jpeg', 0.72));
+        frameTimestampsSec.push(0);
       } catch {
         // Skip tainted image
       }
@@ -101,8 +120,7 @@ export async function extractKeyframesForAssets(
       if (!wasPaused) el.pause();
 
       const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : asset.duration || 4;
-      const sampleTimes =
-        framesPerClip === 1 ? [dur * 0.35] : [Math.min(dur - 0.1, dur * 0.22), Math.min(dur - 0.1, dur * 0.72)];
+      const sampleTimes = buildSampleTimestamps(dur, framesPerClip);
 
       for (const st of sampleTimes) {
         try {
@@ -116,12 +134,13 @@ export async function extractKeyframesForAssets(
             setTimeout(() => {
               el.removeEventListener('seeked', onSeeked);
               resolve();
-            }, 450);
+            }, 600);
           });
           ctx.fillStyle = '#050507';
           ctx.fillRect(0, 0, SAMPLE_W, SAMPLE_H);
           ctx.drawImage(el, 0, 0, SAMPLE_W, SAMPLE_H);
           framesBase64.push(canvas.toDataURL('image/jpeg', 0.72));
+          frameTimestampsSec.push(st);
         } catch {
           // Codec draw fallback
         }
@@ -134,6 +153,7 @@ export async function extractKeyframesForAssets(
       }
     } else if (asset.thumbnailUrl) {
       framesBase64.push(asset.thumbnailUrl);
+      frameTimestampsSec.push(0);
     }
 
     if (framesBase64.length > 0) {
@@ -142,6 +162,7 @@ export async function extractKeyframesForAssets(
         assetName: asset.name,
         duration: asset.duration,
         framesBase64,
+        frameTimestampsSec,
         thumbnailDataUrl: framesBase64[0],
       });
     }

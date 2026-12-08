@@ -1,4 +1,4 @@
-import { FaceDetector, FilesetResolver } from '@mediapipe/tasks-vision';
+import { FaceDetector, FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 import {
   AspectRatio,
   CameraSmoothingParams,
@@ -10,6 +10,7 @@ import {
   DetectedFaceBox,
   MediaAsset,
   SMOOTHING_PRESET_PARAMS,
+  SmartFramingMode,
   TimelineClip,
 } from '../types/studio';
 import { computeSpeedRampTime } from './compositor';
@@ -21,51 +22,153 @@ export interface EvaluatedCropFocal {
   targetNormY: number | null;
   zoom: number;
   activeKeyframe: CameraTrackKeyframe | null;
+  framingMode: SmartFramingMode;
+  isManualOverride: boolean;
 }
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-// Smoothly interpolates tracked camera target (exact normalized 0..1 face coords + zoom) at any timeline timestamp
+function medianOf(values: number[]): number {
+  if (values.length === 0) return 0.5;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
+}
+
+function percentileOf(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0.5;
+  if (sorted.length === 1) return sorted[0];
+  const idx = clamp(p, 0, 1) * (sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.min(sorted.length - 1, Math.ceil(idx));
+  const frac = idx - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+/**
+ * Evaluates the tracked vertical/portrait camera framing at any timeline timestamp.
+ * CRITICAL ANTI-FLIP-FLOP RULE: When keyframe `b` starts a hard cut or speaker camera cut
+ * (`b.isSceneCut === true`), HOLD keyframe `a` cleanly right up to `b.time` instead of
+ * whip-panning across the empty background between cuts.
+ */
+function findNearestKeyframe(
+  track: CameraTrackKeyframe[],
+  currentTime: number
+): CameraTrackKeyframe | null {
+  if (!Array.isArray(track) || track.length === 0) return null;
+  if (track.length === 1 || currentTime <= track[0].time) return track[0];
+  const last = track[track.length - 1];
+  if (currentTime >= last.time) return last;
+  let lo = 0;
+  let hi = track.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (track[mid].time <= currentTime) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(currentTime - track[lo].time) <= Math.abs(track[hi].time - currentTime)
+    ? track[lo]
+    : track[hi];
+}
+
 export function evaluateCropFocalAtTime(
   cropFrame: CropFrame,
   currentTime: number
 ): EvaluatedCropFocal {
-  const track = cropFrame.focalTrack;
-  if (cropFrame.trackingMode === 'off' || !Array.isArray(track) || track.length === 0) {
+  const track = cropFrame.focalTrack || [];
+
+  // 1. Highest priority: Per-scene / per-timestamp Manual Framing Override created by the user
+  const overrides = cropFrame.manualOverrides;
+  if (Array.isArray(overrides) && overrides.length > 0) {
+    for (let i = overrides.length - 1; i >= 0; i--) {
+      const ov = overrides[i];
+      if (currentTime >= ov.startTime && currentTime <= ov.endTime) {
+        const nx = clamp(ov.targetNormX, 0.04, 0.96);
+        const ny = clamp(ov.targetNormY, 0.08, 0.92);
+        return {
+          focalX: Number(clamp((0.5 - nx) * 2.0, -1, 1).toFixed(3)),
+          focalY: Number(clamp((0.36 - ny) * 2.0, -1, 1).toFixed(3)),
+          targetNormX: nx,
+          targetNormY: ny,
+          zoom: clamp(ov.zoom || 1, 0.55, 3.0),
+          activeKeyframe: findNearestKeyframe(track, currentTime),
+          framingMode: ov.framingMode || 'manual',
+          isManualOverride: true,
+        };
+      }
+    }
+  }
+
+  // 2. Manual-only framing when AI tracking is off or no track exists
+  if (cropFrame.trackingMode === 'off' || track.length === 0) {
+    const manualZoom = clamp(cropFrame.zoom || 1, 0.55, 3.0);
     return {
       focalX: cropFrame.focalX,
       focalY: cropFrame.focalY,
       targetNormX: null,
       targetNormY: null,
-      zoom: cropFrame.zoom,
+      zoom: manualZoom,
       activeKeyframe: null,
+      framingMode: manualZoom < 0.98 ? 'wide_fit' : 'manual',
+      isManualOverride: false,
     };
   }
 
+  // Helper: apply live manual pan/zoom fine-tune offsets even while AI tracking is active
+  const applyManualFineTune = (
+    baseFocalX: number,
+    baseFocalY: number,
+    baseNormX: number | null,
+    baseNormY: number | null,
+    baseZoom: number,
+    activeKeyframe: CameraTrackKeyframe | null,
+    baseMode: SmartFramingMode
+  ): EvaluatedCropFocal => {
+    const hasManualPan =
+      Math.abs(cropFrame.focalX) > 0.005 || Math.abs(cropFrame.focalY) > 0.005;
+    const adjNormX =
+      baseNormX != null ? clamp(baseNormX - cropFrame.focalX * 0.38, 0.04, 0.96) : null;
+    const adjNormY =
+      baseNormY != null ? clamp(baseNormY - cropFrame.focalY * 0.3, 0.08, 0.92) : null;
+    const adjZoom = clamp(baseZoom * (cropFrame.zoom || 1), 0.55, 3.0);
+    return {
+      focalX: clamp(baseFocalX + cropFrame.focalX, -1, 1),
+      focalY: clamp(baseFocalY + cropFrame.focalY, -1, 1),
+      targetNormX: adjNormX,
+      targetNormY: adjNormY,
+      zoom: adjZoom,
+      activeKeyframe,
+      framingMode: hasManualPan ? 'manual' : baseMode,
+      isManualOverride: false,
+    };
+  };
+
   if (track.length === 1 || currentTime <= track[0].time) {
     const first = track[0];
-    return {
-      focalX: first.focalX,
-      focalY: first.focalY,
-      targetNormX: typeof first.targetNormX === 'number' ? first.targetNormX : null,
-      targetNormY: typeof first.targetNormY === 'number' ? first.targetNormY : null,
-      zoom: Math.max(cropFrame.zoom, first.zoom),
-      activeKeyframe: first,
-    };
+    return applyManualFineTune(
+      first.focalX,
+      first.focalY,
+      typeof first.targetNormX === 'number' ? first.targetNormX : null,
+      typeof first.targetNormY === 'number' ? first.targetNormY : null,
+      first.zoom,
+      first,
+      first.framingMode ?? 'single_center'
+    );
   }
 
   const last = track[track.length - 1];
   if (currentTime >= last.time) {
-    return {
-      focalX: last.focalX,
-      focalY: last.focalY,
-      targetNormX: typeof last.targetNormX === 'number' ? last.targetNormX : null,
-      targetNormY: typeof last.targetNormY === 'number' ? last.targetNormY : null,
-      zoom: Math.max(cropFrame.zoom, last.zoom),
-      activeKeyframe: last,
-    };
+    return applyManualFineTune(
+      last.focalX,
+      last.focalY,
+      typeof last.targetNormX === 'number' ? last.targetNormX : null,
+      typeof last.targetNormY === 'number' ? last.targetNormY : null,
+      last.zoom,
+      last,
+      last.framingMode ?? 'single_center'
+    );
   }
 
   // Binary search for bracketing keyframes [lo, hi]
@@ -79,23 +182,38 @@ export function evaluateCropFocalAtTime(
 
   const a = track[lo];
   const b = track[hi];
+
+  // Clean broadcast step-cut across hard scene cuts and speaker switches (zero whip-pan!)
+  if (b.isSceneCut) {
+    return applyManualFineTune(
+      a.focalX,
+      a.focalY,
+      typeof a.targetNormX === 'number' ? a.targetNormX : null,
+      typeof a.targetNormY === 'number' ? a.targetNormY : null,
+      a.zoom,
+      a,
+      a.framingMode ?? 'single_center'
+    );
+  }
+
   const span = Math.max(0.0001, b.time - a.time);
   const rawT = clamp((currentTime - a.time) / span, 0, 1);
-  // Smoothstep easing prevents harsh robotic direction snaps
+  // Smoothstep easing prevents robotic linear cornering
   const t = rawT * rawT * (3 - 2 * rawT);
 
   const hasNorm = typeof a.targetNormX === 'number' && typeof b.targetNormX === 'number';
-  return {
-    focalX: a.focalX + (b.focalX - a.focalX) * t,
-    focalY: a.focalY + (b.focalY - a.focalY) * t,
-    targetNormX: hasNorm ? a.targetNormX! + (b.targetNormX! - a.targetNormX!) * t : null,
-    targetNormY:
-      typeof a.targetNormY === 'number' && typeof b.targetNormY === 'number'
-        ? a.targetNormY + (b.targetNormY - a.targetNormY) * t
-        : null,
-    zoom: Math.max(cropFrame.zoom, a.zoom + (b.zoom - a.zoom) * t),
-    activeKeyframe: rawT < 0.5 ? a : b,
-  };
+  const activeKf = rawT < 0.5 ? a : b;
+  return applyManualFineTune(
+    a.focalX + (b.focalX - a.focalX) * t,
+    a.focalY + (b.focalY - a.focalY) * t,
+    hasNorm ? a.targetNormX! + (b.targetNormX! - a.targetNormX!) * t : null,
+    typeof a.targetNormY === 'number' && typeof b.targetNormY === 'number'
+      ? a.targetNormY + (b.targetNormY - a.targetNormY) * t
+      : null,
+    a.zoom + (b.zoom - a.zoom) * t,
+    activeKf,
+    activeKf.framingMode ?? 'single_center'
+  );
 }
 
 interface RawFaceRect {
@@ -105,7 +223,11 @@ interface RawFaceRect {
   h: number;
   mouthX?: number; // 0..1
   mouthY?: number;
+  eyeY?: number; // 0..1 exact eye line from FaceLandmarker when available
+  mouthOpenRatio?: number; // 0..1 MAR from inner lip landmarks (#13 vs #14)
+  jawBlendshape?: number; // 0..1 ARKit jawOpen + lip articulation blendshapes
   confidence: number;
+  fromLandmarker?: boolean;
 }
 
 interface BrowserFaceDetector {
@@ -115,8 +237,124 @@ interface BrowserFaceDetector {
 const MEDIAPIPE_WASM_ROOT = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm';
 const BLAZEFACE_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+const FACE_LANDMARKER_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
+let cachedVisionWasmPromise: ReturnType<typeof FilesetResolver.forVisionTasks> | null = null;
 let cachedMediaPipeDetector: { detector: FaceDetector; delegate: 'GPU' | 'CPU' } | null = null;
+let cachedFaceLandmarker: { landmarker: FaceLandmarker; delegate: 'GPU' | 'CPU' } | null = null;
+
+// TensorFlow Lite / MediaPipe WASM writes C++ INFO/WARNING lines to stderr, which Emscripten
+// prints via console.error. Intercept only those known benign diagnostic lines while preserving real errors.
+const BENIGN_TFLITE_STDERR_RE =
+  /^(?:INFO:\s*Created TensorFlow Lite|WARNING:\s*All log messages before absl::InitializeLog|[IW]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+.*(?:gl_context|feedback_manager|inference_feedback|landmark_projection|xnnpack|tflite)|Created TensorFlow Lite XNNPACK delegate)/i;
+
+let tfliteFilterDepth = 0;
+let originalConsoleError: typeof console.error | null = null;
+
+function isBenignTfliteStderr(args: unknown[]): boolean {
+  const text = args
+    .map((a) => (typeof a === 'string' ? a : a instanceof Error ? a.message : ''))
+    .join(' ')
+    .trim();
+  return text.length > 0 && BENIGN_TFLITE_STDERR_RE.test(text);
+}
+
+function enterTfliteLogFilter() {
+  if (typeof console === 'undefined') return;
+  if (tfliteFilterDepth === 0) {
+    originalConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      if (isBenignTfliteStderr(args)) {
+        return;
+      }
+      originalConsoleError?.apply(console, args);
+    };
+  }
+  tfliteFilterDepth++;
+}
+
+function exitTfliteLogFilter() {
+  if (tfliteFilterDepth <= 0) return;
+  tfliteFilterDepth--;
+  if (tfliteFilterDepth === 0 && originalConsoleError) {
+    console.error = originalConsoleError;
+    originalConsoleError = null;
+  }
+}
+
+async function withSuppressedTfliteInfoLogs<T>(fn: () => Promise<T>): Promise<T> {
+  enterTfliteLogFilter();
+  try {
+    return await fn();
+  } finally {
+    exitTfliteLogFilter();
+  }
+}
+
+function withSuppressedTfliteInfoLogsSync<T>(fn: () => T): T {
+  enterTfliteLogFilter();
+  try {
+    return fn();
+  } finally {
+    exitTfliteLogFilter();
+  }
+}
+
+async function getVisionWasm() {
+  if (!cachedVisionWasmPromise) {
+    cachedVisionWasmPromise = FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_ROOT).catch((err) => {
+      cachedVisionWasmPromise = null;
+      throw err;
+    });
+  }
+  return cachedVisionWasmPromise;
+}
+
+async function getMediaPipeFaceLandmarker(
+  preferGpu: boolean,
+  onProgress?: (progress: number, statusLabel: string) => void
+): Promise<{ landmarker: FaceLandmarker; delegate: 'GPU' | 'CPU' } | null> {
+  if (cachedFaceLandmarker) return cachedFaceLandmarker;
+
+  return withSuppressedTfliteInfoLogs(async () => {
+    try {
+      onProgress?.(0.03, 'MediaPipe FaceLandmarker (dudak & konuşmacı) yükleniyor...');
+      const vision = await getVisionWasm();
+
+      const tryCreate = async (delegate: 'GPU' | 'CPU') =>
+        await FaceLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: FACE_LANDMARKER_MODEL_URL,
+            delegate,
+          },
+          runningMode: 'IMAGE',
+          numFaces: 4,
+          minFaceDetectionConfidence: 0.34,
+          minFacePresenceConfidence: 0.34,
+          minTrackingConfidence: 0.34,
+          outputFaceBlendshapes: true,
+          outputFacialTransformationMatrixes: false,
+        });
+
+      if (preferGpu) {
+        try {
+          const landmarker = await tryCreate('GPU');
+          cachedFaceLandmarker = { landmarker, delegate: 'GPU' };
+          return cachedFaceLandmarker;
+        } catch {
+          // Fall back to CPU cleanly
+        }
+      }
+
+      const landmarker = await tryCreate('CPU');
+      cachedFaceLandmarker = { landmarker, delegate: 'CPU' };
+      return cachedFaceLandmarker;
+    } catch {
+      return null;
+    }
+  });
+}
 
 async function getMediaPipeFaceDetector(
   preferGpu: boolean,
@@ -124,38 +362,40 @@ async function getMediaPipeFaceDetector(
 ): Promise<{ detector: FaceDetector; delegate: 'GPU' | 'CPU' } | null> {
   if (cachedMediaPipeDetector) return cachedMediaPipeDetector;
 
-  try {
-    onProgress?.(0.04, 'MediaPipe BlazeFace sinirsel yüz modeli yükleniyor...');
-    const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_ROOT);
+  return withSuppressedTfliteInfoLogs(async () => {
+    try {
+      onProgress?.(0.05, 'MediaPipe BlazeFace sinirsel yüz modeli yükleniyor...');
+      const vision = await getVisionWasm();
 
-    const tryCreate = async (delegate: 'GPU' | 'CPU') => {
-      return await FaceDetector.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: BLAZEFACE_MODEL_URL,
-          delegate,
-        },
-        runningMode: 'IMAGE',
-        minDetectionConfidence: 0.42,
-        minSuppressionThreshold: 0.3,
-      });
-    };
+      const tryCreate = async (delegate: 'GPU' | 'CPU') => {
+        return await FaceDetector.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: BLAZEFACE_MODEL_URL,
+            delegate,
+          },
+          runningMode: 'IMAGE',
+          minDetectionConfidence: 0.3,
+          minSuppressionThreshold: 0.32,
+        });
+      };
 
-    if (preferGpu) {
-      try {
-        const detector = await tryCreate('GPU');
-        cachedMediaPipeDetector = { detector, delegate: 'GPU' };
-        return cachedMediaPipeDetector;
-      } catch {
-        // Fall back to CPU/WASM delegate cleanly
+      if (preferGpu) {
+        try {
+          const detector = await tryCreate('GPU');
+          cachedMediaPipeDetector = { detector, delegate: 'GPU' };
+          return cachedMediaPipeDetector;
+        } catch {
+          // Fall back to CPU/WASM delegate cleanly
+        }
       }
-    }
 
-    const detector = await tryCreate('CPU');
-    cachedMediaPipeDetector = { detector, delegate: 'CPU' };
-    return cachedMediaPipeDetector;
-  } catch {
-    return null;
-  }
+      const detector = await tryCreate('CPU');
+      cachedMediaPipeDetector = { detector, delegate: 'CPU' };
+      return cachedMediaPipeDetector;
+    } catch {
+      return null;
+    }
+  });
 }
 
 function createNativeFaceDetector(): BrowserFaceDetector | null {
@@ -174,7 +414,7 @@ function createNativeFaceDetector(): BrowserFaceDetector | null {
   return null;
 }
 
-// Offline fallback skin-cluster detector (used ONLY if both MediaPipe BlazeFace & native FaceDetector are unavailable)
+// Offline fallback skin-cluster detector (used ONLY if both MediaPipe & native FaceDetector are unavailable)
 function detectFacesBySkinClusters(rgba: Uint8ClampedArray, w: number, h: number): RawFaceRect[] {
   const mask = new Uint8Array(w * h);
   const maxYScan = Math.floor(h * 0.84);
@@ -284,12 +524,7 @@ function detectFacesBySkinClusters(rgba: Uint8ClampedArray, w: number, h: number
     const nw = clamp((bw + padX * 2) / w, 0.05, 1 - nx);
     const nh = clamp((bh + padTop + padBottom) / h, 0.08, 1 - ny);
 
-    const overlaps = merged.some((m) => {
-      const ix = Math.max(0, Math.min(m.x + m.w, nx + nw) - Math.max(m.x, nx));
-      const iy = Math.max(0, Math.min(m.y + m.h, ny + nh) - Math.max(m.y, ny));
-      const minA = Math.min(m.w * m.h, nw * nh);
-      return minA > 0 && (ix * iy) / minA > 0.35;
-    });
+    const overlaps = merged.some((m) => rectOverlapMinRatio(m, { x: nx, y: ny, w: nw, h: nh }) > 0.35);
     if (!overlaps) {
       merged.push({
         x: nx,
@@ -306,7 +541,17 @@ function detectFacesBySkinClusters(rgba: Uint8ClampedArray, w: number, h: number
   return merged;
 }
 
-// Compute frame-to-frame lip/mouth luminance + vertical edge delta centered directly on MediaPipe mouth keypoint
+function rectOverlapMinRatio(
+  a: { x: number; y: number; w: number; h: number },
+  b: { x: number; y: number; w: number; h: number }
+): number {
+  const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  const minA = Math.min(a.w * a.h, b.w * b.h);
+  return minA > 0 ? (ix * iy) / minA : 0;
+}
+
+// Compute forehead-compensated frame-to-frame lip luminance delta (fallback when FaceLandmarker wasn't available on a distant face)
 function computeMouthRegionMotion(
   curRgba: Uint8ClampedArray,
   prevRgba: Uint8ClampedArray | null,
@@ -314,20 +559,20 @@ function computeMouthRegionMotion(
   h: number,
   box: RawFaceRect
 ): number {
-  if (!prevRgba) return 0.25;
+  if (!prevRgba) return 0.15;
 
   const hasMouthKp = typeof box.mouthX === 'number' && typeof box.mouthY === 'number';
   const mCx = hasMouthKp ? box.mouthX! : box.x + box.w * 0.5;
   const mCy = hasMouthKp ? box.mouthY! : box.y + box.h * 0.74;
-  const halfW = Math.max(0.015, box.w * 0.26);
-  const halfH = Math.max(0.015, box.h * 0.16);
+  const halfW = Math.max(0.014, box.w * 0.24);
+  const halfH = Math.max(0.014, box.h * 0.14);
 
   const x0 = Math.max(1, Math.floor((mCx - halfW) * w));
   const x1 = Math.min(w - 2, Math.ceil((mCx + halfW) * w));
   const y0 = Math.max(1, Math.floor((mCy - halfH) * h));
   const y1 = Math.min(h - 2, Math.ceil((mCy + halfH) * h));
 
-  // Subtract upper-forehead camera-pan luminance delta so camera shake doesn't look like speaking!
+  // Forehead baseline cancels out head-nod / camera-pan luminance shifts
   const fhX0 = Math.max(1, Math.floor((box.x + box.w * 0.25) * w));
   const fhX1 = Math.min(w - 2, Math.ceil((box.x + box.w * 0.75) * w));
   const fhY0 = Math.max(1, Math.floor((box.y + box.h * 0.12) * h));
@@ -362,13 +607,13 @@ function computeMouthRegionMotion(
   if (count === 0) return 0;
 
   const avgMouth = mouthDiff / count;
-  const isolatedLipMotion = Math.max(0, avgMouth - headMotionBaseline * 0.45);
-  return clamp(isolatedLipMotion / 15, 0, 1);
+  const isolatedLipMotion = Math.max(0, avgMouth - headMotionBaseline * 0.72);
+  return clamp(isolatedLipMotion / 16, 0, 1);
 }
 
 function isSpeechActiveAtTime(tSec: number, captions: CaptionWord[]): boolean {
   if (captions.length === 0) return true;
-  return captions.some((w) => tSec >= w.startTime - 0.12 && tSec <= w.endTime + 0.18);
+  return captions.some((w) => !w.cut && tSec >= w.startTime - 0.14 && tSec <= w.endTime + 0.2);
 }
 
 export function resolveCameraSmoothingParams(
@@ -377,15 +622,24 @@ export function resolveCameraSmoothingParams(
 ): CameraSmoothingParams {
   const base = SMOOTHING_PRESET_PARAMS[smoothing] ?? SMOOTHING_PRESET_PARAMS.balanced;
   return {
-    alpha: clamp(overrides?.alpha ?? base.alpha, 0.05, 0.92),
-    deadzone: clamp(overrides?.deadzone ?? base.deadzone, 0.001, 0.1),
-    maxPanSpeed: clamp(overrides?.maxPanSpeed ?? base.maxPanSpeed, 0.12, 2.0),
-    speakerHoldSec: clamp(overrides?.speakerHoldSec ?? base.speakerHoldSec, 0.2, 3.0),
-    verticalHeadroom: clamp(overrides?.verticalHeadroom ?? base.verticalHeadroom, 0.22, 0.5),
+    alpha: clamp(overrides?.alpha ?? base.alpha, 0.05, 0.8),
+    deadzone: clamp(overrides?.deadzone ?? base.deadzone, 0.005, 0.14),
+    maxPanSpeed: clamp(overrides?.maxPanSpeed ?? base.maxPanSpeed, 0.1, 1.8),
+    speakerHoldSec: clamp(overrides?.speakerHoldSec ?? base.speakerHoldSec, 0.5, 4.0),
+    verticalHeadroom: clamp(overrides?.verticalHeadroom ?? base.verticalHeadroom, 0.22, 0.48),
   };
 }
 
-// Scene-cut-aware velocity-clamped forward-backward smoother (gimbal-like 9:16 pan with zero phase lag!)
+/**
+ * Google AutoFlip-inspired broadcast camera path stabilizer:
+ * 1. Splits strictly at `isSceneCut` (never bleeds across hard edits or speaker camera cuts).
+ * 2. Applies a 5-point median pre-filter to destroy single-frame ML detection spikes.
+ * 3. Stationary Tripod-Lock: if 80% of the subject's positions stay inside the seated/talking-head
+ *    envelope, LOCKS the camera 100% still at the robust median — ZERO micro-jitter / ZERO zırlama!
+ * 4. Moving Subject Hysteresis Deadband: if the subject genuinely walks, stays still inside
+ *    `±deadzone` and glides with critically-damped velocity clamp (NO backward-pass wobble!).
+ * 5. Constant Per-Segment Zoom: eliminates frame-to-frame zoom popping (1.0 <-> 1.12 <-> 1.24).
+ */
 export function resmoothFocalTrack(
   raw: CameraTrackKeyframe[],
   smoothing: CameraTrackSmoothing,
@@ -396,21 +650,22 @@ export function resmoothFocalTrack(
   const cfg = resolveCameraSmoothingParams(smoothing, overrides);
   const headroomY = aspectRatio === '9:16' || aspectRatio === '4:5' ? cfg.verticalHeadroom : 0.42;
 
-  if (raw.length <= 2) {
-    return raw.map((kf) => {
-      const nx = Number(clamp(kf.targetNormX ?? 0.5, 0.06, 0.94).toFixed(4));
-      const ny = Number(clamp(kf.targetNormY ?? headroomY, 0.1, 0.86).toFixed(4));
-      return {
+  if (raw.length === 1) {
+    const kf = raw[0];
+    const nx = Number(clamp(kf.targetNormX ?? 0.5, 0.06, 0.94).toFixed(4));
+    const ny = Number(clamp(kf.targetNormY ?? headroomY, 0.1, 0.86).toFixed(4));
+    return [
+      {
         ...kf,
         targetNormX: nx,
         targetNormY: ny,
         focalX: Number(clamp((0.5 - nx) * 2.0, -1, 1).toFixed(3)),
         focalY: Number(clamp((headroomY - ny) * 2.0, -1, 1).toFixed(3)),
-      };
-    });
+      },
+    ];
   }
 
-  // Split into continuous segments at hard scene cuts so the camera snaps cleanly instead of gliding over edits
+  // 1. Split into continuous camera segments at every hard cut / speaker cut
   const segments: Array<{ start: number; end: number }> = [];
   let segStart = 0;
   for (let i = 1; i < raw.length; i++) {
@@ -425,50 +680,88 @@ export function resmoothFocalTrack(
   const outY = new Array<number>(raw.length);
   const outZ = new Array<number>(raw.length);
 
+  // Stationary tripod-lock envelope scales naturally with user's deadzone setting
+  const tripodExcursionX = Math.max(0.085, cfg.deadzone * 2.25);
+  const tripodExcursionY = Math.max(0.075, cfg.deadzone * 2.05);
+
   for (const seg of segments) {
     const len = seg.end - seg.start + 1;
-    const fwdX = new Array<number>(len);
-    const fwdY = new Array<number>(len);
-    const fwdZ = new Array<number>(len);
+    const segRawX = new Array<number>(len);
+    const segRawY = new Array<number>(len);
+    const segRawZ = new Array<number>(len);
 
-    fwdX[0] = raw[seg.start].targetNormX ?? 0.5;
-    fwdY[0] = raw[seg.start].targetNormY ?? headroomY;
-    fwdZ[0] = raw[seg.start].zoom;
-
-    for (let k = 1; k < len; k++) {
-      const idx = seg.start + k;
-      const dt = Math.max(0.05, raw[idx].time - raw[idx - 1].time);
-      const maxStep = cfg.maxPanSpeed * dt;
-
-      const tx = raw[idx].targetNormX ?? fwdX[k - 1];
-      const ty = raw[idx].targetNormY ?? fwdY[k - 1];
-      const dx = tx - fwdX[k - 1];
-      const dy = ty - fwdY[k - 1];
-
-      const stepX = Math.abs(dx) < cfg.deadzone ? 0 : clamp(dx * cfg.alpha, -maxStep, maxStep);
-      const stepY = Math.abs(dy) < cfg.deadzone ? 0 : clamp(dy * cfg.alpha, -maxStep * 0.75, maxStep * 0.75);
-
-      fwdX[k] = fwdX[k - 1] + stepX;
-      fwdY[k] = fwdY[k - 1] + stepY;
-      fwdZ[k] = fwdZ[k - 1] + (raw[idx].zoom - fwdZ[k - 1]) * Math.min(0.45, cfg.alpha);
+    for (let k = 0; k < len; k++) {
+      const kf = raw[seg.start + k];
+      segRawX[k] = clamp(kf.targetNormX ?? 0.5, 0.06, 0.94);
+      segRawY[k] = clamp(kf.targetNormY ?? headroomY, 0.1, 0.86);
+      segRawZ[k] = clamp(kf.zoom || 1.0, 0.58, 1.6);
     }
 
-    // Backward pass removes phase lag while honoring deadzone & gentle velocity
-    const bwdX = [...fwdX];
-    const bwdY = [...fwdY];
-    const bwdZ = [...fwdZ];
-    const backAlpha = Math.min(0.65, cfg.alpha * 1.1);
+    // 2. Median outlier pre-filter (window 5) removes single-frame ML bounding-box spikes
+    const cleanX = new Array<number>(len);
+    const cleanY = new Array<number>(len);
+    for (let k = 0; k < len; k++) {
+      const wLo = Math.max(0, k - 2);
+      const wHi = Math.min(len - 1, k + 2);
+      cleanX[k] = medianOf(segRawX.slice(wLo, wHi + 1));
+      cleanY[k] = medianOf(segRawY.slice(wLo, wHi + 1));
+    }
 
-    for (let k = len - 2; k >= 0; k--) {
-      bwdX[k] = bwdX[k + 1] + (fwdX[k] - bwdX[k + 1]) * backAlpha;
-      bwdY[k] = bwdY[k + 1] + (fwdY[k] - bwdY[k + 1]) * backAlpha;
-      bwdZ[k] = bwdZ[k + 1] + (fwdZ[k] - bwdZ[k + 1]) * backAlpha;
+    // 3. Constant per-segment zoom (preserves smart <1.0 duo-fit zoom without pumping)
+    const segZoom = Number(clamp(medianOf(segRawZ), 0.58, 1.45).toFixed(3));
+
+    // 4. AutoFlip Stationary Tripod-Lock check (independent for X and Y)
+    const sortedX = [...cleanX].sort((a, b) => a - b);
+    const sortedY = [...cleanY].sort((a, b) => a - b);
+    const excursionX = percentileOf(sortedX, 0.9) - percentileOf(sortedX, 0.1);
+    const excursionY = percentileOf(sortedY, 0.9) - percentileOf(sortedY, 0.1);
+    const lockX = excursionX <= tripodExcursionX || len <= 3;
+    const lockY = excursionY <= tripodExcursionY || len <= 3;
+    const medianX = medianOf(sortedX);
+    const medianY = medianOf(sortedY);
+
+    if (lockX) {
+      for (let k = 0; k < len; k++) outX[seg.start + k] = medianX;
+    } else {
+      // Hysteresis deadband follow: motionless inside ±deadzone, silky critically-damped pan outside
+      let camX = cleanX[0];
+      outX[seg.start] = camX;
+      for (let k = 1; k < len; k++) {
+        const idx = seg.start + k;
+        const dt = Math.max(0.05, raw[idx].time - raw[idx - 1].time);
+        const maxStep = cfg.maxPanSpeed * dt;
+        const err = cleanX[k] - camX;
+        if (Math.abs(err) > cfg.deadzone) {
+          // Aim softly for inner deadband boundary instead of chasing the noisy exact center
+          const excess = err - Math.sign(err) * (cfg.deadzone * 0.55);
+          const step = clamp(excess * cfg.alpha, -maxStep, maxStep);
+          camX += step;
+        }
+        outX[idx] = camX;
+      }
+    }
+
+    if (lockY) {
+      for (let k = 0; k < len; k++) outY[seg.start + k] = medianY;
+    } else {
+      let camY = cleanY[0];
+      outY[seg.start] = camY;
+      for (let k = 1; k < len; k++) {
+        const idx = seg.start + k;
+        const dt = Math.max(0.05, raw[idx].time - raw[idx - 1].time);
+        const maxStep = cfg.maxPanSpeed * 0.65 * dt;
+        const err = cleanY[k] - camY;
+        if (Math.abs(err) > cfg.deadzone * 1.1) {
+          const excess = err - Math.sign(err) * (cfg.deadzone * 0.6);
+          const step = clamp(excess * cfg.alpha, -maxStep, maxStep);
+          camY += step;
+        }
+        outY[idx] = camY;
+      }
     }
 
     for (let k = 0; k < len; k++) {
-      outX[seg.start + k] = bwdX[k];
-      outY[seg.start + k] = bwdY[k];
-      outZ[seg.start + k] = bwdZ[k];
+      outZ[seg.start + k] = segZoom;
     }
   }
 
@@ -481,7 +774,7 @@ export function resmoothFocalTrack(
       targetNormY: ny,
       focalX: Number(clamp((0.5 - nx) * 2.0, -1, 1).toFixed(3)),
       focalY: Number(clamp((headroomY - ny) * 2.0, -1, 1).toFixed(3)),
-      zoom: Number(clamp(outZ[idx], 1.0, 1.85).toFixed(3)),
+      zoom: Number(clamp(outZ[idx], 0.58, 1.5).toFixed(3)),
     };
   });
 }
@@ -520,6 +813,113 @@ function getWaveformEnergyAtTime(asset: MediaAsset, localSec: number, durationSe
     asset.waveform.length - 1
   );
   return clamp(asset.waveform[idx], 0, 1);
+}
+
+// Extract normalized face boxes + exact Mouth Aspect Ratio (MAR) + ARKit blendshape jaw articulation
+function detectWithFaceLandmarker(
+  landmarker: FaceLandmarker,
+  canvas: HTMLCanvasElement
+): RawFaceRect[] {
+  const res = landmarker.detect(canvas);
+  const landmarksList = res.faceLandmarks || [];
+  const blendshapesList = res.faceBlendshapes || [];
+  const faces: RawFaceRect[] = [];
+
+  for (let i = 0; i < landmarksList.length; i++) {
+    const lms = landmarksList[i];
+    if (!lms || lms.length < 310) continue;
+
+    let minX = 1;
+    let maxX = 0;
+    let minY = 1;
+    let maxY = 0;
+    for (let p = 0; p < lms.length; p++) {
+      const lx = lms[p].x;
+      const ly = lms[p].y;
+      if (lx < minX) minX = lx;
+      if (lx > maxX) maxX = lx;
+      if (ly < minY) minY = ly;
+      if (ly > maxY) maxY = ly;
+    }
+
+    const nx = clamp(minX, 0, 0.96);
+    const ny = clamp(minY, 0, 0.96);
+    const nw = clamp(maxX - minX, 0.025, 1 - nx);
+    const nh = clamp(maxY - minY, 0.035, 1 - ny);
+
+    // MediaPipe FaceMesh inner lips (#13 upper inner, #14 lower inner, #78 left corner, #308 right corner)
+    const upperLip = lms[13];
+    const lowerLip = lms[14];
+    const leftMouth = lms[78];
+    const rightMouth = lms[308];
+    const leftEye = lms[33];
+    const rightEye = lms[263];
+
+    const mouthW = Math.max(0.004, Math.hypot(rightMouth.x - leftMouth.x, rightMouth.y - leftMouth.y));
+    const mouthH = Math.hypot(lowerLip.x - upperLip.x, lowerLip.y - upperLip.y);
+    const mar = clamp(mouthH / mouthW, 0, 1.2);
+
+    const mouthX = clamp((upperLip.x + lowerLip.x) * 0.5, 0, 1);
+    const mouthY = clamp((upperLip.y + lowerLip.y) * 0.5, 0, 1);
+    const eyeY = clamp((leftEye.y + rightEye.y) * 0.5, 0.08, 0.88);
+
+    // ARKit blendshapes directly separate real talking from smiling/nodding!
+    let jawBlend = 0;
+    const bs = blendshapesList[i]?.categories;
+    if (bs && bs.length > 0) {
+      let jawOpen = 0;
+      let mouthArtic = 0;
+      for (const c of bs) {
+        if (c.categoryName === 'jawOpen') jawOpen = c.score;
+        else if (
+          c.categoryName === 'mouthFunnel' ||
+          c.categoryName === 'mouthPucker' ||
+          c.categoryName === 'mouthLowerDownLeft' ||
+          c.categoryName === 'mouthLowerDownRight' ||
+          c.categoryName === 'mouthUpperUpLeft' ||
+          c.categoryName === 'mouthUpperUpRight'
+        ) {
+          mouthArtic += c.score * 0.22;
+        }
+      }
+      jawBlend = clamp(jawOpen * 1.15 + mouthArtic, 0, 1);
+    }
+
+    faces.push({
+      x: nx,
+      y: ny,
+      w: nw,
+      h: nh,
+      mouthX,
+      mouthY,
+      eyeY,
+      mouthOpenRatio: mar,
+      jawBlendshape: jawBlend,
+      confidence: 0.96,
+      fromLandmarker: true,
+    });
+  }
+
+  return faces;
+}
+
+interface TrackletObservation {
+  trackId: number;
+  face: DetectedFaceBox;
+  cx: number;
+  cy: number;
+  eyeY: number;
+  h: number;
+  rawSpeakSignal: number;
+}
+
+interface FrameObservation {
+  time: number;
+  clipId: string;
+  isVisualCut: boolean;
+  speechActive: boolean;
+  audioEnergy: number;
+  observations: TrackletObservation[];
 }
 
 export interface FaceTrackingScanParams {
@@ -577,8 +977,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
     v1Clips.reduce((acc, c) => Math.max(acc, c.startTime + c.duration), 0)
   );
 
-  // Sample densely (~0.25s–0.6s, up to 110 frames) for smooth neural camera tracking
-  const stepSec = Math.max(0.24, Math.min(0.65, totalDur / 100));
+  // Sample densely (~0.20s–0.42s, up to 150 frames) for reliable lip-motion temporal smoothing
+  const stepSec = Math.max(0.2, Math.min(0.42, totalDur / 145));
   const sampleTimes: number[] = [];
   for (let t = 0; t < totalDur; t += stepSec) {
     sampleTimes.push(Number(t.toFixed(2)));
@@ -587,9 +987,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
     sampleTimes.push(Number((totalDur - 0.05).toFixed(2)));
   }
 
-  // 480x270 neural detection canvas (preserves facial detail for MediaPipe BlazeFace!)
-  const scanW = 480;
-  const scanH = 270;
+  const scanW = 640;
+  const scanH = 360;
   const offCanvas = document.createElement('canvas');
   offCanvas.width = scanW;
   offCanvas.height = scanH;
@@ -597,15 +996,25 @@ export async function scanVideoForFaceAndSpeakerTracking(
   if (!ctx) {
     throw new Error('Canvas 2D bağlamı başlatılamadı.');
   }
+  const tileCanvas = document.createElement('canvas');
+  tileCanvas.width = 360;
+  tileCanvas.height = 360;
+  const tileCtx = tileCanvas.getContext('2d');
 
-  // Load real MediaPipe BlazeFace neural face detector first!
+  // Load MediaPipe FaceLandmarker (lip blendshapes + 478 landmarks) & BlazeFace sequentially to avoid WASM/WebGL init race
+  const landmarkerObj = await getMediaPipeFaceLandmarker(preferGpu, onProgress);
   const mp = await getMediaPipeFaceDetector(preferGpu, onProgress);
-  const nativeDetector = mp ? null : createNativeFaceDetector();
-  const engineLabel = mp
-    ? `MediaPipe BlazeFace (${mp.delegate})`
-    : nativeDetector
-      ? 'Tarayıcı FaceDetector'
-      : 'YCbCr Çevrimdışı Yedek';
+  const nativeDetector = !landmarkerObj && !mp ? createNativeFaceDetector() : null;
+
+  const engineLabel = landmarkerObj
+    ? mp
+      ? `FaceLandmarker + BlazeFace (${landmarkerObj.delegate})`
+      : `MediaPipe FaceLandmarker (${landmarkerObj.delegate})`
+    : mp
+      ? `MediaPipe BlazeFace (${mp.delegate})`
+      : nativeDetector
+        ? 'Tarayıcı FaceDetector'
+        : 'YCbCr Çevrimdışı Yedek';
 
   // Save & restore live video element times after scanning
   const savedVideoTimes = new Map<HTMLVideoElement, number>();
@@ -616,16 +1025,28 @@ export async function scanVideoForFaceAndSpeakerTracking(
     }
   });
 
-  const rawKeyframes: CameraTrackKeyframe[] = [];
+  // =========================================================================
+  // PASS 1: Scan frames, detect faces, associate persistent tracklets per shot
+  // =========================================================================
+  const frames: FrameObservation[] = [];
   let prevRgba: Uint8ClampedArray | null = null;
   let prevClipId: string | null = null;
-  let lastNormX = 0.5;
-  let lastNormY = 0.4;
-  let lastZoom = 1.0;
-
-  let currentSpeakerCenter: { cx: number; cy: number; holdUntil: number } | null = null;
   let detectedFaceFrames = 0;
   let maxSimultaneousFaces = 0;
+
+  interface ActiveTrackletState {
+    trackId: number;
+    cx: number;
+    cy: number;
+    w: number;
+    h: number;
+    lastSeenTime: number;
+    lastMar: number;
+    lastJaw: number;
+  }
+
+  let nextTrackId = 1;
+  let activeTracklets: ActiveTrackletState[] = [];
 
   try {
     for (let i = 0; i < sampleTimes.length; i++) {
@@ -633,15 +1054,15 @@ export async function scanVideoForFaceAndSpeakerTracking(
       const clip = v1Clips.find((c) => tSec >= c.startTime && tSec <= c.startTime + c.duration);
       if (!clip) continue;
 
-      if (clip.id !== prevClipId) {
+      const clipChanged = clip.id !== prevClipId;
+      if (clipChanged) {
         prevRgba = null;
         prevClipId = clip.id;
-        currentSpeakerCenter = null;
+        activeTracklets = [];
       }
 
       const asset = assets.get(clip.assetId);
       if (!asset) continue;
-
       const mediaEl = mediaElements.get(asset.id);
       if (!mediaEl) continue;
 
@@ -671,7 +1092,6 @@ export async function scanVideoForFaceAndSpeakerTracking(
           });
         }
 
-        // Wait one frame tick if video readyState is still decoding
         ctx.clearRect(0, 0, scanW, scanH);
         try {
           ctx.drawImage(mediaEl, 0, 0, scanW, scanH);
@@ -692,21 +1112,37 @@ export async function scanVideoForFaceAndSpeakerTracking(
 
       let rawFaces: RawFaceRect[] = [];
 
-      // 1. Primary: MediaPipe BlazeFace Neural Face Detector (bounding boxes + 6 keypoints including exact mouth!)
-      if (mp) {
+      // 1. Primary: MediaPipe FaceLandmarker (real lip openness + jawOpen blendshapes!)
+      if (landmarkerObj) {
         try {
-          const result = mp.detector.detect(offCanvas);
-          if (result.detections && result.detections.length > 0) {
-            rawFaces = result.detections
-              .filter((d) => d.boundingBox && d.boundingBox.width > 4 && d.boundingBox.height > 4)
-              .slice(0, 6)
+          rawFaces = withSuppressedTfliteInfoLogsSync(() =>
+            detectWithFaceLandmarker(landmarkerObj.landmarker, offCanvas)
+          );
+        } catch {
+          // fall through cleanly to BlazeFace
+        }
+      }
+
+      // 2. Supplement / Fallback: BlazeFace full frame + left/right tiles for wide/distant speakers
+      if (mp && (rawFaces.length === 0 || (trackingMode === 'active_speaker' && rawFaces.length < 2))) {
+        try {
+          const mapDetections = (
+            dets: ReturnType<FaceDetector['detect']>['detections'],
+            srcX: number,
+            srcY: number,
+            srcW: number,
+            srcH: number,
+            canvasW: number,
+            canvasH: number
+          ): RawFaceRect[] =>
+            (dets || [])
+              .filter((d) => d.boundingBox && d.boundingBox.width > 5 && d.boundingBox.height > 5)
               .map((d) => {
                 const bb = d.boundingBox!;
-                const nx = clamp(bb.originX / scanW, 0, 0.96);
-                const ny = clamp(bb.originY / scanH, 0, 0.96);
-                const nw = clamp(bb.width / scanW, 0.03, 1 - nx);
-                const nh = clamp(bb.height / scanH, 0.04, 1 - ny);
-                // Keypoint index 3 in MediaPipe BlazeFace = mouth center (normalized 0..1)
+                const nx = clamp((srcX + (bb.originX / canvasW) * srcW) / scanW, 0, 0.96);
+                const ny = clamp((srcY + (bb.originY / canvasH) * srcH) / scanH, 0, 0.96);
+                const nw = clamp(((bb.width / canvasW) * srcW) / scanW, 0.025, 1 - nx);
+                const nh = clamp(((bb.height / canvasH) * srcH) / scanH, 0.035, 1 - ny);
                 const mouthKp = d.keypoints && d.keypoints.length > 3 ? d.keypoints[3] : undefined;
                 const score = d.categories?.[0]?.score ?? 0.85;
                 return {
@@ -714,18 +1150,46 @@ export async function scanVideoForFaceAndSpeakerTracking(
                   y: ny,
                   w: nw,
                   h: nh,
-                  mouthX: mouthKp ? clamp(mouthKp.x, 0, 1) : nx + nw * 0.5,
-                  mouthY: mouthKp ? clamp(mouthKp.y, 0, 1) : ny + nh * 0.74,
+                  mouthX: mouthKp
+                    ? clamp((srcX + mouthKp.x * srcW) / scanW, 0, 1)
+                    : nx + nw * 0.5,
+                  mouthY: mouthKp
+                    ? clamp((srcY + mouthKp.y * srcH) / scanH, 0, 1)
+                    : ny + nh * 0.74,
                   confidence: score,
                 };
               });
+
+          const addUnique = (cands: RawFaceRect[]) => {
+            for (const cand of cands) {
+              const dup = rawFaces.some((existing) => rectOverlapMinRatio(existing, cand) > 0.35);
+              if (!dup && rawFaces.length < 6) rawFaces.push(cand);
+            }
+          };
+
+          const fullRes = withSuppressedTfliteInfoLogsSync(() => mp.detector.detect(offCanvas));
+          addUnique(mapDetections(fullRes.detections, 0, 0, scanW, scanH, scanW, scanH));
+
+          if (tileCtx && (rawFaces.length === 0 || (trackingMode === 'active_speaker' && rawFaces.length < 2))) {
+            const tileRegions = [
+              { sx: 0, sy: 0, sw: Math.round(scanW * 0.56), sh: scanH },
+              { sx: Math.round(scanW * 0.44), sy: 0, sw: Math.round(scanW * 0.56), sh: scanH },
+            ];
+            for (const reg of tileRegions) {
+              tileCtx.clearRect(0, 0, 360, 360);
+              tileCtx.drawImage(offCanvas, reg.sx, reg.sy, reg.sw, reg.sh, 0, 0, 360, 360);
+              const tileRes = withSuppressedTfliteInfoLogsSync(() => mp.detector.detect(tileCanvas));
+              addUnique(
+                mapDetections(tileRes.detections, reg.sx, reg.sy, reg.sw, reg.sh, 360, 360)
+              );
+            }
           }
         } catch {
-          // If GPU context hiccups on a single frame, fall through cleanly
+          // Ignore single-frame GPU context hiccup
         }
       }
 
-      // 2. Fallback: Native browser FaceDetector
+      // 3. Fallback: Native browser FaceDetector
       if (rawFaces.length === 0 && nativeDetector) {
         try {
           const nativeBoxes = await nativeDetector.detect(offCanvas);
@@ -735,7 +1199,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
               y: clamp(b.boundingBox.y / scanH, 0, 0.95),
               w: clamp(b.boundingBox.width / scanW, 0.03, 1),
               h: clamp(b.boundingBox.height / scanH, 0.04, 1),
-              confidence: 0.92,
+              confidence: 0.9,
             }));
           }
         } catch {
@@ -743,146 +1207,163 @@ export async function scanVideoForFaceAndSpeakerTracking(
         }
       }
 
-      // 3. Offline fallback ONLY when neither MediaPipe nor native FaceDetector could initialize
-      if (rawFaces.length === 0 && !mp && !nativeDetector) {
+      // 4. Offline skin-cluster fallback ONLY if no neural detector loaded
+      if (rawFaces.length === 0 && !landmarkerObj && !mp && !nativeDetector) {
         rawFaces = detectFacesBySkinClusters(curRgba, scanW, scanH);
       }
 
+      // Filter out tiny background bystanders/posters when a prominent primary face exists
+      if (rawFaces.length > 1) {
+        const maxArea = Math.max(...rawFaces.map((f) => f.w * f.h));
+        if (maxArea > 0.009) {
+          rawFaces = rawFaces.filter((f) => f.w * f.h >= Math.max(0.0022, maxArea * 0.14));
+        }
+      }
+
       const frameCutDelta = computeFrameCutDelta(curRgba, prevRgba, scanW, scanH);
-      const isSceneCut = i > 0 && (frameCutDelta > 0.23 || prevRgba === null);
-      if (isSceneCut) {
-        currentSpeakerCenter = null;
+      const isVisualCut = frames.length > 0 && (clipChanged || frameCutDelta > 0.22);
+      if (isVisualCut) {
+        activeTracklets = [];
       }
 
       const speechActive = isSpeechActiveAtTime(tSec, captions);
       const audioEnergy = getWaveformEnergyAtTime(asset, tSec - clip.startTime, clip.duration);
-      const audioSpeechBoost = speechActive || audioEnergy > 0.28 ? 0.76 : 0.36;
 
-      const scoredFaces: DetectedFaceBox[] = rawFaces.map((f, idx) => {
-        const mouthMotion = isSceneCut
-          ? 0.2
-          : computeMouthRegionMotion(curRgba, prevRgba, scanW, scanH, f);
-        const sizeProminence = clamp(Math.sqrt(f.w * f.h) * 2.25, 0.14, 0.95);
-        const centerBias = 1 - Math.abs(f.x + f.w * 0.5 - 0.5) * 0.25;
-        const speechScore =
-          trackingMode === 'active_speaker'
-            ? clamp(
-                audioSpeechBoost * mouthMotion * (0.75 + 0.25 * audioEnergy) +
-                  0.24 * sizeProminence * centerBias,
-                0.05,
-                1
-              )
-            : clamp(sizeProminence * 0.65 + f.confidence * 0.35, 0.1, 1);
+      // Prune stale tracklets (> 0.95s unseen)
+      activeTracklets = activeTracklets.filter((tr) => tSec - tr.lastSeenTime <= 0.95);
 
-        return {
-          id: idx + 1,
-          x: Number(f.x.toFixed(4)),
-          y: Number(f.y.toFixed(4)),
-          w: Number(f.w.toFixed(4)),
-          h: Number(f.h.toFixed(4)),
-          mouthX: f.mouthX != null ? Number(f.mouthX.toFixed(4)) : undefined,
-          mouthY: f.mouthY != null ? Number(f.mouthY.toFixed(4)) : undefined,
-          confidence: Number(f.confidence.toFixed(2)),
-          speechScore: Number(speechScore.toFixed(2)),
-          isActiveSpeaker: false,
-        };
-      });
+      // Associate detected faces with persistent tracklets (greedy closest/IoU match)
+      const usedTrackIds = new Set<number>();
+      const observations: TrackletObservation[] = [];
 
-      let targetNormX = lastNormX;
-      let targetNormY = lastNormY;
-      let targetZoom = lastZoom;
-      let activeSpeakerId: number | null = null;
+      for (const f of rawFaces) {
+        const cx = f.x + f.w * 0.5;
+        const cy = f.y + f.h * 0.5;
+        const eyeY =
+          typeof f.eyeY === 'number'
+            ? f.eyeY
+            : clamp(f.y + f.h * (isVerticalFormat ? 0.36 : 0.42), 0.1, 0.86);
 
-      if (scoredFaces.length > 0) {
-        detectedFaceFrames++;
-        maxSimultaneousFaces = Math.max(maxSimultaneousFaces, scoredFaces.length);
-
-        let chosen = scoredFaces[0];
-        if (trackingMode === 'active_speaker' && scoredFaces.length > 1) {
-          const sortedBySpeech = [...scoredFaces].sort((a, b) => b.speechScore - a.speechScore);
-          const bestSpeaker = sortedBySpeech[0];
-
-          if (currentSpeakerCenter && tSec < currentSpeakerCenter.holdUntil) {
-            const closestCurrent = [...scoredFaces].sort((a, b) => {
-              const da = Math.hypot(
-                a.x + a.w / 2 - currentSpeakerCenter!.cx,
-                a.y + a.h / 2 - currentSpeakerCenter!.cy
-              );
-              const db = Math.hypot(
-                b.x + b.w / 2 - currentSpeakerCenter!.cx,
-                b.y + b.h / 2 - currentSpeakerCenter!.cy
-              );
-              return da - db;
-            })[0];
-            const dist = Math.hypot(
-              closestCurrent.x + closestCurrent.w / 2 - currentSpeakerCenter.cx,
-              closestCurrent.y + closestCurrent.h / 2 - currentSpeakerCenter.cy
-            );
-            if (dist < 0.22 && bestSpeaker.speechScore - closestCurrent.speechScore < 0.2) {
-              chosen = closestCurrent;
-            } else {
-              chosen = bestSpeaker;
-              currentSpeakerCenter = {
-                cx: chosen.x + chosen.w / 2,
-                cy: chosen.y + chosen.h / 2,
-                holdUntil: tSec + resolvedSmooth.speakerHoldSec,
-              };
+        let bestMatch: ActiveTrackletState | null = null;
+        let bestCost = Infinity;
+        for (const tr of activeTracklets) {
+          if (usedTrackIds.has(tr.trackId)) continue;
+          const dist = Math.hypot(cx - tr.cx, cy - tr.cy);
+          const overlap = rectOverlapMinRatio(f, {
+            x: tr.cx - tr.w * 0.5,
+            y: tr.cy - tr.h * 0.5,
+            w: tr.w,
+            h: tr.h,
+          });
+          if (dist < 0.17 || overlap > 0.2) {
+            const cost = dist - overlap * 0.12;
+            if (cost < bestCost) {
+              bestCost = cost;
+              bestMatch = tr;
             }
-          } else {
-            chosen = bestSpeaker;
-            currentSpeakerCenter = {
-              cx: chosen.x + chosen.w / 2,
-              cy: chosen.y + chosen.h / 2,
-              holdUntil: tSec + resolvedSmooth.speakerHoldSec,
-            };
           }
-        } else {
-          // Track largest/most prominent neural face with mild temporal continuity
-          chosen = [...scoredFaces].sort(
-            (a, b) => b.w * b.h * b.confidence - a.w * a.h * a.confidence
-          )[0];
         }
 
-        chosen.isActiveSpeaker = true;
-        activeSpeakerId = chosen.id;
+        let tracklet: ActiveTrackletState;
+        const curMar = f.mouthOpenRatio ?? 0;
+        const curJaw = f.jawBlendshape ?? 0;
+        let lipArticulation = 0;
 
-        // 9:16 Vertical Portrait Framing: keep face centered horizontally & eyes aligned to verticalHeadroom
-        targetNormX = clamp(chosen.x + chosen.w * 0.5, 0.06, 0.94);
-        const eyeAnchorOffset = isVerticalFormat ? 0.38 : 0.42;
-        targetNormY = clamp(chosen.y + chosen.h * eyeAnchorOffset, 0.1, 0.86);
+        if (bestMatch) {
+          tracklet = bestMatch;
+          usedTrackIds.add(tracklet.trackId);
 
-        // Adaptive portrait zoom for distant subjects in 16:9->9:16 conversions
-        if (isVerticalFormat) {
-          targetZoom = chosen.h < 0.12 ? 1.24 : chosen.h < 0.18 ? 1.12 : 1.0;
+          if (f.fromLandmarker) {
+            // Real temporal lip-change + openness separates active talking from a static open smile
+            const dMar = Math.abs(curMar - tracklet.lastMar);
+            const dJaw = Math.abs(curJaw - tracklet.lastJaw);
+            lipArticulation = clamp(
+              curMar * 1.45 + curJaw * 0.95 + dMar * 5.2 + dJaw * 3.4,
+              0,
+              1
+            );
+          } else {
+            lipArticulation = isVisualCut
+              ? 0.15
+              : computeMouthRegionMotion(curRgba, prevRgba, scanW, scanH, f);
+          }
+
+          tracklet.cx = cx;
+          tracklet.cy = cy;
+          tracklet.w = f.w;
+          tracklet.h = f.h;
+          tracklet.lastSeenTime = tSec;
+          tracklet.lastMar = curMar;
+          tracklet.lastJaw = curJaw;
         } else {
-          targetZoom = chosen.h < 0.14 ? 1.14 : 1.0;
+          const newId = nextTrackId++;
+          tracklet = {
+            trackId: newId,
+            cx,
+            cy,
+            w: f.w,
+            h: f.h,
+            lastSeenTime: tSec,
+            lastMar: curMar,
+            lastJaw: curJaw,
+          };
+          activeTracklets.push(tracklet);
+          usedTrackIds.add(newId);
+
+          lipArticulation = f.fromLandmarker
+            ? clamp(curMar * 1.6 + curJaw * 1.1, 0, 1)
+            : 0.18;
         }
+
+        // Fuse lip articulation with real audio speech activity
+        const audioGate = speechActive ? 0.65 + 0.35 * audioEnergy : 0.25 + 0.35 * audioEnergy;
+        const sizeProminence = clamp(Math.sqrt(f.w * f.h) * 2.1, 0.12, 0.95);
+        const rawSpeakSignal =
+          trackingMode === 'active_speaker'
+            ? clamp(lipArticulation * audioGate * 0.84 + sizeProminence * 0.16, 0.04, 1)
+            : clamp(sizeProminence * 0.72 + f.confidence * 0.28, 0.1, 1);
+
+        observations.push({
+          trackId: tracklet.trackId,
+          cx,
+          cy,
+          eyeY,
+          h: f.h,
+          rawSpeakSignal,
+          face: {
+            id: tracklet.trackId,
+            x: Number(f.x.toFixed(4)),
+            y: Number(f.y.toFixed(4)),
+            w: Number(f.w.toFixed(4)),
+            h: Number(f.h.toFixed(4)),
+            mouthX: f.mouthX != null ? Number(f.mouthX.toFixed(4)) : undefined,
+            mouthY: f.mouthY != null ? Number(f.mouthY.toFixed(4)) : undefined,
+            confidence: Number(f.confidence.toFixed(2)),
+            speechScore: Number(rawSpeakSignal.toFixed(2)),
+            isActiveSpeaker: false,
+          },
+        });
       }
 
-      lastNormX = targetNormX;
-      lastNormY = targetNormY;
-      lastZoom = targetZoom;
+      if (observations.length > 0) {
+        detectedFaceFrames++;
+        maxSimultaneousFaces = Math.max(maxSimultaneousFaces, observations.length);
+      }
 
-      rawKeyframes.push({
+      frames.push({
         time: tSec,
-        targetNormX: Number(targetNormX.toFixed(4)),
-        targetNormY: Number(targetNormY.toFixed(4)),
-        focalX: Number(clamp((0.5 - targetNormX) * 2.0, -1, 1).toFixed(3)),
-        focalY: Number(clamp((headroomY - targetNormY) * 2.0, -1, 1).toFixed(3)),
-        zoom: Number(targetZoom.toFixed(3)),
-        activeSpeakerId,
-        faces: scoredFaces,
-        isSceneCut,
+        clipId: clip.id,
+        isVisualCut,
+        speechActive,
+        audioEnergy,
+        observations,
       });
 
       prevRgba = new Uint8ClampedArray(curRgba);
 
       if (onProgress && (i % 3 === 0 || i === sampleTimes.length - 1)) {
-        const pct = 0.08 + ((i + 1) / sampleTimes.length) * 0.92;
-        onProgress(
-          pct,
-          `${engineLabel} · ${i + 1}/${sampleTimes.length} kare tarandı`
-        );
+        const pct = 0.08 + ((i + 1) / sampleTimes.length) * 0.86;
+        onProgress(pct, `${engineLabel} · ${i + 1}/${sampleTimes.length} kare analiz edildi`);
         await new Promise((r) => window.setTimeout(r, 0));
       }
     }
@@ -894,6 +1375,352 @@ export async function scanVideoForFaceAndSpeakerTracking(
         // Ignore seek errors
       }
     });
+  }
+
+  // =========================================================================
+  // PASS 2: Global Anti-Flip-Flop Active-Speaker State Machine (Per Shot)
+  //   - Centered temporal averaging (±0.5s) kills single-frame noise
+  //   - Minimum speaker dwell lock (`speakerHoldSec`, default 1.8s–2.4s)
+  //   - Asymmetric hysteresis margin (+0.13) + 3-frame confirmation streak
+  //   - Two-shot midpoint lock when 2 speakers sit close together (<= 0.34)
+  //   - Clean broadcast cut (`isSceneCut = true`) when switching far speakers
+  // =========================================================================
+  onProgress?.(0.96, 'Anti-Flip-Flop kamera yörüngesi optimize ediliyor...');
+
+  // Split frames into continuous visual shots
+  const shotRanges: Array<{ start: number; end: number }> = [];
+  if (frames.length > 0) {
+    let sStart = 0;
+    for (let i = 1; i < frames.length; i++) {
+      if (frames[i].isVisualCut) {
+        shotRanges.push({ start: sStart, end: i - 1 });
+        sStart = i;
+      }
+    }
+    shotRanges.push({ start: sStart, end: frames.length - 1 });
+  }
+
+  // Precompute centered ±0.5s temporally-averaged speaking score per (frameIdx, trackId)
+  const temporalWindowFrames = Math.max(1, Math.round(0.48 / stepSec));
+  const smoothedSpeakMap = new Map<string, number>();
+
+  for (const shot of shotRanges) {
+    for (let i = shot.start; i <= shot.end; i++) {
+      for (const obs of frames[i].observations) {
+        let sum = 0;
+        let wSum = 0;
+        const lo = Math.max(shot.start, i - temporalWindowFrames);
+        const hi = Math.min(shot.end, i + temporalWindowFrames);
+        for (let j = lo; j <= hi; j++) {
+          const match = frames[j].observations.find((o) => o.trackId === obs.trackId);
+          if (match) {
+            const weight = 1 - Math.abs(j - i) / (temporalWindowFrames + 1.5);
+            sum += match.rawSpeakSignal * weight;
+            wSum += weight;
+          }
+        }
+        const smoothedVal = wSum > 0 ? sum / wSum : obs.rawSpeakSignal;
+        smoothedSpeakMap.set(`${i}:${obs.trackId}`, smoothedVal);
+        obs.face.speechScore = Number(smoothedVal.toFixed(2));
+      }
+    }
+  }
+
+  const rawKeyframes: CameraTrackKeyframe[] = [];
+  let lastNormX = 0.5;
+  let lastNormY = headroomY;
+  let lastZoom = 1.0;
+
+  const confirmFramesNeeded = Math.max(2, Math.round(0.65 / stepSec));
+
+  // Compute visible normalized source width of a 16:9 frame inside the target aspect ratio
+  const visibleNormW =
+    aspectRatio === '9:16'
+      ? 9 / 16 / (16 / 9) // ~0.3164
+      : aspectRatio === '4:5'
+        ? 4 / 5 / (16 / 9) // ~0.45
+        : aspectRatio === '1:1'
+          ? 1 / (16 / 9) // ~0.5625
+          : 1.0;
+
+  for (const shot of shotRanges) {
+    let lockedTrackId: number | null = null;
+    let lockUntil = -Infinity;
+    let lastLockedSeenTime = -Infinity;
+    let challengerId: number | null = null;
+    let challengerStreak = 0;
+    let prevShotTargetX: number | null = null;
+
+    // Smart Duo-Fit Check: measure combined outer bounding box of the 2 prominent speakers in this shot.
+    // - If 2 speakers fit natively inside the crop window -> full-bleed duo_fit (zoom 1.0)
+    // - If 2 speakers sit side-by-side within 1.65× crop window -> adaptive duo_fit zoom-out so BOTH fit cleanly on screen!
+    // - If 2 speakers are far apart across a wide studio -> lock cleanly onto the active speaker (single_center).
+    const trackCounts = new Map<
+      number,
+      { count: number; xs: number[]; ys: number[]; ws: number[]; hs: number[] }
+    >();
+    for (let i = shot.start; i <= shot.end; i++) {
+      for (const obs of frames[i].observations) {
+        const entry = trackCounts.get(obs.trackId) ?? { count: 0, xs: [], ys: [], ws: [], hs: [] };
+        entry.count++;
+        entry.xs.push(obs.cx);
+        entry.ys.push(obs.eyeY);
+        entry.ws.push(obs.face.w);
+        entry.hs.push(obs.h);
+        trackCounts.set(obs.trackId, entry);
+      }
+    }
+    const shotLen = shot.end - shot.start + 1;
+    const persistentTracks = [...trackCounts.entries()]
+      .filter(([, st]) => st.count >= Math.max(2, Math.floor(shotLen * 0.32)))
+      .sort((a, b) => b[1].count - a[1].count);
+
+    let twoShotPair: { ids: [number, number]; fitZoom: number; spanNorm: number } | null = null;
+    if (persistentTracks.length >= 2) {
+      const [idA, stA] = persistentTracks[0];
+      const [idB, stB] = persistentTracks[1];
+      const cxA = medianOf(stA.xs);
+      const cxB = medianOf(stB.xs);
+      const wA = medianOf(stA.ws);
+      const wB = medianOf(stB.ws);
+      const leftEdge = Math.min(cxA - wA * 0.85, cxB - wB * 0.85);
+      const rightEdge = Math.max(cxA + wA * 0.85, cxB + wB * 0.85);
+      const outerSpanX = clamp(rightEdge - leftEdge, 0.12, 0.96);
+
+      if (outerSpanX <= visibleNormW * 1.06) {
+        // Both people fit cleanly in full-bleed crop!
+        twoShotPair = { ids: [idA, idB], fitZoom: 1.0, spanNorm: outerSpanX };
+      } else if (outerSpanX <= visibleNormW * 1.68) {
+        // Two-shot where slight adaptive wide-fit keeps BOTH speakers comfortably inside screen without clipping heads
+        const adaptiveZoom = Number(clamp(visibleNormW / (outerSpanX * 1.04), 0.62, 0.96).toFixed(3));
+        twoShotPair = { ids: [idA, idB], fitZoom: adaptiveZoom, spanNorm: outerSpanX };
+      }
+    }
+
+    for (let i = shot.start; i <= shot.end; i++) {
+      const fr = frames[i];
+      const obsList = fr.observations;
+      const isShotStart = i === shot.start && rawKeyframes.length > 0;
+
+      let targetNormX = lastNormX;
+      let targetNormY = lastNormY;
+      let targetZoom = lastZoom;
+      let activeSpeakerId: number | null = null;
+      let speakerCut = false;
+      let framingMode: SmartFramingMode = 'single_center';
+      let duoSpanNorm: number | undefined;
+
+      if (obsList.length > 0) {
+        if (twoShotPair) {
+          const obsA = obsList.find((o) => o.trackId === twoShotPair!.ids[0]);
+          const obsB = obsList.find((o) => o.trackId === twoShotPair!.ids[1]);
+          if (obsA && obsB) {
+            const leftE = Math.min(obsA.face.x - obsA.face.w * 0.3, obsB.face.x - obsB.face.w * 0.3);
+            const rightE = Math.max(
+              obsA.face.x + obsA.face.w * 1.3,
+              obsB.face.x + obsB.face.w * 1.3
+            );
+            targetNormX = clamp((leftE + rightE) * 0.5, 0.12, 0.88);
+            targetNormY = clamp((obsA.eyeY + obsB.eyeY) * 0.5, 0.14, 0.82);
+            targetZoom = twoShotPair.fitZoom;
+            obsA.face.isActiveSpeaker = true;
+            obsB.face.isActiveSpeaker = true;
+            activeSpeakerId = obsA.trackId;
+            framingMode = 'duo_fit';
+            duoSpanNorm = Number(clamp(rightE - leftE, 0.1, 1).toFixed(3));
+          } else {
+            // Only 1 of the two is currently visible -> center that person cleanly!
+            const single = obsA ?? obsB ?? obsList[0];
+            targetNormX = clamp(single.cx, 0.06, 0.94);
+            targetNormY = clamp(single.eyeY, 0.1, 0.86);
+            targetZoom = 1.0;
+            single.face.isActiveSpeaker = true;
+            activeSpeakerId = single.trackId;
+            framingMode = 'single_center';
+          }
+        } else {
+          // Score every visible face using its temporally-smoothed speaking score
+          const ranked = [...obsList].sort((a, b) => {
+            const sa = smoothedSpeakMap.get(`${i}:${a.trackId}`) ?? a.rawSpeakSignal;
+            const sb = smoothedSpeakMap.get(`${i}:${b.trackId}`) ?? b.rawSpeakSignal;
+            return sb - sa;
+          });
+          const best = ranked[0];
+          const bestScore = smoothedSpeakMap.get(`${i}:${best.trackId}`) ?? best.rawSpeakSignal;
+
+          const currentObs =
+            lockedTrackId != null
+              ? obsList.find((o) => o.trackId === lockedTrackId) ?? null
+              : null;
+
+          if (currentObs) {
+            lastLockedSeenTime = fr.time;
+          }
+
+          let chosen: TrackletObservation;
+
+          if (lockedTrackId == null) {
+            // Initial lock inside this shot
+            chosen =
+              trackingMode === 'active_speaker'
+                ? best
+                : [...obsList].sort(
+                    (a, b) =>
+                      b.face.w * b.face.h * b.face.confidence -
+                      a.face.w * a.face.h * a.face.confidence
+                  )[0];
+            lockedTrackId = chosen.trackId;
+            lockUntil = fr.time + resolvedSmooth.speakerHoldSec;
+            lastLockedSeenTime = fr.time;
+            challengerId = null;
+            challengerStreak = 0;
+          } else if (currentObs) {
+            // Currently locked speaker is still visible
+            if (trackingMode === 'active_speaker' && obsList.length > 1 && best.trackId !== currentObs.trackId) {
+              const curScore =
+                smoothedSpeakMap.get(`${i}:${currentObs.trackId}`) ?? currentObs.rawSpeakSignal;
+              const holdExpired = fr.time >= lockUntil;
+              const strongLead = bestScore - curScore >= 0.13 && bestScore >= 0.34;
+
+              if (holdExpired && strongLead) {
+                if (challengerId === best.trackId) {
+                  challengerStreak++;
+                } else {
+                  challengerId = best.trackId;
+                  challengerStreak = 1;
+                }
+
+                if (challengerStreak >= confirmFramesNeeded) {
+                  // Confirmed real speaker handoff!
+                  chosen = best;
+                  lockedTrackId = chosen.trackId;
+                  lockUntil = fr.time + resolvedSmooth.speakerHoldSec;
+                  lastLockedSeenTime = fr.time;
+                  challengerId = null;
+                  challengerStreak = 0;
+                } else {
+                  chosen = currentObs;
+                }
+              } else {
+                challengerId = null;
+                challengerStreak = 0;
+                chosen = currentObs;
+              }
+            } else {
+              challengerId = null;
+              challengerStreak = 0;
+              chosen = currentObs;
+            }
+          } else {
+            // Locked speaker briefly occluded or exited frame
+            if (fr.time - lastLockedSeenTime <= 0.65) {
+              // Hold previous camera coordinates cleanly across brief head turn/occlusion!
+              chosen = best;
+              targetNormX = lastNormX;
+              targetNormY = lastNormY;
+              targetZoom = lastZoom;
+              activeSpeakerId = lockedTrackId;
+
+              rawKeyframes.push({
+                time: fr.time,
+                targetNormX: Number(targetNormX.toFixed(4)),
+                targetNormY: Number(targetNormY.toFixed(4)),
+                focalX: Number(clamp((0.5 - targetNormX) * 2.0, -1, 1).toFixed(3)),
+                focalY: Number(clamp((headroomY - targetNormY) * 2.0, -1, 1).toFixed(3)),
+                zoom: Number(targetZoom.toFixed(3)),
+                activeSpeakerId,
+                faces: obsList.map((o) => ({ ...o.face })),
+                isSceneCut: isShotStart,
+                framingMode: 'single_center',
+              });
+              continue;
+            } else {
+              // Genuinely gone -> cleanly switch to new primary face
+              chosen = best;
+              lockedTrackId = chosen.trackId;
+              lockUntil = fr.time + resolvedSmooth.speakerHoldSec;
+              lastLockedSeenTime = fr.time;
+              challengerId = null;
+              challengerStreak = 0;
+            }
+          }
+
+          // Smart Single-Person Centering: if exactly 2 faces appear close enough on this frame to fit natively,
+          // keep both nicely balanced; otherwise dead-center the single/active speaker!
+          if (obsList.length === 2) {
+            const [f1, f2] = obsList;
+            const leftE = Math.min(f1.face.x - f1.face.w * 0.25, f2.face.x - f2.face.w * 0.25);
+            const rightE = Math.max(f1.face.x + f1.face.w * 1.25, f2.face.x + f2.face.w * 1.25);
+            if (rightE - leftE <= visibleNormW * 1.02) {
+              f1.face.isActiveSpeaker = true;
+              f2.face.isActiveSpeaker = true;
+              activeSpeakerId = chosen.trackId;
+              targetNormX = clamp((leftE + rightE) * 0.5, 0.1, 0.9);
+              targetNormY = clamp((f1.eyeY + f2.eyeY) * 0.5, 0.12, 0.84);
+              targetZoom = 1.0;
+              framingMode = 'duo_fit';
+              duoSpanNorm = Number(clamp(rightE - leftE, 0.1, 1).toFixed(3));
+            } else {
+              chosen.face.isActiveSpeaker = true;
+              activeSpeakerId = chosen.trackId;
+              targetNormX = clamp(chosen.cx, 0.06, 0.94);
+              targetNormY = clamp(chosen.eyeY, 0.1, 0.86);
+              framingMode = 'single_center';
+              targetZoom = isVerticalFormat
+                ? chosen.h < 0.11
+                  ? 1.2
+                  : chosen.h < 0.16
+                    ? 1.08
+                    : 1.0
+                : chosen.h < 0.13
+                  ? 1.1
+                  : 1.0;
+            }
+          } else {
+            // Single person visible -> dead-center horizontally & portrait eye-line headroom vertically!
+            chosen.face.isActiveSpeaker = true;
+            activeSpeakerId = chosen.trackId;
+            targetNormX = clamp(chosen.cx, 0.06, 0.94);
+            targetNormY = clamp(chosen.eyeY, 0.1, 0.86);
+            framingMode = 'single_center';
+            if (isVerticalFormat) {
+              targetZoom = chosen.h < 0.11 ? 1.22 : chosen.h < 0.16 ? 1.1 : 1.0;
+            } else {
+              targetZoom = chosen.h < 0.13 ? 1.12 : 1.0;
+            }
+          }
+        }
+      }
+
+      // If speaker switched cleanly across >18% frame width, use a crisp broadcast camera cut
+      // instead of a dizzying whip-pan across empty room!
+      if (
+        !isShotStart &&
+        prevShotTargetX !== null &&
+        Math.abs(targetNormX - prevShotTargetX) > 0.18
+      ) {
+        speakerCut = true;
+      }
+      prevShotTargetX = targetNormX;
+
+      lastNormX = targetNormX;
+      lastNormY = targetNormY;
+      lastZoom = targetZoom;
+
+      rawKeyframes.push({
+        time: fr.time,
+        targetNormX: Number(targetNormX.toFixed(4)),
+        targetNormY: Number(targetNormY.toFixed(4)),
+        focalX: Number(clamp((0.5 - targetNormX) * 2.0, -1, 1).toFixed(3)),
+        focalY: Number(clamp((headroomY - targetNormY) * 2.0, -1, 1).toFixed(3)),
+        zoom: Number(targetZoom.toFixed(3)),
+        activeSpeakerId,
+        faces: obsList.map((o) => ({ ...o.face })),
+        isSceneCut: isShotStart || speakerCut,
+        framingMode,
+        duoSpanNorm,
+      });
+    }
   }
 
   const smoothed = resmoothFocalTrack(rawKeyframes, smoothing, resolvedSmooth, aspectRatio);

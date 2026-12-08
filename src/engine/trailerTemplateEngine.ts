@@ -1020,7 +1020,7 @@ export function applyAutoEditPlanToProject(
         audioFadeOut: 0,
         solidConfig: { color: '#050507', secondaryColor: '#111116', gradient: true },
       });
-    } else if (asset) {
+    } else if (asset && asset.type !== 'subtitle') {
       const safeSrcDur = Math.max(1, asset.duration || 5);
       const srcOff = Number(
         Math.min(Math.max(0, safeSrcDur - 0.8), Math.max(0, shot.sourceOffsetRatio) * safeSrcDur).toFixed(2)

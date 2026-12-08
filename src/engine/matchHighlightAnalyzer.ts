@@ -26,7 +26,7 @@ export interface AnalyzedMatchHighlight {
   scoreSnapshot?: string;
   minute?: string;
   confidence: number; // 0..1
-  source: 'OCR + Harfiyen' | 'OCR' | 'Harfiyen';
+  source: 'OCR + ClipCut' | 'OCR' | 'ClipCut';
   color: string;
   excerpt?: string;
 }
@@ -206,8 +206,8 @@ export async function runMatchHighlightAnalyzer(params: {
   onProgress?.(
     8,
     lang === 'tr'
-      ? 'Harfiyen transkript ve ses enerjisi analiz ediliyor...'
-      : 'Analyzing Harfiyen transcript & audio energy...'
+      ? 'ClipCut transkript ve ses enerjisi analiz ediliyor...'
+      : 'Analyzing ClipCut transcript & audio energy...'
   );
 
   // 1. Harfiyen audio peak extraction + commentary transcript analysis
@@ -283,8 +283,8 @@ export async function runMatchHighlightAnalyzer(params: {
   onProgress?.(
     88,
     lang === 'tr'
-      ? 'OCR skor değişimleri ve Harfiyen verileri birleştiriliyor (-5sn / +15sn)...'
-      : 'Fusing OCR score changes with Harfiyen data (-5s / +15s)...'
+      ? 'OCR skor değişimleri ve ClipCut verileri birleştiriliyor (-5sn / +15sn)...'
+      : 'Fusing OCR score changes with ClipCut data (-5s / +15s)...'
   );
 
   // 3. Extract OCR events (score deltas, penalty banners, red card banners)
@@ -422,7 +422,7 @@ export async function runMatchHighlightAnalyzer(params: {
     const evName = getEventDisplayName(oc.eventType, lang);
     const scorePart = oc.scoreSnapshot ? ` ${oc.scoreSnapshot}` : '';
     const minPart = oc.minute ? ` (${oc.minute})` : '';
-    const source: AnalyzedMatchHighlight['source'] = matchedH ? 'OCR + Harfiyen' : 'OCR';
+    const source: AnalyzedMatchHighlight['source'] = matchedH ? 'OCR + ClipCut' : 'OCR';
 
     fused.push({
       id: `mha_${oc.eventType}_${Math.round(triggerTime * 100)}_${Math.random().toString(36).slice(2, 5)}`,
@@ -458,9 +458,9 @@ export async function runMatchHighlightAnalyzer(params: {
       triggerTime: hc.triggerTime,
       startTime,
       endTime,
-      label: `${evName} · Harfiyen`,
+      label: `${evName} · ClipCut`,
       confidence: hc.confidence,
-      source: 'Harfiyen',
+      source: 'ClipCut',
       color: getHighlightColor(hc.eventType),
       excerpt: hc.excerpt,
     });

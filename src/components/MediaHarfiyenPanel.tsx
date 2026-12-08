@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlignLeft,
+  AudioLines,
   Clock,
   Cpu,
   FileUp,
@@ -38,6 +39,7 @@ interface MediaHarfiyenPanelProps {
   speakers: SpeakerProfile[];
   currentTime: number;
   selectedModel: LocalModelId;
+  onSelectModel: (modelId: LocalModelId) => void;
   accuracyMode: AccuracyMode;
   transcriptionLang: TranscriptionLangCode;
   targetTranslationLang: TargetLangCode;
@@ -60,8 +62,18 @@ interface MediaHarfiyenPanelProps {
   onCyclePhraseSpeaker: (wordIds: string[]) => void;
   onDeleteWord: (id: string) => void;
   onUpdateTranslatedWord: (id: string, patch: Partial<CaptionWord>) => void;
+  onUpdateTranslatedSegment?: (startTime: number, endTime: number, newText: string) => void;
+  onRetranslateSegment?: (segment: {
+    startTime: number;
+    endTime: number;
+    sourceText: string;
+    currentTranslation?: string;
+  }) => Promise<void>;
   onAddWord: () => void;
   onOpenTextTools: () => void;
+  onOpenTranscriptDubbing?: () => void;
+  isDubbingTranscript?: boolean;
+  embedded?: boolean;
 }
 
 interface TranscriptPhraseGroup {
@@ -93,6 +105,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   speakers,
   currentTime,
   selectedModel,
+  onSelectModel,
   accuracyMode,
   transcriptionLang,
   targetTranslationLang,
@@ -115,8 +128,13 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   onCyclePhraseSpeaker,
   onDeleteWord,
   onUpdateTranslatedWord,
+  onUpdateTranslatedSegment,
+  onRetranslateSegment,
   onAddWord,
   onOpenTextTools,
+  onOpenTranscriptDubbing,
+  isDubbingTranscript = false,
+  embedded = false,
 }) => {
   const srtInputRef = useRef<HTMLInputElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -127,6 +145,9 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   const [editingWordId, setEditingWordId] = useState<string | null>(null);
   const [editingTimingId, setEditingTimingId] = useState<string | null>(null);
   const [editingTrId, setEditingTrId] = useState<string | null>(null);
+  const [editingTrGroupId, setEditingTrGroupId] = useState<string | null>(null);
+  const [editingTrGroupDraft, setEditingTrGroupDraft] = useState('');
+  const [retranslatingGroupId, setRetranslatingGroupId] = useState<string | null>(null);
 
   const sourceBadge =
     transcriptionLang === 'auto' ? (lang === 'tr' ? 'OTO' : 'AUTO') : transcriptionLang.toUpperCase();
@@ -199,7 +220,13 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   };
 
   return (
-    <aside className="w-[312px] shrink-0 bg-[#111114] border-r border-[#242429] flex flex-col min-h-0 select-none">
+    <aside
+      className={
+        embedded
+          ? 'w-full flex-1 bg-cc-surface flex flex-col min-h-0 select-none'
+          : 'w-[312px] shrink-0 bg-cc-surface border-r border-cc-border flex flex-col min-h-0 select-none'
+      }
+    >
       {/* Hidden SRT / VTT Importer (UTF-8 + Windows-1254) */}
       <input
         ref={srtInputRef}
@@ -216,14 +243,14 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
       />
 
       {/* Pure Harfiyen Top Header: "Transkript [TR]" */}
-      <div className="px-3.5 py-2.5 border-b border-[#242429] flex items-center justify-between gap-1.5 shrink-0">
+      <div className="px-3.5 py-2.5 border-b border-cc-border flex items-center justify-between gap-1.5 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
-          <h2 className="text-[13px] font-semibold tracking-tight text-[#F4F4F5] truncate">
+          <h2 className="text-[13px] font-semibold tracking-tight text-cc-text truncate">
             {lang === 'tr' ? 'Transkript' : 'Transcript'}
           </h2>
-          <span className="text-[10px] font-mono text-[#8E8E98] shrink-0">{sourceBadge}</span>
+          <span className="text-[10px] font-mono text-cc-muted shrink-0">{sourceBadge}</span>
           {translatedCaptions.length > 0 && (
-            <span className="text-[10px] font-mono text-[#60A5FA] shrink-0">
+            <span className="text-[10px] font-mono text-cc-accent-ink shrink-0">
               → {targetTranslationLang.toUpperCase()}
             </span>
           )}
@@ -234,7 +261,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
             type="button"
             onClick={() => srtInputRef.current?.click()}
             title={lang === 'tr' ? 'SRT / VTT Altyazı Aç' : 'Open SRT / VTT'}
-            className="p-1 text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22] rounded transition-colors"
+            className="p-1 text-cc-muted hover:text-cc-text hover:bg-cc-subtle rounded transition-colors"
           >
             <FileUp className="w-3.5 h-3.5" />
           </button>
@@ -245,8 +272,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
             title={lang === 'tr' ? 'Metni Sese Hizala' : 'Align Script to Audio'}
             className={`p-1 rounded transition-colors ${
               alignOpen
-                ? 'bg-[#22222A] text-[#60A5FA]'
-                : 'text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22]'
+                ? 'bg-cc-hover text-cc-accent-ink'
+                : 'text-cc-muted hover:text-cc-text hover:bg-cc-subtle'
             }`}
           >
             <AlignLeft className="w-3.5 h-3.5" />
@@ -254,6 +281,24 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
           {captions.length > 0 && (
             <>
+              {onOpenTranscriptDubbing && (
+                <button
+                  type="button"
+                  onClick={onOpenTranscriptDubbing}
+                  title={
+                    lang === 'tr'
+                      ? 'Tüm Transkripti Dublajla (Zaman Hizalı AI Dublaj)'
+                      : 'Dub Full Transcript (Time-Aligned AI Dubbing)'
+                  }
+                  className={`p-1 rounded transition-colors ${
+                    isDubbingTranscript
+                      ? 'bg-[#2563EB] text-white animate-pulse'
+                      : 'text-amber-600 dark:text-amber-400 hover:text-cc-text hover:bg-cc-subtle'
+                  }`}
+                >
+                  <AudioLines className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setTextEditMode((v) => !v)}
@@ -265,7 +310,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                 className={`p-1 rounded transition-colors ${
                   textEditMode
                     ? 'bg-[#E5A93C] text-[#09090B]'
-                    : 'text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22]'
+                    : 'text-cc-muted hover:text-cc-text hover:bg-cc-subtle'
                 }`}
               >
                 <Scissors className="w-3.5 h-3.5" />
@@ -279,8 +324,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                 title={lang === 'tr' ? 'Transkriptte ara' : 'Search transcript'}
                 className={`p-1 rounded transition-colors ${
                   searchOpen
-                    ? 'bg-[#22222A] text-[#E5A93C]'
-                    : 'text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22]'
+                    ? 'bg-cc-hover text-amber-600 dark:text-amber-400'
+                    : 'text-cc-muted hover:text-cc-text hover:bg-cc-subtle'
                 }`}
               >
                 <Search className="w-3.5 h-3.5" />
@@ -289,7 +334,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                 type="button"
                 onClick={onAddWord}
                 title={lang === 'tr' ? 'Oynatma kafasına kelime ekle' : 'Add word at playhead'}
-                className="p-1 text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22] rounded transition-colors"
+                className="p-1 text-cc-muted hover:text-cc-text hover:bg-cc-subtle rounded transition-colors"
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
@@ -298,10 +343,10 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                 disabled={isTranscribing}
                 onClick={handlePrimaryTranscribe}
                 title={lang === 'tr' ? 'Yeniden yazıya dök' : 'Re-transcribe'}
-                className="p-1 text-[#8E8E98] hover:text-[#F4F4F5] hover:bg-[#1C1C22] disabled:opacity-40 rounded transition-colors"
+                className="p-1 text-cc-muted hover:text-cc-text hover:bg-cc-subtle disabled:opacity-40 rounded transition-colors"
               >
                 <RefreshCw
-                  className={`w-3.5 h-3.5 ${isTranscribing ? 'animate-spin text-[#60A5FA]' : ''}`}
+                  className={`w-3.5 h-3.5 ${isTranscribing ? 'animate-spin text-cc-accent-ink' : ''}`}
                 />
               </button>
             </>
@@ -311,20 +356,20 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
       {/* Harfiyen Inline "Metni Sese Hizala" Drawer */}
       {alignOpen && (
-        <div className="p-3 border-b border-[#242429] bg-[#16161A] space-y-2 shrink-0">
+        <div className="p-3 border-b border-cc-border bg-cc-surface space-y-2 shrink-0">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-[#F4F4F5]">
+            <span className="text-[11px] font-semibold text-cc-text">
               {lang === 'tr' ? 'Metni Sese Hizala' : 'Align Script to Audio'}
             </span>
             <button
               type="button"
               onClick={() => setAlignOpen(false)}
-              className="text-[#8E8E98] hover:text-white"
+              className="text-cc-muted hover:text-cc-text"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
-          <p className="text-[10px] text-[#8E8E98] leading-snug">
+          <p className="text-[10px] text-cc-muted leading-snug">
             {lang === 'tr'
               ? 'Şarkı sözü, konuşma metni veya şiiri yapıştır. [Nakarat] başlıkları atlanır; kelimeler döküm zamanlarına hizalanır.'
               : 'Paste lyrics or speech script. [Chorus] tags are skipped; words align to transcript timestamps.'}
@@ -334,7 +379,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
             value={alignDraft}
             onChange={(e) => setAlignDraft(e.target.value)}
             placeholder={lang === 'tr' ? 'Doğru metni buraya yapıştırın...' : 'Paste exact script here...'}
-            className="w-full bg-[#0E0E12] border border-[#2C2C35] focus:border-[#3B82F6] rounded p-2 text-xs text-[#F4F4F5] placeholder:text-[#5A5A64] focus:outline-none resize-none"
+            className="w-full bg-cc-surface border border-cc-strong focus:border-[#3B82F6] rounded p-2 text-xs text-cc-text placeholder:text-cc-muted focus:outline-none resize-none"
           />
           <button
             type="button"
@@ -353,21 +398,21 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
       {/* Optional inline search bar when populated */}
       {searchOpen && captions.length > 0 && (
-        <div className="px-3 py-2 border-b border-[#242429] flex items-center gap-1.5 shrink-0">
-          <Search className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
+        <div className="px-3 py-2 border-b border-cc-border flex items-center gap-1.5 shrink-0">
+          <Search className="w-3.5 h-3.5 text-cc-muted shrink-0" />
           <input
             autoFocus
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder={lang === 'tr' ? 'Kelime ara...' : 'Filter words...'}
-            className="flex-1 min-w-0 bg-[#0E0E12] border border-[#2C2C35] focus:border-[#3B82F6] rounded px-2 py-1 text-xs text-[#F4F4F5] placeholder:text-[#5A5A64] focus:outline-none"
+            className="flex-1 min-w-0 bg-cc-surface border border-cc-strong focus:border-[#3B82F6] rounded px-2 py-1 text-xs text-cc-text placeholder:text-cc-muted focus:outline-none"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
-              className="p-1 text-[#8E8E98] hover:text-white"
+              className="p-1 text-cc-muted hover:text-cc-text"
             >
               <X className="w-3 h-3" />
             </button>
@@ -378,17 +423,17 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
       {/* EMPTY / READY STATE — Harfiyen Faithful Clean Flow */}
       {captions.length === 0 ? (
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          <p className="text-[12px] text-[#A1A1AA] leading-relaxed">
+          <p className="text-[12px] text-cc-muted leading-relaxed">
             {lang === 'tr'
               ? 'Yazıya dökmeden önce istersen kadrajı ayarla ve kullanacağın bölümü seç: zaman çizelgesindeki I ve O tuşlarıyla aralığı işaretle. Yalnızca seçili bölüm dökülür.'
               : 'Before transcribing, adjust framing or mark an In/Out range (I / O keys on the timeline). Only the selected section is transcribed.'}
           </p>
 
           {/* Active File / Range Summary */}
-          <div className="text-[11px] text-[#8E8E98] space-y-1">
+          <div className="text-[11px] text-cc-muted space-y-1">
             {hasMedia && transcriptionTargetLabel ? (
               <>
-                <p className="font-medium text-[#D4D4D8] truncate" title={transcriptionTargetLabel}>
+                <p className="font-medium text-cc-secondary truncate" title={transcriptionTargetLabel}>
                   {transcriptionTargetLabel}
                 </p>
                 <p className="font-mono tabular-nums">
@@ -402,8 +447,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                 </p>
               </>
             ) : (
-              <div className="p-3 rounded-md border border-dashed border-[#2C2C35] bg-[#16161A] space-y-2">
-                <p className="text-[11px] text-[#A1A1AA]">
+              <div className="p-3 rounded-md border border-dashed border-cc-strong bg-cc-surface space-y-2">
+                <p className="text-[11px] text-cc-muted">
                   {lang === 'tr'
                     ? 'Henüz video veya ses dosyası yüklenmedi.'
                     : 'No video or audio file loaded yet.'}
@@ -412,17 +457,17 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                   <button
                     type="button"
                     onClick={onOpenFilePicker}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-[#1F1F26] hover:bg-[#2A2A34] border border-[#2F2F38] text-[#F4F4F5] rounded transition-colors"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-text rounded transition-colors"
                   >
-                    <FolderOpen className="w-3.5 h-3.5 text-[#60A5FA]" />
+                    <FolderOpen className="w-3.5 h-3.5 text-cc-accent-ink" />
                     {lang === 'tr' ? 'Dosya aç' : 'Open file'}
                   </button>
                   <button
                     type="button"
                     onClick={() => srtInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-[#1F1F26] hover:bg-[#2A2A34] border border-[#2F2F38] text-[#D4D4D8] rounded transition-colors"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-secondary rounded transition-colors"
                   >
-                    <FileUp className="w-3.5 h-3.5 text-[#E5A93C]" />
+                    <FileUp className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                     SRT/VTT
                   </button>
                 </div>
@@ -434,7 +479,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
           <div className="flex items-center justify-between gap-2.5">
             <label
               htmlFor="harfiyen-video-lang"
-              className="text-xs text-[#A1A1AA] whitespace-nowrap shrink-0"
+              className="text-xs text-cc-muted whitespace-nowrap shrink-0"
             >
               {lang === 'tr' ? 'Videodaki dil' : 'Video language'}
             </label>
@@ -442,7 +487,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
               id="harfiyen-video-lang"
               value={transcriptionLang}
               onChange={(e) => onChangeTranscriptionLang(e.target.value as TranscriptionLangCode)}
-              className="flex-1 min-w-0 bg-[#16161A] border border-[#2C2C35] focus:border-[#3B82F6] rounded-md px-2.5 py-1.5 text-xs text-[#F4F4F5] focus:outline-none"
+              className="flex-1 min-w-0 bg-cc-surface border border-cc-strong focus:border-[#3B82F6] rounded-md px-2.5 py-1.5 text-xs text-cc-text focus:outline-none"
             >
               <option value="auto">
                 {lang === 'tr' ? 'Otomatik Algıla' : 'Auto Detect'}
@@ -455,7 +500,29 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
             </select>
           </div>
 
-          {/* Primary Harfiyen Action Button ("Yazıya dök") */}
+          {/* Whisper / ASR Model Selector */}
+          <div className="flex items-center justify-between gap-2.5">
+            <label
+              htmlFor="clipcut-whisper-model"
+              className="text-xs text-cc-muted whitespace-nowrap shrink-0"
+            >
+              {lang === 'tr' ? 'Whisper modeli' : 'Whisper model'}
+            </label>
+            <select
+              id="clipcut-whisper-model"
+              value={selectedModel}
+              onChange={(e) => onSelectModel(e.target.value as LocalModelId)}
+              className="flex-1 min-w-0 bg-cc-surface border border-cc-strong focus:border-[#E5A93C] rounded-md px-2.5 py-1.5 text-xs text-cc-text focus:outline-none"
+            >
+              {HARFIYEN_MODEL_SPECS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name} ({m.sizeLabel})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Primary ClipCut Action Button ("Yazıya dök") */}
           <div className="space-y-2 pt-0.5">
             <button
               type="button"
@@ -475,7 +542,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                   : 'Transcribe'}
             </button>
 
-            <div className="flex items-center justify-between text-[10px] text-[#71717A]">
+            <div className="flex items-center justify-between text-[10px] text-cc-muted">
               <span className="font-mono truncate">
                 {activeModelSpec?.name ?? selectedModel} · {accuracyMode}
               </span>
@@ -484,7 +551,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                   type="button"
                   disabled={isTranscribing}
                   onClick={onRunGeminiTranscribe}
-                  className="text-[#60A5FA] hover:underline whitespace-nowrap shrink-0 ml-2"
+                  className="text-cc-accent-ink hover:underline whitespace-nowrap shrink-0 ml-2"
                 >
                   {lang === 'tr' ? 'Gemini AI ile' : 'Use Gemini AI'}
                 </button>
@@ -494,18 +561,18 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
           {isTranscribing && (
             <div className="space-y-1.5">
-              <div className="h-1.5 bg-[#1A1A20] rounded-full overflow-hidden">
+              <div className="h-1.5 bg-cc-subtle rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#3B82F6] transition-all duration-150"
                   style={{ width: `${Math.max(6, transcribeProgress)}%` }}
                 />
               </div>
-              <p className="text-[11px] text-[#8E8E98] leading-snug">{transcribeStage}</p>
+              <p className="text-[11px] text-cc-muted leading-snug">{transcribeStage}</p>
             </div>
           )}
 
           {transcribeError && (
-            <p className="text-[11px] text-[#FCA5A5] bg-[#E5484D]/10 border border-[#E5484D]/35 rounded-md px-2.5 py-2 leading-snug">
+            <p className="text-[11px] text-rose-700 dark:text-rose-300 bg-[#E5484D]/10 border border-[#E5484D]/35 rounded-md px-2.5 py-2 leading-snug">
               {transcribeError}
             </p>
           )}
@@ -514,28 +581,28 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
         /* POPULATED TRANSCRIPT VIEW — Text-Edit Mode, Speakers, Precision Timing + Simultaneous Translation */
         <div className="flex-1 flex flex-col min-h-0">
           {/* Compact Status Bar */}
-          <div className="px-3.5 py-2 border-b border-[#242429] flex items-center justify-between gap-2 text-[11px] text-[#8E8E98] shrink-0">
+          <div className="px-3.5 py-2 border-b border-cc-border flex items-center justify-between gap-2 text-[11px] text-cc-muted shrink-0">
             <div className="flex items-center gap-1.5 font-mono tabular-nums truncate">
-              <span className="text-[#D4D4D8] font-medium">
+              <span className="text-cc-secondary font-medium">
                 {captions.length} {lang === 'tr' ? 'kelime' : 'words'}
               </span>
               {cutCount > 0 && (
                 <>
                   <span>·</span>
-                  <span className="text-[#E5A93C]">{cutCount} {lang === 'tr' ? 'kesik' : 'cut'}</span>
+                  <span className="text-amber-600 dark:text-amber-400">{cutCount} {lang === 'tr' ? 'kesik' : 'cut'}</span>
                 </>
               )}
               {censoredCount > 0 && (
                 <>
                   <span>·</span>
-                  <span className="text-[#FCA5A5]">{censoredCount} BIP</span>
+                  <span className="text-rose-700 dark:text-rose-300">{censoredCount} BIP</span>
                 </>
               )}
             </div>
             <button
               type="button"
               onClick={onOpenTextTools}
-              className="flex items-center gap-1 text-[11px] font-medium text-[#60A5FA] hover:underline whitespace-nowrap shrink-0"
+              className="flex items-center gap-1 text-[11px] font-medium text-cc-accent-ink hover:underline whitespace-nowrap shrink-0"
             >
               <Languages className="w-3 h-3" />
               {lang === 'tr' ? 'Metin →' : 'Text →'}
@@ -543,7 +610,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
           </div>
 
           {textEditMode && (
-            <div className="px-3.5 py-1.5 bg-[#262014] border-b border-[#8A6724]/50 text-[10px] text-[#F5D08A] flex items-center justify-between shrink-0">
+            <div className="px-3.5 py-1.5 bg-amber-50 dark:bg-amber-950/50 border-b border-[#8A6724]/50 text-[10px] text-amber-700 dark:text-amber-300 flex items-center justify-between shrink-0">
               <span>
                 {lang === 'tr'
                   ? 'Kurgu modu açık: kelimeye tıkla → videodan kes / geri al'
@@ -560,20 +627,20 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
           )}
 
           {isTranscribing && (
-            <div className="px-3.5 py-2 border-b border-[#242429] space-y-1 shrink-0">
-              <div className="h-1.5 bg-[#1A1A20] rounded-full overflow-hidden">
+            <div className="px-3.5 py-2 border-b border-cc-border space-y-1 shrink-0">
+              <div className="h-1.5 bg-cc-subtle rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#3B82F6] transition-all duration-150"
                   style={{ width: `${Math.max(6, transcribeProgress)}%` }}
                 />
               </div>
-              <p className="text-[10px] text-[#8E8E98] truncate">{transcribeStage}</p>
+              <p className="text-[10px] text-cc-muted truncate">{transcribeStage}</p>
             </div>
           )}
 
           {transcribeError && (
-            <div className="px-3 py-2 border-b border-[#242429] shrink-0">
-              <p className="text-[11px] text-[#FCA5A5] bg-[#E5484D]/10 border border-[#E5484D]/35 rounded px-2 py-1.5 leading-snug">
+            <div className="px-3 py-2 border-b border-cc-border shrink-0">
+              <p className="text-[11px] text-rose-700 dark:text-rose-300 bg-[#E5484D]/10 border border-[#E5484D]/35 rounded px-2 py-1.5 leading-snug">
                 {transcribeError}
               </p>
             </div>
@@ -593,10 +660,10 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                   key={group.id}
                   className={`rounded-md border p-2.5 space-y-2 transition-colors ${
                     allCut
-                      ? 'bg-[#121216] border-[#222228] opacity-65'
+                      ? 'bg-cc-surface border-cc-border opacity-65'
                       : isGroupActive
-                        ? 'bg-[#191922] border-[#3B82F6]/70'
-                        : 'bg-[#16161A] border-[#242429] hover:border-[#32323D]'
+                        ? 'bg-indigo-50 dark:bg-indigo-950/50 border-[#3B82F6]/70'
+                        : 'bg-cc-surface border-cc-border hover:border-cc-strong'
                   }`}
                 >
                   {/* Group Start Timecode + Speaker + Phrase Scissors */}
@@ -605,7 +672,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => onSeek(group.startTime)}
-                        className="text-[10px] font-mono tabular-nums text-[#8E8E98] hover:text-[#60A5FA] transition-colors shrink-0"
+                        className="text-[10px] font-mono tabular-nums text-cc-muted hover:text-cc-accent-ink transition-colors shrink-0"
                       >
                         {formatTimecode(group.startTime, 30)}
                       </button>
@@ -641,8 +708,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                         }
                         className={`p-0.5 rounded transition-colors ${
                           allCut
-                            ? 'text-[#E5A93C] bg-[#262014]'
-                            : 'text-[#5A5A64] hover:text-[#E5A93C]'
+                            ? 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50'
+                            : 'text-cc-muted hover:text-amber-600 dark:text-amber-400'
                         }`}
                       >
                         <Scissors className="w-3 h-3" />
@@ -665,18 +732,18 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                           <div
                             className={`flex items-center gap-1 px-1.5 py-1 rounded text-xs transition-colors ${
                               word.cut
-                                ? 'bg-[#121216] opacity-60'
+                                ? 'bg-cc-surface opacity-60'
                                 : isActive
-                                  ? 'bg-[#2563EB]/20 text-[#F4F4F5]'
+                                  ? 'bg-[#2563EB]/20 text-cc-text'
                                   : word.censored
-                                    ? 'bg-[#231417]'
-                                    : 'hover:bg-[#1E1E26]'
+                                    ? 'bg-rose-50 dark:bg-rose-950/50'
+                                    : 'hover:bg-cc-subtle'
                             }`}
                           >
                             <button
                               type="button"
                               onClick={() => onSeek(word.startTime)}
-                              className="text-[10px] font-mono tabular-nums text-[#71717A] hover:text-[#F4F4F5] w-9 text-left shrink-0"
+                              className="text-[10px] font-mono tabular-nums text-cc-muted hover:text-cc-text w-9 text-left shrink-0"
                             >
                               {word.startTime.toFixed(1)}s
                             </button>
@@ -692,7 +759,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                     setEditingWordId(null);
                                   }
                                 }}
-                                className="flex-1 min-w-0 bg-[#0E0E12] border border-[#3B82F6] rounded px-1.5 py-0.5 text-xs text-[#F4F4F5] focus:outline-none"
+                                className="flex-1 min-w-0 bg-cc-surface border border-[#3B82F6] rounded px-1.5 py-0.5 text-xs text-cc-text focus:outline-none"
                               />
                             ) : (
                               <button
@@ -716,12 +783,12 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                 }
                                 className={`flex-1 min-w-0 text-left truncate ${
                                   word.cut
-                                    ? 'text-[#71717A] line-through'
+                                    ? 'text-cc-muted line-through'
                                     : word.censored
-                                      ? 'text-[#FCA5A5] underline decoration-wavy decoration-[#E5A93C]'
+                                      ? 'text-rose-700 dark:text-rose-300 underline decoration-wavy decoration-[#E5A93C]'
                                       : isActive
-                                        ? 'text-[#F4F4F5] font-semibold'
-                                        : 'text-[#E4E4E7]'
+                                        ? 'text-cc-text font-semibold'
+                                        : 'text-cc-secondary'
                                 }`}
                               >
                                 {word.text}
@@ -736,8 +803,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                               title={lang === 'tr' ? 'Zamanlamayı düzenle' : 'Edit start/end timing'}
                               className={`p-0.5 rounded transition-colors shrink-0 ${
                                 isTimingOpen
-                                  ? 'text-[#60A5FA] bg-[#22222A]'
-                                  : 'text-[#5A5A64] hover:text-[#D4D4D8]'
+                                  ? 'text-cc-accent-ink bg-cc-hover'
+                                  : 'text-cc-muted hover:text-cc-secondary'
                               }`}
                             >
                               <Clock className="w-3 h-3" />
@@ -750,7 +817,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                               className={`px-1 py-0.5 text-[9px] font-mono rounded transition-colors shrink-0 ${
                                 word.censored
                                   ? 'bg-[#E5484D] text-white'
-                                  : 'text-[#5A5A64] hover:text-[#F4F4F5]'
+                                  : 'text-cc-muted hover:text-cc-text'
                               }`}
                             >
                               BIP
@@ -759,7 +826,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                             <button
                               type="button"
                               onClick={() => onDeleteWord(word.id)}
-                              className="p-0.5 text-[#5A5A64] hover:text-[#E5484D] transition-colors shrink-0"
+                              className="p-0.5 text-cc-muted hover:text-[#E5484D] transition-colors shrink-0"
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -767,10 +834,10 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
                           {/* Inline Harfiyen Precision Timing Editor with ±0.1s & "Şu an" */}
                           {isTimingOpen && (
-                            <div className="mx-1.5 px-2 py-2 bg-[#0E0E12] border border-[#2C2C35] rounded space-y-1.5 text-[10px]">
+                            <div className="mx-1.5 px-2 py-2 bg-cc-surface border border-cc-strong rounded space-y-1.5 text-[10px]">
                               <div className="grid grid-cols-2 gap-2">
                                 <div className="space-y-1">
-                                  <div className="flex items-center justify-between text-[#8E8E98]">
+                                  <div className="flex items-center justify-between text-cc-muted">
                                     <span>{lang === 'tr' ? 'Başlangıç' : 'Start'}</span>
                                     <button
                                       type="button"
@@ -781,7 +848,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                           endTime: Number(Math.max(val + 0.08, word.endTime).toFixed(2)),
                                         });
                                       }}
-                                      className="text-[#60A5FA] hover:underline"
+                                      className="text-cc-accent-ink hover:underline"
                                     >
                                       {lang === 'tr' ? 'Şu an' : 'Now'}
                                     </button>
@@ -794,7 +861,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                         const val = Math.max(0, Number((word.startTime - step).toFixed(2)));
                                         onUpdateWord(word.id, { startTime: val });
                                       }}
-                                      className="px-1 py-0.5 bg-[#1B1B22] border border-[#2C2C35] rounded text-[#D4D4D8]"
+                                      className="px-1 py-0.5 bg-cc-subtle border border-cc-strong rounded text-cc-secondary"
                                     >
                                       −
                                     </button>
@@ -810,7 +877,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                           endTime: Number(Math.max(val + 0.08, word.endTime).toFixed(2)),
                                         });
                                       }}
-                                      className="w-full min-w-0 bg-[#16161A] border border-[#2C2C35] rounded px-1 py-0.5 font-mono text-[#F4F4F5] text-center focus:outline-none focus:border-[#3B82F6]"
+                                      className="w-full min-w-0 bg-cc-surface border border-cc-strong rounded px-1 py-0.5 font-mono text-cc-text text-center focus:outline-none focus:border-[#3B82F6]"
                                     />
                                     <button
                                       type="button"
@@ -822,7 +889,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                           endTime: Number(Math.max(val + 0.08, word.endTime).toFixed(2)),
                                         });
                                       }}
-                                      className="px-1 py-0.5 bg-[#1B1B22] border border-[#2C2C35] rounded text-[#D4D4D8]"
+                                      className="px-1 py-0.5 bg-cc-subtle border border-cc-strong rounded text-cc-secondary"
                                     >
                                       +
                                     </button>
@@ -830,7 +897,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                 </div>
 
                                 <div className="space-y-1">
-                                  <div className="flex items-center justify-between text-[#8E8E98]">
+                                  <div className="flex items-center justify-between text-cc-muted">
                                     <span>{lang === 'tr' ? 'Bitiş' : 'End'}</span>
                                     <button
                                       type="button"
@@ -841,7 +908,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                         );
                                         onUpdateWord(word.id, { endTime: val });
                                       }}
-                                      className="text-[#60A5FA] hover:underline"
+                                      className="text-cc-accent-ink hover:underline"
                                     >
                                       {lang === 'tr' ? 'Şu an' : 'Now'}
                                     </button>
@@ -857,7 +924,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                         );
                                         onUpdateWord(word.id, { endTime: val });
                                       }}
-                                      className="px-1 py-0.5 bg-[#1B1B22] border border-[#2C2C35] rounded text-[#D4D4D8]"
+                                      className="px-1 py-0.5 bg-cc-subtle border border-cc-strong rounded text-cc-secondary"
                                     >
                                       −
                                     </button>
@@ -873,7 +940,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                         );
                                         onUpdateWord(word.id, { endTime: Number(val.toFixed(2)) });
                                       }}
-                                      className="w-full min-w-0 bg-[#16161A] border border-[#2C2C35] rounded px-1 py-0.5 font-mono text-[#F4F4F5] text-center focus:outline-none focus:border-[#3B82F6]"
+                                      className="w-full min-w-0 bg-cc-surface border border-cc-strong rounded px-1 py-0.5 font-mono text-cc-text text-center focus:outline-none focus:border-[#3B82F6]"
                                     />
                                     <button
                                       type="button"
@@ -882,7 +949,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                         const val = Number((word.endTime + step).toFixed(2));
                                         onUpdateWord(word.id, { endTime: val });
                                       }}
-                                      className="px-1 py-0.5 bg-[#1B1B22] border border-[#2C2C35] rounded text-[#D4D4D8]"
+                                      className="px-1 py-0.5 bg-cc-subtle border border-cc-strong rounded text-cc-secondary"
                                     >
                                       +
                                     </button>
@@ -896,50 +963,179 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                     })}
                   </div>
 
-                  {/* Simultaneous Synchronized Translation Line (T2) */}
-                  {group.translatedWords.length > 0 && (
-                    <div className="pt-1.5 border-t border-[#242429] space-y-1">
-                      <div className="flex items-center gap-1 text-[10px] font-mono text-[#60A5FA]">
-                        <Languages className="w-3 h-3 shrink-0" />
-                        <span>{targetTranslationLang.toUpperCase()}</span>
-                      </div>
-                      <div className="flex flex-wrap gap-1">
-                        {group.translatedWords.map((tw) => {
-                          const isTrEditing = editingTrId === tw.id;
-                          return isTrEditing ? (
-                            <input
-                              key={tw.id}
+                  {/* Simultaneous Synchronized Translation Line (T2) — Full-Segment Edit + AI Refresh */}
+                  {(group.translatedWords.length > 0 || translatedCaptions.length > 0) && (() => {
+                    const trFullText = group.translatedWords.map((tw) => tw.text).join(' ').trim();
+                    const srcFullText = group.words
+                      .filter((w) => !w.cut)
+                      .map((w) => w.text)
+                      .join(' ')
+                      .trim();
+                    const isGroupEditing = editingTrGroupId === group.id;
+                    const isRefreshing = retranslatingGroupId === group.id;
+
+                    return (
+                      <div className="pt-1.5 border-t border-cc-border space-y-1">
+                        <div className="flex items-center justify-between gap-1 text-[10px] font-mono text-cc-accent-ink">
+                          <div className="flex items-center gap-1">
+                            <Languages className="w-3 h-3 shrink-0" />
+                            <span>{targetTranslationLang.toUpperCase()}</span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {onUpdateTranslatedSegment && !isGroupEditing && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingTrGroupId(group.id);
+                                  setEditingTrGroupDraft(trFullText);
+                                }}
+                                className="text-[9.5px] font-sans text-sky-700 dark:text-sky-300/80 hover:text-cc-text px-1 py-0.5 rounded hover:bg-sky-50 dark:bg-sky-950/50"
+                              >
+                                {lang === 'tr' ? 'Düzenle' : 'Edit'}
+                              </button>
+                            )}
+                            {onRetranslateSegment && srcFullText && (
+                              <button
+                                type="button"
+                                disabled={isRefreshing}
+                                onClick={async () => {
+                                  setRetranslatingGroupId(group.id);
+                                  setEditingTrGroupId(null);
+                                  try {
+                                    await onRetranslateSegment({
+                                      startTime: group.startTime,
+                                      endTime: group.endTime,
+                                      sourceText: srcFullText,
+                                      currentTranslation: trFullText,
+                                    });
+                                  } finally {
+                                    setRetranslatingGroupId(null);
+                                  }
+                                }}
+                                title={
+                                  lang === 'tr'
+                                    ? 'AI ile bu segmenti yeniden çevir'
+                                    : 'AI re-translate this segment'
+                                }
+                                className="p-0.5 text-cc-accent-ink hover:text-cc-text hover:bg-sky-50 dark:bg-sky-950/50 rounded transition-colors disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`}
+                                />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isGroupEditing && onUpdateTranslatedSegment ? (
+                          <div className="space-y-1">
+                            <textarea
                               autoFocus
-                              value={tw.text}
-                              onChange={(e) =>
-                                onUpdateTranslatedWord(tw.id, { text: e.target.value })
-                              }
-                              onBlur={() => setEditingTrId(null)}
+                              rows={2}
+                              value={editingTrGroupDraft}
+                              onChange={(e) => setEditingTrGroupDraft(e.target.value)}
                               onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === 'Escape') setEditingTrId(null);
+                                if (e.key === 'Enter' && !e.shiftKey) {
+                                  e.preventDefault();
+                                  onUpdateTranslatedSegment(
+                                    group.startTime,
+                                    group.endTime,
+                                    editingTrGroupDraft
+                                  );
+                                  setEditingTrGroupId(null);
+                                } else if (e.key === 'Escape') {
+                                  setEditingTrGroupId(null);
+                                }
                               }}
-                              className="w-24 bg-[#0E0E12] border border-[#3B82F6] rounded px-1.5 py-0.5 text-[11px] text-[#93C5FD] focus:outline-none"
+                              className="w-full resize-none bg-cc-surface border border-[#3B82F6] rounded px-2 py-1 text-[11px] text-sky-700 dark:text-sky-300 focus:outline-none leading-snug"
                             />
-                          ) : (
-                            <button
-                              key={tw.id}
-                              type="button"
-                              onClick={() => onSeek(tw.startTime)}
-                              onDoubleClick={() => setEditingTrId(tw.id)}
-                              title={
-                                lang === 'tr'
-                                  ? 'Çeviriyi düzenlemek için çift tıkla'
-                                  : 'Double-click to edit translation'
+                            <div className="flex items-center justify-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setEditingTrGroupId(null)}
+                                className="px-1.5 py-0.5 text-[10px] text-cc-muted hover:text-cc-text rounded"
+                              >
+                                {lang === 'tr' ? 'İptal' : 'Cancel'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onUpdateTranslatedSegment(
+                                    group.startTime,
+                                    group.endTime,
+                                    editingTrGroupDraft
+                                  );
+                                  setEditingTrGroupId(null);
+                                }}
+                                className="px-2 py-0.5 text-[10px] font-medium bg-[#2563EB] hover:bg-[#3B82F6] text-white rounded"
+                              >
+                                {lang === 'tr' ? 'Kaydet' : 'Save'}
+                              </button>
+                            </div>
+                          </div>
+                        ) : group.translatedWords.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {group.translatedWords.map((tw) => {
+                              const isTrEditing = editingTrId === tw.id;
+                              return isTrEditing ? (
+                                <input
+                                  key={tw.id}
+                                  autoFocus
+                                  value={tw.text}
+                                  onChange={(e) =>
+                                    onUpdateTranslatedWord(tw.id, { text: e.target.value })
+                                  }
+                                  onBlur={() => setEditingTrId(null)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === 'Escape')
+                                      setEditingTrId(null);
+                                  }}
+                                  className="w-24 bg-cc-surface border border-[#3B82F6] rounded px-1.5 py-0.5 text-[11px] text-sky-700 dark:text-sky-300 focus:outline-none"
+                                />
+                              ) : (
+                                <button
+                                  key={tw.id}
+                                  type="button"
+                                  onClick={() => onSeek(tw.startTime)}
+                                  onDoubleClick={() => {
+                                    if (onUpdateTranslatedSegment) {
+                                      setEditingTrGroupId(group.id);
+                                      setEditingTrGroupDraft(trFullText);
+                                    } else {
+                                      setEditingTrId(tw.id);
+                                    }
+                                  }}
+                                  title={
+                                    lang === 'tr'
+                                      ? 'Çeviri segmentini düzenlemek için çift tıkla'
+                                      : 'Double-click to edit translation segment'
+                                  }
+                                  className="text-[11px] text-sky-700 dark:text-sky-300 hover:text-cc-text hover:bg-sky-50 dark:bg-sky-950/50 px-1 py-0.5 rounded transition-colors text-left"
+                                >
+                                  {tw.text}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onUpdateTranslatedSegment) {
+                                setEditingTrGroupId(group.id);
+                                setEditingTrGroupDraft('');
                               }
-                              className="text-[11px] text-[#93C5FD] hover:text-white hover:bg-[#1E293B] px-1 py-0.5 rounded transition-colors text-left"
-                            >
-                              {tw.text}
-                            </button>
-                          );
-                        })}
+                            }}
+                            className="text-[10.5px] text-[#52525B] hover:text-sky-700 dark:text-sky-300 italic text-left"
+                          >
+                            {lang === 'tr'
+                              ? 'Çeviri eklemek için tıklayın veya ↻ ile AI çevirsin...'
+                              : 'Click to add translation or use ↻ for AI...'}
+                          </button>
+                        )}
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               );
             })}

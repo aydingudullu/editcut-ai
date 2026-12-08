@@ -1,27 +1,40 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
+  Check,
+  ChevronUp,
   Clapperboard,
   CopyPlus,
   Crop,
   Eye,
   EyeOff,
+  Link2,
   Lock,
   Magnet,
   Merge,
   Mic,
   MousePointer2,
+  Palette,
+  Play,
   Plus,
   Redo2,
+  RotateCcw,
+  Rows3,
   ScanFace,
   ScanLine,
   Scissors,
+  ShieldAlert,
+  SlidersHorizontal,
   Snowflake,
+  Sparkles,
   Square,
   Star,
   Trash2,
+  Type,
   Undo2,
+  Unlink2,
   Unlock,
+  Volume1,
   Volume2,
   VolumeX,
   X,
@@ -42,9 +55,22 @@ import {
   TimelineTrack,
   ToolMode,
   TransitionType,
+  VideoEffectId,
 } from '../types/studio';
+import {
+  TRANSITIONS_CATALOG,
+  getTransitionLabel,
+  getVideoEffectLabel,
+} from '../engine/effectsCatalog';
 import { formatTimecode } from '../engine/harfiyenEngine';
+import {
+  getDynamicFilmstripUrl,
+  quantizeFilmstripTime,
+  requestDynamicFilmstripTimes,
+  subscribeFilmstripUpdates,
+} from '../engine/filmstripEngine';
 import { t } from '../i18n/translations';
+import { AudioPeaksLayer } from './AudioPeaksLayer';
 
 interface TimelinePanelProps {
   lang: Language;
@@ -83,7 +109,30 @@ interface TimelinePanelProps {
   onSetOutPoint: () => void;
   onClearInOut: () => void;
   onAddTrack: (type: 'video' | 'audio') => void;
+  onDropAssetAtTimeline?: (assetId: string, dropTimeSec: number, targetTrackId?: string) => void;
+  onDropEffectOnClip?: (clipId: string, effectId: VideoEffectId) => void;
+  onDropTransitionOnClip?: (
+    clipId: string,
+    transition: TransitionType,
+    target: 'in' | 'out' | 'both',
+    durationSec: number
+  ) => void;
+  onOpenTransitionPanelForClip?: (clipId: string) => void;
+  onOpenEffectPanelForClip?: (clipId: string) => void;
+  onClearClipTransition?: (clipId: string, edge: 'in' | 'out' | 'both') => void;
+  onClearClipEffect?: (clipId: string) => void;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>, commitHistory?: boolean) => void;
+  onUpdateClipsBatch: (
+    patches: Array<{ clipId: string; patch: Partial<TimelineClip> }>,
+    commitHistory?: boolean
+  ) => void;
+  onToggleLinkClip: (clipId: string) => void;
+  onAddTextLayerAtTime: (timeSec?: number) => void;
+  onAddSolidLayerAtTime: (timeSec?: number) => void;
+  onAddMarkerAtTime: (timeSec?: number) => void;
+  onToggleCaptionCut: (wordId: string) => void;
+  onToggleCaptionCensor: (wordId: string) => void;
+  onOpenClipInspector: (clipId: string) => void;
   onUpdateTrack: (trackId: string, patch: Partial<TimelineTrack>) => void;
   onToggleTrackMute: (trackId: string) => void;
   onToggleTrackLock: (trackId: string) => void;
@@ -111,6 +160,87 @@ interface TimelinePanelProps {
   onQuickScoreboardOcr: () => void;
 }
 
+interface LinkedDragMember {
+  clipId: string;
+  initialStart: number;
+  initialDuration: number;
+  initialOffset: number;
+  maxDuration: number;
+}
+
+interface TransitionTrackItem {
+  id: string;
+  clipId: string;
+  clipName: string;
+  trackId: string;
+  edge: 'in' | 'out';
+  transition: Exclude<TransitionType, 'none'>;
+  duration: number;
+  anchorTime: number;
+  startTime: number;
+  endTime: number;
+  isCutJunction: boolean;
+  locked: boolean;
+}
+
+interface TransitionEdgeAnchor {
+  clipId: string;
+  clipName: string;
+  trackId: string;
+  edge: 'in' | 'out';
+  time: number;
+  isCutJunction: boolean;
+}
+
+interface SnapGuideState {
+  timeSec: number;
+  kind: 'clip-edge' | 'marker' | 'playhead' | 'transition';
+  label?: string;
+}
+
+type TimelineContextMenu =
+  | {
+      kind: 'clip';
+      x: number;
+      y: number;
+      clipId: string;
+      timeSec: number;
+    }
+  | {
+      kind: 'transition';
+      x: number;
+      y: number;
+      clipId: string;
+      edge: 'in' | 'out';
+    }
+  | {
+      kind: 'caption-word';
+      x: number;
+      y: number;
+      wordId: string;
+      lane: 'caption' | 'translation';
+      timeSec: number;
+    }
+  | {
+      kind: 'empty-lane';
+      x: number;
+      y: number;
+      trackId: string;
+      timeSec: number;
+    }
+  | {
+      kind: 'track-header';
+      x: number;
+      y: number;
+      trackId: string;
+    }
+  | {
+      kind: 'ruler';
+      x: number;
+      y: number;
+      timeSec: number;
+    };
+
 type DragState =
   | {
       kind: 'move';
@@ -121,18 +251,46 @@ type DragState =
       initialStart: number;
       initialTrackId: string;
       duration: number;
+      linkedMembers: LinkedDragMember[];
     }
   | {
       kind: 'trim-left';
       clipId: string;
+      trackId: string;
       initialX: number;
       initialStart: number;
       initialDuration: number;
       initialOffset: number;
+      linkedMembers: LinkedDragMember[];
     }
   | {
       kind: 'trim-right';
       clipId: string;
+      trackId: string;
+      initialX: number;
+      initialStart: number;
+      initialDuration: number;
+      maxDuration: number;
+      linkedMembers: LinkedDragMember[];
+    }
+  | {
+      kind: 'move-transition';
+      sourceClipId: string;
+      sourceEdge: 'in' | 'out';
+      trackId: string;
+      transition: Exclude<TransitionType, 'none'>;
+      duration: number;
+      initialX: number;
+      initialAnchorTime: number;
+    }
+  | {
+      kind: 'resize-transition';
+      clipId: string;
+      trackId: string;
+      edge: 'in' | 'out';
+      side: 'left' | 'right';
+      isCutJunction: boolean;
+      anchorTime: number;
       initialX: number;
       initialDuration: number;
       maxDuration: number;
@@ -187,6 +345,14 @@ function transitionShortLabel(tr: TransitionType): string {
       return 'GLT';
     case 'iris_circle':
       return 'IRS';
+    case 'flash_burn':
+      return 'BRN';
+    case 'split_reveal':
+      return 'SPL';
+    case 'spin_zoom':
+      return 'SPN';
+    case 'shake_cut':
+      return 'SHK';
     default:
       return '';
   }
@@ -250,7 +416,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onSetOutPoint,
   onClearInOut,
   onAddTrack,
+  onDropAssetAtTimeline,
+  onDropEffectOnClip,
+  onDropTransitionOnClip,
+  onOpenTransitionPanelForClip,
+  onOpenEffectPanelForClip,
+  onClearClipTransition,
+  onClearClipEffect,
   onUpdateClip,
+  onUpdateClipsBatch,
+  onToggleLinkClip,
+  onAddTextLayerAtTime,
+  onAddSolidLayerAtTime,
+  onAddMarkerAtTime,
+  onToggleCaptionCut,
+  onToggleCaptionCensor,
+  onOpenClipInspector,
   onUpdateTrack,
   onToggleTrackMute,
   onToggleTrackLock,
@@ -281,8 +462,286 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [timelineHeight, setTimelineHeight] = useState(276);
   const [trackHeights, setTrackHeights] = useState<Record<string, number>>({});
   const [drag, setDrag] = useState<DragState | null>(null);
+  const [contextMenu, setContextMenu] = useState<TimelineContextMenu | null>(null);
+  const [scrollLeftPx, setScrollLeftPx] = useState(0);
+  const [viewportWidthPx, setViewportWidthPx] = useState(1200);
+  const [filmstripRevision, setFilmstripRevision] = useState(0);
+  const [externalDrop, setExternalDrop] = useState<{
+    timeSec: number;
+    trackId: string | null;
+  } | null>(null);
+  const [clipDropTarget, setClipDropTarget] = useState<{
+    clipId: string;
+    kind: 'effect' | 'transition';
+  } | null>(null);
+  const [snapGuide, setSnapGuide] = useState<SnapGuideState | null>(null);
+  const [selectedTransition, setSelectedTransition] = useState<{
+    clipId: string;
+    edge: 'in' | 'out';
+  } | null>(null);
+  const [transitionMovePreview, setTransitionMovePreview] = useState<{
+    cursorTime: number;
+    targetAnchor: TransitionEdgeAnchor | null;
+    isSnapped: boolean;
+    hasMoved: boolean;
+  } | null>(null);
+  const [transitionRowDrop, setTransitionRowDrop] = useState<{
+    targetAnchor: TransitionEdgeAnchor;
+  } | null>(null);
+  const transitionMovePreviewRef = useRef<{
+    cursorTime: number;
+    targetAnchor: TransitionEdgeAnchor | null;
+    isSnapped: boolean;
+    hasMoved: boolean;
+  } | null>(null);
+  const lastResizedTransitionDurRef = useRef<number | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const headersScrollRef = useRef<HTMLDivElement>(null);
+  const scrollRafRef = useRef<number | null>(null);
+
+  const selectedClip = useMemo(
+    () => clips.find((c) => c.id === selectedClipId) ?? null,
+    [clips, selectedClipId]
+  );
+
+  // Derive all transition clips & video segment cut junctions for the dedicated Transition (TR) row
+  const { transitionTrackItems, transitionEdgeAnchors, emptyCutJunctions } = useMemo(() => {
+    const lockedTrackIds = new Set(tracks.filter((tr) => tr.locked).map((tr) => tr.id));
+    const visualClips = clips
+      .filter((c) => c.type !== 'audio')
+      .slice()
+      .sort((a, b) => a.startTime - b.startTime);
+
+    const byTrack = new Map<string, TimelineClip[]>();
+    for (const c of visualClips) {
+      const list = byTrack.get(c.trackId);
+      if (list) list.push(c);
+      else byTrack.set(c.trackId, [c]);
+    }
+
+    const items: TransitionTrackItem[] = [];
+    const anchors: TransitionEdgeAnchor[] = [];
+    const emptyCuts: TransitionEdgeAnchor[] = [];
+
+    for (const [trackId, trackClips] of byTrack.entries()) {
+      const isLocked = lockedTrackIds.has(trackId);
+      for (let i = 0; i < trackClips.length; i++) {
+        const clip = trackClips[i];
+        const prev = i > 0 ? trackClips[i - 1] : null;
+        const next = i < trackClips.length - 1 ? trackClips[i + 1] : null;
+        const clipStart = clip.startTime;
+        const clipEnd = clip.startTime + clip.duration;
+        const prevTouches = prev != null && Math.abs(prev.startTime + prev.duration - clipStart) < 0.08;
+        const nextTouches = next != null && Math.abs(next.startTime - clipEnd) < 0.08;
+        const dur = Math.max(
+          0.15,
+          Math.min(clip.transitionDuration ?? 0.55, Math.max(0.2, clip.duration * 0.5))
+        );
+
+        if (!isLocked) {
+          anchors.push({
+            clipId: clip.id,
+            clipName: clip.name,
+            trackId,
+            edge: 'in',
+            time: clipStart,
+            isCutJunction: prevTouches,
+          });
+          anchors.push({
+            clipId: clip.id,
+            clipName: clip.name,
+            trackId,
+            edge: 'out',
+            time: clipEnd,
+            isCutJunction: nextTouches,
+          });
+        }
+
+        if (clip.transitionIn !== 'none') {
+          const half = dur / 2;
+          const spanStart = prevTouches ? Math.max(0, clipStart - half) : clipStart;
+          const spanEnd = prevTouches ? clipStart + half : clipStart + dur;
+          items.push({
+            id: `${clip.id}::in`,
+            clipId: clip.id,
+            clipName: clip.name,
+            trackId,
+            edge: 'in',
+            transition: clip.transitionIn,
+            duration: dur,
+            anchorTime: clipStart,
+            startTime: spanStart,
+            endTime: spanEnd,
+            isCutJunction: prevTouches,
+            locked: isLocked,
+          });
+        } else if (prevTouches && !isLocked && prev && prev.transitionOut === 'none') {
+          emptyCuts.push({
+            clipId: clip.id,
+            clipName: clip.name,
+            trackId,
+            edge: 'in',
+            time: clipStart,
+            isCutJunction: true,
+          });
+        }
+
+        if (clip.transitionOut !== 'none') {
+          const nextHasIn = nextTouches && next != null && next.transitionIn !== 'none';
+          const centerOnCut = nextTouches && !nextHasIn;
+          const half = dur / 2;
+          const spanStart = centerOnCut ? Math.max(0, clipEnd - half) : Math.max(0, clipEnd - dur);
+          const spanEnd = centerOnCut ? clipEnd + half : clipEnd;
+          items.push({
+            id: `${clip.id}::out`,
+            clipId: clip.id,
+            clipName: clip.name,
+            trackId,
+            edge: 'out',
+            transition: clip.transitionOut,
+            duration: dur,
+            anchorTime: clipEnd,
+            startTime: spanStart,
+            endTime: spanEnd,
+            isCutJunction: centerOnCut,
+            locked: isLocked,
+          });
+        }
+      }
+    }
+
+    return {
+      transitionTrackItems: items,
+      transitionEdgeAnchors: anchors,
+      emptyCutJunctions: emptyCuts,
+    };
+  }, [clips, tracks]);
+
+  const selectedTransitionItem = useMemo(() => {
+    if (!selectedTransition) return null;
+    return (
+      transitionTrackItems.find(
+        (item) =>
+          item.clipId === selectedTransition.clipId && item.edge === selectedTransition.edge
+      ) ?? null
+    );
+  }, [selectedTransition, transitionTrackItems]);
+
+  // Clear stale transition selection if the transition was deleted externally
+  useEffect(() => {
+    if (selectedTransition && !selectedTransitionItem) {
+      setSelectedTransition(null);
+    }
+  }, [selectedTransition, selectedTransitionItem]);
+
+  // Allow Delete / Backspace to delete ONLY the selected transition clip (capture phase before clip delete)
+  useEffect(() => {
+    if (!selectedTransitionItem || selectedTransitionItem.locked) return;
+    const handleTransitionKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClearClipTransition?.(selectedTransitionItem.clipId, selectedTransitionItem.edge);
+        setSelectedTransition(null);
+      } else if (e.key === 'Escape') {
+        setSelectedTransition(null);
+      }
+    };
+    window.addEventListener('keydown', handleTransitionKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', handleTransitionKeyDown, { capture: true });
+    };
+  }, [selectedTransitionItem, onClearClipTransition]);
+
+  // Track timeline viewport width & subscribe to zoom-dynamic filmstrip frame arrivals
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (el) {
+      setViewportWidthPx(Math.max(480, el.clientWidth));
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            if (entry.contentRect.width > 0) {
+              setViewportWidthPx(Math.max(480, Math.round(entry.contentRect.width)));
+            }
+          }
+        });
+        ro.observe(el);
+        const unsub = subscribeFilmstripUpdates(() => {
+          setFilmstripRevision((v) => v + 1);
+        });
+        return () => {
+          ro.disconnect();
+          unsub();
+        };
+      }
+    }
+    return subscribeFilmstripUpdates(() => {
+      setFilmstripRevision((v) => v + 1);
+    });
+  }, []);
+
+  // Close context menu on outside click or Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleClose = () => setContextMenu(null);
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('click', handleClose);
+    window.addEventListener('keydown', handleKey);
+    window.addEventListener('resize', handleClose);
+    return () => {
+      window.removeEventListener('click', handleClose);
+      window.removeEventListener('keydown', handleKey);
+      window.removeEventListener('resize', handleClose);
+    };
+  }, [contextMenu]);
+
+  const getLinkedMembers = (clip: TimelineClip): LinkedDragMember[] => {
+    if (!clip.linkGroupId) {
+      return [
+        {
+          clipId: clip.id,
+          initialStart: clip.startTime,
+          initialDuration: clip.duration,
+          initialOffset: clip.sourceOffset,
+          maxDuration: Math.max(clip.duration + 30, clip.sourceDuration - clip.sourceOffset),
+        },
+      ];
+    }
+    const members = clips.filter((c) => {
+      if (c.linkGroupId !== clip.linkGroupId) return false;
+      const track = tracks.find((tItem) => tItem.id === c.trackId);
+      return !track?.locked;
+    });
+    const list = members.length > 0 ? members : [clip];
+    return list.map((c) => ({
+      clipId: c.id,
+      initialStart: c.startTime,
+      initialDuration: c.duration,
+      initialOffset: c.sourceOffset,
+      maxDuration: Math.max(c.duration + 30, c.sourceDuration - c.sourceOffset),
+    }));
+  };
+
+  const clientXToTimeSec = (clientX: number): number => {
+    const container = scrollContainerRef.current;
+    if (!container) return currentTime;
+    const rect = container.getBoundingClientRect();
+    const x = clientX - rect.left + container.scrollLeft;
+    return Math.max(0, Math.min(timelineSeconds, Number((x / pxPerSec).toFixed(2))));
+  };
 
   const defaultHeightForTrack = (tr: TimelineTrack): number => {
     if (tr.type === 'video') return 64;
@@ -306,7 +765,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     });
   }, [tracks, captions.length, translatedCaptions.length, clips]);
 
+  const [activeHeightPreset, setActiveHeightPreset] = useState<'sm' | 'md' | 'lg'>('md');
+
   const applyLayerHeightPreset = (preset: 'sm' | 'md' | 'lg') => {
+    setActiveHeightPreset(preset);
     const vH = preset === 'sm' ? 44 : preset === 'md' ? 64 : 96;
     const aH = preset === 'sm' ? 40 : preset === 'md' ? 52 : 78;
     const cH = preset === 'sm' ? 32 : preset === 'md' ? 38 : 48;
@@ -325,29 +787,283 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const timelineSeconds = Math.max(24, Math.ceil(totalDuration + 8));
   const timelineWidth = timelineSeconds * pxPerSec;
 
-  const snapTime = (rawTime: number, excludeClipId?: string): number => {
-    const clamped = Math.max(0, rawTime);
-    if (!snapEnabled) return clamped;
-    const threshold = 8 / pxPerSec;
-    const targets: number[] = [
-      0,
-      currentTime,
-      ...markers.flatMap((m) =>
+  const computeClipFilmstripTileWidth = (asset: MediaAsset, rowH: number): number => {
+    const ar =
+      asset.width > 0 && asset.height > 0
+        ? Math.max(0.65, Math.min(2.1, asset.width / asset.height))
+        : 16 / 9;
+    return Math.max(46, Math.min(112, Math.round(Math.max(32, rowH - 6) * ar)));
+  };
+
+  // Zoom-dynamic on-demand filmstrip scheduler: whenever zoom (pxPerSec), scroll position,
+  // track heights, or video clips change, decode exact frames for the visible tiles.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const visStartPx = Math.max(0, scrollLeftPx - 240);
+      const visEndPx = scrollLeftPx + viewportWidthPx + 240;
+      const missingByAsset = new Map<
+        string,
+        { url: string; duration: number; aspectRatio: number; times: number[] }
+      >();
+
+      for (const clip of clips) {
+        if (clip.type !== 'video') continue;
+        const asset = assets.get(clip.assetId);
+        if (!asset || !asset.url || asset.duration <= 0) continue;
+
+        const clipLeftPx = clip.startTime * pxPerSec;
+        const clipWidthPx = Math.max(28, clip.duration * pxPerSec);
+        if (clipLeftPx + clipWidthPx < visStartPx || clipLeftPx > visEndPx) continue;
+
+        const tr = tracks.find((tItem) => tItem.id === clip.trackId);
+        const rowH = tr ? (trackHeights[tr.id] ?? (tr.type === 'video' ? 64 : 52)) : 64;
+        const tileW = computeClipFilmstripTileWidth(asset, rowH);
+        const totalTiles = Math.max(1, Math.ceil(clipWidthPx / tileW));
+        const firstVisibleTile = Math.max(0, Math.floor((visStartPx - clipLeftPx) / tileW));
+        const lastVisibleTile = Math.min(
+          totalTiles - 1,
+          Math.ceil((visEndPx - clipLeftPx) / tileW)
+        );
+        const speed = clip.speed || 1;
+        const maxDeltaSec = Math.max(0.14, (tileW / Math.max(12, pxPerSec)) * 0.42 * speed);
+
+        for (let ti = firstVisibleTile; ti <= lastVisibleTile; ti++) {
+          const tileCenterPx = Math.min(clipWidthPx, (ti + 0.5) * tileW);
+          const localTime = (tileCenterPx / Math.max(1, clipWidthPx)) * clip.duration;
+          const rawSourceTime = clip.reversed
+            ? Math.max(0, clip.sourceOffset + Math.max(0, clip.duration - localTime) * speed)
+            : Math.max(0, clip.sourceOffset + localTime * speed);
+          const qTime = quantizeFilmstripTime(rawSourceTime, pxPerSec, tileW);
+          const { isExact } = getDynamicFilmstripUrl(
+            asset.id,
+            qTime,
+            asset.filmstrip,
+            asset.thumbnailUrl,
+            maxDeltaSec
+          );
+          if (!isExact) {
+            let bucket = missingByAsset.get(asset.id);
+            if (!bucket) {
+              bucket = {
+                url: asset.url,
+                duration: asset.duration,
+                aspectRatio:
+                  asset.width > 0 && asset.height > 0 ? asset.width / asset.height : 16 / 9,
+                times: [],
+              };
+              missingByAsset.set(asset.id, bucket);
+            }
+            bucket.times.push(qTime);
+          }
+        }
+      }
+
+      for (const [assetId, req] of missingByAsset.entries()) {
+        requestDynamicFilmstripTimes(assetId, req.url, req.duration, req.times, req.aspectRatio);
+      }
+    }, 75);
+
+    return () => window.clearTimeout(timer);
+  }, [assets, clips, pxPerSec, scrollLeftPx, trackHeights, tracks, viewportWidthPx, filmstripRevision]);
+
+  const computeMagneticSnap = (opts: {
+    rawTime: number;
+    duration?: number;
+    trackId?: string;
+    excludeClipIds?: Set<string>;
+  }): { snappedTime: number; guide: SnapGuideState | null } => {
+    const clamped = Math.max(0, opts.rawTime);
+    if (!snapEnabled) return { snappedTime: clamped, guide: null };
+
+    const sameTrackThresholdSec = 10 / Math.max(12, pxPerSec);
+    const playheadThresholdSec = 9 / Math.max(12, pxPerSec);
+    const crossTrackThresholdSec = 7 / Math.max(12, pxPerSec);
+
+    type SnapCandidate = {
+      time: number;
+      kind: SnapGuideState['kind'];
+      thresholdSec: number;
+      priorityPenaltyPx: number;
+      label?: string;
+    };
+
+    const candidates: SnapCandidate[] = [
+      {
+        time: 0,
+        kind: 'playhead',
+        thresholdSec: playheadThresholdSec,
+        priorityPenaltyPx: 1,
+        label: '00:00',
+      },
+      {
+        time: currentTime,
+        kind: 'playhead',
+        thresholdSec: playheadThresholdSec,
+        priorityPenaltyPx: 1.5,
+        label: lang === 'tr' ? 'İmleç' : 'Playhead',
+      },
+    ];
+
+    for (const m of markers) {
+      const markerPoints =
         m.endTime && m.endTime > m.time
           ? [m.time, m.triggerTime ?? m.time, m.endTime]
-          : [m.time]
-      ),
-      ...beatTimes,
-      ...(directorOverlayEnabled ? directorSceneCuts.map((c) => c.timeSec) : []),
-    ];
+          : [m.time];
+      for (const pt of markerPoints) {
+        candidates.push({
+          time: pt,
+          kind: 'marker',
+          thresholdSec: sameTrackThresholdSec,
+          priorityPenaltyPx: 0.5,
+          label: m.label || (lang === 'tr' ? 'İşaretçi' : 'Marker'),
+        });
+      }
+    }
+
     for (const c of clips) {
-      if (c.id === excludeClipId) continue;
-      targets.push(c.startTime, c.startTime + c.duration);
+      if (opts.excludeClipIds?.has(c.id)) continue;
+      const isSameTrack = opts.trackId != null && c.trackId === opts.trackId;
+      const thresh = isSameTrack ? sameTrackThresholdSec : crossTrackThresholdSec;
+      const penalty = isSameTrack ? 0 : 3.2;
+      candidates.push({
+        time: c.startTime,
+        kind: 'clip-edge',
+        thresholdSec: thresh,
+        priorityPenaltyPx: penalty,
+        label: isSameTrack ? c.name : undefined,
+      });
+      candidates.push({
+        time: c.startTime + c.duration,
+        kind: 'clip-edge',
+        thresholdSec: thresh,
+        priorityPenaltyPx: penalty,
+        label: isSameTrack ? c.name : undefined,
+      });
     }
-    for (const target of targets) {
-      if (Math.abs(clamped - target) <= threshold) return target;
+
+    for (const bt of beatTimes) {
+      candidates.push({
+        time: bt,
+        kind: 'marker',
+        thresholdSec: crossTrackThresholdSec,
+        priorityPenaltyPx: 3.5,
+      });
     }
-    return clamped;
+
+    if (directorOverlayEnabled) {
+      for (const cut of directorSceneCuts) {
+        candidates.push({
+          time: cut.timeSec,
+          kind: 'marker',
+          thresholdSec: crossTrackThresholdSec,
+          priorityPenaltyPx: 2.5,
+          label: cut.label,
+        });
+      }
+    }
+
+    let bestScore = Infinity;
+    let bestSnappedStart = clamped;
+    let bestGuide: SnapGuideState | null = null;
+
+    const clipDur = typeof opts.duration === 'number' && opts.duration > 0 ? opts.duration : 0;
+
+    for (const cand of candidates) {
+      // Check leading edge (startTime)
+      const distStartSec = Math.abs(clamped - cand.time);
+      if (distStartSec <= cand.thresholdSec) {
+        const score = distStartSec * pxPerSec + cand.priorityPenaltyPx;
+        if (score < bestScore) {
+          bestScore = score;
+          bestSnappedStart = Math.max(0, cand.time);
+          bestGuide = {
+            timeSec: cand.time,
+            kind: cand.kind,
+            label: cand.label,
+          };
+        }
+      }
+
+      // Check trailing edge (startTime + duration) so clips magnetic-snap tail-to-head too
+      if (clipDur > 0) {
+        const rawEnd = clamped + clipDur;
+        const distEndSec = Math.abs(rawEnd - cand.time);
+        if (distEndSec <= cand.thresholdSec && cand.time - clipDur >= -0.001) {
+          const score = distEndSec * pxPerSec + cand.priorityPenaltyPx;
+          if (score < bestScore) {
+            bestScore = score;
+            bestSnappedStart = Math.max(0, cand.time - clipDur);
+            bestGuide = {
+              timeSec: cand.time,
+              kind: cand.kind,
+              label: cand.label,
+            };
+          }
+        }
+      }
+    }
+
+    return { snappedTime: bestSnappedStart, guide: bestGuide };
+  };
+
+  const snapTime = (
+    rawTime: number,
+    excludeClipIds?: Set<string>,
+    trackId?: string,
+    duration?: number
+  ): number => {
+    return computeMagneticSnap({ rawTime, excludeClipIds, trackId, duration }).snappedTime;
+  };
+
+  const findMagneticTransitionAnchor = (
+    rawTime: number,
+    preferredTrackId?: string,
+    magneticOnly = false
+  ): { anchor: TransitionEdgeAnchor | null; isSnapped: boolean; guide: SnapGuideState | null } => {
+    if (transitionEdgeAnchors.length === 0) {
+      return { anchor: null, isSnapped: false, guide: null };
+    }
+    const snapThreshSec = (snapEnabled ? 18 : 10) / Math.max(12, pxPerSec);
+    let bestAnchor: TransitionEdgeAnchor | null = null;
+    let bestScore = Infinity;
+    let bestDistSec = Infinity;
+
+    for (const a of transitionEdgeAnchors) {
+      const distSec = Math.abs(rawTime - a.time);
+      const trackPenalty = preferredTrackId && a.trackId !== preferredTrackId ? 0.08 : 0;
+      const cutBonus = a.isCutJunction ? -0.02 : 0;
+      const score = distSec + trackPenalty + cutBonus;
+      if (score < bestScore) {
+        bestScore = score;
+        bestAnchor = a;
+        bestDistSec = distSec;
+      }
+    }
+
+    if (!bestAnchor) return { anchor: null, isSnapped: false, guide: null };
+    const isSnapped = snapEnabled && bestDistSec <= snapThreshSec;
+    if (magneticOnly && !isSnapped) {
+      return { anchor: null, isSnapped: false, guide: null };
+    }
+
+    // Check if a marker also aligns near the snapped anchor
+    const nearbyMarker = snapEnabled
+      ? markers.find((m) => Math.abs(m.time - bestAnchor!.time) <= snapThreshSec)
+      : undefined;
+
+    return {
+      anchor: bestAnchor,
+      isSnapped,
+      guide: isSnapped
+        ? {
+            timeSec: bestAnchor.time,
+            kind: nearbyMarker ? 'marker' : 'transition',
+            label: nearbyMarker
+              ? nearbyMarker.label
+              : `${bestAnchor.clipName} · ${bestAnchor.edge === 'in' ? 'IN' : 'OUT'}`,
+          }
+        : null,
+    };
   };
 
   useEffect(() => {
@@ -389,17 +1105,78 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
       const deltaSec = (e.clientX - drag.initialX) / pxPerSec;
 
+      if (drag.kind === 'move-transition') {
+        const hasMoved = Math.abs(e.clientX - drag.initialX) > 4;
+        const rawTime = Math.max(0, Math.min(timelineSeconds, drag.initialAnchorTime + deltaSec));
+        const { anchor, isSnapped, guide } = findMagneticTransitionAnchor(
+          rawTime,
+          drag.trackId,
+          false
+        );
+        const preview = {
+          cursorTime: isSnapped && anchor ? anchor.time : rawTime,
+          targetAnchor: anchor,
+          isSnapped,
+          hasMoved,
+        };
+        transitionMovePreviewRef.current = preview;
+        setTransitionMovePreview(preview);
+        setSnapGuide(hasMoved ? guide : null);
+        return;
+      }
+
+      if (drag.kind === 'resize-transition') {
+        const signedDelta = drag.side === 'right' ? deltaSec : -deltaSec;
+        const scaleFactor = drag.isCutJunction ? 2 : 1;
+        let nextDur = Math.max(
+          0.15,
+          Math.min(drag.maxDuration, drag.initialDuration + signedDelta * scaleFactor)
+        );
+        let resizeGuide: SnapGuideState | null = null;
+
+        if (snapEnabled) {
+          const movingEdgeTime = drag.isCutJunction
+            ? drag.side === 'right'
+              ? drag.anchorTime + nextDur / 2
+              : Math.max(0, drag.anchorTime - nextDur / 2)
+            : drag.edge === 'in'
+              ? drag.anchorTime + nextDur
+              : Math.max(0, drag.anchorTime - nextDur);
+          const { snappedTime, guide } = computeMagneticSnap({
+            rawTime: movingEdgeTime,
+            trackId: drag.trackId,
+            excludeClipIds: new Set([drag.clipId]),
+          });
+          if (guide) {
+            const snappedDur = drag.isCutJunction
+              ? Math.abs(snappedTime - drag.anchorTime) * 2
+              : Math.abs(snappedTime - drag.anchorTime);
+            if (snappedDur >= 0.15 && snappedDur <= drag.maxDuration) {
+              nextDur = snappedDur;
+              resizeGuide = guide;
+            }
+          }
+        }
+
+        const roundedDur = Number(nextDur.toFixed(2));
+        lastResizedTransitionDurRef.current = roundedDur;
+        setSnapGuide(resizeGuide);
+        onUpdateClip(drag.clipId, { transitionDuration: roundedDur }, false);
+        return;
+      }
+
       if (drag.kind === 'move') {
-        const snapped = snapTime(drag.initialStart + deltaSec, drag.clipId);
-        // Support Editroom vertical cross-track layer dragging between compatible visible tracks
+        // Compute target track first so magnetic snapping prioritizes edges on the active track
         const compatibleType = drag.clipType === 'audio' ? 'audio' : 'video';
         const compatibleTracks = visibleTracks.filter(
           (tr) => tr.type === compatibleType && !tr.locked
         );
         const avgRowH =
           compatibleTracks.length > 0
-            ? compatibleTracks.reduce((acc, tr) => acc + (trackHeights[tr.id] ?? (tr.type === 'video' ? 64 : 52)), 0) /
-              compatibleTracks.length
+            ? compatibleTracks.reduce(
+                (acc, tr) => acc + (trackHeights[tr.id] ?? (tr.type === 'video' ? 64 : 52)),
+                0
+              ) / compatibleTracks.length
             : 54;
         const deltaRows = Math.round((e.clientY - drag.initialY) / Math.max(36, avgRowH));
         const origIdx = compatibleTracks.findIndex((tr) => tr.id === drag.initialTrackId);
@@ -408,26 +1185,172 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           const targetIdx = Math.max(0, Math.min(compatibleTracks.length - 1, origIdx + deltaRows));
           nextTrackId = compatibleTracks[targetIdx].id;
         }
-        onUpdateClip(drag.clipId, { startTime: snapped, trackId: nextTrackId }, false);
+
+        const excludeSet = new Set(drag.linkedMembers.map((m) => m.clipId));
+        const { snappedTime, guide } = computeMagneticSnap({
+          rawTime: drag.initialStart + deltaSec,
+          duration: drag.duration,
+          trackId: nextTrackId,
+          excludeClipIds: excludeSet,
+        });
+        setSnapGuide(guide);
+
+        const minMemberStart = Math.min(...drag.linkedMembers.map((m) => m.initialStart));
+        const appliedDelta = Math.max(-minMemberStart, snappedTime - drag.initialStart);
+
+        if (drag.linkedMembers.length > 1) {
+          onUpdateClipsBatch(
+            drag.linkedMembers.map((m) => ({
+              clipId: m.clipId,
+              patch:
+                m.clipId === drag.clipId
+                  ? { startTime: Math.max(0, m.initialStart + appliedDelta), trackId: nextTrackId }
+                  : { startTime: Math.max(0, m.initialStart + appliedDelta) },
+            })),
+            false
+          );
+        } else {
+          onUpdateClip(
+            drag.clipId,
+            { startTime: Math.max(0, drag.initialStart + appliedDelta), trackId: nextTrackId },
+            false
+          );
+        }
       } else if (drag.kind === 'trim-left') {
-        const maxTrim = drag.initialDuration - 0.25;
-        const clampedDelta = Math.max(-drag.initialOffset, Math.min(maxTrim, deltaSec));
-        onUpdateClip(
-          drag.clipId,
-          {
-            startTime: Math.max(0, drag.initialStart + clampedDelta),
-            duration: drag.initialDuration - clampedDelta,
-            sourceOffset: Math.max(0, drag.initialOffset + clampedDelta),
-          },
-          false
+        const minNegative = Math.max(...drag.linkedMembers.map((m) => -m.initialOffset));
+        const maxPositive = Math.min(...drag.linkedMembers.map((m) => m.initialDuration - 0.25));
+        const excludeSet = new Set(drag.linkedMembers.map((m) => m.clipId));
+        const rawStart = Math.max(0, drag.initialStart + Math.max(minNegative, Math.min(maxPositive, deltaSec)));
+        const { snappedTime, guide } = computeMagneticSnap({
+          rawTime: rawStart,
+          trackId: drag.trackId,
+          excludeClipIds: excludeSet,
+        });
+        const clampedDelta = Math.max(
+          minNegative,
+          Math.min(maxPositive, snappedTime - drag.initialStart)
         );
+        setSnapGuide(guide);
+
+        if (drag.linkedMembers.length > 1) {
+          onUpdateClipsBatch(
+            drag.linkedMembers.map((m) => ({
+              clipId: m.clipId,
+              patch: {
+                startTime: Math.max(0, m.initialStart + clampedDelta),
+                duration: m.initialDuration - clampedDelta,
+                sourceOffset: Math.max(0, m.initialOffset + clampedDelta),
+              },
+            })),
+            false
+          );
+        } else {
+          onUpdateClip(
+            drag.clipId,
+            {
+              startTime: Math.max(0, drag.initialStart + clampedDelta),
+              duration: drag.initialDuration - clampedDelta,
+              sourceOffset: Math.max(0, drag.initialOffset + clampedDelta),
+            },
+            false
+          );
+        }
       } else if (drag.kind === 'trim-right') {
-        const nextDur = Math.max(0.25, Math.min(drag.maxDuration, drag.initialDuration + deltaSec));
-        onUpdateClip(drag.clipId, { duration: nextDur }, false);
+        const excludeSet = new Set(drag.linkedMembers.map((m) => m.clipId));
+        const rawEnd = drag.initialStart + Math.max(0.25, drag.initialDuration + deltaSec);
+        const { snappedTime, guide } = computeMagneticSnap({
+          rawTime: rawEnd,
+          trackId: drag.trackId,
+          excludeClipIds: excludeSet,
+        });
+        const snappedDeltaSec = snappedTime - (drag.initialStart + drag.initialDuration);
+        setSnapGuide(guide);
+
+        if (drag.linkedMembers.length > 1) {
+          const minDelta = Math.max(...drag.linkedMembers.map((m) => 0.25 - m.initialDuration));
+          const maxDelta = Math.min(
+            ...drag.linkedMembers.map((m) => m.maxDuration - m.initialDuration)
+          );
+          const clampedDelta = Math.max(minDelta, Math.min(maxDelta, snappedDeltaSec));
+          onUpdateClipsBatch(
+            drag.linkedMembers.map((m) => ({
+              clipId: m.clipId,
+              patch: { duration: Math.max(0.25, m.initialDuration + clampedDelta) },
+            })),
+            false
+          );
+        } else {
+          const nextDur = Math.max(
+            0.25,
+            Math.min(drag.maxDuration, drag.initialDuration + snappedDeltaSec)
+          );
+          onUpdateClip(drag.clipId, { duration: nextDur }, false);
+        }
       }
     };
 
-    const handleMouseUp = () => setDrag(null);
+    const handleMouseUp = () => {
+      if (drag.kind === 'move-transition') {
+        const preview = transitionMovePreviewRef.current;
+        if (preview?.hasMoved && preview.targetAnchor) {
+          const target = preview.targetAnchor;
+          if (target.clipId !== drag.sourceClipId || target.edge !== drag.sourceEdge) {
+            if (target.clipId === drag.sourceClipId) {
+              // Flip IN <-> OUT on the same clip
+              const patch: Partial<TimelineClip> =
+                target.edge === 'in'
+                  ? {
+                      transitionIn: drag.transition,
+                      transitionOut: 'none',
+                      transitionDuration: drag.duration,
+                    }
+                  : {
+                      transitionOut: drag.transition,
+                      transitionIn: 'none',
+                      transitionDuration: drag.duration,
+                    };
+              onUpdateClip(drag.sourceClipId, patch, true);
+            } else {
+              // Move transition from one clip edge to another clip edge atomically
+              onUpdateClipsBatch(
+                [
+                  {
+                    clipId: drag.sourceClipId,
+                    patch:
+                      drag.sourceEdge === 'in'
+                        ? { transitionIn: 'none' }
+                        : { transitionOut: 'none' },
+                  },
+                  {
+                    clipId: target.clipId,
+                    patch:
+                      target.edge === 'in'
+                        ? { transitionIn: drag.transition, transitionDuration: drag.duration }
+                        : { transitionOut: drag.transition, transitionDuration: drag.duration },
+                  },
+                ],
+                true
+              );
+            }
+            onSelectClip(target.clipId);
+            setSelectedTransition({ clipId: target.clipId, edge: target.edge });
+          }
+        }
+        transitionMovePreviewRef.current = null;
+        setTransitionMovePreview(null);
+      } else if (drag.kind === 'resize-transition') {
+        if (lastResizedTransitionDurRef.current != null) {
+          onUpdateClip(
+            drag.clipId,
+            { transitionDuration: lastResizedTransitionDurRef.current },
+            true
+          );
+          lastResizedTransitionDurRef.current = null;
+        }
+      }
+      setSnapGuide(null);
+      setDrag(null);
+    };
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
@@ -448,8 +1371,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     beatTimes,
     directorOverlayEnabled,
     directorSceneCuts,
+    transitionEdgeAnchors,
+    lang,
     onSeek,
+    onSelectClip,
     onUpdateClip,
+    onUpdateClipsBatch,
   ]);
 
   const handleRulerMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -469,10 +1396,65 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const rangeStart = inOut.inPoint ?? 0;
   const rangeEnd = inOut.outPoint ?? totalDuration;
 
+  // Real-time Canvas AudioPeaks overlay state whenever an audio clip (A1/A2/etc.) is dragged or trimmed
+  const activeAudioPeaksOverlay = useMemo(() => {
+    if (
+      !drag ||
+      (drag.kind !== 'move' && drag.kind !== 'trim-left' && drag.kind !== 'trim-right')
+    ) {
+      return null;
+    }
+    const primaryClip = clips.find((c) => c.id === drag.clipId) ?? null;
+    let audioClip: TimelineClip | null =
+      primaryClip && primaryClip.type === 'audio' ? primaryClip : null;
+
+    if (!audioClip && drag.linkedMembers.length > 1) {
+      for (const m of drag.linkedMembers) {
+        const candidate = clips.find((c) => c.id === m.clipId && c.type === 'audio');
+        if (candidate) {
+          audioClip = candidate;
+          break;
+        }
+      }
+    }
+    if (!audioClip) return null;
+
+    // Exact vertical offset inside track canvas: 34px dedicated TR row + preceding visible tracks
+    let topPx = 34;
+    let heightPx = 52;
+    let foundTrack = false;
+    for (const tr of visibleTracks) {
+      const h = trackHeights[tr.id] ?? (tr.type === 'video' ? 64 : tr.type === 'audio' ? 52 : 38);
+      if (tr.id === audioClip.trackId) {
+        heightPx = h;
+        foundTrack = true;
+        break;
+      }
+      topPx += h;
+    }
+    if (!foundTrack) return null;
+
+    const waveform = assets.get(audioClip.assetId)?.waveform ?? [];
+    const linkedMember = drag.linkedMembers.find((m) => m.clipId === audioClip.id);
+    const deltaSec =
+      drag.kind === 'move'
+        ? audioClip.startTime - (linkedMember?.initialStart ?? drag.initialStart)
+        : audioClip.duration - (linkedMember?.initialDuration ?? drag.initialDuration);
+
+    return {
+      clip: audioClip,
+      waveform,
+      trackTopPx: topPx,
+      trackHeightPx: heightPx,
+      dragKind: drag.kind,
+      deltaSec,
+    };
+  }, [assets, clips, drag, trackHeights, visibleTracks]);
+
   return (
     <section
       style={{ height: `${timelineHeight}px` }}
-      className="shrink-0 bg-[#0E0E11] border-t border-[#242429] flex flex-col select-none relative"
+      className="shrink-0 bg-cc-surface border-t border-cc-border flex flex-col select-none relative"
     >
       {/* Draggable Top Resize Handle for Overall Timeline Height */}
       <div
@@ -495,46 +1477,91 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         <div className="w-10 h-0.5 rounded-full bg-[#3A3A44] group-hover/tlresize:bg-[#E5A93C] transition-colors" />
       </div>
 
-      {/* Timeline Toolbar */}
-      <div className="h-9 px-3 border-b border-[#242429] bg-[#111114] flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
+      {/* Timeline Toolbar — Compact Hover-Upward Option Menus to Maximize Horizontal Space */}
+      <div className="h-9 px-3 border-b border-cc-border bg-cc-surface flex items-center justify-between gap-2 overflow-visible relative z-40">
         <div className="flex items-center gap-1 shrink-0">
-          {/* Select / Blade Tools */}
-          <div className="flex items-center bg-[#18181C] border border-[#242429] rounded p-0.5">
+          {/* Hover-Upward Tool Mode Selector (Select / Blade) */}
+          <div className="relative group/tl-tool">
             <button
               type="button"
-              onClick={() => onSetToolMode('select')}
-              title={t(lang, 'toolSelect')}
-              className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                toolMode === 'select'
-                  ? 'bg-[#2A2A34] text-white'
-                  : 'text-[#8E8E98] hover:text-white'
-              }`}
-            >
-              <MousePointer2 className="w-3 h-3" />
-              {lang === 'tr' ? 'Seç' : 'Select'}
-            </button>
-            <button
-              type="button"
-              onClick={() => onSetToolMode('blade')}
-              title={t(lang, 'toolBlade')}
-              className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+              onClick={() => onSetToolMode(toolMode === 'select' ? 'blade' : 'select')}
+              title={
+                lang === 'tr'
+                  ? 'Araç Modu (Üzerine gelin veya tıklayın: Seç / Jilet)'
+                  : 'Tool Mode (Hover or click: Select / Blade)'
+              }
+              className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
                 toolMode === 'blade'
-                  ? 'bg-[#E5A93C] text-[#09090B]'
-                  : 'text-[#8E8E98] hover:text-white'
+                  ? 'bg-[#E5A93C] border-[#E5A93C] text-[#09090B]'
+                  : 'bg-cc-subtle border-cc-border text-cc-text hover:border-cc-strong'
               }`}
             >
-              <Scissors className="w-3 h-3" />
-              {lang === 'tr' ? 'Jilet' : 'Blade'}
+              {toolMode === 'blade' ? (
+                <>
+                  <Scissors className="w-3 h-3" />
+                  <span>{lang === 'tr' ? 'Jilet' : 'Blade'}</span>
+                </>
+              ) : (
+                <>
+                  <MousePointer2 className="w-3 h-3" />
+                  <span>{lang === 'tr' ? 'Seç' : 'Select'}</span>
+                </>
+              )}
+              <ChevronUp
+                className={`w-2.5 h-2.5 transition-colors ${
+                  toolMode === 'blade'
+                    ? 'text-[#09090B]/70'
+                    : 'text-cc-muted group-hover/tl-tool:text-amber-600 dark:text-amber-400'
+                }`}
+              />
             </button>
+            <div className="absolute bottom-full left-0 pb-1.5 hidden group-hover/tl-tool:block group-focus-within/tl-tool:block z-50">
+              <div className="w-40 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1 space-y-0.5">
+                <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                  {lang === 'tr' ? 'Kurgu Aracı' : 'Edit Tool'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSetToolMode('select')}
+                  className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
+                    toolMode === 'select'
+                      ? 'bg-cc-hover text-cc-text font-semibold'
+                      : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <MousePointer2 className="w-3 h-3" />
+                    {lang === 'tr' ? 'Seç' : 'Select'}
+                  </span>
+                  <span className="text-[9px] font-mono text-cc-muted">V</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSetToolMode('blade')}
+                  className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
+                    toolMode === 'blade'
+                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
+                      : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Scissors className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                    {lang === 'tr' ? 'Jilet / Kes' : 'Blade / Razor'}
+                  </span>
+                  <span className="text-[9px] font-mono text-cc-muted">B</span>
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div className="h-4 w-px bg-[#242429] mx-0.5" />
+          <div className="h-4 w-px bg-cc-border mx-0.5" />
 
+          {/* Direct 1-Click Split & Ripple Delete */}
           <button
             type="button"
             onClick={onSplitAtPlayhead}
             title={t(lang, 'splitAtPlayhead')}
-            className="flex items-center gap-1 px-2 py-1 text-[11px] text-[#D4D4D8] hover:bg-[#1E1E24] rounded transition-colors whitespace-nowrap"
+            className="flex items-center gap-1 px-2 py-1 text-[11px] text-cc-secondary hover:bg-cc-subtle rounded transition-colors whitespace-nowrap"
           >
             <Scissors className="w-3 h-3" />
             {lang === 'tr' ? 'Böl' : 'Split'}
@@ -545,88 +1572,169 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             disabled={!selectedClipId}
             onClick={() => onDeleteSelectedClip(true)}
             title={t(lang, 'rippleDelete')}
-            className="flex items-center gap-1 px-2 py-1 text-[11px] text-[#D4D4D8] hover:text-[#FCA5A5] hover:bg-[#1E1E24] disabled:opacity-35 rounded transition-colors whitespace-nowrap"
+            className="flex items-center gap-1 px-2 py-1 text-[11px] text-cc-secondary hover:text-rose-700 dark:text-rose-300 hover:bg-cc-subtle disabled:opacity-35 rounded transition-colors whitespace-nowrap"
           >
             <Trash2 className="w-3 h-3" />
-            {t(lang, 'rippleDelete')}
+            {lang === 'tr' ? 'Sil' : 'Delete'}
           </button>
 
-          <button
-            type="button"
-            onClick={onCloseGaps}
-            title={t(lang, 'closeGaps')}
-            className="flex items-center gap-1 px-2 py-1 text-[11px] text-[#D4D4D8] hover:bg-[#1E1E24] rounded transition-colors whitespace-nowrap"
-          >
-            <Merge className="w-3 h-3" />
-            {t(lang, 'closeGaps')}
-          </button>
-
-          <button
-            type="button"
-            disabled={!selectedClipId}
-            onClick={onDuplicateSelectedClip}
-            title={t(lang, 'duplicateClip')}
-            className="p-1.5 text-[#A1A1AA] hover:text-white disabled:opacity-30 rounded hover:bg-[#1E1E24] transition-colors"
-          >
-            <CopyPlus className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            disabled={!selectedClipId}
-            onClick={onToggleFreezeFrame}
-            title={t(lang, 'freezeFrame')}
-            className="p-1.5 text-[#A1A1AA] hover:text-[#93C5FD] disabled:opacity-30 rounded hover:bg-[#1E1E24] transition-colors"
-          >
-            <Snowflake className="w-3.5 h-3.5" />
-          </button>
-
-          <div className="h-4 w-px bg-[#242429] mx-0.5" />
-
-          {/* Markers & In/Out Controls */}
-          <button
-            type="button"
-            onClick={onAddMarkerAtPlayhead}
-            title={t(lang, 'addMarker')}
-            className="flex items-center gap-1 px-2 py-1 text-[11px] text-[#E5A93C] hover:bg-[#E5A93C]/10 rounded transition-colors whitespace-nowrap"
-          >
-            <Bookmark className="w-3 h-3" />
-            M
-          </button>
-          <button
-            type="button"
-            onClick={onSetInPoint}
-            title="Mark In (I)"
-            className="px-1.5 py-1 text-[11px] font-mono text-[#D4D4D8] hover:bg-[#1E1E24] rounded"
-          >
-            [I
-          </button>
-          <button
-            type="button"
-            onClick={onSetOutPoint}
-            title="Mark Out (O)"
-            className="px-1.5 py-1 text-[11px] font-mono text-[#D4D4D8] hover:bg-[#1E1E24] rounded"
-          >
-            O]
-          </button>
-          {hasInOut && (
+          {/* Hover-Upward Secondary Clip Actions (Close Gaps, Duplicate, Freeze Frame) */}
+          <div className="relative group/tl-clipops">
             <button
               type="button"
-              onClick={onClearInOut}
-              className="px-1.5 py-1 text-[10px] font-mono text-[#FCA5A5] hover:bg-[#1E1E24] rounded"
+              className="flex items-center gap-1 px-2 py-1 text-[11px] text-cc-secondary hover:text-cc-text bg-cc-subtle border border-cc-border hover:border-cc-strong rounded transition-colors whitespace-nowrap"
             >
-              ×I/O
+              <Merge className="w-3 h-3 text-cc-muted" />
+              <span>{lang === 'tr' ? 'Klip' : 'Clip'}</span>
+              <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/tl-clipops:text-amber-600 dark:text-amber-400 transition-colors" />
+            </button>
+            <div className="absolute bottom-full left-0 pb-1.5 hidden group-hover/tl-clipops:block group-focus-within/tl-clipops:block z-50">
+              <div className="w-48 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1 space-y-0.5">
+                <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                  {lang === 'tr' ? 'Klip İşlemleri' : 'Clip Operations'}
+                </div>
+                <button
+                  type="button"
+                  disabled={!selectedClipId}
+                  onClick={onDuplicateSelectedClip}
+                  className="w-full flex items-center gap-2 px-2 py-1.5 text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text disabled:opacity-35 rounded transition-colors"
+                >
+                  <CopyPlus className="w-3 h-3 text-cc-accent-ink" />
+                  {t(lang, 'duplicateClip')}
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedClipId}
+                  onClick={onToggleFreezeFrame}
+                  className="w-full flex items-center gap-2 px-2 py-1.5 text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text disabled:opacity-35 rounded transition-colors"
+                >
+                  <Snowflake className="w-3 h-3 text-sky-700 dark:text-sky-300" />
+                  {t(lang, 'freezeFrame')}
+                </button>
+                <button
+                  type="button"
+                  onClick={onCloseGaps}
+                  className="w-full flex items-center gap-2 px-2 py-1.5 text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text rounded transition-colors"
+                >
+                  <Merge className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                  {t(lang, 'closeGaps')}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {selectedClip && (selectedClip.type === 'video' || selectedClip.type === 'audio') && (
+            <button
+              type="button"
+              onClick={() => onToggleLinkClip(selectedClip.id)}
+              title={
+                selectedClip.linkGroupId
+                  ? lang === 'tr'
+                    ? 'Ses & Görüntü Kilidini Çöz (Bağımsız hareket ettir)'
+                    : 'Unlink Audio & Video (Move independently)'
+                  : lang === 'tr'
+                    ? 'Ses & Görüntüyü Bağla (Birlikte hareket ettir)'
+                    : 'Link Audio & Video (Move together)'
+              }
+              className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                selectedClip.linkGroupId
+                  ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C]/70 text-amber-700 dark:text-amber-300 hover:bg-[#332712]'
+                  : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text hover:border-[#3A3A46]'
+              }`}
+            >
+              {selectedClip.linkGroupId ? (
+                <>
+                  <Link2 className="w-3 h-3" />
+                  {lang === 'tr' ? 'A/V Bağlı' : 'A/V Linked'}
+                </>
+              ) : (
+                <>
+                  <Unlink2 className="w-3 h-3" />
+                  {lang === 'tr' ? 'A/V Bağımsız' : 'A/V Unlinked'}
+                </>
+              )}
             </button>
           )}
 
-          <div className="h-4 w-px bg-[#242429] mx-0.5" />
+          <div className="h-4 w-px bg-cc-border mx-0.5" />
+
+          {/* Hover-Upward Markers & In/Out Controls */}
+          <div className="relative group/tl-io">
+            <button
+              type="button"
+              onClick={onAddMarkerAtPlayhead}
+              title={
+                lang === 'tr'
+                  ? 'İşaretçi & I/O Aralığı (Tıkla: İşaretçi Ekle · Üzerine gel: [I / O])'
+                  : 'Markers & I/O Range (Click: Add Marker · Hover: [I / O])'
+              }
+              className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                hasInOut
+                  ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C]/70 text-amber-700 dark:text-amber-300'
+                  : 'bg-cc-subtle border-cc-border text-amber-600 dark:text-amber-400 hover:border-cc-strong'
+              }`}
+            >
+              <Bookmark className="w-3 h-3" />
+              <span className="font-mono text-[10px]">M / I·O</span>
+              <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/tl-io:text-amber-600 dark:text-amber-400 transition-colors" />
+            </button>
+            <div className="absolute bottom-full left-0 pb-1.5 hidden group-hover/tl-io:block group-focus-within/tl-io:block z-50">
+              <div className="w-44 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1 space-y-0.5">
+                <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                  {lang === 'tr' ? 'İşaretçi & Aralık' : 'Markers & Range'}
+                </div>
+                <button
+                  type="button"
+                  onClick={onAddMarkerAtPlayhead}
+                  className="w-full flex items-center justify-between px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 hover:bg-cc-subtle rounded transition-colors"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Bookmark className="w-3 h-3" />
+                    {lang === 'tr' ? 'İşaretçi Ekle' : 'Add Marker'}
+                  </span>
+                  <span className="text-[9px] font-mono text-cc-muted">M</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onSetInPoint}
+                  className="w-full flex items-center justify-between px-2 py-1.5 text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text rounded transition-colors"
+                >
+                  <span>{lang === 'tr' ? 'Giriş Noktası [I' : 'Mark In [I'}</span>
+                  <span className="text-[9px] font-mono text-cc-muted">I</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onSetOutPoint}
+                  className="w-full flex items-center justify-between px-2 py-1.5 text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text rounded transition-colors"
+                >
+                  <span>{lang === 'tr' ? 'Çıkış Noktası O]' : 'Mark Out O]'}</span>
+                  <span className="text-[9px] font-mono text-cc-muted">O</span>
+                </button>
+                {hasInOut && (
+                  <>
+                    <div className="my-1 border-t border-cc-border" />
+                    <button
+                      type="button"
+                      onClick={onClearInOut}
+                      className="w-full flex items-center justify-between px-2 py-1.5 text-[11px] text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:bg-rose-950/50 rounded transition-colors"
+                    >
+                      <span>{lang === 'tr' ? 'I/O Aralığını Temizle' : 'Clear In/Out'}</span>
+                      <span className="text-[9px] font-mono">×I/O</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="h-4 w-px bg-cc-border mx-0.5" />
 
           <button
             type="button"
             disabled={!canUndo}
             onClick={onUndo}
             title={t(lang, 'undo')}
-            className="p-1.5 text-[#A1A1AA] hover:text-white disabled:opacity-30 rounded hover:bg-[#1E1E24] transition-colors"
+            className="p-1.5 text-cc-muted hover:text-cc-text disabled:opacity-30 rounded hover:bg-cc-subtle transition-colors"
           >
             <Undo2 className="w-3.5 h-3.5" />
           </button>
@@ -635,147 +1743,308 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             disabled={!canRedo}
             onClick={onRedo}
             title={t(lang, 'redo')}
-            className="p-1.5 text-[#A1A1AA] hover:text-white disabled:opacity-30 rounded hover:bg-[#1E1E24] transition-colors"
+            className="p-1.5 text-cc-muted hover:text-cc-text disabled:opacity-30 rounded hover:bg-cc-subtle transition-colors"
           >
             <Redo2 className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             onClick={onToggleSnap}
-            title={t(lang, 'snap')}
-            className={`p-1.5 rounded transition-colors ${
+            title={
               snapEnabled
-                ? 'text-[#E5A93C] bg-[#E5A93C]/10'
-                : 'text-[#8E8E98] hover:text-white'
+                ? lang === 'tr'
+                  ? 'Manyetik Yapışma Açık (Klip kenarları, geçişler ve işaretçilere otomatik yapışır)'
+                  : 'Magnetic Snap ON (Snaps to clip edges, transitions & markers)'
+                : lang === 'tr'
+                  ? 'Manyetik Yapışma Kapalı (Açmak için tıklayın)'
+                  : 'Magnetic Snap OFF (Click to enable)'
+            }
+            className={`flex items-center gap-1 px-1.5 py-1 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+              snapEnabled
+                ? 'border-[#00CAE0]/60 text-cc-accent-ink bg-cc-accent-soft'
+                : 'border-transparent text-cc-muted hover:text-cc-text hover:bg-cc-subtle'
             }`}
           >
             <Magnet className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">{lang === 'tr' ? 'Yapış' : 'Snap'}</span>
           </button>
 
-          <div className="h-4 w-px bg-[#242429] mx-0.5" />
+          {/* Compact Selected Transition Quick-Edit Bar (appears when a transition on TR row is clicked) */}
+          {selectedTransitionItem && (
+            <>
+              <div className="h-4 w-px bg-cc-border mx-0.5" />
+              <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-[#00CAE0]/70 bg-cc-accent-soft/60 text-[10.5px] shrink-0">
+                <span className="font-semibold text-cc-text truncate max-w-[92px]">
+                  {getTransitionLabel(selectedTransitionItem.transition, lang)}
+                </span>
+                <span className="px-1 py-px rounded bg-cc-surface text-[8.5px] font-mono font-bold text-cc-accent-ink border border-cc-border">
+                  {selectedTransitionItem.isCutJunction
+                    ? 'CUT'
+                    : selectedTransitionItem.edge === 'in'
+                      ? 'IN'
+                      : 'OUT'}
+                </span>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={2.5}
+                  step={0.05}
+                  value={selectedTransitionItem.duration}
+                  onChange={(e) =>
+                    onUpdateClip(
+                      selectedTransitionItem.clipId,
+                      { transitionDuration: parseFloat(e.target.value) },
+                      true
+                    )
+                  }
+                  title={lang === 'tr' ? 'Geçiş süresi (sn)' : 'Transition duration (sec)'}
+                  className="studio-slider w-14"
+                />
+                <span className="font-mono text-[9.5px] tabular-nums text-cc-text w-8">
+                  {selectedTransitionItem.duration.toFixed(2)}s
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onOpenTransitionPanelForClip?.(selectedTransitionItem.clipId)}
+                  title={lang === 'tr' ? 'Geçiş ayarlarını aç' : 'Open transition settings'}
+                  className="px-1.5 py-0.5 rounded bg-cc-surface hover:bg-cc-hover border border-cc-border text-[9.5px] font-medium text-cc-text transition-colors"
+                >
+                  {lang === 'tr' ? 'Ayarlar' : 'Edit'}
+                </button>
+                {!selectedTransitionItem.locked && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearClipTransition?.(
+                        selectedTransitionItem.clipId,
+                        selectedTransitionItem.edge
+                      );
+                      setSelectedTransition(null);
+                    }}
+                    title={lang === 'tr' ? 'Seçili geçişi sil (Del)' : 'Delete selected transition (Del)'}
+                    className="p-0.5 rounded text-cc-danger hover:bg-[#E5484D] hover:text-white transition-colors"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </>
+          )}
 
-          {/* Direct Vertical Crop (9:16) & Interactive Reframe Controls */}
-          <div className="flex items-center bg-[#18181C] border border-[#242429] rounded p-0.5">
-            {(
-              [
-                { id: '16:9' as AspectRatio, label: '16:9' },
-                { id: '9:16' as AspectRatio, label: lang === 'tr' ? '9:16 Dikey' : '9:16 Vert' },
-                { id: '4:5' as AspectRatio, label: '4:5' },
-                { id: '1:1' as AspectRatio, label: '1:1' },
-              ]
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => onChangeAspectRatio(opt.id)}
-                className={`px-1.5 py-0.5 text-[10px] font-mono rounded transition-colors whitespace-nowrap ${
-                  aspectRatio === opt.id
-                    ? 'bg-[#E5A93C] text-[#09090B] font-semibold'
-                    : 'text-[#8E8E98] hover:text-white'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+          <div className="h-4 w-px bg-cc-border mx-0.5" />
+
+          {/* Hover-Upward Screen Aspect Ratios + Crop Overlay + Fill/Fit Selector */}
+          <div className="relative group/tl-aspect">
+            <button
+              type="button"
+              onClick={onToggleCropOverlay}
+              title={
+                lang === 'tr'
+                  ? 'Ekran Ölçeği & Kadraj (Üzerine gelerek seçin · Tıkla: Kadraj Kutusu)'
+                  : 'Aspect Ratio & Framing (Hover to pick · Click: Crop Overlay)'
+              }
+              className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                cropOverlayOpen
+                  ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C] text-amber-700 dark:text-amber-300'
+                  : 'bg-cc-subtle border-cc-border text-cc-secondary hover:border-cc-strong'
+              }`}
+            >
+              <Crop className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+              <span className="font-mono text-[10px] font-semibold">
+                {aspectRatio === 'free' ? (lang === 'tr' ? 'Serbest' : 'Free') : aspectRatio}
+              </span>
+              <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/tl-aspect:text-amber-600 dark:text-amber-400 transition-colors" />
+            </button>
+            <div className="absolute bottom-full left-0 pb-1.5 hidden group-hover/tl-aspect:block group-focus-within/tl-aspect:block z-50">
+              <div className="w-52 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5">
+                <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                  {lang === 'tr' ? 'Ekran Ölçeği' : 'Screen Aspect Ratio'}
+                </div>
+                {(
+                  [
+                    { id: '16:9' as AspectRatio, labelTr: '16:9 Yatay', labelEn: '16:9 Landscape', box: 'w-4 h-2.5' },
+                    { id: '9:16' as AspectRatio, labelTr: '9:16 Dikey (Reels)', labelEn: '9:16 Vertical', box: 'w-2.5 h-4' },
+                    { id: '4:5' as AspectRatio, labelTr: '4:5 Sosyal', labelEn: '4:5 Portrait', box: 'w-3 h-3.5' },
+                    { id: '1:1' as AspectRatio, labelTr: '1:1 Kare', labelEn: '1:1 Square', box: 'w-3 h-3' },
+                    { id: 'free' as AspectRatio, labelTr: 'Serbest', labelEn: 'Free', box: 'w-3.5 h-3 border-dashed' },
+                  ]
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeAspectRatio(opt.id)}
+                    className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 text-[11px] rounded transition-colors ${
+                      aspectRatio === opt.id
+                        ? 'bg-cc-hover text-cc-text font-semibold'
+                        : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <span className="w-4 flex items-center justify-center">
+                        <span
+                          className={`inline-block rounded-[2px] border ${opt.box} ${
+                            aspectRatio === opt.id
+                              ? 'border-[#E5A93C] bg-[#E5A93C]/20'
+                              : 'border-[#71717A]'
+                          }`}
+                        />
+                      </span>
+                      <span>{lang === 'tr' ? opt.labelTr : opt.labelEn}</span>
+                    </span>
+                    {aspectRatio === opt.id && <Check className="w-3 h-3 text-amber-600 dark:text-amber-400" />}
+                  </button>
+                ))}
+
+                <div className="my-1 border-t border-cc-border" />
+
+                <button
+                  type="button"
+                  onClick={onToggleCropFitMode}
+                  className="w-full flex items-center justify-between px-2 py-1.5 text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text rounded transition-colors"
+                >
+                  <span>{lang === 'tr' ? 'Kadraj Modu' : 'Fit Mode'}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-cc-hover text-[10px] font-mono text-amber-600 dark:text-amber-400">
+                    {cropFrame.fitMode === 'fill'
+                      ? lang === 'tr'
+                        ? 'Doldur'
+                        : 'Fill'
+                      : lang === 'tr'
+                        ? 'Sığdır'
+                        : 'Fit'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onToggleCropOverlay}
+                  className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
+                    cropOverlayOpen
+                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
+                      : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Crop className="w-3 h-3" />
+                    {lang === 'tr' ? 'Kadraj Kırp (C)' : 'Crop Overlay (C)'}
+                  </span>
+                  <span className="text-[9px] font-mono">{cropOverlayOpen ? 'ON' : 'OFF'}</span>
+                </button>
+              </div>
+            </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onToggleCropOverlay}
-            title={t(lang, 'toggleCropOverlay')}
-            className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
-              cropOverlayOpen
-                ? 'bg-[#E5A93C]/15 border-[#E5A93C] text-[#E5A93C]'
-                : 'bg-[#18181C] border-[#242429] text-[#D4D4D8] hover:text-white'
-            }`}
-          >
-            <Crop className="w-3 h-3" />
-            {lang === 'tr' ? 'Kadraj Kırp' : 'Crop'}
-          </button>
+          {/* Hover-Upward AI Tracking & Analysis Menu (Face Track, Director HUD, Scoreboard OCR) */}
+          {(() => {
+            const hasActiveAi =
+              (cropFrame.trackingMode !== 'off' && cropFrame.focalTrack.length > 0) ||
+              directorOverlayEnabled ||
+              ocrEnabled ||
+              ocrScanning ||
+              isScanningFaceTrack;
+            return (
+              <div className="relative group/tl-ai">
+                <button
+                  type="button"
+                  className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                    ocrScanning || isScanningFaceTrack
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#10B981] text-emerald-700 dark:text-emerald-300 animate-pulse'
+                      : hasActiveAi
+                        ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8]/80 text-sky-700 dark:text-sky-300'
+                        : 'bg-cc-subtle border-cc-border text-cc-secondary hover:border-[#38BDF8]/60'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3 text-[#38BDF8]" />
+                  <span>
+                    {isScanningFaceTrack
+                      ? `${Math.round(faceTrackProgress * 100)}%`
+                      : ocrScanning
+                        ? 'OCR...'
+                        : lang === 'tr'
+                          ? 'AI Analiz'
+                          : 'AI Track'}
+                  </span>
+                  {hasActiveAi && !ocrScanning && !isScanningFaceTrack && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#2FB37E]" />
+                  )}
+                  <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/tl-ai:text-[#38BDF8] transition-colors" />
+                </button>
+                <div className="absolute bottom-full left-0 pb-1.5 hidden group-hover/tl-ai:block group-focus-within/tl-ai:block z-50">
+                  <div className="w-56 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-1">
+                    <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                      {lang === 'tr' ? 'AI Takip & Yönetmen' : 'AI Tracking & Director'}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isScanningFaceTrack}
+                      onClick={onQuickFaceTrack}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 text-[11px] rounded transition-colors ${
+                        cropFrame.trackingMode !== 'off' && cropFrame.focalTrack.length > 0
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-semibold'
+                          : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <ScanFace className="w-3.5 h-3.5 text-[#2FB37E]" />
+                        {isScanningFaceTrack
+                          ? `${Math.round(faceTrackProgress * 100)}%`
+                          : lang === 'tr'
+                            ? 'Yüz & Konuşan Takibi'
+                            : 'Face & Speaker Track'}
+                      </span>
+                      {cropFrame.trackingMode !== 'off' && cropFrame.focalTrack.length > 0 && (
+                        <Check className="w-3 h-3 text-[#2FB37E]" />
+                      )}
+                    </button>
 
-          <button
-            type="button"
-            onClick={onToggleCropFitMode}
-            title={lang === 'tr' ? 'Dikey Kırpma Doldur / Sığdır' : 'Vertical Crop Fill / Fit'}
-            className="px-2 py-1 text-[10px] font-mono text-[#A1A1AA] hover:text-white bg-[#18181C] border border-[#242429] rounded transition-colors whitespace-nowrap"
-          >
-            {cropFrame.fitMode === 'fill'
-              ? lang === 'tr'
-                ? 'Doldur'
-                : 'Fill'
-              : lang === 'tr'
-                ? 'Sığdır'
-                : 'Fit'}
-          </button>
+                    <button
+                      type="button"
+                      onClick={onToggleDirectorOverlay}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 text-[11px] rounded transition-colors ${
+                        directorOverlayEnabled
+                          ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 font-semibold'
+                          : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Clapperboard className="w-3.5 h-3.5 text-[#38BDF8]" />
+                        {lang === 'tr' ? 'Yönetmen Görünümü (HUD)' : 'Director Overlay (HUD)'}
+                      </span>
+                      <span className="text-[9px] font-mono">
+                        {directorOverlayEnabled ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
 
-          <button
-            type="button"
-            disabled={isScanningFaceTrack}
-            onClick={onQuickFaceTrack}
-            title={
-              lang === 'tr'
-                ? 'MediaPipe BlazeFace Yüz, Konuşan ve Kamera Takibi'
-                : 'MediaPipe BlazeFace Face, Active Speaker & Camera Tracking'
-            }
-            className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
-              cropFrame.trackingMode !== 'off' && cropFrame.focalTrack.length > 0
-                ? 'bg-[#13261F] border-[#2FB37E] text-[#6EE7B7]'
-                : 'bg-[#18181C] border-[#242429] text-[#D4D4D8] hover:border-[#2FB37E]/60'
-            }`}
-          >
-            <ScanFace className="w-3 h-3 text-[#2FB37E]" />
-            {isScanningFaceTrack
-              ? `${Math.round(faceTrackProgress * 100)}%`
-              : lang === 'tr'
-                ? 'Yüz Takibi'
-                : 'Face Track'}
-          </button>
+                    <button
+                      type="button"
+                      onClick={onQuickScoreboardOcr}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 text-[11px] rounded transition-colors ${
+                        ocrScanning
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                          : ocrEnabled
+                            ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
+                            : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <ScanLine className="w-3.5 h-3.5 text-[#F59E0B]" />
+                        {ocrScanning
+                          ? lang === 'tr'
+                            ? 'Skor OCR Taranıyor...'
+                            : 'Scanning OCR...'
+                          : lang === 'tr'
+                            ? 'Skorboard OCR (Maç)'
+                            : 'Scoreboard OCR'}
+                      </span>
+                      <span className="text-[9px] font-mono">
+                        {ocrScanning ? '...' : ocrEnabled ? 'ON' : 'GO'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
-          {/* Director Overlay (Yönetmen Görünümü) Toggle */}
-          <button
-            type="button"
-            onClick={onToggleDirectorOverlay}
-            title={
-              lang === 'tr'
-                ? 'Yönetmen Görünümü: Sahne geçiş çizgileri, yüz noktaları ve kurgu planı HUD'
-                : 'Director Overlay: Scene transition lines, face keypoints & edit plan HUD'
-            }
-            className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
-              directorOverlayEnabled
-                ? 'bg-[#0F2133] border-[#38BDF8] text-[#7DD3FC]'
-                : 'bg-[#18181C] border-[#242429] text-[#D4D4D8] hover:border-[#38BDF8]/60'
-            }`}
-          >
-            <Clapperboard className="w-3 h-3 text-[#38BDF8]" />
-            {lang === 'tr' ? 'Yönetmen' : 'Director'}
-          </button>
-
-          {/* Match Scoreboard OCR Highlight Trigger */}
-          <button
-            type="button"
-            onClick={onQuickScoreboardOcr}
-            title={
-              lang === 'tr'
-                ? 'Skorboard OCR Tetikleyici: Alt köşeden gol/penaltı yakala ve highlight işle'
-                : 'Scoreboard OCR Trigger: Read corner scorebug to auto-mark goal/penalty highlights'
-            }
-            className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
-              ocrScanning
-                ? 'bg-[#122620] border-[#10B981] text-[#6EE7B7] animate-pulse'
-                : ocrEnabled
-                  ? 'bg-[#261E0F] border-[#F59E0B] text-[#FCD34D]'
-                  : 'bg-[#18181C] border-[#242429] text-[#D4D4D8] hover:border-[#F59E0B]/60'
-            }`}
-          >
-            <ScanLine className="w-3 h-3 text-[#F59E0B]" />
-            {ocrScanning
-              ? 'OCR...'
-              : lang === 'tr'
-                ? 'Skor OCR'
-                : 'Score OCR'}
-          </button>
-
-          <div className="h-4 w-px bg-[#242429] mx-0.5" />
+          <div className="h-4 w-px bg-cc-border mx-0.5" />
 
           {/* Direct Timeline Microphone Recording */}
           <button
@@ -785,7 +2054,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
               isRecordingMic
                 ? 'bg-[#E5484D] border-[#E5484D] text-white'
-                : 'bg-[#18181C] border-[#242429] text-[#FCA5A5] hover:border-[#E5484D]/60'
+                : 'bg-cc-subtle border-cc-border text-rose-700 dark:text-rose-300 hover:border-[#E5484D]/60'
             }`}
           >
             {isRecordingMic ? (
@@ -802,52 +2071,74 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </button>
         </div>
 
-        {/* Right Layer Height Presets, Zoom & Sequence Duration */}
+        {/* Right: Hover-Upward Layer Height Presets, Timecode & Zoom */}
         <div className="flex items-center gap-2.5 shrink-0">
-          <div
-            className="flex items-center bg-[#18181C] border border-[#242429] rounded p-0.5"
-            title={lang === 'tr' ? 'Video & Ses katman yüksekliği' : 'Video & Audio layer height'}
-          >
-            {(
-              [
-                { id: 'sm' as const, label: 'S' },
-                { id: 'md' as const, label: 'M' },
-                { id: 'lg' as const, label: 'L' },
-              ]
-            ).map((sz) => (
-              <button
-                key={sz.id}
-                type="button"
-                onClick={() => applyLayerHeightPreset(sz.id)}
-                className="px-1.5 py-0.5 text-[9px] font-mono text-[#A1A1AA] hover:text-white hover:bg-[#2A2A34] rounded transition-colors"
-              >
-                {sz.label}
-              </button>
-            ))}
+          <div className="relative group/tl-height">
+            <button
+              type="button"
+              title={lang === 'tr' ? 'Katman Yüksekliği (Üzerine gelin: S / M / L)' : 'Layer Height (Hover: S / M / L)'}
+              className="flex items-center gap-1 px-2 py-1 text-[10px] font-mono text-cc-secondary bg-cc-subtle border border-cc-border hover:border-cc-strong rounded transition-colors"
+            >
+              <Rows3 className="w-3 h-3 text-cc-muted" />
+              <span>{activeHeightPreset === 'sm' ? 'S' : activeHeightPreset === 'md' ? 'M' : 'L'}</span>
+              <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/tl-height:text-amber-600 dark:text-amber-400 transition-colors" />
+            </button>
+            <div className="absolute bottom-full right-0 pb-1.5 hidden group-hover/tl-height:block group-focus-within/tl-height:block z-50">
+              <div className="w-36 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1 space-y-0.5">
+                <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                  {lang === 'tr' ? 'Katman Yüksekliği' : 'Layer Height'}
+                </div>
+                {(
+                  [
+                    { id: 'sm' as const, badge: 'S', labelTr: 'Kompakt', labelEn: 'Compact' },
+                    { id: 'md' as const, badge: 'M', labelTr: 'Orta', labelEn: 'Medium' },
+                    { id: 'lg' as const, badge: 'L', labelTr: 'Geniş', labelEn: 'Large' },
+                  ]
+                ).map((sz) => (
+                  <button
+                    key={sz.id}
+                    type="button"
+                    onClick={() => applyLayerHeightPreset(sz.id)}
+                    className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
+                      activeHeightPreset === sz.id
+                        ? 'bg-cc-hover text-cc-text font-semibold'
+                        : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400">{sz.badge}</span>
+                      <span>{lang === 'tr' ? sz.labelTr : sz.labelEn}</span>
+                    </span>
+                    {activeHeightPreset === sz.id && <Check className="w-3 h-3 text-amber-600 dark:text-amber-400" />}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
-          <span className="text-[11px] font-mono tabular-nums text-[#8E8E98]">
+
+          <span className="text-[11px] font-mono tabular-nums text-cc-muted">
             {formatTimecode(currentTime, 30)} / {formatTimecode(totalDuration, 30)}
           </span>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setPxPerSec((z) => Math.max(24, z - 12))}
-              className="p-1 text-[#8E8E98] hover:text-white"
+              onClick={() => setPxPerSec((z) => Math.max(12, z - 16))}
+              className="p-1 text-cc-muted hover:text-cc-text"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
             <input
               type="range"
-              min={24}
-              max={150}
+              min={12}
+              max={260}
               value={pxPerSec}
               onChange={(e) => setPxPerSec(Number(e.target.value))}
               className="studio-slider w-16"
             />
             <button
               type="button"
-              onClick={() => setPxPerSec((z) => Math.min(150, z + 12))}
-              className="p-1 text-[#8E8E98] hover:text-white"
+              onClick={() => setPxPerSec((z) => Math.min(260, z + 16))}
+              className="p-1 text-cc-muted hover:text-cc-text"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
@@ -858,15 +2149,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       {/* Main Timeline Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Editroom Layer Track Headers: Eye Visibility, Solo, Mute, Lock & Inline Volume */}
-        <div className="w-[188px] shrink-0 bg-[#111114] border-r border-[#242429] flex flex-col">
-          <div className="h-6 border-b border-[#242429] px-2 flex items-center justify-between text-[10px] font-mono text-[#71717A] shrink-0">
+        <div className="w-[188px] shrink-0 bg-cc-surface border-r border-cc-border flex flex-col">
+          <div className="h-6 border-b border-cc-border px-2 flex items-center justify-between text-[10px] font-mono text-cc-muted shrink-0">
             <span>{lang === 'tr' ? 'KATMANLAR' : 'LAYERS'}</span>
             <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => onAddTrack('video')}
                 title={lang === 'tr' ? 'Video Katmanı Ekle' : 'Add Video Layer'}
-                className="flex items-center text-[#60A5FA] hover:text-white px-1 rounded hover:bg-[#1E1E24]"
+                className="flex items-center text-cc-accent-ink hover:text-cc-text px-1 rounded hover:bg-cc-subtle"
               >
                 <Plus className="w-2.5 h-2.5" />V
               </button>
@@ -874,7 +2165,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 type="button"
                 onClick={() => onAddTrack('audio')}
                 title={lang === 'tr' ? 'Ses Katmanı Ekle' : 'Add Audio Layer'}
-                className="flex items-center text-[#2FB37E] hover:text-white px-1 rounded hover:bg-[#1E1E24]"
+                className="flex items-center text-[#2FB37E] hover:text-cc-text px-1 rounded hover:bg-cc-subtle"
               >
                 <Plus className="w-2.5 h-2.5" />A
               </button>
@@ -889,30 +2180,82 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             }}
             className="flex-1 overflow-y-auto no-scrollbar"
           >
+            {/* Dedicated Transition Timeline Row Header (TR) */}
+            <div className="h-[34px] border-b border-cc-border px-2 flex items-center justify-between gap-1 bg-cc-subtle/40 shrink-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-4 h-4 rounded bg-cc-accent-soft text-cc-accent-ink flex items-center justify-center shrink-0">
+                  <svg viewBox="0 0 16 16" className="w-2.5 h-2.5 fill-current" aria-hidden="true">
+                    <path d="M2 3.5 L8 8 L2 12.5 Z M14 3.5 L8 8 L14 12.5 Z" />
+                  </svg>
+                </span>
+                <span className="text-[10px] font-mono font-semibold text-cc-accent-ink shrink-0">
+                  TR
+                </span>
+                <span className="text-[11px] text-cc-secondary truncate">
+                  {lang === 'tr' ? 'Geçişler' : 'Transitions'}
+                </span>
+                {transitionTrackItems.length > 0 && (
+                  <span className="px-1 py-0 rounded bg-cc-surface border border-cc-border text-[9px] font-mono tabular-nums text-cc-muted shrink-0">
+                    {transitionTrackItems.length}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetClip =
+                    selectedClip && selectedClip.type !== 'audio'
+                      ? selectedClip
+                      : clips.find((c) => c.type !== 'audio');
+                  if (targetClip) {
+                    onOpenTransitionPanelForClip?.(targetClip.id);
+                  }
+                }}
+                title={
+                  lang === 'tr'
+                    ? 'Geçiş kütüphanesini aç veya yeni geçiş ekle'
+                    : 'Open transitions library to add a transition'
+                }
+                className="p-0.5 rounded text-cc-accent-ink hover:bg-cc-accent-soft transition-colors shrink-0"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+            </div>
+
             {visibleTracks.map((tr) => {
               const rowH = getTrackHeight(tr);
               return (
               <div
                 key={tr.id}
                 style={{ height: `${rowH}px` }}
-                className="border-b border-[#1D1D22] px-2 flex flex-col justify-center gap-0.5 relative shrink-0"
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setContextMenu({
+                    kind: 'track-header',
+                    x: e.clientX,
+                    y: e.clientY,
+                    trackId: tr.id,
+                  });
+                }}
+                className="border-b border-cc-border px-2 flex flex-col justify-center gap-0.5 relative shrink-0"
               >
                 <div className="flex items-center justify-between gap-1">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span
                       className={`text-[10px] font-mono font-semibold shrink-0 ${
                         tr.type === 'video'
-                          ? 'text-[#60A5FA]'
+                          ? 'text-cc-accent-ink'
                           : tr.type === 'audio'
                             ? 'text-[#2FB37E]'
                             : tr.type === 'translation'
                               ? 'text-[#38BDF8]'
-                              : 'text-[#E5A93C]'
+                              : 'text-amber-600 dark:text-amber-400'
                       }`}
                     >
                       {tr.id}
                     </span>
-                    <span className="text-[11px] text-[#A1A1AA] truncate">
+                    <span className="text-[11px] text-cc-muted truncate">
                       {tr.type === 'translation'
                         ? `${tr.name} (${translationLangBadge})`
                         : tr.name}
@@ -928,7 +2271,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         className={`p-0.5 rounded transition-colors ${
                           isRecordingMic
                             ? 'text-white bg-[#E5484D]'
-                            : 'text-[#E5484D]/80 hover:text-[#E5484D] hover:bg-[#1E1E24]'
+                            : 'text-[#E5484D]/80 hover:text-[#E5484D] hover:bg-cc-subtle'
                         }`}
                       >
                         <Mic className="w-3 h-3" />
@@ -950,7 +2293,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               : 'Hide layer'
                         }
                         className={`p-0.5 rounded transition-colors ${
-                          tr.hidden ? 'text-[#E5484D]' : 'text-[#71717A] hover:text-[#F4F4F5]'
+                          tr.hidden ? 'text-[#E5484D]' : 'text-cc-muted hover:text-cc-text'
                         }`}
                       >
                         {tr.hidden ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
@@ -966,7 +2309,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         className={`px-1 py-0 text-[9px] font-mono font-bold rounded transition-colors ${
                           tr.solo
                             ? 'bg-[#E5A93C] text-[#09090B]'
-                            : 'text-[#71717A] hover:text-[#F4F4F5]'
+                            : 'text-cc-muted hover:text-cc-text'
                         }`}
                       >
                         S
@@ -979,7 +2322,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       onClick={() => onToggleTrackMute(tr.id)}
                       title={tr.muted ? 'Unmute' : 'Mute'}
                       className={`p-0.5 rounded transition-colors ${
-                        tr.muted ? 'text-[#E5484D]' : 'text-[#71717A] hover:text-[#F4F4F5]'
+                        tr.muted ? 'text-[#E5484D]' : 'text-cc-muted hover:text-cc-text'
                       }`}
                     >
                       {tr.muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
@@ -991,7 +2334,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         type="button"
                         onClick={onClearCaptions}
                         title={lang === 'tr' ? 'Tüm transkript bloklarını temizle' : 'Clear all transcript blocks'}
-                        className="p-0.5 rounded text-[#71717A] hover:text-[#E5484D] hover:bg-[#1E1E24] transition-colors"
+                        className="p-0.5 rounded text-cc-muted hover:text-[#E5484D] hover:bg-cc-subtle transition-colors"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -1001,7 +2344,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         type="button"
                         onClick={onClearTranslatedCaptions}
                         title={lang === 'tr' ? 'Tüm çeviri bloklarını temizle' : 'Clear all translation blocks'}
-                        className="p-0.5 rounded text-[#71717A] hover:text-[#E5484D] hover:bg-[#1E1E24] transition-colors"
+                        className="p-0.5 rounded text-cc-muted hover:text-[#E5484D] hover:bg-cc-subtle transition-colors"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -1021,7 +2364,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             : 'Lock'
                       }
                       className={`p-0.5 rounded transition-colors ${
-                        tr.locked ? 'text-[#E5A93C]' : 'text-[#5A5A64] hover:text-[#D4D4D8]'
+                        tr.locked ? 'text-amber-600 dark:text-amber-400' : 'text-cc-muted hover:text-cc-secondary'
                       }`}
                     >
                       {tr.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
@@ -1043,7 +2386,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       }
                       className="studio-slider flex-1 h-1"
                     />
-                    <span className="text-[9px] font-mono tabular-nums text-[#71717A] w-8 text-right shrink-0">
+                    <span className="text-[9px] font-mono tabular-nums text-cc-muted w-8 text-right shrink-0">
                       {Math.round(tr.volume * 100)}%
                     </span>
                   </div>
@@ -1084,17 +2427,75 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         <div
           ref={scrollContainerRef}
           onScroll={(e) => {
+            const el = e.currentTarget;
             if (headersScrollRef.current) {
-              headersScrollRef.current.scrollTop = e.currentTarget.scrollTop;
+              headersScrollRef.current.scrollTop = el.scrollTop;
+            }
+            if (contextMenu) setContextMenu(null);
+            if (scrollRafRef.current === null) {
+              scrollRafRef.current = window.requestAnimationFrame(() => {
+                scrollRafRef.current = null;
+                if (scrollContainerRef.current) {
+                  setScrollLeftPx(scrollContainerRef.current.scrollLeft);
+                }
+              });
             }
           }}
-          className="flex-1 overflow-x-auto overflow-y-auto relative bg-[#0A0A0D]"
+          onDragOver={(e) => {
+            const types = Array.from(e.dataTransfer.types);
+            if (
+              types.includes('application/x-clipcut-effect') ||
+              types.includes('application/x-clipcut-transition')
+            ) {
+              return;
+            }
+            if (types.includes('application/x-clipcut-asset') || types.includes('text/plain')) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              const dropSec = snapTime(clientXToTimeSec(e.clientX));
+              setExternalDrop((prev) =>
+                prev && prev.timeSec === dropSec
+                  ? prev
+                  : { timeSec: dropSec, trackId: prev?.trackId ?? null }
+              );
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setExternalDrop(null);
+            }
+          }}
+          onDrop={(e) => {
+            const assetId =
+              e.dataTransfer.getData('application/x-clipcut-asset') ||
+              (e.dataTransfer.getData('text/plain').startsWith('clipcut-asset:')
+                ? e.dataTransfer.getData('text/plain').slice('clipcut-asset:'.length)
+                : '');
+            if (!assetId) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const dropSec = snapTime(clientXToTimeSec(e.clientX));
+            const trackId = externalDrop?.trackId ?? undefined;
+            setExternalDrop(null);
+            onDropAssetAtTimeline?.(assetId, dropSec, trackId);
+          }}
+          className="flex-1 overflow-x-auto overflow-y-auto relative bg-cc-canvas"
         >
           <div style={{ width: `${timelineWidth}px` }} className="relative min-h-full flex flex-col">
             {/* Time Ruler with In/Out Range Highlight & Markers */}
             <div
               onMouseDown={handleRulerMouseDown}
-              className="h-6 border-b border-[#242429] bg-[#111114] relative cursor-ew-resize shrink-0 sticky top-0 z-20"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setContextMenu({
+                  kind: 'ruler',
+                  x: e.clientX,
+                  y: e.clientY,
+                  timeSec: clientXToTimeSec(e.clientX),
+                });
+              }}
+              className="h-6 border-b border-cc-border bg-cc-surface relative cursor-ew-resize shrink-0 sticky top-0 z-20"
             >
               {hasInOut && rangeEnd > rangeStart && (
                 <div
@@ -1110,7 +2511,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 <div
                   key={sec}
                   style={{ left: `${sec * pxPerSec}px` }}
-                  className="absolute top-0 bottom-0 border-l border-[#2B2B33] pl-1 text-[10px] font-mono tabular-nums text-[#71717A] pointer-events-none"
+                  className="absolute top-0 bottom-0 border-l border-cc-border pl-1 text-[10px] font-mono tabular-nums text-cc-muted pointer-events-none"
                 >
                   {sec}s
                 </div>
@@ -1252,25 +2653,484 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     </div>
                   ))}
 
+              {/* Real-Time Canvas AudioPeaks Layer for Millimeter-Accurate A1/A2 Audio Dragging & Trimming */}
+              {activeAudioPeaksOverlay && (
+                <AudioPeaksLayer
+                  clip={activeAudioPeaksOverlay.clip}
+                  waveform={activeAudioPeaksOverlay.waveform}
+                  pxPerSec={pxPerSec}
+                  scrollLeftPx={scrollLeftPx}
+                  viewportWidthPx={viewportWidthPx}
+                  trackTopPx={activeAudioPeaksOverlay.trackTopPx}
+                  trackHeightPx={activeAudioPeaksOverlay.trackHeightPx}
+                  dragKind={activeAudioPeaksOverlay.dragKind}
+                  deltaSec={activeAudioPeaksOverlay.deltaSec}
+                  isSnapped={snapGuide !== null}
+                  lang={lang}
+                />
+              )}
+
+              {/* Magnetic Snap-to-Edge Vertical Guideline */}
+              {snapGuide && (
+                <div
+                  style={{ left: `${snapGuide.timeSec * pxPerSec}px` }}
+                  className={`absolute top-0 bottom-0 w-[1.5px] pointer-events-none z-50 ${
+                    snapGuide.kind === 'marker' || snapGuide.kind === 'playhead'
+                      ? 'bg-[#F59E0B] shadow-[0_0_8px_#F59E0B]'
+                      : 'bg-[#00CAE0] shadow-[0_0_8px_#00CAE0]'
+                  }`}
+                >
+                  <div
+                    className={`absolute top-0.5 left-1 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold whitespace-nowrap shadow ${
+                      snapGuide.kind === 'marker' || snapGuide.kind === 'playhead'
+                        ? 'bg-[#F59E0B] text-[#09090B]'
+                        : 'bg-[#00CAE0] text-[#051316]'
+                    }`}
+                  >
+                    SNAP · {formatTimecode(snapGuide.timeSec, 30)}
+                  </div>
+                </div>
+              )}
+
+              {/* External Media Drag-and-Drop Vertical Guide & Timecode Badge */}
+              {externalDrop && (
+                <div
+                  style={{ left: `${externalDrop.timeSec * pxPerSec}px` }}
+                  className="absolute top-0 bottom-0 w-[2px] bg-[#00CAE0] shadow-[0_0_8px_#00CAE0] pointer-events-none z-40"
+                >
+                  <div className="absolute top-1 left-1.5 px-1.5 py-0.5 rounded bg-[#00CAE0] text-[#051316] text-[9px] font-mono font-bold whitespace-nowrap shadow">
+                    {formatTimecode(externalDrop.timeSec, 30)}
+                    {externalDrop.trackId ? ` · ${externalDrop.trackId}` : ''}
+                  </div>
+                </div>
+              )}
+
+              {/* Dedicated Transition Timeline Row (TR) — Visualizes, Drags, Resizes & Click-Edits Transitions */}
+              <div
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) {
+                    setSelectedTransition(null);
+                  }
+                }}
+                onDragOver={(e) => {
+                  const types = Array.from(e.dataTransfer.types);
+                  if (!types.includes('application/x-clipcut-transition')) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'copy';
+                  setExternalDrop(null);
+                  const rawSec = clientXToTimeSec(e.clientX);
+                  const { anchor, guide } = findMagneticTransitionAnchor(rawSec, undefined, false);
+                  if (anchor) {
+                    setTransitionRowDrop({ targetAnchor: anchor });
+                    setSnapGuide(
+                      guide ?? {
+                        timeSec: anchor.time,
+                        kind: 'transition',
+                        label: anchor.clipName,
+                      }
+                    );
+                  }
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setTransitionRowDrop(null);
+                    setSnapGuide(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  const rawTrJson = e.dataTransfer.getData('application/x-clipcut-transition');
+                  const rawTrFallback = e.dataTransfer
+                    .getData('text/plain')
+                    .startsWith('clipcut-transition:')
+                    ? e.dataTransfer.getData('text/plain').slice('clipcut-transition:'.length)
+                    : '';
+                  if (!rawTrJson && !rawTrFallback) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const rawSec = clientXToTimeSec(e.clientX);
+                  const { anchor } = findMagneticTransitionAnchor(rawSec, undefined, false);
+                  setTransitionRowDrop(null);
+                  setSnapGuide(null);
+                  if (!anchor) return;
+                  try {
+                    const parsed = rawTrJson
+                      ? (JSON.parse(rawTrJson) as {
+                          transition: TransitionType;
+                          duration?: number;
+                        })
+                      : { transition: rawTrFallback as TransitionType, duration: 0.35 };
+                    onDropTransitionOnClip?.(
+                      anchor.clipId,
+                      parsed.transition,
+                      anchor.edge,
+                      parsed.duration ?? 0.35
+                    );
+                    onSelectClip(anchor.clipId);
+                    setSelectedTransition({ clipId: anchor.clipId, edge: anchor.edge });
+                  } catch {
+                    // ignore malformed drag payload
+                  }
+                }}
+                className={`h-[34px] border-b border-cc-border relative shrink-0 transition-colors ${
+                  transitionRowDrop
+                    ? 'bg-cc-accent-soft/45 ring-1 ring-inset ring-[#00CAE0]'
+                    : 'bg-cc-subtle/25'
+                }`}
+              >
+                {transitionTrackItems.length === 0 && emptyCutJunctions.length === 0 && (
+                  <div className="h-full px-3 flex items-center text-[10px] text-cc-muted pointer-events-none">
+                    {lang === 'tr'
+                      ? 'Video kliplere eklenen geçişler burada görünür — sürükleyerek kenarlara yapıştırın'
+                      : 'Video transitions appear here — drag to snap between clip edges or click to edit'}
+                  </div>
+                )}
+
+                {/* Clickable + Cut Junction Targets Between Adjacent Video Segments Without Transitions */}
+                {emptyCutJunctions.map((cut) => (
+                  <button
+                    key={`cut_${cut.clipId}_${cut.edge}`}
+                    type="button"
+                    style={{ left: `${cut.time * pxPerSec}px` }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDropTransitionOnClip?.(cut.clipId, 'cross_dissolve', 'in', 0.4);
+                      onSelectClip(cut.clipId);
+                      setSelectedTransition({ clipId: cut.clipId, edge: 'in' });
+                    }}
+                    title={
+                      lang === 'tr'
+                        ? `Kesim noktasına hızlı geçiş ekle (${cut.time.toFixed(2)}s)`
+                        : `Add Cross Dissolve at cut (${cut.time.toFixed(2)}s)`
+                    }
+                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-md border border-dashed border-cc-strong bg-cc-surface/85 hover:bg-cc-accent hover:text-[#051316] hover:border-[#00CAE0] text-cc-muted flex items-center justify-center transition-colors z-10 shadow-xs"
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                  </button>
+                ))}
+
+                {/* External Drop Magnetic Ghost Preview on Transition Row */}
+                {transitionRowDrop && (
+                  <div
+                    style={{
+                      left: `${Math.max(0, (transitionRowDrop.targetAnchor.time - 0.2) * pxPerSec)}px`,
+                      width: `${Math.max(36, 0.4 * pxPerSec)}px`,
+                    }}
+                    className="absolute top-1 bottom-1 rounded-md border-2 border-dashed border-[#00CAE0] bg-[#00CAE0]/25 pointer-events-none z-20 flex items-center justify-center text-[9px] font-mono font-bold text-cc-accent-ink"
+                  >
+                    {transitionRowDrop.targetAnchor.edge.toUpperCase()}
+                  </div>
+                )}
+
+                {/* Active Draggable, Resizable, Clickable Transition Clips */}
+                {transitionTrackItems.map((item) => {
+                  const isBeingMoved =
+                    drag?.kind === 'move-transition' &&
+                    drag.sourceClipId === item.clipId &&
+                    drag.sourceEdge === item.edge &&
+                    transitionMovePreview?.hasMoved;
+                  const isBeingResized =
+                    drag?.kind === 'resize-transition' &&
+                    drag.clipId === item.clipId &&
+                    drag.edge === item.edge;
+                  const isSelectedTr =
+                    selectedTransition?.clipId === item.clipId &&
+                    selectedTransition?.edge === item.edge;
+
+                  const rawWidthPx = (item.endTime - item.startTime) * pxPerSec;
+                  const displayWidthPx = Math.max(38, rawWidthPx);
+                  const displayLeftPx =
+                    rawWidthPx < displayWidthPx
+                      ? Math.max(
+                          0,
+                          item.isCutJunction
+                            ? item.anchorTime * pxPerSec - displayWidthPx / 2
+                            : item.edge === 'out'
+                              ? item.anchorTime * pxPerSec - displayWidthPx
+                              : item.startTime * pxPerSec
+                        )
+                      : item.startTime * pxPerSec;
+
+                  const trFullLabel = getTransitionLabel(item.transition, lang);
+                  const trCode = transitionShortLabel(item.transition);
+
+                  return (
+                    <div
+                      key={item.id}
+                      style={{ left: `${displayLeftPx}px`, width: `${displayWidthPx}px` }}
+                      onMouseDown={(e) => {
+                        if (e.button === 2) return;
+                        e.stopPropagation();
+                        onSelectClip(item.clipId);
+                        setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                        if (item.locked) return;
+                        setDrag({
+                          kind: 'move-transition',
+                          sourceClipId: item.clipId,
+                          sourceEdge: item.edge,
+                          trackId: item.trackId,
+                          transition: item.transition,
+                          duration: item.duration,
+                          initialX: e.clientX,
+                          initialAnchorTime: item.anchorTime,
+                        });
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        onSelectClip(item.clipId);
+                        setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                        onOpenTransitionPanelForClip?.(item.clipId);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onSelectClip(item.clipId);
+                        setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                        setContextMenu({
+                          kind: 'transition',
+                          x: e.clientX,
+                          y: e.clientY,
+                          clipId: item.clipId,
+                          edge: item.edge,
+                        });
+                      }}
+                      title={`${trFullLabel} (${item.duration.toFixed(2)}s · ${
+                        item.isCutJunction
+                          ? lang === 'tr'
+                            ? 'Kesim Geçişi'
+                            : 'Cut Transition'
+                          : item.edge === 'in'
+                            ? lang === 'tr'
+                              ? 'Giriş'
+                              : 'In'
+                            : lang === 'tr'
+                              ? 'Çıkış'
+                              : 'Out'
+                      }) — ${
+                        lang === 'tr'
+                          ? 'Sürükleyerek başka kenara taşıyın · Çift tıkla ayarlar · Del sil'
+                          : 'Drag to snap to another edge · Double-click for settings · Del to remove'
+                      }`}
+                      className={`group/trblock absolute top-1 bottom-1 rounded-md border flex items-center justify-between gap-1 px-1.5 select-none transition-shadow z-15 ${
+                        item.locked
+                          ? 'cursor-not-allowed opacity-60'
+                          : 'cursor-grab active:cursor-grabbing'
+                      } ${isBeingMoved ? 'opacity-40 border-dashed' : ''} ${
+                        isSelectedTr
+                          ? 'bg-[#00CAE0] border-[#051316] text-[#051316] ring-2 ring-[#00CAE0]/50 shadow-sm z-25'
+                          : 'bg-[#E5A93C]/90 hover:bg-[#F5B942] border-[#9A6E1C] text-[#09090B]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1 min-w-0 pointer-events-none">
+                        <svg
+                          viewBox="0 0 16 16"
+                          className="w-2.5 h-2.5 fill-current shrink-0 opacity-85"
+                          aria-hidden="true"
+                        >
+                          <path d="M2 3.5 L8 8 L2 12.5 Z M14 3.5 L8 8 L14 12.5 Z" />
+                        </svg>
+                        <span className="text-[9.5px] font-bold truncate leading-none">
+                          {displayWidthPx >= 78 ? trFullLabel : trCode}
+                        </span>
+                      </div>
+                      {displayWidthPx >= 56 && (
+                        <span className="text-[8.5px] font-mono tabular-nums font-semibold opacity-80 shrink-0 pointer-events-none">
+                          {item.duration.toFixed(1)}s
+                        </span>
+                      )}
+
+                      {/* Live Duration Tooltip while resizing */}
+                      {isBeingResized && (
+                        <span className="absolute -top-5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#051316] text-[#00CAE0] border border-[#00CAE0] text-[9px] font-mono font-bold whitespace-nowrap shadow z-40 pointer-events-none">
+                          {item.duration.toFixed(2)}s
+                        </span>
+                      )}
+
+                      {/* 1-Click Delete Button on Hover or Selected */}
+                      {!item.locked && (
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onClearClipTransition?.(item.clipId, item.edge);
+                            if (isSelectedTr) setSelectedTransition(null);
+                          }}
+                          title={lang === 'tr' ? 'Geçişi sil' : 'Delete transition'}
+                          className={`${
+                            isSelectedTr
+                              ? 'opacity-100'
+                              : 'opacity-0 group-hover/trblock:opacity-100'
+                          } absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-[#E5484D] text-white flex items-center justify-center shadow transition-opacity z-30 hover:scale-110`}
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+
+                      {/* Left Duration Resize Handle */}
+                      {!item.locked && (
+                        <div
+                          onMouseDown={(e) => {
+                            if (e.button === 2) return;
+                            e.stopPropagation();
+                            onSelectClip(item.clipId);
+                            setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                            const parentClip = clips.find((c) => c.id === item.clipId);
+                            setDrag({
+                              kind: 'resize-transition',
+                              clipId: item.clipId,
+                              trackId: item.trackId,
+                              edge: item.edge,
+                              side: 'left',
+                              isCutJunction: item.isCutJunction,
+                              anchorTime: item.anchorTime,
+                              initialX: e.clientX,
+                              initialDuration: item.duration,
+                              maxDuration: Math.min(
+                                2.5,
+                                Math.max(0.5, (parentClip?.duration ?? 5) * 0.5)
+                              ),
+                            });
+                          }}
+                          title={
+                            lang === 'tr'
+                              ? 'Geçiş süresini ayarlamak için sürükleyin'
+                              : 'Drag to adjust transition duration'
+                          }
+                          className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-black/25 rounded-l-md z-20"
+                        />
+                      )}
+
+                      {/* Right Duration Resize Handle */}
+                      {!item.locked && (
+                        <div
+                          onMouseDown={(e) => {
+                            if (e.button === 2) return;
+                            e.stopPropagation();
+                            onSelectClip(item.clipId);
+                            setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                            const parentClip = clips.find((c) => c.id === item.clipId);
+                            setDrag({
+                              kind: 'resize-transition',
+                              clipId: item.clipId,
+                              trackId: item.trackId,
+                              edge: item.edge,
+                              side: 'right',
+                              isCutJunction: item.isCutJunction,
+                              anchorTime: item.anchorTime,
+                              initialX: e.clientX,
+                              initialDuration: item.duration,
+                              maxDuration: Math.min(
+                                2.5,
+                                Math.max(0.5, (parentClip?.duration ?? 5) * 0.5)
+                              ),
+                            });
+                          }}
+                          title={
+                            lang === 'tr'
+                              ? 'Geçiş süresini ayarlamak için sürükleyin'
+                              : 'Drag to adjust transition duration'
+                          }
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-black/25 rounded-r-md z-20"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Live Magnetic Ghost Preview While Dragging a Transition Clip Horizontally */}
+                {drag?.kind === 'move-transition' && transitionMovePreview?.hasMoved && (
+                  <div
+                    style={{
+                      left: `${Math.max(
+                        0,
+                        transitionMovePreview.cursorTime * pxPerSec -
+                          Math.max(38, drag.duration * pxPerSec) / 2
+                      )}px`,
+                      width: `${Math.max(38, drag.duration * pxPerSec)}px`,
+                    }}
+                    className={`absolute top-0.5 bottom-0.5 rounded-md border-2 pointer-events-none z-35 flex items-center justify-center gap-1 px-1 text-[9px] font-bold shadow-lg ${
+                      transitionMovePreview.isSnapped
+                        ? 'bg-[#00CAE0]/90 border-white text-[#051316]'
+                        : 'bg-[#E5A93C]/70 border-dashed border-[#09090B] text-[#09090B]'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {transitionShortLabel(drag.transition)}
+                      {transitionMovePreview.targetAnchor
+                        ? ` → ${transitionMovePreview.targetAnchor.edge.toUpperCase()}`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+              </div>
+
               {visibleTracks.map((tr) => {
                 const trackClips = clips.filter((c) => c.trackId === tr.id);
                 const rowH = getTrackHeight(tr);
+                const isDropTargetTrack = externalDrop?.trackId === tr.id;
 
                 return (
                   <div
                     key={tr.id}
                     style={{ height: `${rowH}px` }}
-                    className={`border-b border-[#1A1A20] relative shrink-0 ${
+                    className={`border-b border-cc-border relative shrink-0 transition-colors ${
                       tr.locked || tr.hidden ? 'opacity-65' : ''
-                    }`}
+                    } ${isDropTargetTrack ? 'bg-cc-accent-soft/35 ring-1 ring-inset ring-cc-accent/60' : ''}`}
+                    onDragOver={(e) => {
+                      const types = Array.from(e.dataTransfer.types);
+                      if (
+                        types.includes('application/x-clipcut-effect') ||
+                        types.includes('application/x-clipcut-transition')
+                      ) {
+                        return;
+                      }
+                      if (
+                        types.includes('application/x-clipcut-asset') ||
+                        types.includes('text/plain')
+                      ) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'copy';
+                        const dropSec = snapTime(clientXToTimeSec(e.clientX), undefined, tr.id);
+                        setExternalDrop({ timeSec: dropSec, trackId: tr.id });
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const assetId =
+                        e.dataTransfer.getData('application/x-clipcut-asset') ||
+                        (e.dataTransfer.getData('text/plain').startsWith('clipcut-asset:')
+                          ? e.dataTransfer.getData('text/plain').slice('clipcut-asset:'.length)
+                          : '');
+                      if (!assetId) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const dropSec = snapTime(clientXToTimeSec(e.clientX), undefined, tr.id);
+                      setExternalDrop(null);
+                      onDropAssetAtTimeline?.(assetId, dropSec, tr.id);
+                    }}
                     onClick={(e) => {
-                      if (e.target === e.currentTarget) onSelectClip(null);
+                      if (e.target === e.currentTarget) {
+                        onSelectClip(null);
+                        setSelectedTransition(null);
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setContextMenu({
+                        kind: 'empty-lane',
+                        x: e.clientX,
+                        y: e.clientY,
+                        trackId: tr.id,
+                        timeSec: clientXToTimeSec(e.clientX),
+                      });
                     }}
                   >
                     {tr.type === 'caption' ? (
                       <>
                         {captions.length === 0 ? (
-                          <div className="h-full px-3 flex items-center text-[10px] text-[#5A5A64] pointer-events-none">
+                          <div className="h-full px-3 flex items-center text-[10px] text-cc-muted pointer-events-none">
                             {lang === 'tr'
                               ? 'Orijinal transkript kelimeleri burada görünür'
                               : 'Original transcript words appear here'}
@@ -1284,6 +3144,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               <div
                                 key={w.id}
                                 onClick={() => onSeek(w.startTime)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setContextMenu({
+                                    kind: 'caption-word',
+                                    x: e.clientX,
+                                    y: e.clientY,
+                                    wordId: w.id,
+                                    lane: 'caption',
+                                    timeSec: w.startTime,
+                                  });
+                                }}
                                 style={{
                                   left: `${left}px`,
                                   width: `${width}px`,
@@ -1293,10 +3165,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 title={`${w.text} (${w.startTime.toFixed(2)}s - ${w.endTime.toFixed(2)}s)${w.cut ? ' [KESİLDİ]' : ''}`}
                                 className={`group/cap absolute top-1 bottom-1 rounded px-1.5 pr-4 flex items-center text-[10px] font-medium border cursor-pointer transition-colors ${
                                   w.cut
-                                    ? 'bg-[#16161B] border-[#32323D] text-[#71717A] line-through opacity-50'
+                                    ? 'bg-cc-surface border-cc-strong text-cc-muted line-through opacity-50'
                                     : w.censored
-                                      ? 'bg-[#36161B] border-[#E5484D] text-[#FCA5A5]'
-                                      : 'bg-[#262014] border-[#8A6724] text-[#F5D08A] hover:border-[#E5A93C]'
+                                      ? 'bg-rose-50 dark:bg-rose-950/50 border-[#E5484D] text-rose-700 dark:text-rose-300'
+                                      : 'bg-amber-50 dark:bg-amber-950/50 border-[#8A6724] text-amber-700 dark:text-amber-300 hover:border-[#E5A93C]'
                                 }`}
                               >
                                 <span className="truncate flex-1">
@@ -1310,7 +3182,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                       onDeleteCaptionWord(w.id);
                                     }}
                                     title={lang === 'tr' ? 'Bloğu sil' : 'Delete block'}
-                                    className="opacity-0 group-hover/cap:opacity-100 absolute right-0.5 top-1/2 -translate-y-1/2 p-0.5 rounded bg-[#09090B]/75 text-[#FCA5A5] hover:text-white hover:bg-[#E5484D] transition-opacity"
+                                    className="opacity-0 group-hover/cap:opacity-100 absolute right-0.5 top-1/2 -translate-y-1/2 p-0.5 rounded bg-cc-canvas text-rose-700 dark:text-rose-300 hover:text-cc-text hover:bg-[#E5484D] transition-opacity"
                                   >
                                     <X className="w-2.5 h-2.5" />
                                   </button>
@@ -1323,7 +3195,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     ) : tr.type === 'translation' ? (
                       <>
                         {translatedCaptions.length === 0 ? (
-                          <div className="h-full px-3 flex items-center text-[10px] text-[#5A5A64] pointer-events-none">
+                          <div className="h-full px-3 flex items-center text-[10px] text-cc-muted pointer-events-none">
                             {lang === 'tr'
                               ? `Çeviri metni (${translationLangBadge}) orijinal ile eşzamanlı burada görünür`
                               : `Translated subtitles (${translationLangBadge}) appear here simultaneously`}
@@ -1336,9 +3208,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               <div
                                 key={w.id}
                                 onClick={() => onSeek(w.startTime)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setContextMenu({
+                                    kind: 'caption-word',
+                                    x: e.clientX,
+                                    y: e.clientY,
+                                    wordId: w.id,
+                                    lane: 'translation',
+                                    timeSec: w.startTime,
+                                  });
+                                }}
                                 style={{ left: `${left}px`, width: `${width}px` }}
                                 title={`${translationLangBadge}: ${w.text} (${w.startTime.toFixed(2)}s - ${w.endTime.toFixed(2)}s)`}
-                                className="group/trcap absolute top-1 bottom-1 rounded px-1.5 pr-4 flex items-center text-[10px] font-medium border bg-[#132238] border-[#3B82F6] text-[#BFDBFE] hover:border-[#60A5FA] cursor-pointer transition-colors"
+                                className="group/trcap absolute top-1 bottom-1 rounded px-1.5 pr-4 flex items-center text-[10px] font-medium border bg-sky-50 dark:bg-sky-950/50 border-[#3B82F6] text-sky-700 dark:text-sky-300 hover:border-[#60A5FA] cursor-pointer transition-colors"
                               >
                                 <span className="truncate flex-1">{w.text}</span>
                                 {!tr.locked && (
@@ -1349,7 +3233,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                       onDeleteTranslatedWord(w.id);
                                     }}
                                     title={lang === 'tr' ? 'Çeviri bloğunu sil' : 'Delete translation block'}
-                                    className="opacity-0 group-hover/trcap:opacity-100 absolute right-0.5 top-1/2 -translate-y-1/2 p-0.5 rounded bg-[#09090B]/75 text-[#FCA5A5] hover:text-white hover:bg-[#E5484D] transition-opacity"
+                                    className="opacity-0 group-hover/trcap:opacity-100 absolute right-0.5 top-1/2 -translate-y-1/2 p-0.5 rounded bg-cc-canvas text-rose-700 dark:text-rose-300 hover:text-cc-text hover:bg-[#E5484D] transition-opacity"
                                   >
                                     <X className="w-2.5 h-2.5" />
                                   </button>
@@ -1375,12 +3259,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
                         const baseColor =
                           clip.type === 'audio'
-                            ? 'bg-[#122620] border-[#225C47]'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#225C47]'
                             : clip.type === 'text'
-                              ? 'bg-[#221933] border-[#5B438A]'
+                              ? 'bg-indigo-50 dark:bg-indigo-950/50 border-[#5B438A]'
                               : clip.type === 'solid'
-                                ? 'bg-[#261D17] border-[#785334]'
-                                : 'bg-[#172133] border-[#2B436B]';
+                                ? 'bg-amber-50 dark:bg-amber-950/50 border-[#785334]'
+                                : 'bg-sky-50 dark:bg-sky-950/50 border-[#2B436B]';
 
                         const trInTag = transitionShortLabel(clip.transitionIn);
                         const trOutTag = transitionShortLabel(clip.transitionOut);
@@ -1396,12 +3280,117 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         const fadeInPx = Math.min(width * 0.45, (clip.fadeIn || clip.audioFadeIn || 0) * pxPerSec);
                         const fadeOutPx = Math.min(width * 0.45, (clip.fadeOut || clip.audioFadeOut || 0) * pxPerSec);
 
+                        const activeEffectTag =
+                          clip.videoEffect && clip.videoEffect !== 'none'
+                            ? getVideoEffectLabel(clip.videoEffect, lang)
+                            : '';
+                        const isClipFxDropHover =
+                          clipDropTarget?.clipId === clip.id && clipDropTarget.kind === 'effect';
+                        const isClipTrDropHover =
+                          clipDropTarget?.clipId === clip.id && clipDropTarget.kind === 'transition';
+
                         return (
                           <div
                             key={clip.id}
                             style={{ left: `${left}px`, width: `${width}px` }}
+                            onDragOver={(e) => {
+                              if (tr.locked || clip.type === 'audio') return;
+                              const types = Array.from(e.dataTransfer.types);
+                              if (types.includes('application/x-clipcut-effect')) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                e.dataTransfer.dropEffect = 'copy';
+                                setExternalDrop(null);
+                                setClipDropTarget({ clipId: clip.id, kind: 'effect' });
+                              } else if (types.includes('application/x-clipcut-transition')) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                e.dataTransfer.dropEffect = 'copy';
+                                setExternalDrop(null);
+                                setClipDropTarget({ clipId: clip.id, kind: 'transition' });
+                              }
+                            }}
+                            onDragLeave={() => {
+                              if (clipDropTarget?.clipId === clip.id) {
+                                setClipDropTarget(null);
+                              }
+                            }}
+                            onDrop={(e) => {
+                              if (tr.locked || clip.type === 'audio') return;
+                              const rawFx =
+                                e.dataTransfer.getData('application/x-clipcut-effect') ||
+                                (e.dataTransfer.getData('text/plain').startsWith('clipcut-effect:')
+                                  ? e.dataTransfer
+                                      .getData('text/plain')
+                                      .slice('clipcut-effect:'.length)
+                                  : '');
+                              if (rawFx) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setClipDropTarget(null);
+                                setExternalDrop(null);
+                                onSelectClip(clip.id);
+                                onDropEffectOnClip?.(clip.id, rawFx as VideoEffectId);
+                                return;
+                              }
+                              const rawTrJson = e.dataTransfer.getData(
+                                'application/x-clipcut-transition'
+                              );
+                              const rawTrFallback = e.dataTransfer
+                                .getData('text/plain')
+                                .startsWith('clipcut-transition:')
+                                ? e.dataTransfer
+                                    .getData('text/plain')
+                                    .slice('clipcut-transition:'.length)
+                                : '';
+                              if (rawTrJson || rawTrFallback) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setClipDropTarget(null);
+                                setExternalDrop(null);
+                                onSelectClip(clip.id);
+                                try {
+                                  if (rawTrJson) {
+                                    const parsed = JSON.parse(rawTrJson) as {
+                                      transition: TransitionType;
+                                      target?: 'in' | 'out' | 'both';
+                                      duration?: number;
+                                    };
+                                    // Smart edge detection: dropping near left 35% applies IN, right 35% applies OUT, middle uses drawer target
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    const relX =
+                                      rect.width > 0
+                                        ? (e.clientX - rect.left) / rect.width
+                                        : 0.5;
+                                    const smartTarget: 'in' | 'out' | 'both' =
+                                      relX < 0.33
+                                        ? 'in'
+                                        : relX > 0.67
+                                          ? 'out'
+                                          : parsed.target ?? 'in';
+                                    onDropTransitionOnClip?.(
+                                      clip.id,
+                                      parsed.transition,
+                                      smartTarget,
+                                      parsed.duration ?? 0.35
+                                    );
+                                  } else if (rawTrFallback) {
+                                    onDropTransitionOnClip?.(
+                                      clip.id,
+                                      rawTrFallback as TransitionType,
+                                      'in',
+                                      0.35
+                                    );
+                                  }
+                                } catch {
+                                  // ignore malformed drag payload
+                                }
+                              }
+                            }}
                             onMouseDown={(e) => {
+                              if (e.button === 2) return;
                               e.stopPropagation();
+                              setSelectedTransition(null);
                               onSelectClip(clip.id);
                               if (tr.locked) return;
                               if (toolMode === 'blade') {
@@ -1420,20 +3409,108 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 initialStart: clip.startTime,
                                 initialTrackId: clip.trackId,
                                 duration: clip.duration,
+                                linkedMembers: getLinkedMembers(clip),
                               });
                             }}
-                            className={`absolute top-0.5 bottom-0.5 rounded border overflow-hidden group z-10 ${
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onSelectClip(clip.id);
+                              setContextMenu({
+                                kind: 'clip',
+                                x: e.clientX,
+                                y: e.clientY,
+                                clipId: clip.id,
+                                timeSec: clientXToTimeSec(e.clientX),
+                              });
+                            }}
+                            className={`absolute top-0.5 bottom-0.5 rounded border overflow-hidden group z-10 transition-shadow ${
                               tr.locked
                                 ? 'cursor-not-allowed'
                                 : toolMode === 'blade'
                                   ? 'cursor-crosshair'
                                   : 'cursor-grab active:cursor-grabbing'
                             } ${baseColor} ${
-                              isSelected ? 'ring-1 ring-[#E5A93C] border-[#E5A93C]' : ''
+                              isClipFxDropHover
+                                ? 'ring-2 ring-[#A855F7] border-[#A855F7] shadow-[0_0_12px_rgba(168,85,247,0.45)]'
+                                : isClipTrDropHover
+                                  ? 'ring-2 ring-[#00CAE0] border-[#00CAE0] shadow-[0_0_12px_rgba(0,202,224,0.45)]'
+                                  : isSelected
+                                    ? 'ring-[1.5px] ring-[#00CAE0] border-[#00CAE0]'
+                                    : ''
                             }`}
                           >
-                            {/* Editroom Filmstrip Thumbnail Tiling on Video/Image Clips */}
-                            {(clip.type === 'video' || clip.type === 'image') &&
+                            {/* Zoom-Dynamic Viewport-Aware Multi-Frame Filmstrip Tiling */}
+                            {clip.type === 'video' && asset ? (
+                              (() => {
+                                const tileW = computeClipFilmstripTileWidth(asset, rowH);
+                                const totalTiles = Math.max(1, Math.ceil(width / tileW));
+                                const visStartPx = Math.max(0, scrollLeftPx - 240);
+                                const visEndPx = scrollLeftPx + viewportWidthPx + 240;
+                                const firstTile = Math.max(
+                                  0,
+                                  Math.floor((visStartPx - left) / tileW)
+                                );
+                                const lastTile = Math.min(
+                                  totalTiles - 1,
+                                  Math.ceil((visEndPx - left) / tileW)
+                                );
+                                const speed = clip.speed || 1;
+                                const maxDeltaSec = Math.max(
+                                  0.14,
+                                  (tileW / Math.max(12, pxPerSec)) * 0.42 * speed
+                                );
+                                const tiles: React.ReactNode[] = [];
+                                for (let ti = firstTile; ti <= lastTile; ti++) {
+                                  const tileLeftPx = ti * tileW;
+                                  const tileSpanW = Math.min(tileW + 0.5, width - tileLeftPx);
+                                  if (tileSpanW <= 0) break;
+                                  const tileCenterPx = Math.min(width, (ti + 0.5) * tileW);
+                                  const localTime =
+                                    (tileCenterPx / Math.max(1, width)) * clip.duration;
+                                  const rawSourceTime = clip.reversed
+                                    ? Math.max(
+                                        0,
+                                        clip.sourceOffset +
+                                          Math.max(0, clip.duration - localTime) * speed
+                                      )
+                                    : Math.max(0, clip.sourceOffset + localTime * speed);
+                                  const qTime = quantizeFilmstripTime(
+                                    rawSourceTime,
+                                    pxPerSec,
+                                    tileW
+                                  );
+                                  const { url: frameUrl } = getDynamicFilmstripUrl(
+                                    asset.id,
+                                    qTime,
+                                    asset.filmstrip,
+                                    asset.thumbnailUrl,
+                                    maxDeltaSec
+                                  );
+                                  tiles.push(
+                                    <div
+                                      key={ti}
+                                      style={{
+                                        left: `${tileLeftPx}px`,
+                                        width: `${tileSpanW}px`,
+                                        backgroundImage: frameUrl ? `url(${frameUrl})` : undefined,
+                                      }}
+                                      className="absolute top-0 bottom-0 bg-cover bg-center border-r border-black/15 opacity-80"
+                                    />
+                                  );
+                                }
+                                return (
+                                  <div
+                                    data-filmstrip-rev={filmstripRevision}
+                                    className="absolute inset-0 overflow-hidden pointer-events-none"
+                                  >
+                                    {tiles}
+                                    <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-transparent to-black/35" />
+                                  </div>
+                                );
+                              })()
+                            ) : (
+                              clip.type === 'image' &&
                               asset?.thumbnailUrl && (
                                 <div
                                   style={{
@@ -1441,9 +3518,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                     backgroundSize: 'auto 100%',
                                     backgroundRepeat: 'repeat-x',
                                   }}
-                                  className="absolute inset-0 opacity-22 pointer-events-none"
+                                  className="absolute inset-0 opacity-45 pointer-events-none"
                                 />
-                              )}
+                              )
+                            )}
 
                             {/* Continuous Mirrored SVG Audio Waveform (Full height on Audio, Bottom strip on Video) */}
                             {wavePath && (
@@ -1521,39 +3599,148 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
                             {/* Live dB Readout when dragging clip volume */}
                             {isDraggingThisVol && (
-                              <span className="absolute left-1/2 -translate-x-1/2 top-0.5 px-1.5 py-0 text-[9px] font-mono font-bold bg-[#09090B]/90 border border-[#E5A93C] text-[#FACC15] rounded z-30 pointer-events-none">
+                              <span className="absolute left-1/2 -translate-x-1/2 top-0.5 px-1.5 py-0 text-[9px] font-mono font-bold bg-cc-canvas border border-[#E5A93C] text-[#FACC15] rounded z-30 pointer-events-none">
                                 {volumeToDbLabel(clip.volume)}
                               </span>
                             )}
 
-                            {/* Visual Transition Edge Badges */}
+                            {/* Interactive Transition Edge Badges & CapCut-Style Active FX Badge (Click to edit duration, × to remove) */}
                             {trInTag && (
-                              <span
-                                title={`In: ${clip.transitionIn} (${(clip.transitionDuration ?? 0.55).toFixed(2)}s)`}
-                                className="absolute left-0.5 top-0.5 px-1 py-0 text-[8px] font-mono font-bold bg-[#E5A93C]/90 text-[#09090B] rounded-xs z-20 pointer-events-none"
+                              <div
+                                onMouseDown={(e) => e.stopPropagation()}
+                                className="absolute left-0.5 top-0.5 flex items-center gap-0.5 px-1 py-0 text-[8px] font-mono font-bold bg-[#E5A93C]/95 text-[#09090B] rounded-xs z-20 shadow-xs"
                               >
-                                {trInTag}
-                              </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenTransitionPanelForClip?.(clip.id);
+                                  }}
+                                  title={
+                                    lang === 'tr'
+                                      ? `Giriş geçişi (${(clip.transitionDuration ?? 0.55).toFixed(2)}s) — Süre ayarı için tıkla`
+                                      : `In transition (${(clip.transitionDuration ?? 0.55).toFixed(2)}s) — Click to adjust timing`
+                                  }
+                                  className="hover:underline leading-tight"
+                                >
+                                  {trInTag} {(clip.transitionDuration ?? 0.55).toFixed(1)}s
+                                </button>
+                                {!tr.locked && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onClearClipTransition?.(clip.id, 'in');
+                                    }}
+                                    title={lang === 'tr' ? 'Giriş geçişini kaldır' : 'Remove In transition'}
+                                    className="p-px rounded hover:bg-black/20 transition-colors"
+                                  >
+                                    <X className="w-2.5 h-2.5" />
+                                  </button>
+                                )}
+                              </div>
                             )}
                             {trOutTag && (
-                              <span
-                                title={`Out: ${clip.transitionOut} (${(clip.transitionDuration ?? 0.55).toFixed(2)}s)`}
-                                className="absolute right-0.5 top-0.5 px-1 py-0 text-[8px] font-mono font-bold bg-[#38BDF8]/90 text-[#09090B] rounded-xs z-20 pointer-events-none"
+                              <div
+                                onMouseDown={(e) => e.stopPropagation()}
+                                className="absolute right-0.5 top-0.5 flex items-center gap-0.5 px-1 py-0 text-[8px] font-mono font-bold bg-[#38BDF8]/95 text-[#09090B] rounded-xs z-20 shadow-xs"
                               >
-                                {trOutTag}
-                              </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenTransitionPanelForClip?.(clip.id);
+                                  }}
+                                  title={
+                                    lang === 'tr'
+                                      ? `Çıkış geçişi (${(clip.transitionDuration ?? 0.55).toFixed(2)}s) — Süre ayarı için tıkla`
+                                      : `Out transition (${(clip.transitionDuration ?? 0.55).toFixed(2)}s) — Click to adjust timing`
+                                  }
+                                  className="hover:underline leading-tight"
+                                >
+                                  {trOutTag} {(clip.transitionDuration ?? 0.55).toFixed(1)}s
+                                </button>
+                                {!tr.locked && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onClearClipTransition?.(clip.id, 'out');
+                                    }}
+                                    title={lang === 'tr' ? 'Çıkış geçişini kaldır' : 'Remove Out transition'}
+                                    className="p-px rounded hover:bg-black/20 transition-colors"
+                                  >
+                                    <X className="w-2.5 h-2.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                            {activeEffectTag && (
+                              <div
+                                onMouseDown={(e) => e.stopPropagation()}
+                                className="absolute left-1 bottom-1 flex items-center gap-1 px-1.5 py-0.5 text-[8px] font-semibold tracking-tight bg-[#7C3AED]/95 text-white border border-[#C4B5FD]/50 rounded-xs z-20 shadow-xs max-w-[calc(100%-8px)]"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenEffectPanelForClip?.(clip.id);
+                                  }}
+                                  title={
+                                    lang === 'tr'
+                                      ? `Efekt: ${activeEffectTag} (${Math.round((clip.videoEffectIntensity ?? 0.75) * 100)}%) — Yoğunluk için tıkla`
+                                      : `Effect: ${activeEffectTag} (${Math.round((clip.videoEffectIntensity ?? 0.75) * 100)}%) — Click to edit intensity`
+                                  }
+                                  className="truncate hover:underline"
+                                >
+                                  FX · {activeEffectTag}
+                                </button>
+                                {!tr.locked && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onClearClipEffect?.(clip.id);
+                                    }}
+                                    title={lang === 'tr' ? 'Efekti kaldır' : 'Remove effect'}
+                                    className="p-px rounded hover:bg-white/25 transition-colors shrink-0"
+                                  >
+                                    <X className="w-2.5 h-2.5" />
+                                  </button>
+                                )}
+                              </div>
                             )}
 
                             <div className="relative z-10 px-2 pt-0.5 flex items-center justify-between gap-2 pointer-events-none">
+                              <div className="flex items-center gap-1 min-w-0">
+                                {clip.linkGroupId && (
+                                  <button
+                                    type="button"
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onToggleLinkClip(clip.id);
+                                    }}
+                                    title={
+                                      lang === 'tr'
+                                        ? 'Ses & görüntü bağlı — ayırmak için tıklayın'
+                                        : 'Audio & video linked — click to unlink'
+                                    }
+                                    className="pointer-events-auto shrink-0 p-0.5 rounded bg-[#E5A93C]/20 text-amber-700 dark:text-amber-300 hover:bg-[#E5A93C] hover:text-[#09090B] transition-colors"
+                                  >
+                                    <Link2 className="w-2.5 h-2.5" />
+                                  </button>
+                                )}
+                                <span
+                                  className={`text-[11px] font-medium text-cc-text truncate drop-shadow-xs ${
+                                    trInTag && !clip.linkGroupId ? 'pl-5' : ''
+                                  }`}
+                                >
+                                  {clip.name}
+                                </span>
+                              </div>
                               <span
-                                className={`text-[11px] font-medium text-[#F4F4F5] truncate drop-shadow-xs ${
-                                  trInTag ? 'pl-5' : ''
-                                }`}
-                              >
-                                {clip.name}
-                              </span>
-                              <span
-                                className={`text-[10px] font-mono tabular-nums text-[#D4D4D8] shrink-0 ${
+                                className={`text-[10px] font-mono tabular-nums text-cc-secondary shrink-0 ${
                                   trOutTag ? 'pr-5' : ''
                                 }`}
                               >
@@ -1571,15 +3758,19 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             {!tr.locked && (
                               <div
                                 onMouseDown={(e) => {
+                                  if (e.button === 2) return;
                                   e.stopPropagation();
+                                  setSelectedTransition(null);
                                   onSelectClip(clip.id);
                                   setDrag({
                                     kind: 'trim-left',
                                     clipId: clip.id,
+                                    trackId: clip.trackId,
                                     initialX: e.clientX,
                                     initialStart: clip.startTime,
                                     initialDuration: clip.duration,
                                     initialOffset: clip.sourceOffset,
+                                    linkedMembers: getLinkedMembers(clip),
                                   });
                                 }}
                                 className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-[#E5A93C]/60 transition-colors z-20"
@@ -1590,17 +3781,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             {!tr.locked && (
                               <div
                                 onMouseDown={(e) => {
+                                  if (e.button === 2) return;
                                   e.stopPropagation();
+                                  setSelectedTransition(null);
                                   onSelectClip(clip.id);
                                   setDrag({
                                     kind: 'trim-right',
                                     clipId: clip.id,
+                                    trackId: clip.trackId,
                                     initialX: e.clientX,
+                                    initialStart: clip.startTime,
                                     initialDuration: clip.duration,
                                     maxDuration: Math.max(
                                       clip.duration + 30,
                                       clip.sourceDuration - clip.sourceOffset
                                     ),
+                                    linkedMembers: getLinkedMembers(clip),
                                   });
                                 }}
                                 className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-[#E5A93C]/60 transition-colors z-20"
@@ -1625,6 +3821,888 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Dynamic Viewport-Safe Right-Click Context Menu */}
+      {contextMenu &&
+        (() => {
+          const menuWidth = 248;
+          const estHeight = contextMenu.kind === 'clip' ? 370 : 250;
+          const left = Math.max(8, Math.min(window.innerWidth - menuWidth - 10, contextMenu.x));
+          const top = Math.max(8, Math.min(window.innerHeight - estHeight - 10, contextMenu.y));
+
+          const runAndClose = (fn: () => void) => {
+            fn();
+            setContextMenu(null);
+          };
+
+          const itemCls =
+            'w-full px-2.5 py-1.5 text-left text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text rounded flex items-center justify-between gap-2 transition-colors';
+          const dangerCls =
+            'w-full px-2.5 py-1.5 text-left text-[11px] text-rose-700 dark:text-rose-300 hover:bg-[#3A161A] hover:text-cc-text rounded flex items-center justify-between gap-2 transition-colors';
+
+          if (contextMenu.kind === 'transition') {
+            const clip = clips.find((c) => c.id === contextMenu.clipId);
+            if (!clip) return null;
+            const currentTr =
+              contextMenu.edge === 'in' ? clip.transitionIn : clip.transitionOut;
+            if (currentTr === 'none') return null;
+            const curDur = clip.transitionDuration ?? 0.55;
+            const quickSwapIds: TransitionType[] = [
+              'cross_dissolve',
+              'whip_pan',
+              'dip_white',
+              'dip_black',
+              'zoom_in',
+              'glitch_cut',
+            ];
+
+            return (
+              <div
+                style={{ left: `${left}px`, top: `${top}px`, width: `${menuWidth}px` }}
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+                className="fixed z-[70] bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5 text-cc-text"
+              >
+                <div className="px-2 py-1 border-b border-cc-border flex items-center justify-between gap-2 mb-1">
+                  <span className="text-[11px] font-semibold truncate">
+                    {getTransitionLabel(currentTr, lang)}
+                  </span>
+                  <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-cc-accent-soft text-cc-accent-ink shrink-0">
+                    {contextMenu.edge.toUpperCase()} · {curDur.toFixed(2)}s
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() => onOpenTransitionPanelForClip?.(clip.id))
+                  }
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-cc-accent-ink" />
+                    {lang === 'tr' ? 'Geçiş Ayarlarını Aç' : 'Open Transition Settings'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() => {
+                      const nextEdge = contextMenu.edge === 'in' ? 'out' : 'in';
+                      const patch: Partial<TimelineClip> =
+                        nextEdge === 'in'
+                          ? { transitionIn: currentTr, transitionOut: 'none' }
+                          : { transitionOut: currentTr, transitionIn: 'none' };
+                      onUpdateClip(clip.id, patch, true);
+                      setSelectedTransition({ clipId: clip.id, edge: nextEdge });
+                    })
+                  }
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    {contextMenu.edge === 'in'
+                      ? lang === 'tr'
+                        ? 'Çıkışa Taşı (OUT)'
+                        : 'Move to Clip End (OUT)'
+                      : lang === 'tr'
+                        ? 'Girişe Taşı (IN)'
+                        : 'Move to Clip Start (IN)'}
+                  </span>
+                </button>
+
+                <div className="px-2 pt-1 pb-0.5 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                  {lang === 'tr' ? 'Hızlı Süre' : 'Quick Duration'}
+                </div>
+                <div className="grid grid-cols-4 gap-1 px-1.5 pb-1">
+                  {[0.25, 0.4, 0.6, 1.0].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() =>
+                        runAndClose(() =>
+                          onUpdateClip(clip.id, { transitionDuration: sec }, true)
+                        )
+                      }
+                      className={`py-1 rounded text-[10px] font-mono tabular-nums border transition-colors ${
+                        Math.abs(curDur - sec) < 0.03
+                          ? 'bg-cc-accent-soft border-[#00CAE0] text-cc-accent-ink font-semibold'
+                          : 'bg-cc-subtle border-cc-border text-cc-secondary hover:text-cc-text'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+
+                <div className="px-2 pt-1 pb-0.5 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
+                  {lang === 'tr' ? 'Geçişi Değiştir' : 'Swap Transition'}
+                </div>
+                <div className="grid grid-cols-2 gap-1 px-1.5 pb-1">
+                  {quickSwapIds.map((trId) => {
+                    const catalogItem = TRANSITIONS_CATALOG.find((tItem) => tItem.id === trId);
+                    if (!catalogItem) return null;
+                    return (
+                      <button
+                        key={trId}
+                        type="button"
+                        onClick={() =>
+                          runAndClose(() =>
+                            onUpdateClip(
+                              clip.id,
+                              contextMenu.edge === 'in'
+                                ? { transitionIn: trId }
+                                : { transitionOut: trId },
+                              true
+                            )
+                          )
+                        }
+                        className={`px-1.5 py-1 rounded text-[10px] truncate border text-left transition-colors ${
+                          currentTr === trId
+                            ? 'bg-cc-accent-soft border-[#00CAE0] text-cc-accent-ink font-semibold'
+                            : 'bg-cc-subtle border-cc-border text-cc-secondary hover:text-cc-text'
+                        }`}
+                      >
+                        {lang === 'tr' ? catalogItem.labelTr : catalogItem.labelEn}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="h-px bg-cc-subtle my-1" />
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() => {
+                      onClearClipTransition?.(clip.id, contextMenu.edge);
+                      setSelectedTransition(null);
+                    })
+                  }
+                  className={dangerCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {lang === 'tr' ? 'Bu Geçişi Sil' : 'Delete Transition'}
+                  </span>
+                  <span className="text-[9px] font-mono opacity-70">Del</span>
+                </button>
+              </div>
+            );
+          }
+
+          if (contextMenu.kind === 'clip') {
+            const clip = clips.find((c) => c.id === contextMenu.clipId);
+            if (!clip) return null;
+            const isVideoLike = clip.type === 'video' || clip.type === 'image';
+            const isAudio = clip.type === 'audio';
+            const isTextOrSolid = clip.type === 'text' || clip.type === 'solid';
+            const canSplitHere =
+              contextMenu.timeSec > clip.startTime + 0.15 &&
+              contextMenu.timeSec < clip.startTime + clip.duration - 0.15;
+
+            return (
+              <div
+                style={{ left: `${left}px`, top: `${top}px`, width: `${menuWidth}px` }}
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+                className="fixed z-[70] bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5 text-cc-text"
+              >
+                <div className="px-2 py-1 border-b border-cc-border flex items-center justify-between gap-2 mb-1">
+                  <span className="text-[11px] font-semibold truncate">{clip.name}</span>
+                  <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-cc-subtle text-amber-600 dark:text-amber-400 shrink-0">
+                    {clip.type}
+                    {clip.linkGroupId ? ' · A/V' : ''}
+                  </span>
+                </div>
+
+                {canSplitHere && (
+                  <button
+                    type="button"
+                    onClick={() => runAndClose(() => onSplitClipAtTime(clip.id, contextMenu.timeSec))}
+                    className={itemCls}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Scissors className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                      {lang === 'tr' ? 'Tıklanan Yerden Böl' : 'Split at Cursor'}
+                    </span>
+                    <span className="text-[9px] font-mono text-cc-muted">
+                      {contextMenu.timeSec.toFixed(1)}s
+                    </span>
+                  </button>
+                )}
+
+                {(clip.type === 'video' || clip.type === 'audio') && (
+                  <button
+                    type="button"
+                    onClick={() => runAndClose(() => onToggleLinkClip(clip.id))}
+                    className={itemCls}
+                  >
+                    <span className="flex items-center gap-2">
+                      {clip.linkGroupId ? (
+                        <Unlink2 className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" />
+                      ) : (
+                        <Link2 className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-300" />
+                      )}
+                      {clip.linkGroupId
+                        ? lang === 'tr'
+                          ? 'Ses & Görüntü Kilidini Çöz (Ayır)'
+                          : 'Unlink Audio & Video'
+                        : lang === 'tr'
+                          ? 'Ses & Görüntüyü Bağla'
+                          : 'Link Audio & Video'}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onOpenClipInspector(clip.id))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-cc-accent-ink" />
+                    {lang === 'tr' ? 'Denetçide Düzenle' : 'Edit in Inspector'}
+                  </span>
+                </button>
+
+                {(clip.transitionIn !== 'none' || clip.transitionOut !== 'none') && (
+                  <button
+                    type="button"
+                    onClick={() => runAndClose(() => onClearClipTransition?.(clip.id, 'both'))}
+                    className={itemCls}
+                  >
+                    <span className="flex items-center gap-2 text-amber-600 dark:text-amber-400">
+                      <X className="w-3.5 h-3.5" />
+                      {lang === 'tr' ? 'Geçiş Efektlerini Kaldır' : 'Remove Transitions'}
+                    </span>
+                  </button>
+                )}
+
+                {clip.videoEffect && clip.videoEffect !== 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => runAndClose(() => onClearClipEffect?.(clip.id))}
+                    className={itemCls}
+                  >
+                    <span className="flex items-center gap-2 text-purple-600 dark:text-purple-300">
+                      <X className="w-3.5 h-3.5" />
+                      {lang === 'tr' ? 'Video Efektini Kaldır' : 'Remove Video Effect'}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => runAndClose(onDuplicateSelectedClip)}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <CopyPlus className="w-3.5 h-3.5 text-cc-muted" />
+                    {lang === 'tr' ? 'Klibi Çoğalt' : 'Duplicate Clip'}
+                  </span>
+                  <span className="text-[9px] font-mono text-cc-muted">Ctrl+D</span>
+                </button>
+
+                <div className="h-px bg-cc-subtle my-1" />
+
+                {isVideoLike && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => runAndClose(onToggleFreezeFrame)}
+                      className={itemCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Snowflake className="w-3.5 h-3.5 text-sky-700 dark:text-sky-300" />
+                        {clip.frozenAt != null
+                          ? lang === 'tr'
+                            ? 'Kare Dondurmayı Kaldır'
+                            : 'Unfreeze Frame'
+                          : lang === 'tr'
+                            ? 'Kare Dondur (Freeze)'
+                            : 'Freeze Frame'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runAndClose(() =>
+                          onUpdateClip(clip.id, { reversed: !clip.reversed }, true)
+                        )
+                      }
+                      className={itemCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <RotateCcw className="w-3.5 h-3.5 text-[#C084FC]" />
+                        {clip.reversed
+                          ? lang === 'tr'
+                            ? 'Normal Oynat'
+                            : 'Normal Playback'
+                          : lang === 'tr'
+                            ? 'Ters Çevir (Reverse)'
+                            : 'Reverse Clip'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runAndClose(() =>
+                          onUpdateClip(
+                            clip.id,
+                            {
+                              transitionIn:
+                                clip.transitionIn === 'cross_dissolve' ? 'none' : 'cross_dissolve',
+                              transitionDuration: 0.6,
+                            },
+                            true
+                          )
+                        )
+                      }
+                      className={itemCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                        {clip.transitionIn === 'cross_dissolve'
+                          ? lang === 'tr'
+                            ? 'Giriş Geçişini Kaldır'
+                            : 'Remove In Transition'
+                          : lang === 'tr'
+                            ? 'Geçiş Ekle (Cross Dissolve)'
+                            : 'Add Cross Dissolve'}
+                      </span>
+                    </button>
+                  </>
+                )}
+
+                {isAudio && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runAndClose(() =>
+                          onUpdateClip(clip.id, { audioMuted: !clip.audioMuted }, true)
+                        )
+                      }
+                      className={itemCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        {clip.audioMuted ? (
+                          <Volume2 className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-300" />
+                        ) : (
+                          <VolumeX className="w-3.5 h-3.5 text-rose-700 dark:text-rose-300" />
+                        )}
+                        {clip.audioMuted
+                          ? lang === 'tr'
+                            ? 'Klip Sesini Aç'
+                            : 'Unmute Clip Audio'
+                          : lang === 'tr'
+                            ? 'Klip Sesini Kapat'
+                            : 'Mute Clip Audio'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runAndClose(() =>
+                          onUpdateClip(
+                            clip.id,
+                            {
+                              audioFadeIn: (clip.audioFadeIn ?? 0) > 0 ? 0 : 0.6,
+                              audioFadeOut: (clip.audioFadeOut ?? 0) > 0 ? 0 : 0.6,
+                            },
+                            true
+                          )
+                        )
+                      }
+                      className={itemCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Volume1 className="w-3.5 h-3.5 text-[#2FB37E]" />
+                        {(clip.audioFadeIn ?? 0) > 0
+                          ? lang === 'tr'
+                            ? 'Ses Fade Kaldır'
+                            : 'Remove Audio Fade'
+                          : lang === 'tr'
+                            ? 'Ses Fade In/Out Ekle (0.6s)'
+                            : 'Add Audio Fade In/Out (0.6s)'}
+                      </span>
+                    </button>
+                  </>
+                )}
+
+                {isTextOrSolid && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      runAndClose(() => onUpdateClip(clip.id, { duration: 5 }, true))
+                    }
+                    className={itemCls}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Sparkles className="w-3.5 h-3.5 text-[#C084FC]" />
+                      {lang === 'tr' ? 'Süreyi 5 sn Yap' : 'Set Duration to 5s'}
+                    </span>
+                  </button>
+                )}
+
+                <div className="h-px bg-cc-subtle my-1" />
+
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onAddTextLayerAtTime(contextMenu.timeSec))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Type className="w-3.5 h-3.5 text-[#C084FC]" />
+                    {lang === 'tr' ? 'Üstüne Metin (Text) Ekle' : 'Add Text Above'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onAddSolidLayerAtTime(contextMenu.timeSec))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Palette className="w-3.5 h-3.5 text-[#F59E0B]" />
+                    {lang === 'tr' ? 'Üstüne Solid Katman Ekle' : 'Add Solid Layer Above'}
+                  </span>
+                </button>
+
+                <div className="h-px bg-cc-subtle my-1" />
+
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onDeleteSelectedClip(true))}
+                  className={dangerCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {lang === 'tr' ? 'Boşluksuz Sil (Ripple)' : 'Ripple Delete'}
+                  </span>
+                  <span className="text-[9px] font-mono opacity-70">Shift+Del</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onDeleteSelectedClip(false))}
+                  className={dangerCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <X className="w-3.5 h-3.5" />
+                    {lang === 'tr' ? 'Klibi Sil' : 'Delete Clip'}
+                  </span>
+                  <span className="text-[9px] font-mono opacity-70">Del</span>
+                </button>
+              </div>
+            );
+          }
+
+          if (contextMenu.kind === 'caption-word') {
+            const list = contextMenu.lane === 'caption' ? captions : translatedCaptions;
+            const word = list.find((w) => w.id === contextMenu.wordId);
+            if (!word) return null;
+            return (
+              <div
+                style={{ left: `${left}px`, top: `${top}px`, width: `${menuWidth}px` }}
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+                className="fixed z-[70] bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5 text-cc-text"
+              >
+                <div className="px-2 py-1 border-b border-cc-border flex items-center justify-between gap-2 mb-1">
+                  <span className="text-[11px] font-semibold truncate">“{word.text}”</span>
+                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cc-subtle text-amber-600 dark:text-amber-400 shrink-0">
+                    {contextMenu.lane === 'caption' ? 'T1' : 'T2'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onSeek(word.startTime))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Play className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    {lang === 'tr' ? 'Kelime Başlangıcına Git' : 'Seek to Word'}
+                  </span>
+                  <span className="text-[9px] font-mono text-cc-muted">
+                    {word.startTime.toFixed(1)}s
+                  </span>
+                </button>
+                {contextMenu.lane === 'caption' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => runAndClose(() => onToggleCaptionCut(word.id))}
+                      className={itemCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Scissors className="w-3.5 h-3.5 text-[#F59E0B]" />
+                        {word.cut
+                          ? lang === 'tr'
+                            ? 'Kesilen Kelimeyi Geri Al'
+                            : 'Restore Cut Word'
+                          : lang === 'tr'
+                            ? 'Videodan Bu Kelimeyi Kes'
+                            : 'Cut Word from Video'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runAndClose(() => onToggleCaptionCensor(word.id))}
+                      className={itemCls}
+                    >
+                      <span className="flex items-center gap-2">
+                        <ShieldAlert className="w-3.5 h-3.5 text-rose-700 dark:text-rose-300" />
+                        {word.censored
+                          ? lang === 'tr'
+                            ? 'Bip Sansürünü Kaldır'
+                            : 'Remove Bleep Censor'
+                          : lang === 'tr'
+                            ? 'Bip Sansürü Ekle'
+                            : 'Bleep Censor Word'}
+                      </span>
+                    </button>
+                  </>
+                )}
+                <div className="h-px bg-cc-subtle my-1" />
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() =>
+                      contextMenu.lane === 'caption'
+                        ? onDeleteCaptionWord(word.id)
+                        : onDeleteTranslatedWord(word.id)
+                    )
+                  }
+                  className={dangerCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {lang === 'tr' ? 'Bu Bloğu Sil' : 'Delete Word Block'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() =>
+                      contextMenu.lane === 'caption'
+                        ? onClearCaptions()
+                        : onClearTranslatedCaptions()
+                    )
+                  }
+                  className={dangerCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <X className="w-3.5 h-3.5" />
+                    {contextMenu.lane === 'caption'
+                      ? lang === 'tr'
+                        ? 'Tüm Transkripti Temizle'
+                        : 'Clear All Transcript'
+                      : lang === 'tr'
+                        ? 'Tüm Çeviriyi Temizle'
+                        : 'Clear All Translation'}
+                  </span>
+                </button>
+              </div>
+            );
+          }
+
+          if (contextMenu.kind === 'track-header') {
+            const tr = tracks.find((tItem) => tItem.id === contextMenu.trackId);
+            if (!tr) return null;
+            return (
+              <div
+                style={{ left: `${left}px`, top: `${top}px`, width: `${menuWidth}px` }}
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+                className="fixed z-[70] bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5 text-cc-text"
+              >
+                <div className="px-2 py-1 border-b border-cc-border flex items-center justify-between gap-2 mb-1">
+                  <span className="text-[11px] font-semibold truncate">
+                    {tr.id} · {tr.name}
+                  </span>
+                  <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-cc-subtle text-cc-accent-ink">
+                    {tr.type}
+                  </span>
+                </div>
+                {tr.type !== 'audio' && (
+                  <button
+                    type="button"
+                    onClick={() => runAndClose(() => onUpdateTrack(tr.id, { hidden: !tr.hidden }))}
+                    className={itemCls}
+                  >
+                    <span className="flex items-center gap-2">
+                      {tr.hidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      {tr.hidden
+                        ? lang === 'tr'
+                          ? 'Katmanı Göster'
+                          : 'Show Layer'
+                        : lang === 'tr'
+                          ? 'Katmanı Gizle'
+                          : 'Hide Layer'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onToggleTrackMute(tr.id))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    {tr.muted ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                    {tr.muted
+                      ? lang === 'tr'
+                        ? 'Katman Sesini Aç'
+                        : 'Unmute Track'
+                      : lang === 'tr'
+                        ? 'Katmanı Sessize Al'
+                        : 'Mute Track'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onToggleTrackLock(tr.id))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    {tr.locked ? <Unlock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" /> : <Lock className="w-3.5 h-3.5" />}
+                    {tr.locked
+                      ? lang === 'tr'
+                        ? 'Katman Kilidini Aç'
+                        : 'Unlock Track'
+                      : lang === 'tr'
+                        ? 'Katmanı Kilitle'
+                        : 'Lock Track'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() =>
+                      setTrackHeights((prev) => {
+                        const next = { ...prev };
+                        delete next[tr.id];
+                        return next;
+                      })
+                    )
+                  }
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <RotateCcw className="w-3.5 h-3.5 text-cc-muted" />
+                    {lang === 'tr' ? 'Katman Yüksekliğini Sıfırla' : 'Reset Track Height'}
+                  </span>
+                </button>
+                <div className="h-px bg-cc-subtle my-1" />
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onAddTrack('video'))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Plus className="w-3.5 h-3.5 text-cc-accent-ink" />
+                    {lang === 'tr' ? 'Yeni Video Katmanı (+V)' : 'Add Video Layer (+V)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onAddTrack('audio'))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Plus className="w-3.5 h-3.5 text-[#2FB37E]" />
+                    {lang === 'tr' ? 'Yeni Ses Katmanı (+A)' : 'Add Audio Layer (+A)'}
+                  </span>
+                </button>
+              </div>
+            );
+          }
+
+          if (contextMenu.kind === 'ruler') {
+            return (
+              <div
+                style={{ left: `${left}px`, top: `${top}px`, width: `${menuWidth}px` }}
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+                className="fixed z-[70] bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5 text-cc-text"
+              >
+                <div className="px-2 py-1 border-b border-cc-border flex items-center justify-between gap-2 mb-1">
+                  <span className="text-[11px] font-semibold">
+                    {lang === 'tr' ? 'Zaman Cetveli' : 'Time Ruler'}
+                  </span>
+                  <span className="text-[9px] font-mono text-amber-600 dark:text-amber-400">
+                    {formatTimecode(contextMenu.timeSec, 30)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onAddMarkerAtTime(contextMenu.timeSec))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Bookmark className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    {lang === 'tr' ? 'Buraya İşaretçi Ekle' : 'Add Marker Here'}
+                  </span>
+                  <span className="text-[9px] font-mono text-cc-muted">M</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() => {
+                      onSeek(contextMenu.timeSec);
+                      onSetInPoint();
+                    })
+                  }
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="font-mono text-[10px] text-cc-accent-ink w-3.5">[I</span>
+                    {lang === 'tr' ? 'Giriş Noktası İşaretle (In)' : 'Set In Point'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runAndClose(() => {
+                      onSeek(contextMenu.timeSec);
+                      onSetOutPoint();
+                    })
+                  }
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="font-mono text-[10px] text-cc-accent-ink w-3.5">O]</span>
+                    {lang === 'tr' ? 'Çıkış Noktası İşaretle (Out)' : 'Set Out Point'}
+                  </span>
+                </button>
+                {hasInOut && (
+                  <button
+                    type="button"
+                    onClick={() => runAndClose(onClearInOut)}
+                    className={dangerCls}
+                  >
+                    <span className="flex items-center gap-2">
+                      <X className="w-3.5 h-3.5" />
+                      {lang === 'tr' ? 'In / Out Aralığını Temizle' : 'Clear In / Out'}
+                    </span>
+                  </button>
+                )}
+                <div className="h-px bg-cc-subtle my-1" />
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onAddTextLayerAtTime(contextMenu.timeSec))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Type className="w-3.5 h-3.5 text-[#C084FC]" />
+                    {lang === 'tr' ? 'Buraya Metin Ekle' : 'Add Text Here'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runAndClose(() => onAddSolidLayerAtTime(contextMenu.timeSec))}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Palette className="w-3.5 h-3.5 text-[#F59E0B]" />
+                    {lang === 'tr' ? 'Buraya Solid Ekle' : 'Add Solid Here'}
+                  </span>
+                </button>
+              </div>
+            );
+          }
+
+          // Default: empty-lane context menu
+          return (
+            <div
+              style={{ left: `${left}px`, top: `${top}px`, width: `${menuWidth}px` }}
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+              className="fixed z-[70] bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5 text-cc-text"
+            >
+              <div className="px-2 py-1 border-b border-cc-border flex items-center justify-between gap-2 mb-1">
+                <span className="text-[11px] font-semibold">
+                  {contextMenu.trackId} · {lang === 'tr' ? 'Hızlı Ekle' : 'Quick Insert'}
+                </span>
+                <span className="text-[9px] font-mono text-amber-600 dark:text-amber-400">
+                  {formatTimecode(contextMenu.timeSec, 30)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => runAndClose(() => onAddTextLayerAtTime(contextMenu.timeSec))}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Type className="w-3.5 h-3.5 text-[#C084FC]" />
+                  {lang === 'tr' ? 'Metin Katmanı Ekle (Text)' : 'Add Text Layer'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => runAndClose(() => onAddSolidLayerAtTime(contextMenu.timeSec))}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Palette className="w-3.5 h-3.5 text-[#F59E0B]" />
+                  {lang === 'tr' ? 'Düz Renk / Solid Ekle' : 'Add Solid Layer'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => runAndClose(() => onAddMarkerAtTime(contextMenu.timeSec))}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Bookmark className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  {lang === 'tr' ? 'Buraya İşaretçi Ekle' : 'Add Marker Here'}
+                </span>
+                <span className="text-[9px] font-mono text-cc-muted">M</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => runAndClose(() => onSeek(contextMenu.timeSec))}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Play className="w-3.5 h-3.5 text-cc-accent-ink" />
+                  {lang === 'tr' ? 'Oynatma Çubuğunu Buraya Al' : 'Move Playhead Here'}
+                </span>
+              </button>
+              <div className="h-px bg-cc-subtle my-1" />
+              <button
+                type="button"
+                onClick={() => runAndClose(onCloseGaps)}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Merge className="w-3.5 h-3.5 text-cc-muted" />
+                  {lang === 'tr' ? 'Boşlukları Kapat' : 'Close Gaps'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => runAndClose(() => onAddTrack('video'))}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Plus className="w-3.5 h-3.5 text-cc-accent-ink" />
+                  {lang === 'tr' ? 'Video Katmanı Ekle (+V)' : 'Add Video Layer (+V)'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => runAndClose(() => onAddTrack('audio'))}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Plus className="w-3.5 h-3.5 text-[#2FB37E]" />
+                  {lang === 'tr' ? 'Ses Katmanı Ekle (+A)' : 'Add Audio Layer (+A)'}
+                </span>
+              </button>
+            </div>
+          );
+        })()}
     </section>
   );
 };

@@ -10,6 +10,7 @@ import {
   ScoreboardOcrReading,
   TimelineMarker,
 } from '../types/studio';
+import { callOllamaDirectJson } from './ollamaClient';
 
 export interface ScoreboardRoiBox {
   nx: number; // normalized 0..1 x
@@ -110,7 +111,8 @@ export function computeRoiDelta(prev: Uint8Array | null, next: Uint8Array): numb
 }
 
 /**
- * Sends a batch of cropped scoreboard ROI frames to /api/ai/scoreboard-ocr.
+ * Sends a batch of cropped scoreboard ROI frames directly to browser-reachable Ollama first
+ * (works for both localhost and HTTPS tunnels), falling back to /api/ai/scoreboard-ocr.
  */
 export async function requestScoreboardOcrBatch(params: {
   frames: Array<{ timeSec: number; mimeType: 'image/jpeg'; data: string }>;
@@ -120,6 +122,34 @@ export async function requestScoreboardOcrBatch(params: {
   ollamaModel?: string;
   ollamaBaseUrl?: string;
 }): Promise<{ engine: string; modelUsed: string; readings: ScoreboardOcrReading[] }> {
+  if (params.provider === 'ollama' && params.ollamaBaseUrl) {
+    try {
+      const batch = params.frames.slice(0, 6);
+      const res = await callOllamaDirectJson({
+        baseUrl: params.ollamaBaseUrl,
+        model: params.ollamaModel || 'llama3.2-vision',
+        systemPrompt:
+          'You are a sports broadcast scoreboard OCR reader. Read ONLY visible team codes, scores, clock minute, and event banners (goal/penalty/var/red_card). Never hallucinate. Return strictly valid JSON: {"readings":[{"timeSec":0,"visible":true,"homeTeam":"GS","awayTeam":"FB","homeScore":1,"awayScore":0,"minute":"24\'","eventType":"none","rawText":"GS 1-0 FB 24\'"}]}',
+        userPrompt: `Read the ${params.corner} scoreboard corner in these ${batch.length} cropped frames at timestamps (seconds): ${batch
+          .map((f) => f.timeSec.toFixed(1))
+          .join(', ')}.`,
+        imagesBase64: batch.map((f) => f.data),
+      });
+      const rawReadings = Array.isArray(res.json.readings)
+        ? (res.json.readings as ScoreboardOcrReading[])
+        : [];
+      if (rawReadings.length > 0) {
+        return {
+          engine: 'ollama',
+          modelUsed: res.modelUsed,
+          readings: rawReadings,
+        };
+      }
+    } catch {
+      // Fall through to server proxy
+    }
+  }
+
   const resp = await fetch('/api/ai/scoreboard-ocr', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

@@ -8,12 +8,52 @@ interface TauriInvokeApi {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 }
 
+interface TauriEventApi {
+  listen?: <T>(
+    event: string,
+    handler: (event: { payload: T }) => void
+  ) => Promise<() => void>;
+}
+
 function getTauriInvoke(): TauriInvokeApi['invoke'] | null {
   const w = window as unknown as {
     __TAURI_INTERNALS__?: TauriInvokeApi;
-    __TAURI__?: { core?: TauriInvokeApi };
+    __TAURI__?: { core?: TauriInvokeApi; event?: TauriEventApi };
   };
   return w.__TAURI__?.core?.invoke ?? w.__TAURI_INTERNALS__?.invoke ?? null;
+}
+
+export async function invokeTauriCommand<T>(
+  cmd: string,
+  args?: Record<string, unknown>
+): Promise<T | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<T>(cmd, args);
+  } catch {
+    return null;
+  }
+}
+
+export async function listenTauriEvent<T>(
+  eventName: string,
+  handler: (payload: T) => void
+): Promise<(() => void) | null> {
+  const w = window as unknown as {
+    __TAURI__?: { event?: TauriEventApi };
+  };
+  const listen = w.__TAURI__?.event?.listen;
+  if (!listen) return null;
+  try {
+    return await listen<T>(eventName, (ev) => {
+      if (ev && ev.payload !== undefined) {
+        handler(ev.payload);
+      }
+    });
+  } catch {
+    return null;
+  }
 }
 
 export function detectRuntimeCapabilities(): RuntimeCapabilities {
@@ -102,14 +142,23 @@ export async function detectWebGpuAdapterInfo(): Promise<{
   }
 }
 
+const THEME_MIGRATION_KEY = 'clipcut_capcut_light_default_v1';
+
 export function loadStudioSettings(fallback: StudioSettings): StudioSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<StudioSettings>;
+    const migrated = localStorage.getItem(THEME_MIGRATION_KEY);
+    let resolvedTheme = parsed.theme ?? fallback.theme;
+    if (!migrated) {
+      resolvedTheme = 'light';
+      localStorage.setItem(THEME_MIGRATION_KEY, '1');
+    }
     return {
       ...fallback,
       ...parsed,
+      theme: resolvedTheme,
       shortcuts: {
         ...fallback.shortcuts,
         ...(parsed.shortcuts ?? {}),
