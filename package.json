@@ -8,6 +8,7 @@
     "build": "npm run build:client && npm run build:server",
     "build:client": "vite build",
     "build:server": "node scripts/build-server.mjs",
+    "build:sidecar": "node scripts/prepare-sidecar.mjs",
     "start": "node server.js",
     "preview": "vite preview",
     "tauri": "tauri",

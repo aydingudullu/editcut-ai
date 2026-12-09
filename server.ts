@@ -9,6 +9,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+// The desktop (Tauri) sidecar sets HOST=127.0.0.1 so the API is not exposed on the LAN.
+const HOST = process.env.HOST || '0.0.0.0';
 const isProd = process.env.NODE_ENV === 'production';
 
 type AiProviderId = 'gemini' | 'openai' | 'claude' | 'ollama';
@@ -4063,9 +4065,16 @@ Return strictly valid JSON:
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  app.listen(PORT, HOST, () => {
     console.log(`ClipCut studio server listening on http://localhost:${PORT}`);
   });
+}
+
+// Set by the desktop app: its sidecar pipe closes when the app exits.
+if (process.env.EXIT_ON_STDIN_CLOSE === '1') {
+  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('error', () => process.exit(0));
+  process.stdin.resume();
 }
 
 startServer().catch((err) => {

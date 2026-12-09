@@ -4,15 +4,17 @@
   "version": "0.1.0",
   "identifier": "com.editroom.harfiyen.pc",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run build:sidecar && npm run dev",
     "devUrl": "http://localhost:3000",
-    "beforeBuildCommand": "npm run build:client",
+    "beforeBuildCommand": "npm run build:client && npm run build:sidecar",
     "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "Editroom PC × Harfiyen",
         "width": 1440,
         "height": 900,
@@ -35,6 +37,12 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "externalBin": [
+      "binaries/editroom-node"
+    ],
+    "resources": {
+      "sidecar/": "sidecar/"
+    }
   }
 }

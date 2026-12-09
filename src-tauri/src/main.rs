@@ -468,10 +468,102 @@ fn run_ffmpeg_export(args: Vec<String>) -> Result<String, String> {
     }
 }
 
+/// Handle to the Express sidecar so it can be stopped when the app exits.
+#[derive(Default)]
+struct ApiServer(Mutex<Option<std::process::Child>>);
+
+/// Starts the bundled Express server (`sidecar/server.mjs`) with the bundled
+/// Node runtime on a free localhost port and returns its base URL.
+#[cfg(not(debug_assertions))]
+fn start_api_server(app: &tauri::App) -> Result<String, Box<dyn std::error::Error>> {
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+
+    // Tauri copies externalBin binaries next to the app executable, without
+    // the target-triple suffix. It is not called plain `node` because the
+    // Linux packages install it into /usr/bin.
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .ok_or("executable has no parent directory")?
+        .to_path_buf();
+    let node = exe_dir.join(if cfg!(windows) { "editroom-node.exe" } else { "editroom-node" });
+    let script = app.path().resource_dir()?.join("sidecar").join("server.mjs");
+
+    // API keys come from a .env file in the app's config directory
+    // (loaded by dotenv from the working directory) or from the environment.
+    let work_dir = app.path().app_config_dir()?;
+    fs::create_dir_all(&work_dir)?;
+
+    let mut cmd = Command::new(&node);
+    cmd.arg(&script)
+        .current_dir(&work_dir)
+        .env("PORT", port.to_string())
+        .env("HOST", "127.0.0.1")
+        .env("NODE_ENV", "production")
+        // The server exits when this pipe closes, so it never outlives the
+        // app, even if the app is killed or crashes.
+        .env("EXIT_ON_STDIN_CLOSE", "1")
+        .stdin(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start {}: {}", node.display(), e))?;
+
+    // Wait until the server accepts connections.
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            break;
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("API server exited early ({})", status).into());
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            return Err("API server did not start within 30 seconds".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    *app.state::<ApiServer>().0.lock().unwrap() = Some(child);
+    Ok(format!("http://127.0.0.1:{}/", port))
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(OllamaMonitorState::default())
+        .manage(ApiServer::default())
         .setup(|app| {
+            // The main window is created here (tauri.conf.json sets
+            // "create": false). In development it loads devUrl, where
+            // `npm run dev` already serves both the UI and /api. In release
+            // builds it loads the Express sidecar, which serves the built UI
+            // and /api from the same origin, so relative fetch('/api/...')
+            // calls keep working.
+            #[cfg_attr(debug_assertions, allow(unused_mut))]
+            let mut window_config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .cloned()
+                .ok_or("main window config missing")?;
+            #[cfg(not(debug_assertions))]
+            {
+                let base = start_api_server(app)?;
+                window_config.url = tauri::WebviewUrl::External(base.parse()?);
+            }
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?.build()?;
+
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 let target_url = {
@@ -503,6 +595,13 @@ fn main() {
             get_system_info,
             run_ffmpeg_export
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Editroom PC Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Editroom PC Tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(mut child) = app.state::<ApiServer>().0.lock().unwrap().take() {
+                    let _ = child.kill();
+                }
+            }
+        });
 }
