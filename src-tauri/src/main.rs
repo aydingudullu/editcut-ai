@@ -188,7 +188,7 @@ fn raw_http_probe(
 
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
-    let max_bytes = 256 * 1024;
+    let max_bytes: usize = 256 * 1024;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -488,7 +488,7 @@ fn main() {
                     let state = handle.state::<OllamaMonitorState>();
                     if let Ok(mut latest) = state.latest.lock() {
                         *latest = status.clone();
-                    }
+                    };
                 }
                 let _ = handle.emit("ollama-health-update", &status);
                 std::thread::sleep(Duration::from_secs(5));

@@ -4056,7 +4056,9 @@ Return strictly valid JSON:
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    // SPA fallback. Express 4 (path-to-regexp 0.1) does not understand the
+    // Express 5 '/{*splat}' syntax, so match with a regex and leave /api alone.
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
