@@ -9,6 +9,29 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      // Serves (dev) and copies (build) the MediaPipe WASM runtime from
+      // node_modules to /mediapipe/wasm, so face tracking needs no CDN and the
+      // runtime always matches the installed @mediapipe/tasks-vision version.
+      {
+        name: 'mediapipe-wasm',
+        configureServer(server: {middlewares: {use: (fn: (req: {url?: string}, res: {setHeader: (k: string, v: string) => void; end: (b: Buffer) => void}, next: () => void) => void) => void}}) {
+          const wasmDir = path.resolve(__dirname, 'node_modules/@mediapipe/tasks-vision/wasm');
+          server.middlewares.use((req, res, next) => {
+            const m = req.url?.match(/^\/mediapipe\/wasm\/([\w.-]+)$/);
+            const file = m ? path.join(wasmDir, m[1]) : '';
+            if (!m || !fs.existsSync(file)) return next();
+            res.setHeader('Content-Type', file.endsWith('.wasm') ? 'application/wasm' : 'text/javascript');
+            res.end(fs.readFileSync(file));
+          });
+        },
+        closeBundle(): void {
+          const wasmDir = path.resolve(__dirname, 'node_modules/@mediapipe/tasks-vision/wasm');
+          const out = path.resolve(__dirname, 'dist/mediapipe/wasm');
+          if (fs.existsSync(path.resolve(__dirname, 'dist')) && fs.existsSync(wasmDir)) {
+            fs.cpSync(wasmDir, out, {recursive: true, force: true});
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

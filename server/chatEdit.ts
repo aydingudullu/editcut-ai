@@ -110,6 +110,7 @@ function buildActionItemSchema(actionTypes: string[]): Record<string, unknown> {
       prompt: str('Creative direction for assemble actions.'),
       zoomMode: strEnum(['fit', 'in', 'out']),
       pxPerSec: num(),
+      speakerCount: num('detect_speakers: number of speakers, 0 = automatic.'),
       transcriptionLang: strEnum(['auto', 'tr', 'en', 'de', 'fr', 'es', 'ar', 'ru', 'ja', 'ko', 'zh', 'pt', 'it']),
       targetLang: strEnum(['tr', 'en', 'de', 'fr', 'es', 'ar', 'ru', 'ja', 'ko', 'zh', 'pt', 'it']),
       showCaptions: bool,

@@ -951,16 +951,18 @@ export async function diarizeCaptionsFromAudio(
     for (const c of remapped) {
       phraseSpeakerIds.push(`spk_${c + 1}`);
     }
+  } else if (features) {
+    // A single phrase: one speaker.
+    chosenK = 1;
+    for (let p = 0; p < phrases.length; p++) phraseSpeakerIds.push('spk_1');
   } else {
-    // Fallback without audio blob: alternate speaker on longer pauses (>0.85s)
-    let spkIdx = 0;
-    for (let p = 0; p < phrases.length; p++) {
-      if (p > 0) {
-        const gap = phrases[p][0].startTime - phrases[p - 1][phrases[p - 1].length - 1].endTime;
-        if (gap > 0.85) spkIdx = (spkIdx + 1) % chosenK;
-      }
-      phraseSpeakerIds.push(`spk_${spkIdx + 1}`);
-    }
+    // Without audio we cannot tell voices apart; inventing speakers from pauses
+    // produced arbitrary labels, so fail clearly instead.
+    throw new Error(
+      lang === 'tr'
+        ? 'Ses okunamadı, konuşmacılar ayrılamadı.'
+        : 'Could not read the audio, so speakers could not be separated.'
+    );
   }
 
   const defaultMaleVoices = ['tr-TR-AhmetNeural', 'en-US-AndrewMultilingualNeural'];

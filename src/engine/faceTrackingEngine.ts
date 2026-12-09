@@ -404,11 +404,12 @@ interface BrowserFaceDetector {
   detect: (source: CanvasImageSource) => Promise<Array<{ boundingBox: DOMRectReadOnly }>>;
 }
 
-const MEDIAPIPE_WASM_ROOT = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm';
-const BLAZEFACE_MODEL_URL =
-  'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
-const FACE_LANDMARKER_MODEL_URL =
-  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+// Served by the app itself (copied from node_modules at build time, models in public/):
+// works offline and in the desktop app, and the WASM always matches the installed
+// @mediapipe/tasks-vision version.
+const MEDIAPIPE_WASM_ROOT = '/mediapipe/wasm';
+const BLAZEFACE_MODEL_URL = '/mediapipe/models/blaze_face_short_range.tflite';
+const FACE_LANDMARKER_MODEL_URL = '/mediapipe/models/face_landmarker.task';
 
 let cachedVisionWasmPromise: ReturnType<typeof FilesetResolver.forVisionTasks> | null = null;
 let cachedMediaPipeDetector: { detector: FaceDetector; delegate: 'GPU' | 'CPU' } | null = null;
@@ -586,133 +587,6 @@ function createNativeFaceDetector(): BrowserFaceDetector | null {
     // Not supported on this browser
   }
   return null;
-}
-
-// Offline fallback skin-cluster detector (used ONLY if both MediaPipe & native FaceDetector are unavailable)
-function detectFacesBySkinClusters(rgba: Uint8ClampedArray, w: number, h: number): RawFaceRect[] {
-  const mask = new Uint8Array(w * h);
-  const maxYScan = Math.floor(h * 0.84);
-
-  for (let y = 2; y < maxYScan; y++) {
-    const rowOff = y * w;
-    for (let x = 2; x < w - 2; x++) {
-      const idx = (rowOff + x) * 4;
-      const r = rgba[idx];
-      const g = rgba[idx + 1];
-      const b = rgba[idx + 2];
-
-      const Y = 0.299 * r + 0.587 * g + 0.114 * b;
-      const Cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-      const Cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-
-      const isYCbCrSkin = Y > 48 && Y < 240 && Cb >= 77 && Cb <= 127 && Cr >= 133 && Cr <= 173;
-      const isRgbSkin = r > 75 && g > 38 && b > 20 && r > g && r > b && r - Math.min(g, b) > 14;
-      if (isYCbCrSkin && isRgbSkin) {
-        mask[rowOff + x] = 1;
-      }
-    }
-  }
-
-  const visited = new Uint8Array(w * h);
-  const queue = new Int32Array(w * h);
-  const candidates: Array<{
-    minX: number;
-    maxX: number;
-    minY: number;
-    maxY: number;
-    area: number;
-    score: number;
-  }> = [];
-
-  for (let y = 2; y < maxYScan; y++) {
-    for (let x = 2; x < w - 2; x++) {
-      const startIdx = y * w + x;
-      if (!mask[startIdx] || visited[startIdx]) continue;
-      let head = 0;
-      let tail = 0;
-      queue[tail++] = startIdx;
-      visited[startIdx] = 1;
-
-      let minX = x;
-      let maxX = x;
-      let minY = y;
-      let maxY = y;
-      let area = 0;
-
-      while (head < tail) {
-        const cur = queue[head++];
-        const cx = cur % w;
-        const cy = (cur - cx) / w;
-        area++;
-        if (cx < minX) minX = cx;
-        if (cx > maxX) maxX = cx;
-        if (cy < minY) minY = cy;
-        if (cy > maxY) maxY = cy;
-
-        const neighbors = [cur - 1, cur + 1, cur - w, cur + w];
-        for (let n = 0; n < 4; n++) {
-          const ni = neighbors[n];
-          if (ni >= 0 && ni < w * h && mask[ni] && !visited[ni]) {
-            const nx = ni % w;
-            if (Math.abs(nx - cx) <= 1) {
-              visited[ni] = 1;
-              queue[tail++] = ni;
-            }
-          }
-        }
-      }
-
-      const bw = maxX - minX + 1;
-      const bh = maxY - minY + 1;
-      const areaRatio = area / (w * h);
-      const fillRatio = area / Math.max(1, bw * bh);
-      const aspect = bw / Math.max(1, bh);
-
-      if (
-        areaRatio >= 0.004 &&
-        areaRatio <= 0.3 &&
-        fillRatio >= 0.34 &&
-        aspect >= 0.48 &&
-        aspect <= 1.55 &&
-        bw >= 12 &&
-        bh >= 14
-      ) {
-        const cyNorm = (minY + maxY) / (2 * h);
-        const upperBias = cyNorm < 0.65 ? 1.25 : 0.7;
-        candidates.push({ minX, maxX, minY, maxY, area, score: areaRatio * upperBias * fillRatio });
-      }
-    }
-  }
-
-  candidates.sort((a, b) => b.score - a.score);
-  const merged: RawFaceRect[] = [];
-  for (const c of candidates) {
-    const bw = c.maxX - c.minX + 1;
-    const bh = c.maxY - c.minY + 1;
-    const padX = bw * 0.14;
-    const padTop = bh * 0.22;
-    const padBottom = bh * 0.1;
-
-    const nx = clamp((c.minX - padX) / w, 0, 0.94);
-    const ny = clamp((c.minY - padTop) / h, 0, 0.92);
-    const nw = clamp((bw + padX * 2) / w, 0.05, 1 - nx);
-    const nh = clamp((bh + padTop + padBottom) / h, 0.08, 1 - ny);
-
-    const overlaps = merged.some((m) => rectOverlapMinRatio(m, { x: nx, y: ny, w: nw, h: nh }) > 0.35);
-    if (!overlaps) {
-      merged.push({
-        x: nx,
-        y: ny,
-        w: nw,
-        h: nh,
-        mouthX: nx + nw * 0.5,
-        mouthY: ny + nh * 0.74,
-        confidence: clamp(0.55 + Math.sqrt(c.area / (w * h)) * 1.2, 0.55, 0.88),
-      });
-    }
-    if (merged.length >= 4) break;
-  }
-  return merged;
 }
 
 function rectOverlapMinRatio(
@@ -1182,6 +1056,10 @@ export async function scanVideoForFaceAndSpeakerTracking(
   const landmarkerObj = await getMediaPipeFaceLandmarker(preferGpu, onProgress);
   const mp = await getMediaPipeFaceDetector(preferGpu, onProgress);
   const nativeDetector = !landmarkerObj && !mp ? createNativeFaceDetector() : null;
+  if (!landmarkerObj && !mp && !nativeDetector) {
+    // The old skin-colour guess was unreliable (and worse on some skin tones): fail clearly instead.
+    throw new Error('Yüz algılama modeli yüklenemedi. Sayfayı yenileyip tekrar deneyin.');
+  }
 
   const engineLabel = landmarkerObj
     ? mp
@@ -1189,9 +1067,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
       : `MediaPipe FaceLandmarker (${landmarkerObj.delegate})`
     : mp
       ? `MediaPipe BlazeFace (${mp.delegate})`
-      : nativeDetector
-        ? 'Tarayıcı FaceDetector'
-        : 'YCbCr Çevrimdışı Yedek';
+      : 'Tarayıcı FaceDetector';
 
   // Save & restore live video element times after scanning
   const savedVideoTimes = new Map<HTMLVideoElement, number>();
@@ -1382,11 +1258,6 @@ export async function scanVideoForFaceAndSpeakerTracking(
         } catch {
           // ignore
         }
-      }
-
-      // 4. Offline skin-cluster fallback ONLY if no neural detector loaded
-      if (rawFaces.length === 0 && !landmarkerObj && !mp && !nativeDetector) {
-        rawFaces = detectFacesBySkinClusters(curRgba, scanW, scanH);
       }
 
       // Filter out tiny background bystanders/posters when a prominent primary face exists

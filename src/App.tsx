@@ -3615,7 +3615,7 @@ export default function App() {
       targetLang?: TargetLangCode;
       displayMode?: CaptionDisplayMode;
     }) => Promise<string | null>;
-    diarize?: (speakerCount: number) => Promise<void>;
+    diarize?: (speakerCount: number) => Promise<string | null>;
     scanViral?: () => Promise<void>;
   }>({});
 
@@ -4117,9 +4117,11 @@ export default function App() {
           });
           if (resMsg) asyncSummaries.push(resMsg);
         } else if (act.type === 'detect_speakers') {
-          await studioToolRefs.current.diarize?.(2);
+          // 0 = detect the number of speakers automatically.
+          const count = typeof act.speakerCount === 'number' ? Math.max(0, Math.min(6, Math.round(act.speakerCount))) : 0;
+          const resMsg = await studioToolRefs.current.diarize?.(count);
           asyncSummaries.push(
-            lang === 'tr' ? 'Konuşmacı ayrımı tamamlandı.' : 'Speaker diarization completed.'
+            resMsg || (lang === 'tr' ? 'Konuşmacı ayrımı yapılamadı.' : 'Speaker diarization did not run.')
           );
         } else if (act.type === 'scan_viral_clips') {
           setLeftRailTab('viral');
@@ -6772,15 +6774,15 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
   // Harfiyen Browser Acoustic Speaker Diarization
   const handleDiarizeSpeakers = useCallback(
-    async (speakerCount: number) => {
+    async (speakerCount: number): Promise<string | null> => {
       const target = resolveTranscriptionTarget();
       if (!target.file || projectRef.current.captions.length === 0) {
-        showToast(
+        const msg =
           lang === 'tr'
             ? 'Konuşmacı ayrımı için sesli medya ve transkript gerekli.'
-            : 'Audio media and transcript required for speaker diarization.'
-        );
-        return;
+            : 'Audio media and transcript required for speaker diarization.';
+        showToast(msg);
+        return msg;
       }
       setIsDiarizing(true);
       try {
@@ -6799,13 +6801,18 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           captions: res.words,
           speakers: res.speakers,
         }));
-        showToast(
+        const msg =
           lang === 'tr'
             ? `${res.speakers.length} konuşmacı ayrıştırıldı (ses tınısı & otomatik ses ataması hazır).`
-            : `Separated ${res.speakers.length} speaker(s) with automatic voice assignment.`
-        );
-      } catch {
-        showToast(lang === 'tr' ? 'Konuşmacı ayrımı başarısız oldu.' : 'Speaker diarization failed.');
+            : `Separated ${res.speakers.length} speaker(s) with automatic voice assignment.`;
+        showToast(msg);
+        return msg;
+      } catch (err) {
+        const msg =
+          (lang === 'tr' ? 'Konuşmacı ayrımı başarısız oldu' : 'Speaker diarization failed') +
+          (err instanceof Error && err.message ? `: ${err.message}` : '.');
+        showToast(msg);
+        return msg;
       } finally {
         setIsDiarizing(false);
       }

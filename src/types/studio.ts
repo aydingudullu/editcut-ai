@@ -761,6 +761,7 @@ export interface MagicAction {
   targetWords?: string[];
   thresholdDb?: number;
   textContent?: string;
+  speakerCount?: number;
   subtext?: string;
   fontSize?: number;
   textColor?: string;
