@@ -29,7 +29,7 @@ import { formatTimecode } from '../engine/harfiyenEngine';
 import {
   HARFIYEN_MODEL_SPECS,
   SUPPORTED_LANGUAGES,
-} from '../engine/localModelEngine';
+} from '../engine/localModelCatalog';
 
 interface MediaHarfiyenPanelProps {
   lang: Language;

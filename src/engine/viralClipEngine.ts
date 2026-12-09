@@ -12,7 +12,6 @@ import {
   ViralMixMode,
 } from '../types/studio';
 import { HARFIYEN_CAPTION_THEMES } from './trailerTemplateEngine';
-import { resampleTo16kMonoFloat32 } from './localModelEngine';
 
 export interface ViralPreferenceWeights {
   loudnessW: number;
@@ -311,6 +310,8 @@ export async function detectAudioViralCandidates(
     );
   }
 
+  // Loaded on demand so the local ASR engine stays out of the initial bundle.
+  const { resampleTo16kMonoFloat32 } = await import('./localModelEngine');
   const { pcm, duration: fullDur } = await resampleTo16kMonoFloat32(blob, {
     cacheKey: asset.id,
     fallbackUrl: asset.url,

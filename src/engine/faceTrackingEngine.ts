@@ -1,4 +1,17 @@
-import { FaceDetector, FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import type { FaceDetector, FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+
+// MediaPipe (~150 KB JS) is only needed when a face-tracking scan runs, so it is
+// loaded on demand instead of being part of the initial bundle.
+let mediaPipeModulePromise: Promise<typeof import('@mediapipe/tasks-vision')> | null = null;
+function loadMediaPipeVision() {
+  if (!mediaPipeModulePromise) {
+    mediaPipeModulePromise = import('@mediapipe/tasks-vision').catch((err) => {
+      mediaPipeModulePromise = null;
+      throw err;
+    });
+  }
+  return mediaPipeModulePromise;
+}
 import {
   AspectRatio,
   CameraSmoothingParams,
@@ -460,10 +473,12 @@ function withSuppressedTfliteInfoLogsSync<T>(fn: () => T): T {
 
 async function getVisionWasm() {
   if (!cachedVisionWasmPromise) {
-    cachedVisionWasmPromise = FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_ROOT).catch((err) => {
-      cachedVisionWasmPromise = null;
-      throw err;
-    });
+    cachedVisionWasmPromise = loadMediaPipeVision()
+      .then(({ FilesetResolver }) => FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_ROOT))
+      .catch((err) => {
+        cachedVisionWasmPromise = null;
+        throw err;
+      });
   }
   return cachedVisionWasmPromise;
 }
@@ -478,6 +493,7 @@ async function getMediaPipeFaceLandmarker(
     try {
       onProgress?.(0.03, 'MediaPipe FaceLandmarker (dudak & konuşmacı) yükleniyor...');
       const vision = await getVisionWasm();
+      const { FaceLandmarker } = await loadMediaPipeVision();
 
       const tryCreate = async (delegate: 'GPU' | 'CPU') =>
         await FaceLandmarker.createFromOptions(vision, {
@@ -523,6 +539,7 @@ async function getMediaPipeFaceDetector(
     try {
       onProgress?.(0.05, 'MediaPipe BlazeFace sinirsel yüz modeli yükleniyor...');
       const vision = await getVisionWasm();
+      const { FaceDetector } = await loadMediaPipeVision();
 
       const tryCreate = async (delegate: 'GPU' | 'CPU') => {
         return await FaceDetector.createFromOptions(vision, {

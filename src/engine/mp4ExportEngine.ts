@@ -1,4 +1,3 @@
-import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import {
   AspectRatio,
   CropFrame,
@@ -81,6 +80,8 @@ export async function exportVideoWithWebCodecsMp4(params: {
   const canEncodeAudio =
     typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined';
 
+  // mp4-muxer is only needed while exporting, so it is loaded on demand.
+  const { Muxer, ArrayBufferTarget } = await import('mp4-muxer');
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,

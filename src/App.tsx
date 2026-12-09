@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioWaveform,
   Camera,
@@ -139,16 +139,16 @@ import {
   renderStudioFrame,
 } from './engine/compositor';
 import {
-  cacheDecodedAudioBuffer16k,
-  clearLoadedPipelines,
-  detectSpeechSegmentsFromPcm,
   groupCaptionWordsIntoPhrases,
   HARFIYEN_MODEL_SPECS,
   redistributeTranslatedPhrasesToWords,
-  resampleTo16kMonoFloat32,
-  transcribeWithLocalOnnxModel,
-  translateCaptionsWithLocalOnnx,
-} from './engine/localModelEngine';
+} from './engine/localModelCatalog';
+import {
+  loadLocalModelEngine,
+  loadMatchHighlightAnalyzer,
+  loadStoryEditAnalyzer,
+  loadTranscriptDubbingEngine,
+} from './engine/lazyEngines';
 import { parseCubeLut } from './engine/cubeLutEngine';
 import {
   applyViralClipToProject,
@@ -189,12 +189,7 @@ import {
   detectVisualSceneCuts,
   requestScoreboardOcrBatch,
 } from './engine/directorOcrEngine';
-import {
-  buildDataDrivenMatchHighlightPlan,
-  resolveBestMatchCaptions,
-  runMatchHighlightAnalyzer,
-} from './engine/matchHighlightAnalyzer';
-import { buildDataDrivenStoryEditPlan } from './engine/storyEditAnalyzer';
+import { resolveBestMatchCaptions } from './engine/matchCaptions';
 import {
   callOllamaDirectJson,
   discoverOllamaModels,
@@ -205,152 +200,28 @@ import { CapCutLeftWorkspace } from './components/CapCutLeftWorkspace';
 import { PromptEditHistoryItem } from './components/PromptEditDrawer';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
-import { ExportModal, MagicModal } from './components/StudioModals';
-import { SettingsModal, SettingsTab } from './components/SettingsModal';
-import { DirectorGenerateParams, TrailerStudioModal } from './components/TrailerStudioModal';
+import type { SettingsTab } from './components/SettingsModal';
+import type { DirectorGenerateParams } from './components/TrailerStudioModal';
 import {
+  ExportModal,
+  MagicModal,
+  prefetchModalChunks,
+  SettingsModal,
+  TrailerStudioModal,
+} from './components/lazyModals';
+import { useOpenedOnce } from './hooks/useOpenedOnce';
+import type {
   DubbingProgress,
   DubProviderStatusInfo,
   DubSynthesisOptions,
   OriginalAudioHandling,
-  synthesizeTimeAlignedTranscriptDub,
 } from './engine/transcriptDubbingEngine';
 import { clearDynamicFilmstripCache, extractVideoFilmstrip } from './engine/filmstripEngine';
 import { t } from './i18n/translations';
 
-const INITIAL_TRACKS: TimelineTrack[] = [
-  { id: 'V2', name: 'Overlay', type: 'video', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
-  { id: 'V1', name: 'Video', type: 'video', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
-  { id: 'A1', name: 'Ses 1', type: 'audio', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
-  { id: 'A2', name: 'Müzik', type: 'audio', muted: false, solo: false, locked: false, hidden: false, volume: 0.75, pan: 0 },
-  { id: 'T1', name: 'Transkript', type: 'caption', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
-  { id: 'T2', name: 'Çeviri', type: 'translation', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
-];
-
-function createEmptyProject(lang: Language): ProjectState {
-  return {
-    id: `proj_${Date.now()}`,
-    name: lang === 'tr' ? 'Adsız Proje' : 'Untitled Project',
-    aspectRatio: '16:9',
-    cropFrame: { ...DEFAULT_CROP_FRAME },
-    fps: 30,
-    targetLufs: -14,
-    tracks: INITIAL_TRACKS.map((tr) => ({ ...tr })),
-    clips: [],
-    markers: [],
-    inOut: { inPoint: null, outPoint: null },
-    beatTimes: [],
-    detectedBpm: null,
-    captions: [],
-    translatedCaptions: [],
-    speakers: [],
-    captionStyle: { ...DEFAULT_CAPTION_STYLE },
-    logoOverlay: undefined,
-    customFonts: [],
-    customLuts: [],
-    directorSceneCuts: [],
-    updatedAt: Date.now(),
-  };
-}
-
-function normalizeLoadedProject(raw: Partial<ProjectState>, lang: Language): ProjectState {
-  const base = createEmptyProject(lang);
-  const loadedTracks: TimelineTrack[] =
-    Array.isArray(raw.tracks) && raw.tracks.length > 0
-      ? raw.tracks.map((tr) =>
-          tr.id === 'C1' && tr.type === 'caption'
-            ? { ...tr, id: 'T1', name: 'Transkript' }
-            : { ...tr }
-        )
-      : base.tracks;
-  if (!loadedTracks.some((tr) => tr.type === 'translation')) {
-    loadedTracks.push({
-      id: 'T2',
-      name: lang === 'tr' ? 'Çeviri' : 'Translation',
-      type: 'translation',
-      muted: false,
-      solo: false,
-      locked: false,
-      hidden: false,
-      volume: 1,
-      pan: 0,
-    });
-  }
-  return {
-    ...base,
-    ...raw,
-    cropFrame: {
-      ...DEFAULT_CROP_FRAME,
-      ...(raw.cropFrame ?? {}),
-      smoothingParams: {
-        ...SMOOTHING_PRESET_PARAMS[raw.cropFrame?.trackingSmoothing ?? 'balanced'],
-        ...(raw.cropFrame?.smoothingParams ?? {}),
-      },
-      focalTrack: Array.isArray(raw.cropFrame?.focalTrack) ? raw.cropFrame!.focalTrack : [],
-      rawFocalTrack: Array.isArray(raw.cropFrame?.rawFocalTrack)
-        ? raw.cropFrame!.rawFocalTrack
-        : undefined,
-    },
-    inOut: { inPoint: raw.inOut?.inPoint ?? null, outPoint: raw.inOut?.outPoint ?? null },
-    markers: Array.isArray(raw.markers) ? raw.markers : [],
-    beatTimes: Array.isArray(raw.beatTimes) ? raw.beatTimes : [],
-    detectedBpm: typeof raw.detectedBpm === 'number' ? raw.detectedBpm : null,
-    customFonts: Array.isArray(raw.customFonts) ? raw.customFonts : [],
-    customLuts: Array.isArray(raw.customLuts) ? raw.customLuts : [],
-    captionStyle: {
-      ...DEFAULT_CAPTION_STYLE,
-      ...(raw.captionStyle ?? {}),
-      customProfanity: Array.isArray(raw.captionStyle?.customProfanity)
-        ? raw.captionStyle!.customProfanity
-        : [],
-    },
-    tracks: loadedTracks,
-    clips: Array.isArray(raw.clips) ? raw.clips : [],
-    captions: Array.isArray(raw.captions) ? raw.captions : [],
-    translatedCaptions: Array.isArray(raw.translatedCaptions) ? raw.translatedCaptions : [],
-    speakers: Array.isArray(raw.speakers) ? raw.speakers : [],
-    logoOverlay: raw.logoOverlay,
-    matchScorebug: raw.matchScorebug,
-    directorSceneCuts: Array.isArray(raw.directorSceneCuts) ? raw.directorSceneCuts : [],
-  };
-}
-
-function formatKeyEventCombo(e: KeyboardEvent): string {
-  const parts: string[] = [];
-  if (e.ctrlKey || e.metaKey) parts.push('Ctrl');
-  if (e.shiftKey) parts.push('Shift');
-  if (e.altKey) parts.push('Alt');
-  const k = e.key === ' ' ? 'Space' : e.key.length === 1 ? e.key.toLowerCase() : e.key;
-  if (!['Control', 'Meta', 'Shift', 'Alt'].includes(k)) {
-    parts.push(k);
-  }
-  return parts.join('+');
-}
-
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-}
-
-interface SpeechRecognitionResultLike {
-  isFinal: boolean;
-  0: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: ArrayLike<SpeechRecognitionResultLike>;
-}
-
-interface SpeechRecognitionLike {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((ev: { error: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
+import { createEmptyProject, normalizeLoadedProject } from './app/projectFactory';
+import { formatKeyEventCombo } from './app/keyboard';
+import type { SpeechRecognitionEventLike, SpeechRecognitionLike } from './app/speechRecognition';
 
 export default function App() {
   const [lang, setLang] = useState<Language>('tr');
@@ -400,6 +271,14 @@ export default function App() {
   const [trailerOpen, setTrailerOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Lazily-loaded modals mount on first open and then stay mounted (same state behaviour as before).
+  const magicOpenMounted = useOpenedOnce(magicOpen);
+  const trailerOpenMounted = useOpenedOnce(trailerOpen);
+  const exportOpenMounted = useOpenedOnce(exportOpen);
+  const settingsOpenMounted = useOpenedOnce(settingsOpen);
+  useEffect(() => {
+    prefetchModalChunks();
+  }, []);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('models');
 
   // Full-Transcript Time-Aligned AI Dubbing States
@@ -680,7 +559,7 @@ export default function App() {
   const handleChangeComputeDevice = useCallback(
     (mode: ComputeDeviceMode) => {
       handleUpdateSettings({ computeDevice: mode });
-      clearLoadedPipelines();
+      void loadLocalModelEngine().then((engine) => engine.clearLoadedPipelines());
       setComputeMenuOpen(false);
       const label =
         mode === 'webgpu'
@@ -1072,7 +951,7 @@ export default function App() {
           mediaElementsRef.current.set(id, video);
           const { peaks, audioBuffer: importedVideoAudio } = await extractWaveformPeaks(file, 64);
           if (importedVideoAudio) {
-            cacheDecodedAudioBuffer16k(id, importedVideoAudio, url);
+            (await loadLocalModelEngine()).cacheDecodedAudioBuffer16k(id, importedVideoAudio, url);
           }
           if (peaks.some((p) => p > 0.004)) {
             const linkedAudio = new Audio(url);
@@ -1100,7 +979,7 @@ export default function App() {
           audioElementsRef.current.set(id, audio);
           const { peaks, duration, audioBuffer: importedAudioBuf } = await extractWaveformPeaks(file, 96);
           if (importedAudioBuf) {
-            cacheDecodedAudioBuffer16k(id, importedAudioBuf, url);
+            (await loadLocalModelEngine()).cacheDecodedAudioBuffer16k(id, importedAudioBuf, url);
           }
           added.push({
             id,
@@ -3256,7 +3135,7 @@ export default function App() {
     setOcrError(null);
     try {
       const bestCaps = resolveBestMatchCaptions(proj.captions, assets);
-      const res = await runMatchHighlightAnalyzer({
+      const res = await (await loadMatchHighlightAnalyzer()).runMatchHighlightAnalyzer({
         videoClip,
         asset,
         captions: bestCaps,
@@ -3533,7 +3412,7 @@ export default function App() {
               ? 'Sol üst skorboard OCR ve AI transkript ile tüm goller ve pozisyonlar analiz ediliyor...'
               : 'Analyzing top-left scoreboard OCR & AI transcript for all goals and key plays...'
           );
-          const result = await buildDataDrivenMatchHighlightPlan({
+          const result = await (await loadMatchHighlightAnalyzer()).buildDataDrivenMatchHighlightPlan({
             assets,
             v1Clips: curProj.clips.filter((c) => c.trackId === 'V1'),
             captions: curProj.captions,
@@ -3638,7 +3517,7 @@ export default function App() {
           const resolvedPacing =
             act.pacing === 'cinematic' ? 'slow' : (act.pacing ?? 'balanced');
           const bestCaptions = resolveBestMatchCaptions(curProj.captions, assets);
-          const plan = await buildDataDrivenStoryEditPlan({
+          const plan = await (await loadStoryEditAnalyzer()).buildDataDrivenStoryEditPlan({
             templateId: tplId,
             prompt: act.prompt || '',
             targetDurationSec: targetDur,
@@ -4517,7 +4396,7 @@ export default function App() {
         let prevEnd = timelineStart;
 
         if (resolved.file) {
-          const { pcm: pcm16k } = await resampleTo16kMonoFloat32(resolved.file, {
+          const { pcm: pcm16k } = await (await loadLocalModelEngine()).resampleTo16kMonoFloat32(resolved.file, {
             startSec: resolved.sourceOffset,
             durationSec: resolved.duration * clipSpeed,
             cacheKey: resolved.asset?.id,
@@ -4538,7 +4417,7 @@ export default function App() {
 
               const chunkOffsetSec = startSample / SR;
               const encoded = encodePcm16kToWavBase64(slicePcm, CHUNK_SEC + 5);
-              const speechSegments = detectSpeechSegmentsFromPcm(
+              const speechSegments = (await loadLocalModelEngine()).detectSpeechSegmentsFromPcm(
                 slicePcm,
                 SR,
                 22
@@ -4766,7 +4645,7 @@ export default function App() {
       );
 
       try {
-        const words = await transcribeWithLocalOnnxModel({
+        const words = await (await loadLocalModelEngine()).transcribeWithLocalOnnxModel({
           modelId: settings.selectedModel,
           audioBlob: resolved.file,
           cacheKey: resolved.asset?.id,
@@ -4928,7 +4807,7 @@ export default function App() {
           projectRef.current.captionStyle.customProfanity
         );
       } else {
-        translatedWords = await translateCaptionsWithLocalOnnx({
+        translatedWords = await (await loadLocalModelEngine()).translateCaptionsWithLocalOnnx({
           modelId: settings.translationModel,
           words: currentCaptions,
           sourceLang: settings.transcriptionLang,
@@ -5151,7 +5030,7 @@ export default function App() {
             return mid >= segment.startTime - 0.12 && mid <= segment.endTime + 0.12;
           });
           if (sliceWords.length > 0) {
-            const localRes = await translateCaptionsWithLocalOnnx({
+            const localRes = await (await loadLocalModelEngine()).translateCaptionsWithLocalOnnx({
               modelId: settings.translationModel,
               words: sliceWords,
               sourceLang,
@@ -5585,7 +5464,7 @@ export default function App() {
       });
 
       try {
-        const result = await synthesizeTimeAlignedTranscriptDub({
+        const result = await (await loadTranscriptDubbingEngine()).synthesizeTimeAlignedTranscriptDub({
           ...opts,
           words,
           speakers: projectRef.current.speakers ?? [],
@@ -5799,7 +5678,7 @@ export default function App() {
         // For Match Highlights in AI Director modal, ALWAYS use our full 4-stage Top-Left Scoreboard OCR + Full Transcript Analyzer!
         if (params.templateId === 'match_highlights') {
           const curProj = projectRef.current;
-          const result = await buildDataDrivenMatchHighlightPlan({
+          const result = await (await loadMatchHighlightAnalyzer()).buildDataDrivenMatchHighlightPlan({
             assets,
             v1Clips: curProj.clips.filter((c) => c.trackId === 'V1'),
             captions: curProj.captions,
@@ -10643,260 +10522,276 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       />
 
       {/* Studio Modals */}
-      <MagicModal
-        lang={lang}
-        isOpen={magicOpen}
-        onClose={() => setMagicOpen(false)}
-        activeProvider={settings.aiProvider}
-        aiProviders={aiProviders}
-        onSelectProvider={(id: AiProviderId) => handleUpdateSettings({ aiProvider: id })}
-        ollamaModel={settings.ollamaModel}
-        onSelectOllamaModel={(model) => handleUpdateSettings({ ollamaModel: model })}
-        ollamaBaseUrl={settings.ollamaBaseUrl}
-        onChangeOllamaBaseUrl={(url) => handleUpdateSettings({ ollamaBaseUrl: url })}
-        ollamaModels={ollamaModels}
-        ollamaReachable={ollamaReachable}
-        ollamaVia={ollamaVia}
-        isLoadingOllamaModels={isLoadingOllamaModels}
-        onRefreshOllamaModels={handleManualRefreshOllama}
-        isApplying={isMagicApplying}
-        lastSummary={magicSummary}
-        lastError={magicError}
-        onRunGemini={handleRunMagicGemini}
-        onRunLocal={handleRunMagicLocal}
-      />
+      {magicOpenMounted && (
+        <Suspense fallback={null}>
+        <MagicModal
+          lang={lang}
+          isOpen={magicOpen}
+          onClose={() => setMagicOpen(false)}
+          activeProvider={settings.aiProvider}
+          aiProviders={aiProviders}
+          onSelectProvider={(id: AiProviderId) => handleUpdateSettings({ aiProvider: id })}
+          ollamaModel={settings.ollamaModel}
+          onSelectOllamaModel={(model) => handleUpdateSettings({ ollamaModel: model })}
+          ollamaBaseUrl={settings.ollamaBaseUrl}
+          onChangeOllamaBaseUrl={(url) => handleUpdateSettings({ ollamaBaseUrl: url })}
+          ollamaModels={ollamaModels}
+          ollamaReachable={ollamaReachable}
+          ollamaVia={ollamaVia}
+          isLoadingOllamaModels={isLoadingOllamaModels}
+          onRefreshOllamaModels={handleManualRefreshOllama}
+          isApplying={isMagicApplying}
+          lastSummary={magicSummary}
+          lastError={magicError}
+          onRunGemini={handleRunMagicGemini}
+          onRunLocal={handleRunMagicLocal}
+        />
+        </Suspense>
+      )}
 
-      <TrailerStudioModal
-        lang={lang}
-        isOpen={trailerOpen}
-        onClose={() => setTrailerOpen(false)}
-        activeProvider={settings.aiProvider}
-        aiProviders={aiProviders}
-        onSelectProvider={(id: AiProviderId) => handleUpdateSettings({ aiProvider: id })}
-        ollamaModel={settings.ollamaModel}
-        onSelectOllamaModel={(model) => handleUpdateSettings({ ollamaModel: model })}
-        ollamaBaseUrl={settings.ollamaBaseUrl}
-        onChangeOllamaBaseUrl={(url) => handleUpdateSettings({ ollamaBaseUrl: url })}
-        ollamaModels={ollamaModels}
-        ollamaReachable={ollamaReachable}
-        ollamaVia={ollamaVia}
-        isLoadingOllamaModels={isLoadingOllamaModels}
-        onRefreshOllamaModels={handleManualRefreshOllama}
-        sceneAnalyses={sceneAnalyses}
-        isAnalyzingVideo={isAnalyzingVideo}
-        onAnalyzeVideo={(mode) => void handleAnalyzeVideo(mode)}
-        generatedPlan={generatedPlan}
-        isGeneratingPlan={isGeneratingPlan}
-        directorError={directorError}
-        onGeneratePlan={(params, useLocalOnly) =>
-          void handleGenerateAutoEditPlan(params, useLocalOnly)
-        }
-        onApplyPlan={handleApplyAutoEditPlan}
-        assets={assets}
-        viralCandidates={viralCandidates}
-        isScanningViral={isScanningViral}
-        viralScanProgress={viralScanProgress}
-        viralScanStage={viralScanStage}
-        viralError={viralError}
-        viralRatingsCount={viralRatingsCount}
-        onScanViralClips={(opts) => void handleScanViralClips(opts)}
-        onRateViralClip={handleRateViralClip}
-        onUpdateViralHook={handleUpdateViralHook}
-        onApplyViralClip={handleApplyViralClip}
-        onBuildViralReel={handleBuildViralReel}
-        onPreviewSeek={(sec) => {
-          handleSeek(sec);
-          setTrailerOpen(false);
-        }}
-      />
-
-      <ExportModal
-        lang={lang}
-        isOpen={exportOpen}
-        onClose={() => setExportOpen(false)}
-        project={project}
-        capabilities={capabilities}
-        isRendering={isRendering}
-        renderProgress={renderProgress}
-        renderStage={renderStage}
-        sourceLangCode={settings.transcriptionLang}
-        translationLangCode={settings.targetTranslationLang}
-        onExportVideo={handleExportVideo}
-        onExportAudioWav={handleExportAudioWav}
-        onExportFramePng={handleExportFramePng}
-        onExportSrt={async (channel) => {
-          const baseName = project.name.replace(/\s+/g, '_');
-          const trTag = settings.targetTranslationLang || 'ceviri';
-          const srt =
-            channel === 'dual'
-              ? exportDualSubtitles(
-                  project.captions,
-                  project.translatedCaptions,
-                  'srt',
-                  project.captionStyle.wordsPerLine,
-                  project.captionStyle.censorMode,
-                  project.speakers
-                )
-              : exportToSRT(
-                  channel === 'translation' ? project.translatedCaptions : project.captions,
-                  project.captionStyle.wordsPerLine,
-                  project.captionStyle.censorMode,
-                  project.speakers
-                );
-          const suffix =
-            channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
-          await saveBlobToDisk(
-            new Blob([srt], { type: 'text/plain;charset=utf-8' }),
-            `${baseName}${suffix}.srt`,
-            'text/plain'
-          );
-          showToast(
-            channel === 'translation'
-              ? lang === 'tr'
-                ? `Çeviri SRT (${trTag.toUpperCase()}) dışa aktarıldı.`
-                : `Translation SRT (${trTag.toUpperCase()}) exported.`
-              : channel === 'dual'
-                ? lang === 'tr'
-                  ? 'Çift dil SRT dışa aktarıldı.'
-                  : 'Bilingual SRT exported.'
-                : lang === 'tr'
-                  ? 'Transkript SRT dışa aktarıldı.'
-                  : 'Transcript SRT exported.'
-          );
-        }}
-        onExportVtt={async (channel) => {
-          const baseName = project.name.replace(/\s+/g, '_');
-          const trTag = settings.targetTranslationLang || 'ceviri';
-          const vtt =
-            channel === 'dual'
-              ? exportDualSubtitles(
-                  project.captions,
-                  project.translatedCaptions,
-                  'vtt',
-                  project.captionStyle.wordsPerLine,
-                  project.captionStyle.censorMode,
-                  project.speakers
-                )
-              : exportToVTT(
-                  channel === 'translation' ? project.translatedCaptions : project.captions,
-                  project.captionStyle.wordsPerLine,
-                  project.captionStyle.censorMode,
-                  project.speakers
-                );
-          const suffix =
-            channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
-          await saveBlobToDisk(
-            new Blob([vtt], { type: 'text/vtt;charset=utf-8' }),
-            `${baseName}${suffix}.vtt`,
-            'text/vtt'
-          );
-          showToast(
-            channel === 'translation'
-              ? lang === 'tr'
-                ? `Çeviri WebVTT (${trTag.toUpperCase()}) dışa aktarıldı.`
-                : `Translation WebVTT (${trTag.toUpperCase()}) exported.`
-              : channel === 'dual'
-                ? lang === 'tr'
-                  ? 'Çift dil WebVTT dışa aktarıldı.'
-                  : 'Bilingual WebVTT exported.'
-                : lang === 'tr'
-                  ? 'Transkript WebVTT dışa aktarıldı.'
-                  : 'Transcript WebVTT exported.'
-          );
-        }}
-        onExportTxt={async (channel) => {
-          const baseName = project.name.replace(/\s+/g, '_');
-          const trTag = settings.targetTranslationLang || 'ceviri';
-          const txt =
-            channel === 'dual'
-              ? exportDualSubtitles(
-                  project.captions,
-                  project.translatedCaptions,
-                  'txt',
-                  project.captionStyle.wordsPerLine,
-                  project.captionStyle.censorMode,
-                  project.speakers
-                )
-              : exportToPlainText(
-                  channel === 'translation' ? project.translatedCaptions : project.captions,
-                  project.captionStyle.censorMode,
-                  project.speakers
-                );
-          const suffix =
-            channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
-          await saveBlobToDisk(
-            new Blob([txt], { type: 'text/plain;charset=utf-8' }),
-            `${baseName}${suffix}.txt`,
-            'text/plain'
-          );
-          showToast(
-            channel === 'translation'
-              ? lang === 'tr'
-                ? `Çeviri TXT (${trTag.toUpperCase()}) dışa aktarıldı.`
-                : `Translation TXT (${trTag.toUpperCase()}) exported.`
-              : channel === 'dual'
-                ? lang === 'tr'
-                  ? 'Çift dil TXT dışa aktarıldı.'
-                  : 'Bilingual TXT exported.'
-                : lang === 'tr'
-                  ? 'Transkript TXT dışa aktarıldı.'
-                  : 'Transcript TXT exported.'
-          );
-        }}
-        onExportFcpxml={() => void handleExportFcpxml()}
-        onExportPremiereXml={() => void handleExportPremiereXml()}
-        onExportProjectJson={async () => {
-          await saveBlobToDisk(
-            new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' }),
-            `${project.name.replace(/\s+/g, '_')}.editroom.json`,
-            'application/json'
-          );
-          showToast(lang === 'tr' ? 'Proje paketi indirildi.' : 'Project bundle exported.');
-        }}
-        onImportProjectJson={async (file) => {
-          try {
-            const text = await file.text();
-            const parsed = JSON.parse(text) as Partial<ProjectState>;
-            if (parsed && Array.isArray(parsed.tracks)) {
-              commitProject(() => normalizeLoadedProject(parsed, lang));
-              showToast(lang === 'tr' ? 'Proje yüklendi.' : 'Project imported.');
-              setExportOpen(false);
-            }
-          } catch {
-            showToast(lang === 'tr' ? 'Geçersiz proje dosyası.' : 'Invalid project JSON file.');
+      {trailerOpenMounted && (
+        <Suspense fallback={null}>
+        <TrailerStudioModal
+          lang={lang}
+          isOpen={trailerOpen}
+          onClose={() => setTrailerOpen(false)}
+          activeProvider={settings.aiProvider}
+          aiProviders={aiProviders}
+          onSelectProvider={(id: AiProviderId) => handleUpdateSettings({ aiProvider: id })}
+          ollamaModel={settings.ollamaModel}
+          onSelectOllamaModel={(model) => handleUpdateSettings({ ollamaModel: model })}
+          ollamaBaseUrl={settings.ollamaBaseUrl}
+          onChangeOllamaBaseUrl={(url) => handleUpdateSettings({ ollamaBaseUrl: url })}
+          ollamaModels={ollamaModels}
+          ollamaReachable={ollamaReachable}
+          ollamaVia={ollamaVia}
+          isLoadingOllamaModels={isLoadingOllamaModels}
+          onRefreshOllamaModels={handleManualRefreshOllama}
+          sceneAnalyses={sceneAnalyses}
+          isAnalyzingVideo={isAnalyzingVideo}
+          onAnalyzeVideo={(mode) => void handleAnalyzeVideo(mode)}
+          generatedPlan={generatedPlan}
+          isGeneratingPlan={isGeneratingPlan}
+          directorError={directorError}
+          onGeneratePlan={(params, useLocalOnly) =>
+            void handleGenerateAutoEditPlan(params, useLocalOnly)
           }
-        }}
-      />
+          onApplyPlan={handleApplyAutoEditPlan}
+          assets={assets}
+          viralCandidates={viralCandidates}
+          isScanningViral={isScanningViral}
+          viralScanProgress={viralScanProgress}
+          viralScanStage={viralScanStage}
+          viralError={viralError}
+          viralRatingsCount={viralRatingsCount}
+          onScanViralClips={(opts) => void handleScanViralClips(opts)}
+          onRateViralClip={handleRateViralClip}
+          onUpdateViralHook={handleUpdateViralHook}
+          onApplyViralClip={handleApplyViralClip}
+          onBuildViralReel={handleBuildViralReel}
+          onPreviewSeek={(sec) => {
+            handleSeek(sec);
+            setTrailerOpen(false);
+          }}
+        />
+        </Suspense>
+      )}
 
-      <SettingsModal
-        lang={lang}
-        isOpen={settingsOpen}
-        initialTab={settingsInitialTab}
-        onClose={() => setSettingsOpen(false)}
-        settings={settings}
-        onUpdateSettings={handleUpdateSettings}
-        onChangeComputeDevice={handleChangeComputeDevice}
-        gpuAdapterLabel={settings.computeDevice === 'wasm' ? 'WASM (CPU)' : gpuAdapterLabel}
-        gpuAvailable={gpuAvailable}
-        capabilities={capabilities}
-        aiProviders={aiProviders}
-        onRefreshProviders={refreshAiProviders}
-        ollamaModels={ollamaModels}
-        ollamaReachable={ollamaReachable}
-        ollamaVia={ollamaVia}
-        isLoadingOllamaModels={isLoadingOllamaModels}
-        onRefreshOllamaModels={handleManualRefreshOllama}
-        savedProjects={savedProjects}
-        onLoadProject={(proj) => {
-          commitProject(() => normalizeLoadedProject(proj, lang));
-          showToast(lang === 'tr' ? `Proje açıldı: ${proj.name}` : `Loaded: ${proj.name}`);
-        }}
-        onDeleteSavedProject={async (id) => {
-          await deleteLocalProject(id);
-          const list = await listLocalProjects();
-          setSavedProjects(list.map((r) => normalizeLoadedProject(r, lang)));
-        }}
-      />
+      {exportOpenMounted && (
+        <Suspense fallback={null}>
+        <ExportModal
+          lang={lang}
+          isOpen={exportOpen}
+          onClose={() => setExportOpen(false)}
+          project={project}
+          capabilities={capabilities}
+          isRendering={isRendering}
+          renderProgress={renderProgress}
+          renderStage={renderStage}
+          sourceLangCode={settings.transcriptionLang}
+          translationLangCode={settings.targetTranslationLang}
+          onExportVideo={handleExportVideo}
+          onExportAudioWav={handleExportAudioWav}
+          onExportFramePng={handleExportFramePng}
+          onExportSrt={async (channel) => {
+            const baseName = project.name.replace(/\s+/g, '_');
+            const trTag = settings.targetTranslationLang || 'ceviri';
+            const srt =
+              channel === 'dual'
+                ? exportDualSubtitles(
+                    project.captions,
+                    project.translatedCaptions,
+                    'srt',
+                    project.captionStyle.wordsPerLine,
+                    project.captionStyle.censorMode,
+                    project.speakers
+                  )
+                : exportToSRT(
+                    channel === 'translation' ? project.translatedCaptions : project.captions,
+                    project.captionStyle.wordsPerLine,
+                    project.captionStyle.censorMode,
+                    project.speakers
+                  );
+            const suffix =
+              channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
+            await saveBlobToDisk(
+              new Blob([srt], { type: 'text/plain;charset=utf-8' }),
+              `${baseName}${suffix}.srt`,
+              'text/plain'
+            );
+            showToast(
+              channel === 'translation'
+                ? lang === 'tr'
+                  ? `Çeviri SRT (${trTag.toUpperCase()}) dışa aktarıldı.`
+                  : `Translation SRT (${trTag.toUpperCase()}) exported.`
+                : channel === 'dual'
+                  ? lang === 'tr'
+                    ? 'Çift dil SRT dışa aktarıldı.'
+                    : 'Bilingual SRT exported.'
+                  : lang === 'tr'
+                    ? 'Transkript SRT dışa aktarıldı.'
+                    : 'Transcript SRT exported.'
+            );
+          }}
+          onExportVtt={async (channel) => {
+            const baseName = project.name.replace(/\s+/g, '_');
+            const trTag = settings.targetTranslationLang || 'ceviri';
+            const vtt =
+              channel === 'dual'
+                ? exportDualSubtitles(
+                    project.captions,
+                    project.translatedCaptions,
+                    'vtt',
+                    project.captionStyle.wordsPerLine,
+                    project.captionStyle.censorMode,
+                    project.speakers
+                  )
+                : exportToVTT(
+                    channel === 'translation' ? project.translatedCaptions : project.captions,
+                    project.captionStyle.wordsPerLine,
+                    project.captionStyle.censorMode,
+                    project.speakers
+                  );
+            const suffix =
+              channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
+            await saveBlobToDisk(
+              new Blob([vtt], { type: 'text/vtt;charset=utf-8' }),
+              `${baseName}${suffix}.vtt`,
+              'text/vtt'
+            );
+            showToast(
+              channel === 'translation'
+                ? lang === 'tr'
+                  ? `Çeviri WebVTT (${trTag.toUpperCase()}) dışa aktarıldı.`
+                  : `Translation WebVTT (${trTag.toUpperCase()}) exported.`
+                : channel === 'dual'
+                  ? lang === 'tr'
+                    ? 'Çift dil WebVTT dışa aktarıldı.'
+                    : 'Bilingual WebVTT exported.'
+                  : lang === 'tr'
+                    ? 'Transkript WebVTT dışa aktarıldı.'
+                    : 'Transcript WebVTT exported.'
+            );
+          }}
+          onExportTxt={async (channel) => {
+            const baseName = project.name.replace(/\s+/g, '_');
+            const trTag = settings.targetTranslationLang || 'ceviri';
+            const txt =
+              channel === 'dual'
+                ? exportDualSubtitles(
+                    project.captions,
+                    project.translatedCaptions,
+                    'txt',
+                    project.captionStyle.wordsPerLine,
+                    project.captionStyle.censorMode,
+                    project.speakers
+                  )
+                : exportToPlainText(
+                    channel === 'translation' ? project.translatedCaptions : project.captions,
+                    project.captionStyle.censorMode,
+                    project.speakers
+                  );
+            const suffix =
+              channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
+            await saveBlobToDisk(
+              new Blob([txt], { type: 'text/plain;charset=utf-8' }),
+              `${baseName}${suffix}.txt`,
+              'text/plain'
+            );
+            showToast(
+              channel === 'translation'
+                ? lang === 'tr'
+                  ? `Çeviri TXT (${trTag.toUpperCase()}) dışa aktarıldı.`
+                  : `Translation TXT (${trTag.toUpperCase()}) exported.`
+                : channel === 'dual'
+                  ? lang === 'tr'
+                    ? 'Çift dil TXT dışa aktarıldı.'
+                    : 'Bilingual TXT exported.'
+                  : lang === 'tr'
+                    ? 'Transkript TXT dışa aktarıldı.'
+                    : 'Transcript TXT exported.'
+            );
+          }}
+          onExportFcpxml={() => void handleExportFcpxml()}
+          onExportPremiereXml={() => void handleExportPremiereXml()}
+          onExportProjectJson={async () => {
+            await saveBlobToDisk(
+              new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' }),
+              `${project.name.replace(/\s+/g, '_')}.editroom.json`,
+              'application/json'
+            );
+            showToast(lang === 'tr' ? 'Proje paketi indirildi.' : 'Project bundle exported.');
+          }}
+          onImportProjectJson={async (file) => {
+            try {
+              const text = await file.text();
+              const parsed = JSON.parse(text) as Partial<ProjectState>;
+              if (parsed && Array.isArray(parsed.tracks)) {
+                commitProject(() => normalizeLoadedProject(parsed, lang));
+                showToast(lang === 'tr' ? 'Proje yüklendi.' : 'Project imported.');
+                setExportOpen(false);
+              }
+            } catch {
+              showToast(lang === 'tr' ? 'Geçersiz proje dosyası.' : 'Invalid project JSON file.');
+            }
+          }}
+        />
+        </Suspense>
+      )}
+
+      {settingsOpenMounted && (
+        <Suspense fallback={null}>
+        <SettingsModal
+          lang={lang}
+          isOpen={settingsOpen}
+          initialTab={settingsInitialTab}
+          onClose={() => setSettingsOpen(false)}
+          settings={settings}
+          onUpdateSettings={handleUpdateSettings}
+          onChangeComputeDevice={handleChangeComputeDevice}
+          gpuAdapterLabel={settings.computeDevice === 'wasm' ? 'WASM (CPU)' : gpuAdapterLabel}
+          gpuAvailable={gpuAvailable}
+          capabilities={capabilities}
+          aiProviders={aiProviders}
+          onRefreshProviders={refreshAiProviders}
+          ollamaModels={ollamaModels}
+          ollamaReachable={ollamaReachable}
+          ollamaVia={ollamaVia}
+          isLoadingOllamaModels={isLoadingOllamaModels}
+          onRefreshOllamaModels={handleManualRefreshOllama}
+          savedProjects={savedProjects}
+          onLoadProject={(proj) => {
+            commitProject(() => normalizeLoadedProject(proj, lang));
+            showToast(lang === 'tr' ? `Proje açıldı: ${proj.name}` : `Loaded: ${proj.name}`);
+          }}
+          onDeleteSavedProject={async (id) => {
+            await deleteLocalProject(id);
+            const list = await listLocalProjects();
+            setSavedProjects(list.map((r) => normalizeLoadedProject(r, lang)));
+          }}
+        />
+        </Suspense>
+      )}
     </div>
   );
 }
