@@ -6801,10 +6801,16 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           captions: res.words,
           speakers: res.speakers,
         }));
+        const conf = typeof res.confidence === 'number' ? Math.round(res.confidence * 100) : null;
+        const lowConf = conf !== null && conf < 25 && res.speakers.length > 1;
+        const how =
+          res.method === 'voiceprint'
+            ? lang === 'tr' ? 'ses parmak izi modeli' : 'voice-print model'
+            : lang === 'tr' ? 'basit ses özellikleri (model yüklenemedi)' : 'basic acoustic features (model unavailable)';
         const msg =
           lang === 'tr'
-            ? `${res.speakers.length} konuşmacı ayrıştırıldı (ses tınısı & otomatik ses ataması hazır).`
-            : `Separated ${res.speakers.length} speaker(s) with automatic voice assignment.`;
+            ? `${res.speakers.length} konuşmacı ayrıştırıldı (${how}${conf !== null ? `, ayrışma güveni %${conf}` : ''}).${lowConf ? ' Güven düşük: konuşmacı sayısını elle vermeyi deneyin.' : ''}`
+            : `Separated ${res.speakers.length} speaker(s) (${how}${conf !== null ? `, separation confidence ${conf}%` : ''}).${lowConf ? ' Low confidence: try giving the speaker count.' : ''}`;
         showToast(msg);
         return msg;
       } catch (err) {

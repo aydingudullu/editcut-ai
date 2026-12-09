@@ -708,8 +708,23 @@ export async function diarizeCaptionsFromAudio(
   audioBlob: Blob | null,
   requestedSpeakers: number, // 0 = auto (2..4)
   lang: Language,
-  opts?: { cacheKey?: string; fallbackUrl?: string }
-): Promise<{ words: CaptionWord[]; speakers: SpeakerProfile[] }> {
+  opts?: {
+    cacheKey?: string;
+    fallbackUrl?: string;
+    /** Use the on-device speaker-verification model (default true); falls back to acoustic features. */
+    useVoiceprint?: boolean;
+    onProgress?: (done: number, total: number, downloadPct?: number) => void;
+  }
+): Promise<{
+  words: CaptionWord[];
+  speakers: SpeakerProfile[];
+  /** 'voiceprint' = neural speaker embeddings, 'acoustic' = pitch/formant fallback. */
+  method?: 'voiceprint' | 'acoustic';
+  /** 0..1 cluster separation; low values mean the split is a guess. */
+  confidence?: number;
+  /** Why the voiceprint model was not used, when it was not. */
+  fallbackReason?: string;
+}> {
   const palette = ['#E5A93C', '#2FB37E', '#38BDF8', '#A78BFA', '#F472B6', '#FB923C'];
   const sorted = [...words].sort((a, b) => a.startTime - b.startTime);
   if (sorted.length === 0) {
@@ -743,6 +758,7 @@ export async function diarizeCaptionsFromAudio(
   // Extract 6D acoustic voice embedding per phrase from 16kHz PCM (supports huge files cleanly!)
   let features: number[][] | null = null;
   let rawPitches: number[] | null = null;
+  let pcm16: Float32Array | null = null;
 
   if (audioBlob) {
     try {
@@ -751,6 +767,7 @@ export async function diarizeCaptionsFromAudio(
         cacheKey: opts?.cacheKey,
         fallbackUrl: opts?.fallbackUrl,
       });
+      pcm16 = pcm;
       const sr = 16000;
       rawPitches = [];
       features = phrases.map((ph) => {
@@ -806,6 +823,25 @@ export async function diarizeCaptionsFromAudio(
       rawPitches = null;
     }
   }
+
+  // Preferred path: neural voice prints (WavLM x-vector) clustered in a worker.
+  let voiceprint: { labels: number[]; confidence: number } | null = null;
+  let fallbackReason: string | undefined;
+  if (pcm16 && phrases.length >= 2 && opts?.useVoiceprint !== false) {
+    try {
+      const { diarizeByVoiceprint } = await import('./speakerEmbeddingClient');
+      const res = await diarizeByVoiceprint(
+        pcm16,
+        phrases.map((ph) => ({ start: ph[0].startTime, end: ph[ph.length - 1].endTime })),
+        requestedSpeakers,
+        { cacheKey: opts?.cacheKey, onProgress: opts?.onProgress }
+      );
+      voiceprint = { labels: res.labels, confidence: res.confidence };
+    } catch (err) {
+      fallbackReason = err instanceof Error ? err.message : String(err);
+    }
+  }
+  let confidence: number | undefined = voiceprint?.confidence;
 
   const runKMeans = (norm: number[][], kVal: number): { assignments: number[]; silhouette: number } => {
     const dims = norm[0].length;
@@ -895,7 +931,9 @@ export async function diarizeCaptionsFromAudio(
     const norm = features.map((f) => f.map((v, d) => (v - means[d]) / stds[d]));
 
     let bestAssignments: number[];
-    if (requestedSpeakers === 0 && norm.length >= 8) {
+    if (voiceprint) {
+      bestAssignments = [...voiceprint.labels];
+    } else if (requestedSpeakers === 0 && norm.length >= 8) {
       // Auto-detect optimal number of speakers in {2, 3, 4} via silhouette score
       const maxCandidateK = Math.min(4, Math.floor(norm.length / 3));
       let bestSil = -2;
@@ -908,11 +946,14 @@ export async function diarizeCaptionsFromAudio(
           bestSil = adjustedSil;
           chosenK = candK;
           bestAssignments = res.assignments;
+          confidence = Math.max(0, Math.min(1, res.silhouette));
         }
       }
     } else {
       chosenK = Math.min(chosenK, norm.length);
-      bestAssignments = runKMeans(norm, chosenK).assignments;
+      const res = runKMeans(norm, chosenK);
+      bestAssignments = res.assignments;
+      confidence = Math.max(0, Math.min(1, res.silhouette));
     }
 
     // Turn-coherence smoothing: prevent 1-word/short mid-sentence speaker flickers when pause < 0.35s
@@ -996,7 +1037,13 @@ export async function diarizeCaptionsFromAudio(
     speakerId: wordSpeakerMap.get(w.id) ?? speakers[0].id,
   }));
 
-  return { words: updated, speakers };
+  return {
+    words: updated,
+    speakers,
+    method: voiceprint ? 'voiceprint' : 'acoustic',
+    confidence: chosenK <= 1 ? 1 : confidence,
+    fallbackReason,
+  };
 }
 
 /**
