@@ -48,21 +48,105 @@ function formatBytes(bytes?: number): string {
 }
 
 export function extractJsonObjectClient(rawText: string): Record<string, unknown> {
-  const trimmed = rawText.trim();
-  try {
-    return JSON.parse(trimmed) as Record<string, unknown>;
-  } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced && fenced[1]) {
-      return JSON.parse(fenced[1].trim()) as Record<string, unknown>;
-    }
-    const firstBrace = trimmed.indexOf('{');
-    const lastBrace = trimmed.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
-    }
-    throw new Error('Ollama yanıtı geçerli JSON içermiyor.');
+  let cleaned = (rawText || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/^\uFEFF/, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .trim();
+
+  if (/^<think>/i.test(cleaned)) {
+    const firstJsonChar = cleaned.search(/[{\[]/);
+    cleaned = firstJsonChar >= 0 ? cleaned.slice(firstJsonChar).trim() : '';
   }
+
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
+    const sanitized = candidate
+      .trim()
+      .replace(/,\s*([}\]])/g, '$1')
+      .replace(/:\s*(?:NaN|Infinity|-Infinity|undefined)\b/g, ': null');
+    if (!sanitized) return null;
+    try {
+      const parsed: unknown = JSON.parse(sanitized);
+      if (Array.isArray(parsed)) return { events: parsed };
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>;
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (!cleaned) return { events: [] };
+
+  const direct = tryParse(cleaned);
+  if (direct) return direct;
+
+  // Try all fenced markdown code blocks
+  const fenceRegex = /```[a-zA-Z0-9_-]*\s*([\s\S]*?)```/g;
+  let fenceMatch: RegExpExecArray | null;
+  while ((fenceMatch = fenceRegex.exec(cleaned)) !== null) {
+    if (fenceMatch[1]?.trim()) {
+      const parsedFence = tryParse(fenceMatch[1]);
+      if (parsedFence) return parsedFence;
+    }
+  }
+
+  const unfenced = cleaned
+    .replace(/```[a-zA-Z0-9_-]*\s*/g, '')
+    .replace(/```/g, '')
+    .trim();
+  const parsedUnfenced = tryParse(unfenced);
+  if (parsedUnfenced) return parsedUnfenced;
+
+  const firstBrace = unfenced.indexOf('{');
+  const lastBrace = unfenced.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = tryParse(unfenced.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
+  }
+
+  // Salvage complete objects inside "events" or "readings" arrays if Ollama truncated
+  const salvaged: Record<string, unknown> = {};
+  for (const key of ['events', 'readings', 'shots', 'actions']) {
+    const keyIdx = unfenced.indexOf(`"${key}"`);
+    if (keyIdx < 0) continue;
+    const bracketIdx = unfenced.indexOf('[', keyIdx);
+    if (bracketIdx < 0) continue;
+    const items: unknown[] = [];
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let objStart = -1;
+    for (let i = bracketIdx + 1; i < unfenced.length; i++) {
+      const ch = unfenced[i];
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+        continue;
+      }
+      if (ch === '{') {
+        if (depth === 0) objStart = i;
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0 && objStart >= 0) {
+          const parsedObj = tryParse(unfenced.slice(objStart, i + 1));
+          if (parsedObj) items.push(parsedObj);
+          objStart = -1;
+        }
+      } else if (ch === ']' && depth === 0) {
+        break;
+      }
+    }
+    salvaged[key] = items;
+  }
+  if (Object.keys(salvaged).length > 0) return salvaged;
+
+  throw new Error('Ollama yanıtı geçerli JSON içermiyor.');
 }
 
 export interface OllamaDiscoveryResult {
@@ -753,6 +837,7 @@ export async function callOllamaDirectJson(
         model,
         stream: false,
         format: 'json',
+        options: { num_predict: 4096 },
         messages: [
           { role: 'system', content: req.systemPrompt },
           userMsg,

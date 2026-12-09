@@ -488,6 +488,13 @@ function drawVisualLayersPass(
     const effFocalX = isMediaClip ? evaluatedCrop.focalX : 0;
     const effFocalY = isMediaClip ? evaluatedCrop.focalY : 0;
     const effZoom = isMediaClip ? evaluatedCrop.zoom : 1;
+    const activeVLayout =
+      clip.trackId === 'V1' && isMediaClip && height >= width
+        ? evaluatedCrop.verticalLayout
+        : undefined;
+    const isCustomVerticalLayout = Boolean(
+      activeVLayout && activeVLayout !== 'auto_speaker'
+    );
 
     const clipAsset = isMediaClip ? assets.get(clip.assetId) : undefined;
     const clipMediaEl = clipAsset ? mediaElements.get(clipAsset.id) : undefined;
@@ -498,8 +505,9 @@ function drawVisualLayersPass(
     const glitchJitterX =
       glitchIntensity > 0.05 ? Math.sin(currentTime * 190) * glitchIntensity * 28 : 0;
 
-    const panX = useOverflowPan ? 0 : effFocalX * width * 0.35;
-    const panY = useOverflowPan ? 0 : effFocalY * height * 0.35;
+    const panX = useOverflowPan || isCustomVerticalLayout ? 0 : effFocalX * width * 0.35;
+    const panY = useOverflowPan || isCustomVerticalLayout ? 0 : effFocalY * height * 0.35;
+    const outerZoom = isCustomVerticalLayout ? 1 : effZoom;
 
     ctx.translate(
       width / 2 + clip.transform.x + slideOffsetX + fxOffsetX + glitchJitterX + panX,
@@ -507,8 +515,8 @@ function drawVisualLayersPass(
     );
     ctx.rotate(((clip.transform.rotation + transRotationDeg + fxRotDeg) * Math.PI) / 180);
     ctx.scale(
-      clip.transform.scale * effZoom * transScale * fxScale,
-      clip.transform.scale * effZoom * transScale * fxScale
+      clip.transform.scale * outerZoom * transScale * fxScale,
+      clip.transform.scale * outerZoom * transScale * fxScale
     );
     ctx.translate(-width / 2, -height / 2);
 
@@ -678,26 +686,149 @@ function drawVisualLayersPass(
         primaryMediaRect = { drawX, drawY, drawW, drawH, effZoom };
       }
 
-      const vLayout = clip.trackId === 'V1' && height > width ? cropFrame.verticalLayout : undefined;
+      const vLayout = activeVLayout;
+
+      const drawFocusedPane = (
+        px: number,
+        py: number,
+        pw: number,
+        ph: number,
+        focusX: number,
+        focusY: number,
+        paneZoom: number
+      ) => {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(px, py, pw, ph);
+        ctx.clip();
+        const pScale = Math.max(pw / mediaW, ph / mediaH) * Math.max(1.0, paneZoom);
+        const pW = mediaW * pScale;
+        const pH = mediaH * pScale;
+        const dx = px + Math.max(pw - pW, Math.min(0, pw / 2 - focusX * pW));
+        const dy = py + Math.max(ph - pH, Math.min(0, ph / 2 - focusY * pH));
+        ctx.drawImage(clipMediaEl, dx, dy, pW, pH);
+        ctx.restore();
+      };
+
+      const drawBlurredAmbientBg = (brightness = 0.56, blurPx = 26) => {
+        ctx.save();
+        const bgScale = Math.max(width / mediaW, height / mediaH) * 1.1;
+        const bgW = mediaW * bgScale;
+        const bgH = mediaH * bgScale;
+        ctx.filter =
+          `${ctx.filter === 'none' ? '' : `${ctx.filter} `}blur(${blurPx}px) brightness(${brightness})`.trim();
+        ctx.drawImage(clipMediaEl, (width - bgW) / 2, (height - bgH) / 2, bgW, bgH);
+        ctx.restore();
+      };
 
       try {
-        if (vLayout === 'blurred_fill') {
-          // Blurred full-bleed background + crisp centered sharp video on top
+        if (vLayout === 'split_2up') {
+          // 2-Person Vertical Split Screen: independent top & bottom panes for two people on opposite sides
+          const topH = Math.round(height * evaluatedCrop.splitRatio);
+          const botH = height - topH;
+          drawFocusedPane(
+            0,
+            0,
+            width,
+            topH,
+            evaluatedCrop.splitTopX,
+            evaluatedCrop.splitTopY,
+            evaluatedCrop.splitZoom
+          );
+          drawFocusedPane(
+            0,
+            topH,
+            width,
+            botH,
+            evaluatedCrop.splitBottomX,
+            evaluatedCrop.splitBottomY,
+            evaluatedCrop.splitZoom
+          );
           ctx.save();
-          const bgScale = Math.max(width / mediaW, height / mediaH) * 1.08;
-          const bgW = mediaW * bgScale;
-          const bgH = mediaH * bgScale;
-          ctx.filter = `${ctx.filter === 'none' ? '' : `${ctx.filter} `}blur(26px) brightness(0.62)`.trim();
-          ctx.drawImage(clipMediaEl, (width - bgW) / 2, (height - bgH) / 2, bgW, bgH);
+          ctx.fillStyle = 'rgba(10, 12, 16, 0.9)';
+          ctx.fillRect(0, topH - 2, width, 4);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+          ctx.fillRect(0, topH - 1, width, 1.5);
+          ctx.restore();
+        } else if (vLayout === 'trio_grid') {
+          // 1+2 Reaction / Podcast Grid: Wide establishing frame on top + 2 synced speaker close-ups below
+          const topH = Math.round(height * evaluatedCrop.splitRatio);
+          const botH = height - topH;
+          const leftW = Math.floor(width / 2);
+          const rightW = width - leftW;
+
+          // Top wide establishing shot
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, width, topH);
+          ctx.clip();
+          const topScale = Math.max(width / mediaW, topH / mediaH);
+          const tw = mediaW * topScale;
+          const th = mediaH * topScale;
+          ctx.drawImage(clipMediaEl, (width - tw) / 2, (topH - th) / 2, tw, th);
           ctx.restore();
 
-          const fitScale = Math.min(width / mediaW, height / mediaH);
+          // Bottom-left & Bottom-right close-up speaker panes
+          drawFocusedPane(
+            0,
+            topH,
+            leftW,
+            botH,
+            evaluatedCrop.splitTopX,
+            evaluatedCrop.splitTopY,
+            evaluatedCrop.splitZoom
+          );
+          drawFocusedPane(
+            leftW,
+            topH,
+            rightW,
+            botH,
+            evaluatedCrop.splitBottomX,
+            evaluatedCrop.splitBottomY,
+            evaluatedCrop.splitZoom
+          );
+
+          // Crisp grid dividers
+          ctx.save();
+          ctx.fillStyle = 'rgba(10, 12, 16, 0.9)';
+          ctx.fillRect(0, topH - 2, width, 4);
+          ctx.fillRect(leftW - 2, topH, 4, botH);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+          ctx.fillRect(0, topH - 1, width, 1.5);
+          ctx.fillRect(leftW - 1, topH, 1.5, botH);
+          ctx.restore();
+        } else if (vLayout === 'blurred_fill') {
+          // Blurred ambient full-bleed backdrop + sharp uncropped wide video centered on top
+          drawBlurredAmbientBg(0.58, 28);
+          const fitScale = Math.min(width / mediaW, height / mediaH) * Math.max(0.85, Math.min(1.35, effZoom));
           const fgW = mediaW * fitScale;
           const fgH = mediaH * fitScale;
-          ctx.drawImage(clipMediaEl, (width - fgW) / 2, (height - fgH) / 2, fgW, fgH);
+          const fgX = (width - fgW) / 2 + (evaluatedCrop.targetNormX != null ? (0.5 - evaluatedCrop.targetNormX) * Math.max(0, fgW - width) : 0);
+          const fgY = (height - fgH) / 2;
+          ctx.save();
+          ctx.shadowColor = 'rgba(0,0,0,0.45)';
+          ctx.shadowBlur = 24;
+          ctx.drawImage(clipMediaEl, fgX, fgY, fgW, fgH);
+          ctx.restore();
+        } else if (vLayout === 'wide_zoom_out') {
+          // Dynamic Wide Zoom-Out: fits wide multi-subject scene smoothly inside vertical canvas (keyframeable)
+          drawBlurredAmbientBg(0.42, 32);
+          const wideZoom = Math.max(0.68, Math.min(1.4, effZoom));
+          const fitScale = Math.min(width / mediaW, height / mediaH) * Math.max(1.0, wideZoom * 1.12);
+          const fgW = mediaW * fitScale;
+          const fgH = mediaH * fitScale;
+          const maxShiftX = Math.max(0, (fgW - width) / 2);
+          const desiredShiftX =
+            evaluatedCrop.targetNormX != null
+              ? (0.5 - evaluatedCrop.targetNormX) * fgW
+              : effFocalX * maxShiftX;
+          const fgX = (width - fgW) / 2 + Math.max(-maxShiftX, Math.min(maxShiftX, desiredShiftX));
+          const fgY = (height - fgH) / 2;
+          ctx.drawImage(clipMediaEl, fgX, fgY, fgW, fgH);
         } else if (vLayout === 'split_top_face' || vLayout === 'split_bottom_face') {
-          // Split-screen 9:16: Face/Speaker crop in 42% panel + main content in 58% panel
-          const faceH = Math.round(height * 0.42);
+          // Split-screen 9:16: Face/Speaker crop in adjustable panel + main content in remaining panel
+          const ratio = Math.max(0.3, Math.min(0.68, evaluatedCrop.splitRatio));
+          const faceH = Math.round(height * ratio);
           const mainH = height - faceH;
           const faceY = vLayout === 'split_top_face' ? 0 : mainH;
           const mainY = vLayout === 'split_top_face' ? faceH : 0;
@@ -714,10 +845,6 @@ function drawVisualLayersPass(
           ctx.restore();
 
           // 2. Face / Speaker zoomed pane (tracks active face or chosen facecamCorner)
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(0, faceY, width, faceH);
-          ctx.clip();
           const fFocusX =
             evaluatedCrop.targetNormX ??
             (cropFrame.facecamCorner?.includes('left')
@@ -732,29 +859,34 @@ function drawVisualLayersPass(
               : cropFrame.facecamCorner?.includes('bottom')
                 ? 0.76
                 : 0.36 + effFocalY * 0.25);
-          const fScale = Math.max(width / mediaW, faceH / mediaH) * 1.45;
-          const fW = mediaW * fScale;
-          const fH = mediaH * fScale;
-          const fX = Math.max(width - fW, Math.min(0, width / 2 - fFocusX * fW));
-          const fY = faceY + Math.max(faceH - fH, Math.min(0, faceH / 2 - fFocusY * fH));
-          ctx.drawImage(clipMediaEl, fX, fY, fW, fH);
-          ctx.restore();
+          drawFocusedPane(0, faceY, width, faceH, fFocusX, fFocusY, Math.max(1.2, evaluatedCrop.splitZoom));
 
-          // Subtle crisp divider line between panes
+          // Crisp divider line between panes
+          const divY = vLayout === 'split_top_face' ? faceH : mainH;
           ctx.save();
-          ctx.fillStyle = 'rgba(229, 169, 60, 0.7)';
-          ctx.fillRect(0, vLayout === 'split_top_face' ? faceH - 2 : mainH - 2, width, 3);
+          ctx.fillStyle = 'rgba(10, 12, 16, 0.88)';
+          ctx.fillRect(0, divY - 2, width, 4);
+          ctx.fillStyle = 'rgba(229, 169, 60, 0.75)';
+          ctx.fillRect(0, divY - 1, width, 2);
           ctx.restore();
         } else if (vLayout === 'pip_circle') {
-          // Full-bleed main video + circular facecam PiP overlay in top-right
-          ctx.drawImage(clipMediaEl, drawX, drawY, drawW, drawH);
+          // Full-bleed wide main video + circular facecam PiP overlay in chosen corner
+          drawBlurredAmbientBg(0.48, 24);
+          const baseScale = Math.min(width / mediaW, height / mediaH) * Math.max(1.0, Math.min(1.5, effZoom));
+          const bw = mediaW * baseScale;
+          const bh = mediaH * baseScale;
+          ctx.drawImage(clipMediaEl, (width - bw) / 2, (height - bh) / 2, bw, bh);
 
-          const radius = Math.round(Math.min(width, height) * 0.17);
-          const cx = width - radius - Math.round(width * 0.06);
-          const cy = Math.round(height * 0.14) + radius;
+          const radius = Math.round(Math.min(width, height) * 0.175);
+          const marginX = Math.round(width * 0.06);
+          const corner = cropFrame.facecamCorner ?? 'top-right';
+          const cx = corner.includes('left') ? marginX + radius : width - radius - marginX;
+          const cy = corner.includes('bottom')
+            ? height - Math.round(height * 0.18) - radius
+            : Math.round(height * 0.13) + radius;
           const fFocusX = evaluatedCrop.targetNormX ?? 0.5;
           const fFocusY = evaluatedCrop.targetNormY ?? 0.34;
-          const pipZoom = 1.85;
+          const pipZoom = Math.max(1.5, evaluatedCrop.splitZoom * 1.4);
           const pScale = Math.max((radius * 2) / mediaW, (radius * 2) / mediaH) * pipZoom;
           const pW = mediaW * pScale;
           const pH = mediaH * pScale;
@@ -764,7 +896,9 @@ function drawVisualLayersPass(
           ctx.arc(cx, cy, radius, 0, Math.PI * 2);
           ctx.closePath();
           ctx.clip();
-          ctx.drawImage(clipMediaEl, cx - fFocusX * pW, cy - fFocusY * pH, pW, pH);
+          const pipDrawX = Math.max(cx + radius - pW, Math.min(cx - radius, cx - fFocusX * pW));
+          const pipDrawY = Math.max(cy + radius - pH, Math.min(cy - radius, cy - fFocusY * pH));
+          ctx.drawImage(clipMediaEl, pipDrawX, pipDrawY, pW, pH);
           ctx.restore();
 
           ctx.save();
@@ -775,7 +909,7 @@ function drawVisualLayersPass(
           ctx.stroke();
           ctx.restore();
         } else {
-          // Smart Duo-Fit / Manual Wide-Fit (< 1.0x zoom): draw soft blurred ambient backdrop so edges stay clean
+          // Single-subject Auto-Speaker / Duo-Fit (< 1.0x zoom uses soft blurred ambient backdrop)
           if (effZoom < 0.995 && clip.trackId === 'V1') {
             ctx.save();
             ctx.translate(width / 2, height / 2);

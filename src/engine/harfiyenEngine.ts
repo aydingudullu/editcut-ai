@@ -1330,8 +1330,100 @@ export function parseLocalMagicPrompt(
   lang: Language,
   playhead: number
 ): { summary: string; actions: MagicAction[] } {
-  const p = prompt.toLocaleLowerCase('tr-TR');
+  const p = prompt.toLocaleLowerCase('tr-TR').replace(/\u0307/g, '');
   const actions: MagicAction[] = [];
+
+  // Extract optional target summary duration (e.g. "60 sn", "2 dk", "45 saniye", "90s", "2 min")
+  const minMatch = p.match(/(\d+(?:[.,]\d+)?)\s*(?:dk|dakika|min|minute)/);
+  const secMatch = p.match(/(\d+(?:[.,]\d+)?)\s*(?:sn|saniye|sec|second|s\b)/);
+  const parsedTargetDurationSec = minMatch
+    ? Math.round(parseFloat(minMatch[1].replace(',', '.')) * 60)
+    : secMatch
+      ? Math.round(parseFloat(secMatch[1].replace(',', '.')))
+      : undefined;
+
+  const isMatchHighlightIntent =
+    /(maç|mac|futbol|football|soccer|basket|derbi|gol|penalty|penaltı)/.test(p) &&
+    /(özet|ozet|highlight|summary|kurgu|kes|hazırla|hazirla|çıkar|cikar|oluştur|olustur|yap|edit|reel|clip)/.test(p);
+
+  const isGeneralSummaryOrMontageIntent =
+    !isMatchHighlightIntent &&
+    /(özet|ozet|recap|highlight|summary|fragman|trailer|teaser|montaj|montage|film|dizi|belgesel|tanıtım|tanitim|promo)/.test(p) &&
+    /(hazırla|hazirla|çıkar|cikar|oluştur|olustur|yap|kes|kurgu|create|make|build|generate|video|edit|özet|ozet|fragman|trailer|teaser)/.test(p);
+
+  if (isMatchHighlightIntent) {
+    actions.push({
+      type: 'assemble_match_highlights',
+      templateId: 'match_highlights',
+      targetDurationSec: parsedTargetDurationSec,
+      pacing: p.includes('hızlı') || p.includes('fast') ? 'fast' : p.includes('sinematik') || p.includes('cinematic') ? 'cinematic' : 'balanced',
+      includeReplays: !(p.includes('tekrarsız') || p.includes('no replay')),
+      includeTitleCards: true,
+      prompt,
+    });
+  } else if (isGeneralSummaryOrMontageIntent) {
+    const tpl =
+      p.includes('fragman') || p.includes('trailer')
+        ? 'trailer'
+        : p.includes('teaser')
+          ? 'teaser'
+          : p.includes('film') || p.includes('dizi') || p.includes('movie') || p.includes('series') || p.includes('sinema') || p.includes('hikaye')
+            ? 'movie_summary'
+            : p.includes('reels') || p.includes('shorts') || p.includes('tiktok') || p.includes('dikey')
+              ? 'reels'
+              : p.includes('montaj') || p.includes('montage')
+                ? 'music_montage'
+                : p.includes('belgesel') || p.includes('documentary')
+                  ? 'documentary'
+                  : p.includes('ürün') || p.includes('urun') || p.includes('promo') || p.includes('lansman')
+                    ? 'product_promo'
+                    : 'video_summary';
+    actions.push({
+      type: 'assemble_auto_edit',
+      templateId: tpl,
+      targetDurationSec: parsedTargetDurationSec,
+      pacing: p.includes('hızlı') || p.includes('fast') ? 'fast' : p.includes('sinematik') || p.includes('cinematic') ? 'cinematic' : 'balanced',
+      includeReplays: false,
+      includeTitleCards: true,
+      prompt,
+    });
+  }
+
+  // Timeline Fit / Zoom commands
+  if (/(timeline.*sığdır|zaman.*sığdır|ekrana sığdır|fit timeline|zoom fit|tüm videoyu göster)/.test(p)) {
+    actions.push({ type: 'zoom_timeline', zoomMode: 'fit' });
+  } else if (/(timeline.*yakınlaştır|zoom in)/.test(p)) {
+    actions.push({ type: 'zoom_timeline', zoomMode: 'in' });
+  } else if (/(timeline.*uzaklaştır|zoom out)/.test(p)) {
+    actions.push({ type: 'zoom_timeline', zoomMode: 'out' });
+  }
+
+  // Video Effects (rendered on FX Overlay Lane)
+  if (/(vhs|retro kaset)/.test(p)) {
+    actions.push({ type: 'set_video_effect', effectId: 'vhs_retro', effectIntensity: 0.78 });
+  } else if (/(glitch|rgb bozulma)/.test(p)) {
+    actions.push({ type: 'set_video_effect', effectId: 'rgb_glitch', effectIntensity: 0.75 });
+  } else if (/(sinema barı|letterbox|sinemaskop|cinema bars)/.test(p)) {
+    actions.push({ type: 'set_video_effect', effectId: 'cinema_bars', effectIntensity: 0.85 });
+  } else if (/(dreamy|rüya|glow|parlama)/.test(p)) {
+    actions.push({ type: 'set_video_effect', effectId: 'dreamy_glow', effectIntensity: 0.7 });
+  } else if (/(ışık sızıntısı|light leak|film gren|film grain)/.test(p)) {
+    actions.push({ type: 'set_video_effect', effectId: 'light_leak', effectIntensity: 0.65 });
+  } else if (/(vinyet odak|vignette focus)/.test(p)) {
+    actions.push({ type: 'set_video_effect', effectId: 'vignette_focus', effectIntensity: 0.75 });
+  } else if (/(sarsıntı|shake efekt)/.test(p)) {
+    actions.push({ type: 'set_video_effect', effectId: 'shake', effectIntensity: 0.7 });
+  } else if (/(efekti kaldır|efektleri temizle|clear effect|remove effect)/.test(p)) {
+    actions.push({ type: 'clear_effect' });
+  } else if (/(geçişleri kaldır|geçişi sil|clear transition|remove transition)/.test(p)) {
+    actions.push({ type: 'clear_transitions', edge: 'both' });
+  }
+
+  if (/(geri al|\bundo\b)/.test(p)) {
+    actions.push({ type: 'undo' });
+  } else if (/(yinele|\bredo\b)/.test(p)) {
+    actions.push({ type: 'redo' });
+  }
 
   if (p.includes('kodachrome') || p.includes('sıcak') || p.includes('warm') || p.includes('sinematik') || p.includes('cinematic')) {
     actions.push({ type: 'set_lut', lut: 'kodachrome' });
@@ -1350,7 +1442,7 @@ export function parseLocalMagicPrompt(
     actions.push({ type: 'set_speed', speed: spd });
   } else if (p.includes('yavaşlat') || p.includes('slow')) {
     actions.push({ type: 'set_speed', speed: 0.6, speedRamp: 'bullet_dip' });
-  } else if (p.includes('hızlandır') || p.includes('fast')) {
+  } else if (p.includes('hızlandır') || p.includes('faster') || p.includes('fast')) {
     actions.push({ type: 'set_speed', speed: 1.5, speedRamp: 'ease_in_out' });
   }
 
@@ -1388,11 +1480,15 @@ export function parseLocalMagicPrompt(
 
   if (p.includes('dip') || p.includes('siyah') || p.includes('fade')) {
     actions.push({ type: 'add_transition', transitionIn: 'dip_black', transitionOut: 'dip_black', fadeInSec: 0.6, fadeOutSec: 0.6 });
-  } else if (p.includes('erime') || p.includes('dissolve') || p.includes('geçiş')) {
+  } else if (p.includes('erime') || p.includes('dissolve') || p.includes('geçiş') || p.includes('transition')) {
     actions.push({ type: 'add_transition', transitionIn: 'cross_dissolve', transitionOut: 'cross_dissolve' });
   }
 
-  if (p.includes('böl') || p.includes('kes') || p.includes('split') || p.includes('cut')) {
+  if (
+    !isMatchHighlightIntent &&
+    !isGeneralSummaryOrMontageIntent &&
+    (p.includes('böl') || p.includes('kes') || p.includes('split') || p.includes('cut'))
+  ) {
     if (!p.includes('ritim') && !p.includes('beat') && !p.includes('jump')) {
       const timeMatch = p.match(/(\d+(?:[.,]\d+)?)\s*(?:sn|saniye|sec|s\b)/);
       const splitTime = timeMatch ? parseFloat(timeMatch[1].replace(',', '.')) : playhead;
@@ -1428,17 +1524,24 @@ export function parseLocalMagicPrompt(
     return {
       summary:
         lang === 'tr'
-          ? 'Yerel ayrıştırıcı eşleşen bir aksiyon bulamadı; renk, 9:16, ritme göre kes, jump cut, ters çevir, dondur veya bip anahtar kelimelerini deneyin ya da Gemini AI modunu kullanın.'
-          : 'Local parser found no matching command; try LUT, 9:16, beat cut, jump cut, reverse, freeze, or bleep, or run with Gemini AI.',
+          ? 'Yerel ayrıştırıcı eşleşen bir aksiyon bulamadı; maç özeti hazırla, fragman yap, 9:16, renk, ritme göre kes, jump cut, ters çevir veya bip komutlarını deneyin.'
+          : 'Local parser found no matching command; try match highlight summary, trailer, 9:16, LUT, beat cut, jump cut, reverse, or bleep.',
       actions: [],
     };
   }
 
   return {
-    summary:
-      lang === 'tr'
-        ? `Yerel Magic motoru ${actions.length} zaman çizelgesi aksiyonunu anında uyguladı.`
-        : `Local Magic engine applied ${actions.length} timeline action(s) immediately.`,
+    summary: isMatchHighlightIntent
+      ? lang === 'tr'
+        ? 'Maç videosu analiz ediliyor ve özet cut kurgusu oluşturuluyor...'
+        : 'Analyzing match footage and assembling highlight cut edit...'
+      : isGeneralSummaryOrMontageIntent
+        ? lang === 'tr'
+          ? 'Video analiz ediliyor ve otomatik özet/montaj kurgusu kesiliyor...'
+          : 'Analyzing footage and assembling automatic summary cut edit...'
+        : lang === 'tr'
+          ? `Yerel Magic motoru ${actions.length} zaman çizelgesi aksiyonunu anında uyguladı.`
+          : `Local Magic engine applied ${actions.length} timeline action(s) immediately.`,
     actions,
   };
 }

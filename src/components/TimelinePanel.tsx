@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   Check,
@@ -85,6 +85,9 @@ interface TimelinePanelProps {
   speakers: SpeakerProfile[];
   translationLangBadge: string;
   currentTime: number;
+  isPlaying?: boolean;
+  seekRevision?: number;
+  zoomCommand?: { mode: 'fit' | 'in' | 'out'; pxPerSec?: number; rev: number } | null;
   totalDuration: number;
   selectedClipId: string | null;
   toolMode: ToolMode;
@@ -392,6 +395,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   speakers,
   translationLangBadge,
   currentTime,
+  isPlaying = false,
+  seekRevision = 0,
+  zoomCommand = null,
   totalDuration,
   selectedClipId,
   toolMode,
@@ -488,6 +494,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [transitionRowDrop, setTransitionRowDrop] = useState<{
     targetAnchor: TransitionEdgeAnchor;
   } | null>(null);
+  const [fxRowDropActive, setFxRowDropActive] = useState(false);
   const transitionMovePreviewRef = useRef<{
     cursorTime: number;
     targetAnchor: TransitionEdgeAnchor | null;
@@ -497,6 +504,19 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const lastResizedTransitionDurRef = useRef<number | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const headersScrollRef = useRef<HTMLDivElement>(null);
+  const zoomNavTrackRef = useRef<HTMLDivElement>(null);
+  const pendingZoomScrollLeftRef = useRef<number | null>(null);
+  const isZoomNavDraggingRef = useRef<boolean>(false);
+  const pxPerSecRef = useRef<number>(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const [zoomNavDragMode, setZoomNavDragMode] = useState<'pan' | 'left' | 'right' | null>(null);
+  const zoomNavDragRef = useRef<{
+    mode: 'pan' | 'left' | 'right';
+    startX: number;
+    trackWidth: number;
+    initStartRatio: number;
+    initEndRatio: number;
+  } | null>(null);
   const scrollRafRef = useRef<number | null>(null);
 
   const selectedClip = useMemo(
@@ -616,6 +636,74 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       emptyCutJunctions: emptyCuts,
     };
   }, [clips, tracks]);
+
+  // Active video effects rendered on the dedicated FX Effects Overlay lane above video tracks
+  const effectOverlayItems = useMemo(() => {
+    const lockedTrackIds = new Set(tracks.filter((tr) => tr.locked).map((tr) => tr.id));
+    return clips
+      .filter((c) => c.type !== 'audio' && c.videoEffect && c.videoEffect !== 'none')
+      .map((c) => ({
+        clipId: c.id,
+        clipName: c.name,
+        trackId: c.trackId,
+        effectId: c.videoEffect!,
+        effectLabel: getVideoEffectLabel(c.videoEffect!, lang),
+        intensity: c.videoEffectIntensity ?? 0.75,
+        startTime: c.startTime,
+        duration: c.duration,
+        locked: lockedTrackIds.has(c.trackId),
+      }))
+      .sort((a, b) => a.startTime - b.startTime);
+  }, [clips, tracks, lang]);
+
+  const hasFxOverlayRow = effectOverlayItems.length > 0 || fxRowDropActive;
+
+  // Auto-scroll timeline horizontally so the playhead is always positioned in view
+  // (follows live playback like Premiere/Resolve/CapCut, and immediately jumps on |<, >|, marker/word seek)
+  const dragKindRef = useRef<DragState['kind'] | null>(null);
+  dragKindRef.current = drag?.kind ?? null;
+  const lastAutoScrollSeekRevRef = useRef<number>(seekRevision);
+
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    if (dragKindRef.current === 'scrub' || isZoomNavDraggingRef.current) return;
+
+    const viewW = container.clientWidth;
+    if (viewW <= 0) return;
+
+    const curPxPerSec = pxPerSecRef.current;
+    const playheadPx = currentTime * curPxPerSec;
+    const curLeft = container.scrollLeft;
+    const isExplicitSeek = seekRevision !== lastAutoScrollSeekRevRef.current;
+    lastAutoScrollSeekRevRef.current = seekRevision;
+
+    if (currentTime <= 0.05) {
+      if (curLeft > 1) {
+        container.scrollLeft = 0;
+        setScrollLeftPx(0);
+      }
+      return;
+    }
+
+    const leftMargin = isPlaying ? 24 : 36;
+    const rightMargin = isPlaying ? Math.min(72, viewW * 0.12) : 48;
+    const isOffLeft = playheadPx < curLeft + leftMargin;
+    const isOffRight = playheadPx > curLeft + viewW - rightMargin;
+
+    if (isOffLeft || isOffRight || (isExplicitSeek && (playheadPx < curLeft + 16 || playheadPx > curLeft + viewW - 24))) {
+      const targetOffsetRatio = isPlaying ? 0.16 : 0.28;
+      const maxScroll = Math.max(0, container.scrollWidth - viewW);
+      const nextLeft = Math.max(
+        0,
+        Math.min(maxScroll, Math.round(playheadPx - viewW * targetOffsetRatio))
+      );
+      if (Math.abs(nextLeft - curLeft) > 1) {
+        container.scrollLeft = nextLeft;
+        setScrollLeftPx(nextLeft);
+      }
+    }
+  }, [currentTime, isPlaying, seekRevision]);
 
   const selectedTransitionItem = useMemo(() => {
     if (!selectedTransition) return null;
@@ -784,8 +872,171 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     [speakers]
   );
 
-  const timelineSeconds = Math.max(24, Math.ceil(totalDuration + 8));
-  const timelineWidth = timelineSeconds * pxPerSec;
+  const timelineSeconds = Math.max(24, Math.ceil(totalDuration + Math.min(16, Math.max(6, totalDuration * 0.03))));
+  const safeViewportW = Math.max(320, viewportWidthPx);
+  const fitPxPerSec = Math.max(0.03, Math.min(120, (safeViewportW - 12) / timelineSeconds));
+  const minPxPerSec = Math.min(fitPxPerSec, 12);
+  const maxPxPerSec = 260;
+  const effectivePxPerSec = Math.max(minPxPerSec, Math.min(maxPxPerSec, pxPerSec));
+  const timelineWidth = Math.max(safeViewportW, Math.ceil(timelineSeconds * effectivePxPerSec));
+
+  // Keep scroll position locked to anchor point synchronously whenever pxPerSec changes via zoom bar or controls
+  useLayoutEffect(() => {
+    if (pendingZoomScrollLeftRef.current === null) return;
+    const el = scrollContainerRef.current;
+    const targetLeft = Math.max(0, pendingZoomScrollLeftRef.current);
+    pendingZoomScrollLeftRef.current = null;
+    if (el) {
+      el.scrollLeft = targetLeft;
+      setScrollLeftPx(el.scrollLeft);
+    }
+  }, [pxPerSec, timelineWidth]);
+
+  // Helper: fit entire timeline into viewport (works for 10-second clips AND 3-hour matches/movies!)
+  const handleFitTimeline = useCallback(() => {
+    pendingZoomScrollLeftRef.current = 0;
+    setPxPerSec(fitPxPerSec);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollLeft = 0;
+      setScrollLeftPx(0);
+    }
+  }, [fitPxPerSec]);
+
+  // Helper: zoom centered around playhead (or viewport center)
+  const handleZoomByFactor = useCallback(
+    (factor: number) => {
+      const el = scrollContainerRef.current;
+      const curPx = Math.max(minPxPerSec, pxPerSecRef.current);
+      const nextPx = Math.max(minPxPerSec, Math.min(maxPxPerSec, curPx * factor));
+      if (el) {
+        const viewW = Math.max(320, el.clientWidth);
+        const playheadPx = currentTime * curPx;
+        const playheadInView = playheadPx >= el.scrollLeft && playheadPx <= el.scrollLeft + viewW;
+        const anchorSec = playheadInView
+          ? currentTime
+          : (el.scrollLeft + viewW * 0.5) / curPx;
+        const anchorOffsetPx = playheadInView ? playheadPx - el.scrollLeft : viewW * 0.5;
+        pendingZoomScrollLeftRef.current = Math.max(0, anchorSec * nextPx - anchorOffsetPx);
+      }
+      setPxPerSec(nextPx);
+    },
+    [currentTime, minPxPerSec, maxPxPerSec]
+  );
+
+  // Logarithmic slider value 0..100 for ultra-smooth zooming across 0.04..260 px/s
+  const logZoomRatio = Math.log(maxPxPerSec / Math.max(0.01, minPxPerSec));
+  const zoomSliderValue = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round((Math.log(effectivePxPerSec / Math.max(0.01, minPxPerSec)) / Math.max(0.001, logZoomRatio)) * 100)
+    )
+  );
+  const handleZoomSliderChange = (val0to100: number) => {
+    const ratio = Math.max(0, Math.min(1, val0to100 / 100));
+    const nextPx = Math.max(minPxPerSec, Math.min(maxPxPerSec, minPxPerSec * Math.pow(maxPxPerSec / minPxPerSec, ratio)));
+    const el = scrollContainerRef.current;
+    if (el) {
+      const viewW = Math.max(320, el.clientWidth);
+      const centerSec = (el.scrollLeft + viewW * 0.5) / Math.max(0.01, effectivePxPerSec);
+      pendingZoomScrollLeftRef.current = Math.max(0, centerSec * nextPx - viewW * 0.5);
+    }
+    setPxPerSec(nextPx);
+  };
+
+  // Respond to external zoom commands (e.g. AI/MCP zoom_timeline action)
+  const lastZoomCmdRevRef = useRef<number>(0);
+  useEffect(() => {
+    if (!zoomCommand || zoomCommand.rev === lastZoomCmdRevRef.current) return;
+    lastZoomCmdRevRef.current = zoomCommand.rev;
+    if (zoomCommand.mode === 'fit') {
+      handleFitTimeline();
+    } else if (typeof zoomCommand.pxPerSec === 'number' && Number.isFinite(zoomCommand.pxPerSec)) {
+      setPxPerSec(Math.max(minPxPerSec, Math.min(maxPxPerSec, zoomCommand.pxPerSec)));
+    } else if (zoomCommand.mode === 'in') {
+      handleZoomByFactor(1.45);
+    } else if (zoomCommand.mode === 'out') {
+      handleZoomByFactor(0.65);
+    }
+  }, [zoomCommand, handleFitTimeline, handleZoomByFactor, minPxPerSec, maxPxPerSec]);
+
+  // Premiere Pro Bottom Zoom-Navigator Scrollbar drag controller (center pan + left/right edge zoom)
+  useEffect(() => {
+    if (!zoomNavDragMode) return;
+    const handleMove = (e: MouseEvent) => {
+      const state = zoomNavDragRef.current;
+      const el = scrollContainerRef.current;
+      if (!state || !el) return;
+
+      const viewW = Math.max(320, el.clientWidth);
+      const deltaRatio = (e.clientX - state.startX) / Math.max(40, state.trackWidth);
+      const minSpanRatio = Math.min(0.95, Math.max(0.004, viewW / (timelineSeconds * maxPxPerSec)));
+
+      if (state.mode === 'pan') {
+        const span = state.initEndRatio - state.initStartRatio;
+        const nextStart = Math.max(0, Math.min(1 - span, state.initStartRatio + deltaRatio));
+        const curWidth = Math.max(viewW, timelineSeconds * pxPerSecRef.current);
+        const nextScroll = Math.max(0, Math.min(curWidth - viewW, nextStart * curWidth));
+        el.scrollLeft = nextScroll;
+        setScrollLeftPx(nextScroll);
+      } else if (state.mode === 'right') {
+        const leftTimeSec = state.initStartRatio * timelineSeconds;
+        const nextEnd = Math.max(
+          state.initStartRatio + minSpanRatio,
+          Math.min(1, state.initEndRatio + deltaRatio)
+        );
+        const visibleSec = Math.max(0.5, (nextEnd - state.initStartRatio) * timelineSeconds);
+        const nextPx = Math.max(minPxPerSec, Math.min(maxPxPerSec, viewW / visibleSec));
+        pendingZoomScrollLeftRef.current = Math.max(0, leftTimeSec * nextPx);
+        setPxPerSec(nextPx);
+      } else if (state.mode === 'left') {
+        const rightTimeSec = state.initEndRatio * timelineSeconds;
+        const nextStart = Math.max(
+          0,
+          Math.min(state.initEndRatio - minSpanRatio, state.initStartRatio + deltaRatio)
+        );
+        const visibleSec = Math.max(0.5, (state.initEndRatio - nextStart) * timelineSeconds);
+        const nextPx = Math.max(minPxPerSec, Math.min(maxPxPerSec, viewW / visibleSec));
+        pendingZoomScrollLeftRef.current = Math.max(0, rightTimeSec * nextPx - viewW);
+        setPxPerSec(nextPx);
+      }
+    };
+
+    const handleUp = () => {
+      zoomNavDragRef.current = null;
+      isZoomNavDraggingRef.current = false;
+      setZoomNavDragMode(null);
+    };
+
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+    };
+  }, [zoomNavDragMode, timelineSeconds, minPxPerSec, maxPxPerSec]);
+
+  // Keyboard shortcut Shift+Z to fit entire timeline into view (Premiere / Resolve standard)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.shiftKey && (e.key === 'Z' || e.key === 'z') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleFitTimeline();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleFitTimeline]);
 
   const computeClipFilmstripTileWidth = (asset: MediaAsset, rowH: number): number => {
     const ar =
@@ -1388,9 +1639,41 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     setDrag({ kind: 'scrub' });
   };
 
-  const tickStep = pxPerSec < 36 ? 5 : pxPerSec < 56 ? 2 : 1;
-  const ticks: number[] = [];
-  for (let s = 0; s <= timelineSeconds; s += tickStep) ticks.push(s);
+  // Adaptive & virtualized ruler ticks so 10-second clips AND 3-hour videos stay crisp and fast
+  const tickStep = useMemo(() => {
+    const candidates = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+    for (const step of candidates) {
+      if (step * effectivePxPerSec >= 56) return step;
+    }
+    return 3600;
+  }, [effectivePxPerSec]);
+
+  const ticks = useMemo(() => {
+    const firstTick = Math.max(
+      0,
+      Math.floor((scrollLeftPx - 140) / Math.max(0.01, effectivePxPerSec) / tickStep) * tickStep
+    );
+    const lastTick = Math.min(
+      timelineSeconds,
+      Math.ceil((scrollLeftPx + safeViewportW + 140) / Math.max(0.01, effectivePxPerSec) / tickStep) *
+        tickStep
+    );
+    const out: number[] = [];
+    for (let s = firstTick; s <= lastTick; s += tickStep) out.push(s);
+    return out;
+  }, [scrollLeftPx, safeViewportW, effectivePxPerSec, tickStep, timelineSeconds]);
+
+  const formatRulerTick = (sec: number): string => {
+    if (sec < 60 && tickStep < 60) return `${sec}s`;
+    const total = Math.max(0, Math.floor(sec));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
 
   const hasInOut = inOut.inPoint != null || inOut.outPoint != null;
   const rangeStart = inOut.inPoint ?? 0;
@@ -1419,8 +1702,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     }
     if (!audioClip) return null;
 
-    // Exact vertical offset inside track canvas: 34px dedicated TR row + preceding visible tracks
-    let topPx = 34;
+    // Exact vertical offset inside track canvas: optional 26px FX overlay row + preceding visible tracks
+    let topPx = hasFxOverlayRow ? 26 : 0;
     let heightPx = 52;
     let foundTrack = false;
     for (const tr of visibleTracks) {
@@ -1449,7 +1732,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       dragKind: drag.kind,
       deltaSec,
     };
-  }, [assets, clips, drag, trackHeights, visibleTracks]);
+  }, [assets, clips, drag, hasFxOverlayRow, trackHeights, visibleTracks]);
 
   return (
     <section
@@ -2119,25 +2402,39 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           <span className="text-[11px] font-mono tabular-nums text-cc-muted">
             {formatTimecode(currentTime, 30)} / {formatTimecode(totalDuration, 30)}
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setPxPerSec((z) => Math.max(12, z - 16))}
+              onClick={handleFitTimeline}
+              title={
+                lang === 'tr'
+                  ? 'Tüm videoyu zaman çizelgesine sığdır (Shift+Z)'
+                  : 'Fit full video to timeline (Shift+Z)'
+              }
+              className="px-1.5 py-0.5 rounded text-[10px] font-mono text-cc-muted hover:text-cc-text hover:bg-cc-subtle border border-transparent hover:border-cc-border transition-colors"
+            >
+              {lang === 'tr' ? 'Sığdır' : 'Fit'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleZoomByFactor(0.68)}
+              title={lang === 'tr' ? 'Uzaklaştır' : 'Zoom out'}
               className="p-1 text-cc-muted hover:text-cc-text"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
             <input
               type="range"
-              min={12}
-              max={260}
-              value={pxPerSec}
-              onChange={(e) => setPxPerSec(Number(e.target.value))}
+              min={0}
+              max={100}
+              value={zoomSliderValue}
+              onChange={(e) => handleZoomSliderChange(Number(e.target.value))}
               className="studio-slider w-16"
             />
             <button
               type="button"
-              onClick={() => setPxPerSec((z) => Math.min(260, z + 16))}
+              onClick={() => handleZoomByFactor(1.45)}
+              title={lang === 'tr' ? 'Yakınlaştır' : 'Zoom in'}
               className="p-1 text-cc-muted hover:text-cc-text"
             >
               <ZoomIn className="w-3.5 h-3.5" />
@@ -2180,47 +2477,47 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             }}
             className="flex-1 overflow-y-auto no-scrollbar"
           >
-            {/* Dedicated Transition Timeline Row Header (TR) */}
-            <div className="h-[34px] border-b border-cc-border px-2 flex items-center justify-between gap-1 bg-cc-subtle/40 shrink-0">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="w-4 h-4 rounded bg-cc-accent-soft text-cc-accent-ink flex items-center justify-center shrink-0">
-                  <svg viewBox="0 0 16 16" className="w-2.5 h-2.5 fill-current" aria-hidden="true">
-                    <path d="M2 3.5 L8 8 L2 12.5 Z M14 3.5 L8 8 L14 12.5 Z" />
-                  </svg>
-                </span>
-                <span className="text-[10px] font-mono font-semibold text-cc-accent-ink shrink-0">
-                  TR
-                </span>
-                <span className="text-[11px] text-cc-secondary truncate">
-                  {lang === 'tr' ? 'Geçişler' : 'Transitions'}
-                </span>
-                {transitionTrackItems.length > 0 && (
-                  <span className="px-1 py-0 rounded bg-cc-surface border border-cc-border text-[9px] font-mono tabular-nums text-cc-muted shrink-0">
-                    {transitionTrackItems.length}
+            {/* On-Demand FX Effects Overlay Row Header (Adjustment / Overlay Layer above Video) */}
+            {hasFxOverlayRow && (
+              <div className="h-[26px] border-b border-cc-border px-2 flex items-center justify-between gap-1 bg-[#7C3AED]/10 shrink-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="w-4 h-4 rounded bg-[#7C3AED]/20 text-[#A78BFA] flex items-center justify-center shrink-0">
+                    <Sparkles className="w-2.5 h-2.5" />
                   </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const targetClip =
-                    selectedClip && selectedClip.type !== 'audio'
-                      ? selectedClip
-                      : clips.find((c) => c.type !== 'audio');
-                  if (targetClip) {
-                    onOpenTransitionPanelForClip?.(targetClip.id);
+                  <span className="text-[10px] font-mono font-semibold text-[#A78BFA] shrink-0">
+                    FX
+                  </span>
+                  <span className="text-[10.5px] text-cc-secondary truncate">
+                    {lang === 'tr' ? 'Efekt Katmanı' : 'Effects Overlay'}
+                  </span>
+                  {effectOverlayItems.length > 0 && (
+                    <span className="px-1 py-0 rounded bg-cc-surface border border-cc-border text-[9px] font-mono tabular-nums text-cc-muted shrink-0">
+                      {effectOverlayItems.length}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetClip =
+                      selectedClip && selectedClip.type !== 'audio'
+                        ? selectedClip
+                        : clips.find((c) => c.type !== 'audio');
+                    if (targetClip) {
+                      onOpenEffectPanelForClip?.(targetClip.id);
+                    }
+                  }}
+                  title={
+                    lang === 'tr'
+                      ? 'Efekt kütüphanesini aç'
+                      : 'Open effects library'
                   }
-                }}
-                title={
-                  lang === 'tr'
-                    ? 'Geçiş kütüphanesini aç veya yeni geçiş ekle'
-                    : 'Open transitions library to add a transition'
-                }
-                className="p-0.5 rounded text-cc-accent-ink hover:bg-cc-accent-soft transition-colors shrink-0"
-              >
-                <Plus className="w-3 h-3" />
-              </button>
-            </div>
+                  className="p-0.5 rounded text-[#A78BFA] hover:bg-[#7C3AED]/20 transition-colors shrink-0"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+              </div>
+            )}
 
             {visibleTracks.map((tr) => {
               const rowH = getTrackHeight(tr);
@@ -2511,9 +2808,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 <div
                   key={sec}
                   style={{ left: `${sec * pxPerSec}px` }}
-                  className="absolute top-0 bottom-0 border-l border-cc-border pl-1 text-[10px] font-mono tabular-nums text-cc-muted pointer-events-none"
+                  className="absolute top-0 bottom-0 border-l border-cc-border pl-1 text-[10px] font-mono tabular-nums text-cc-muted pointer-events-none whitespace-nowrap"
                 >
-                  {sec}s
+                  {formatRulerTick(sec)}
                 </div>
               ))}
 
@@ -2529,7 +2826,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     onMouseDown={(e) => e.stopPropagation()}
                     style={{
                       left: `${mk.time * pxPerSec}px`,
-                      width: hasRange ? `${Math.max(54, rangeDur * pxPerSec)}px` : undefined,
+                      width: hasRange ? `${Math.max(18, rangeDur * pxPerSec - 2)}px` : undefined,
                       backgroundColor: bgColor,
                     }}
                     title={
@@ -2537,10 +2834,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         ? `${mk.label} (${mk.time.toFixed(1)}s → ${mk.endTime!.toFixed(1)}s · ${rangeDur.toFixed(0)}s${mk.sourceBadge ? ` · ${mk.sourceBadge}` : ''})`
                         : `${mk.label} (${mk.time.toFixed(2)}s)`
                     }
-                    className={`absolute top-0.5 ${
+                    className={`absolute top-0.5 overflow-hidden ${
                       hasRange ? '' : '-ml-1.5'
-                    } flex items-center justify-between gap-0.5 px-1.5 h-4 text-[#09090B] text-[9px] font-mono font-bold rounded-sm z-30 group/mk shadow-sm ${
-                      isHighlight && !hasRange ? 'max-w-[120px]' : ''
+                    } flex items-center justify-between gap-0.5 px-1 h-4 text-[#09090B] text-[9px] font-mono font-bold rounded-sm z-30 group/mk shadow-xs ${
+                      isHighlight && !hasRange ? 'max-w-[110px]' : ''
                     }`}
                   >
                     <button
@@ -2576,6 +2873,59 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   </div>
                 );
               })}
+
+              {/* Face-Tracking & Manual Framing Keyframe Diamonds (◆) */}
+              {cropFrame.focalTrack.length > 0 &&
+                cropFrame.focalTrack.map((kf, kfIdx) => {
+                  const isNearPlayhead = Math.abs(kf.time - currentTime) <= 0.18;
+                  const isSplitOrSpecial =
+                    kf.verticalLayout && kf.verticalLayout !== 'auto_speaker';
+                  const kfColor = kf.isUserEdited
+                    ? 'bg-[#E5A93C] border-amber-200'
+                    : isSplitOrSpecial
+                      ? 'bg-[#38BDF8] border-sky-200'
+                      : 'bg-[#2FB37E] border-emerald-200';
+                  const layoutLabel =
+                    kf.verticalLayout === 'split_2up'
+                      ? lang === 'tr'
+                        ? 'İkili Split'
+                        : '2-Up Split'
+                      : kf.verticalLayout === 'blurred_fill'
+                        ? lang === 'tr'
+                          ? 'Bulanık Geniş'
+                          : 'Blurred Wide'
+                        : kf.verticalLayout === 'wide_zoom_out'
+                          ? lang === 'tr'
+                            ? 'Geniş Zoom-Out'
+                            : 'Wide Zoom-Out'
+                          : kf.verticalLayout === 'trio_grid'
+                            ? '1+2 Grid'
+                            : kf.verticalLayout === 'pip_circle'
+                              ? 'PiP'
+                              : lang === 'tr'
+                                ? 'Tekli Takip'
+                                : 'Single Track';
+                  return (
+                    <button
+                      key={kf.id || `kf_ruler_${kfIdx}_${kf.time}`}
+                      type="button"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSeek(kf.time);
+                      }}
+                      style={{ left: `${kf.time * pxPerSec}px` }}
+                      title={
+                        lang === 'tr'
+                          ? `Kadraj Keyframe (${kf.time.toFixed(2)}s) · ${layoutLabel} · ${kf.zoom.toFixed(2)}× — Düzenlemek için tıklayın`
+                          : `Framing Keyframe (${kf.time.toFixed(2)}s) · ${layoutLabel} · ${kf.zoom.toFixed(2)}× — Click to edit`
+                      }
+                      className={`absolute bottom-0.5 -ml-[4px] w-2 h-2 rotate-45 border z-30 transition-transform hover:scale-150 ${kfColor} ${
+                        isNearPlayhead ? 'scale-125 ring-1 ring-white' : 'opacity-90'
+                      }`}
+                    />
+                  );
+                })}
             </div>
 
             {/* Track Lanes + Beat Grid + Highlight (-5s/+15s) Spans + Director Colored Vertical Scene Transition Lines */}
@@ -2588,38 +2938,25 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 />
               ))}
 
-              {/* Full-height Highlight Range Spans (-5s .. +15s) & Exact Event Trigger Lines */}
+              {/* Subtle Event Trigger Hairlines (keeps video filmstrips & audio waveforms unobstructed) */}
               {markers
                 .filter((mk) => mk.kind === 'highlight' || Boolean(mk.eventType))
                 .map((mk) => {
                   const color = mk.color || '#10B981';
-                  const hasRange = typeof mk.endTime === 'number' && mk.endTime > mk.time + 0.5;
                   const trig = typeof mk.triggerTime === 'number' ? mk.triggerTime : mk.time;
                   return (
-                    <React.Fragment key={`hl_span_${mk.id}`}>
-                      {hasRange && (
-                        <div
-                          style={{
-                            left: `${mk.time * pxPerSec}px`,
-                            width: `${(mk.endTime! - mk.time) * pxPerSec}px`,
-                            backgroundColor: `${color}1C`,
-                            borderColor: `${color}99`,
-                          }}
-                          className="absolute top-0 bottom-0 border-x border-dashed pointer-events-none z-15"
-                        />
-                      )}
-                      <div
-                        style={{
-                          left: `${trig * pxPerSec}px`,
-                          borderColor: color,
-                        }}
-                        className="absolute top-0 bottom-0 border-l-2 opacity-85 pointer-events-none z-20"
-                      />
-                    </React.Fragment>
+                    <div
+                      key={`hl_trig_${mk.id}`}
+                      style={{
+                        left: `${trig * pxPerSec}px`,
+                        borderColor: color,
+                      }}
+                      className="absolute top-0 bottom-0 border-l border-dashed opacity-35 pointer-events-none z-10"
+                    />
                   );
                 })}
 
-              {/* Director Overlay: Colored Vertical Scene Transition & Edit-Plan Lines across all lanes */}
+              {/* Director Overlay (Opt-In): Clean 1px Scene Transition Hairlines */}
               {directorOverlayEnabled &&
                 directorSceneCuts
                   .filter((cut) => cut.source !== 'highlight')
@@ -2627,29 +2964,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     <div
                       key={cut.id}
                       style={{ left: `${cut.timeSec * pxPerSec}px` }}
-                      className="absolute top-0 bottom-0 pointer-events-none z-20"
+                      className="absolute top-0 bottom-0 pointer-events-none z-15"
                     >
                       <div
-                        style={{
-                          backgroundColor: cut.color,
-                          boxShadow: `0 0 8px ${cut.color}88`,
-                        }}
-                        className="w-[2px] h-full opacity-85"
+                        style={{ backgroundColor: cut.color }}
+                        className="w-px h-full opacity-55"
                       />
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSeek(cut.timeSec);
-                        }}
-                        style={{
-                          backgroundColor: cut.color,
-                        }}
-                        title={`${cut.label} (${cut.timeSec.toFixed(2)}s)`}
-                        className="pointer-events-auto absolute top-0.5 left-0.5 px-1 py-px rounded text-[8px] font-mono font-bold text-[#09090B] whitespace-nowrap shadow opacity-90 hover:opacity-100"
-                      >
-                        {cut.label.slice(0, 14)}
-                      </button>
                     </div>
                   ))}
 
@@ -2705,384 +3025,157 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 </div>
               )}
 
-              {/* Dedicated Transition Timeline Row (TR) — Visualizes, Drags, Resizes & Click-Edits Transitions */}
-              <div
-                onClick={(e) => {
-                  if (e.target === e.currentTarget) {
-                    setSelectedTransition(null);
-                  }
-                }}
-                onDragOver={(e) => {
-                  const types = Array.from(e.dataTransfer.types);
-                  if (!types.includes('application/x-clipcut-transition')) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  e.dataTransfer.dropEffect = 'copy';
-                  setExternalDrop(null);
-                  const rawSec = clientXToTimeSec(e.clientX);
-                  const { anchor, guide } = findMagneticTransitionAnchor(rawSec, undefined, false);
-                  if (anchor) {
-                    setTransitionRowDrop({ targetAnchor: anchor });
-                    setSnapGuide(
-                      guide ?? {
-                        timeSec: anchor.time,
-                        kind: 'transition',
-                        label: anchor.clipName,
-                      }
-                    );
-                  }
-                }}
-                onDragLeave={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setTransitionRowDrop(null);
-                    setSnapGuide(null);
-                  }
-                }}
-                onDrop={(e) => {
-                  const rawTrJson = e.dataTransfer.getData('application/x-clipcut-transition');
-                  const rawTrFallback = e.dataTransfer
-                    .getData('text/plain')
-                    .startsWith('clipcut-transition:')
-                    ? e.dataTransfer.getData('text/plain').slice('clipcut-transition:'.length)
-                    : '';
-                  if (!rawTrJson && !rawTrFallback) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  const rawSec = clientXToTimeSec(e.clientX);
-                  const { anchor } = findMagneticTransitionAnchor(rawSec, undefined, false);
-                  setTransitionRowDrop(null);
-                  setSnapGuide(null);
-                  if (!anchor) return;
-                  try {
-                    const parsed = rawTrJson
-                      ? (JSON.parse(rawTrJson) as {
-                          transition: TransitionType;
-                          duration?: number;
-                        })
-                      : { transition: rawTrFallback as TransitionType, duration: 0.35 };
-                    onDropTransitionOnClip?.(
-                      anchor.clipId,
-                      parsed.transition,
-                      anchor.edge,
-                      parsed.duration ?? 0.35
-                    );
-                    onSelectClip(anchor.clipId);
-                    setSelectedTransition({ clipId: anchor.clipId, edge: anchor.edge });
-                  } catch {
-                    // ignore malformed drag payload
-                  }
-                }}
-                className={`h-[34px] border-b border-cc-border relative shrink-0 transition-colors ${
-                  transitionRowDrop
-                    ? 'bg-cc-accent-soft/45 ring-1 ring-inset ring-[#00CAE0]'
-                    : 'bg-cc-subtle/25'
-                }`}
-              >
-                {transitionTrackItems.length === 0 && emptyCutJunctions.length === 0 && (
-                  <div className="h-full px-3 flex items-center text-[10px] text-cc-muted pointer-events-none">
-                    {lang === 'tr'
-                      ? 'Video kliplere eklenen geçişler burada görünür — sürükleyerek kenarlara yapıştırın'
-                      : 'Video transitions appear here — drag to snap between clip edges or click to edit'}
-                  </div>
-                )}
-
-                {/* Clickable + Cut Junction Targets Between Adjacent Video Segments Without Transitions */}
-                {emptyCutJunctions.map((cut) => (
-                  <button
-                    key={`cut_${cut.clipId}_${cut.edge}`}
-                    type="button"
-                    style={{ left: `${cut.time * pxPerSec}px` }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDropTransitionOnClip?.(cut.clipId, 'cross_dissolve', 'in', 0.4);
-                      onSelectClip(cut.clipId);
-                      setSelectedTransition({ clipId: cut.clipId, edge: 'in' });
-                    }}
-                    title={
-                      lang === 'tr'
-                        ? `Kesim noktasına hızlı geçiş ekle (${cut.time.toFixed(2)}s)`
-                        : `Add Cross Dissolve at cut (${cut.time.toFixed(2)}s)`
+              {/* On-Demand FX Effects Overlay Lane (Adjustment / Effects Layer Above Video Tracks) */}
+              {hasFxOverlayRow && (
+                <div
+                  onDragOver={(e) => {
+                    const types = Array.from(e.dataTransfer.types);
+                    if (!types.includes('application/x-clipcut-effect')) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'copy';
+                    setFxRowDropActive(true);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setFxRowDropActive(false);
                     }
-                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-md border border-dashed border-cc-strong bg-cc-surface/85 hover:bg-cc-accent hover:text-[#051316] hover:border-[#00CAE0] text-cc-muted flex items-center justify-center transition-colors z-10 shadow-xs"
-                  >
-                    <Plus className="w-2.5 h-2.5" />
-                  </button>
-                ))}
-
-                {/* External Drop Magnetic Ghost Preview on Transition Row */}
-                {transitionRowDrop && (
-                  <div
-                    style={{
-                      left: `${Math.max(0, (transitionRowDrop.targetAnchor.time - 0.2) * pxPerSec)}px`,
-                      width: `${Math.max(36, 0.4 * pxPerSec)}px`,
-                    }}
-                    className="absolute top-1 bottom-1 rounded-md border-2 border-dashed border-[#00CAE0] bg-[#00CAE0]/25 pointer-events-none z-20 flex items-center justify-center text-[9px] font-mono font-bold text-cc-accent-ink"
-                  >
-                    {transitionRowDrop.targetAnchor.edge.toUpperCase()}
-                  </div>
-                )}
-
-                {/* Active Draggable, Resizable, Clickable Transition Clips */}
-                {transitionTrackItems.map((item) => {
-                  const isBeingMoved =
-                    drag?.kind === 'move-transition' &&
-                    drag.sourceClipId === item.clipId &&
-                    drag.sourceEdge === item.edge &&
-                    transitionMovePreview?.hasMoved;
-                  const isBeingResized =
-                    drag?.kind === 'resize-transition' &&
-                    drag.clipId === item.clipId &&
-                    drag.edge === item.edge;
-                  const isSelectedTr =
-                    selectedTransition?.clipId === item.clipId &&
-                    selectedTransition?.edge === item.edge;
-
-                  const rawWidthPx = (item.endTime - item.startTime) * pxPerSec;
-                  const displayWidthPx = Math.max(38, rawWidthPx);
-                  const displayLeftPx =
-                    rawWidthPx < displayWidthPx
-                      ? Math.max(
-                          0,
-                          item.isCutJunction
-                            ? item.anchorTime * pxPerSec - displayWidthPx / 2
-                            : item.edge === 'out'
-                              ? item.anchorTime * pxPerSec - displayWidthPx
-                              : item.startTime * pxPerSec
-                        )
-                      : item.startTime * pxPerSec;
-
-                  const trFullLabel = getTransitionLabel(item.transition, lang);
-                  const trCode = transitionShortLabel(item.transition);
-
-                  return (
-                    <div
-                      key={item.id}
-                      style={{ left: `${displayLeftPx}px`, width: `${displayWidthPx}px` }}
-                      onMouseDown={(e) => {
-                        if (e.button === 2) return;
-                        e.stopPropagation();
-                        onSelectClip(item.clipId);
-                        setSelectedTransition({ clipId: item.clipId, edge: item.edge });
-                        if (item.locked) return;
-                        setDrag({
-                          kind: 'move-transition',
-                          sourceClipId: item.clipId,
-                          sourceEdge: item.edge,
-                          trackId: item.trackId,
-                          transition: item.transition,
-                          duration: item.duration,
-                          initialX: e.clientX,
-                          initialAnchorTime: item.anchorTime,
-                        });
-                      }}
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        onSelectClip(item.clipId);
-                        setSelectedTransition({ clipId: item.clipId, edge: item.edge });
-                        onOpenTransitionPanelForClip?.(item.clipId);
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onSelectClip(item.clipId);
-                        setSelectedTransition({ clipId: item.clipId, edge: item.edge });
-                        setContextMenu({
-                          kind: 'transition',
-                          x: e.clientX,
-                          y: e.clientY,
-                          clipId: item.clipId,
-                          edge: item.edge,
-                        });
-                      }}
-                      title={`${trFullLabel} (${item.duration.toFixed(2)}s · ${
-                        item.isCutJunction
-                          ? lang === 'tr'
-                            ? 'Kesim Geçişi'
-                            : 'Cut Transition'
-                          : item.edge === 'in'
-                            ? lang === 'tr'
-                              ? 'Giriş'
-                              : 'In'
-                            : lang === 'tr'
-                              ? 'Çıkış'
-                              : 'Out'
-                      }) — ${
-                        lang === 'tr'
-                          ? 'Sürükleyerek başka kenara taşıyın · Çift tıkla ayarlar · Del sil'
-                          : 'Drag to snap to another edge · Double-click for settings · Del to remove'
-                      }`}
-                      className={`group/trblock absolute top-1 bottom-1 rounded-md border flex items-center justify-between gap-1 px-1.5 select-none transition-shadow z-15 ${
-                        item.locked
-                          ? 'cursor-not-allowed opacity-60'
-                          : 'cursor-grab active:cursor-grabbing'
-                      } ${isBeingMoved ? 'opacity-40 border-dashed' : ''} ${
-                        isSelectedTr
-                          ? 'bg-[#00CAE0] border-[#051316] text-[#051316] ring-2 ring-[#00CAE0]/50 shadow-sm z-25'
-                          : 'bg-[#E5A93C]/90 hover:bg-[#F5B942] border-[#9A6E1C] text-[#09090B]'
-                      }`}
-                    >
-                      <div className="flex items-center gap-1 min-w-0 pointer-events-none">
-                        <svg
-                          viewBox="0 0 16 16"
-                          className="w-2.5 h-2.5 fill-current shrink-0 opacity-85"
-                          aria-hidden="true"
-                        >
-                          <path d="M2 3.5 L8 8 L2 12.5 Z M14 3.5 L8 8 L14 12.5 Z" />
-                        </svg>
-                        <span className="text-[9.5px] font-bold truncate leading-none">
-                          {displayWidthPx >= 78 ? trFullLabel : trCode}
-                        </span>
+                  }}
+                  onDrop={(e) => {
+                    const rawFx =
+                      e.dataTransfer.getData('application/x-clipcut-effect') ||
+                      (e.dataTransfer.getData('text/plain').startsWith('clipcut-effect:')
+                        ? e.dataTransfer.getData('text/plain').slice('clipcut-effect:'.length)
+                        : '');
+                    setFxRowDropActive(false);
+                    if (!rawFx) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const dropSec = clientXToTimeSec(e.clientX);
+                    const targetClip =
+                      clips.find(
+                        (c) =>
+                          c.type !== 'audio' &&
+                          dropSec >= c.startTime &&
+                          dropSec <= c.startTime + c.duration
+                      ) ?? clips.find((c) => c.type !== 'audio');
+                    if (targetClip) {
+                      onDropEffectOnClip?.(targetClip.id, rawFx as VideoEffectId);
+                      onSelectClip(targetClip.id);
+                    }
+                  }}
+                  className={`h-[26px] border-b border-cc-border relative shrink-0 transition-colors ${
+                    fxRowDropActive
+                      ? 'bg-[#7C3AED]/25 ring-1 ring-inset ring-[#A78BFA]'
+                      : 'bg-[#7C3AED]/8'
+                  }`}
+                >
+                  {effectOverlayItems.map((fx) => {
+                    const leftPx = fx.startTime * pxPerSec;
+                    const widthPx = Math.max(32, fx.duration * pxPerSec);
+                    const isSel = fx.clipId === selectedClipId;
+                    return (
+                      <div
+                        key={`fx_lane_${fx.clipId}`}
+                        style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectClip(fx.clipId);
+                          onOpenEffectPanelForClip?.(fx.clipId);
+                        }}
+                        title={
+                          lang === 'tr'
+                            ? `Efekt Katmanı: ${fx.effectLabel} (${Math.round(fx.intensity * 100)}%) · ${fx.clipName}`
+                            : `Effects Overlay: ${fx.effectLabel} (${Math.round(fx.intensity * 100)}%) · ${fx.clipName}`
+                        }
+                        className={`group/fxspan absolute top-0.5 bottom-0.5 rounded-xs border px-1.5 flex items-center justify-between gap-1 cursor-pointer select-none transition-colors z-15 ${
+                          isSel
+                            ? 'bg-[#7C3AED] border-[#DDD6FE] text-white shadow-xs'
+                            : 'bg-[#7C3AED]/80 hover:bg-[#7C3AED] border-[#A78BFA]/70 text-white'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1 min-w-0">
+                          <Sparkles className="w-2.5 h-2.5 shrink-0 opacity-90" />
+                          <span className="text-[9px] font-semibold truncate leading-none">
+                            {fx.effectLabel}
+                          </span>
+                        </div>
+                        {!fx.locked && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onClearClipEffect?.(fx.clipId);
+                            }}
+                            title={lang === 'tr' ? 'Efekti kaldır' : 'Remove effect'}
+                            className="opacity-0 group-hover/fxspan:opacity-100 p-0.5 rounded hover:bg-black/25 transition-opacity shrink-0"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        )}
                       </div>
-                      {displayWidthPx >= 56 && (
-                        <span className="text-[8.5px] font-mono tabular-nums font-semibold opacity-80 shrink-0 pointer-events-none">
-                          {item.duration.toFixed(1)}s
-                        </span>
-                      )}
-
-                      {/* Live Duration Tooltip while resizing */}
-                      {isBeingResized && (
-                        <span className="absolute -top-5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#051316] text-[#00CAE0] border border-[#00CAE0] text-[9px] font-mono font-bold whitespace-nowrap shadow z-40 pointer-events-none">
-                          {item.duration.toFixed(2)}s
-                        </span>
-                      )}
-
-                      {/* 1-Click Delete Button on Hover or Selected */}
-                      {!item.locked && (
-                        <button
-                          type="button"
-                          onMouseDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onClearClipTransition?.(item.clipId, item.edge);
-                            if (isSelectedTr) setSelectedTransition(null);
-                          }}
-                          title={lang === 'tr' ? 'Geçişi sil' : 'Delete transition'}
-                          className={`${
-                            isSelectedTr
-                              ? 'opacity-100'
-                              : 'opacity-0 group-hover/trblock:opacity-100'
-                          } absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-[#E5484D] text-white flex items-center justify-center shadow transition-opacity z-30 hover:scale-110`}
-                        >
-                          <X className="w-2.5 h-2.5" />
-                        </button>
-                      )}
-
-                      {/* Left Duration Resize Handle */}
-                      {!item.locked && (
-                        <div
-                          onMouseDown={(e) => {
-                            if (e.button === 2) return;
-                            e.stopPropagation();
-                            onSelectClip(item.clipId);
-                            setSelectedTransition({ clipId: item.clipId, edge: item.edge });
-                            const parentClip = clips.find((c) => c.id === item.clipId);
-                            setDrag({
-                              kind: 'resize-transition',
-                              clipId: item.clipId,
-                              trackId: item.trackId,
-                              edge: item.edge,
-                              side: 'left',
-                              isCutJunction: item.isCutJunction,
-                              anchorTime: item.anchorTime,
-                              initialX: e.clientX,
-                              initialDuration: item.duration,
-                              maxDuration: Math.min(
-                                2.5,
-                                Math.max(0.5, (parentClip?.duration ?? 5) * 0.5)
-                              ),
-                            });
-                          }}
-                          title={
-                            lang === 'tr'
-                              ? 'Geçiş süresini ayarlamak için sürükleyin'
-                              : 'Drag to adjust transition duration'
-                          }
-                          className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-black/25 rounded-l-md z-20"
-                        />
-                      )}
-
-                      {/* Right Duration Resize Handle */}
-                      {!item.locked && (
-                        <div
-                          onMouseDown={(e) => {
-                            if (e.button === 2) return;
-                            e.stopPropagation();
-                            onSelectClip(item.clipId);
-                            setSelectedTransition({ clipId: item.clipId, edge: item.edge });
-                            const parentClip = clips.find((c) => c.id === item.clipId);
-                            setDrag({
-                              kind: 'resize-transition',
-                              clipId: item.clipId,
-                              trackId: item.trackId,
-                              edge: item.edge,
-                              side: 'right',
-                              isCutJunction: item.isCutJunction,
-                              anchorTime: item.anchorTime,
-                              initialX: e.clientX,
-                              initialDuration: item.duration,
-                              maxDuration: Math.min(
-                                2.5,
-                                Math.max(0.5, (parentClip?.duration ?? 5) * 0.5)
-                              ),
-                            });
-                          }}
-                          title={
-                            lang === 'tr'
-                              ? 'Geçiş süresini ayarlamak için sürükleyin'
-                              : 'Drag to adjust transition duration'
-                          }
-                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-black/25 rounded-r-md z-20"
-                        />
-                      )}
-                    </div>
-                  );
-                })}
-
-                {/* Live Magnetic Ghost Preview While Dragging a Transition Clip Horizontally */}
-                {drag?.kind === 'move-transition' && transitionMovePreview?.hasMoved && (
-                  <div
-                    style={{
-                      left: `${Math.max(
-                        0,
-                        transitionMovePreview.cursorTime * pxPerSec -
-                          Math.max(38, drag.duration * pxPerSec) / 2
-                      )}px`,
-                      width: `${Math.max(38, drag.duration * pxPerSec)}px`,
-                    }}
-                    className={`absolute top-0.5 bottom-0.5 rounded-md border-2 pointer-events-none z-35 flex items-center justify-center gap-1 px-1 text-[9px] font-bold shadow-lg ${
-                      transitionMovePreview.isSnapped
-                        ? 'bg-[#00CAE0]/90 border-white text-[#051316]'
-                        : 'bg-[#E5A93C]/70 border-dashed border-[#09090B] text-[#09090B]'
-                    }`}
-                  >
-                    <span className="truncate">
-                      {transitionShortLabel(drag.transition)}
-                      {transitionMovePreview.targetAnchor
-                        ? ` → ${transitionMovePreview.targetAnchor.edge.toUpperCase()}`
-                        : ''}
-                    </span>
-                  </div>
-                )}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {visibleTracks.map((tr) => {
                 const trackClips = clips.filter((c) => c.trackId === tr.id);
+                const trackTransitions =
+                  tr.type === 'video'
+                    ? transitionTrackItems.filter((item) => item.trackId === tr.id)
+                    : [];
+                const trackEmptyCuts =
+                  tr.type === 'video'
+                    ? emptyCutJunctions.filter((cut) => cut.trackId === tr.id)
+                    : [];
                 const rowH = getTrackHeight(tr);
                 const isDropTargetTrack = externalDrop?.trackId === tr.id;
+                const isTrDropTargetTrack =
+                  tr.type === 'video' && transitionRowDrop?.targetAnchor.trackId === tr.id;
 
                 return (
                   <div
                     key={tr.id}
                     style={{ height: `${rowH}px` }}
-                    className={`border-b border-cc-border relative shrink-0 transition-colors ${
+                    className={`group/lane border-b border-cc-border relative shrink-0 transition-colors ${
                       tr.locked || tr.hidden ? 'opacity-65' : ''
-                    } ${isDropTargetTrack ? 'bg-cc-accent-soft/35 ring-1 ring-inset ring-cc-accent/60' : ''}`}
+                    } ${
+                      isDropTargetTrack || isTrDropTargetTrack
+                        ? 'bg-cc-accent-soft/35 ring-1 ring-inset ring-cc-accent/60'
+                        : ''
+                    }`}
                     onDragOver={(e) => {
                       const types = Array.from(e.dataTransfer.types);
                       if (
-                        types.includes('application/x-clipcut-effect') ||
+                        tr.type === 'video' &&
+                        !tr.locked &&
                         types.includes('application/x-clipcut-transition')
                       ) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'copy';
+                        setExternalDrop(null);
+                        const rawSec = clientXToTimeSec(e.clientX);
+                        const { anchor, guide } = findMagneticTransitionAnchor(
+                          rawSec,
+                          tr.id,
+                          false
+                        );
+                        if (anchor) {
+                          setTransitionRowDrop({ targetAnchor: anchor });
+                          setSnapGuide(
+                            guide ?? {
+                              timeSec: anchor.time,
+                              kind: 'transition',
+                              label: anchor.clipName,
+                            }
+                          );
+                        }
+                        return;
+                      }
+                      if (types.includes('application/x-clipcut-effect')) {
                         return;
                       }
                       if (
@@ -3096,7 +3189,50 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         setExternalDrop({ timeSec: dropSec, trackId: tr.id });
                       }
                     }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        if (transitionRowDrop?.targetAnchor.trackId === tr.id) {
+                          setTransitionRowDrop(null);
+                          setSnapGuide(null);
+                        }
+                      }
+                    }}
                     onDrop={(e) => {
+                      const rawTrJson = e.dataTransfer.getData('application/x-clipcut-transition');
+                      const rawTrFallback = e.dataTransfer
+                        .getData('text/plain')
+                        .startsWith('clipcut-transition:')
+                        ? e.dataTransfer.getData('text/plain').slice('clipcut-transition:'.length)
+                        : '';
+                      if (tr.type === 'video' && !tr.locked && (rawTrJson || rawTrFallback)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const rawSec = clientXToTimeSec(e.clientX);
+                        const { anchor } = findMagneticTransitionAnchor(rawSec, tr.id, false);
+                        setTransitionRowDrop(null);
+                        setSnapGuide(null);
+                        if (!anchor) return;
+                        try {
+                          const parsed = rawTrJson
+                            ? (JSON.parse(rawTrJson) as {
+                                transition: TransitionType;
+                                duration?: number;
+                              })
+                            : { transition: rawTrFallback as TransitionType, duration: 0.35 };
+                          onDropTransitionOnClip?.(
+                            anchor.clipId,
+                            parsed.transition,
+                            anchor.edge,
+                            parsed.duration ?? 0.35
+                          );
+                          onSelectClip(anchor.clipId);
+                          setSelectedTransition({ clipId: anchor.clipId, edge: anchor.edge });
+                        } catch {
+                          // ignore malformed drag payload
+                        }
+                        return;
+                      }
+
                       const assetId =
                         e.dataTransfer.getData('application/x-clipcut-asset') ||
                         (e.dataTransfer.getData('text/plain').startsWith('clipcut-asset:')
@@ -3246,7 +3382,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     ) : (
                       trackClips.map((clip) => {
                         const left = clip.startTime * pxPerSec;
-                        const width = Math.max(28, clip.duration * pxPerSec);
+                        const width = Math.max(pxPerSec < 4 ? 4 : 18, clip.duration * pxPerSec);
                         const isSelected = clip.id === selectedClipId;
                         const asset = assets.get(clip.assetId);
                         const hasAudioTrack =
@@ -3266,9 +3402,6 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 ? 'bg-amber-50 dark:bg-amber-950/50 border-[#785334]'
                                 : 'bg-sky-50 dark:bg-sky-950/50 border-[#2B436B]';
 
-                        const trInTag = transitionShortLabel(clip.transitionIn);
-                        const trOutTag = transitionShortLabel(clip.transitionOut);
-
                         // Draggable Volume Rubberband Y position (0..2 -> 92%..10%)
                         const volLineTopPct = Math.max(
                           10,
@@ -3280,10 +3413,6 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         const fadeInPx = Math.min(width * 0.45, (clip.fadeIn || clip.audioFadeIn || 0) * pxPerSec);
                         const fadeOutPx = Math.min(width * 0.45, (clip.fadeOut || clip.audioFadeOut || 0) * pxPerSec);
 
-                        const activeEffectTag =
-                          clip.videoEffect && clip.videoEffect !== 'none'
-                            ? getVideoEffectLabel(clip.videoEffect, lang)
-                            : '';
                         const isClipFxDropHover =
                           clipDropTarget?.clipId === clip.id && clipDropTarget.kind === 'effect';
                         const isClipTrDropHover =
@@ -3604,113 +3733,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               </span>
                             )}
 
-                            {/* Interactive Transition Edge Badges & CapCut-Style Active FX Badge (Click to edit duration, × to remove) */}
-                            {trInTag && (
-                              <div
-                                onMouseDown={(e) => e.stopPropagation()}
-                                className="absolute left-0.5 top-0.5 flex items-center gap-0.5 px-1 py-0 text-[8px] font-mono font-bold bg-[#E5A93C]/95 text-[#09090B] rounded-xs z-20 shadow-xs"
-                              >
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onOpenTransitionPanelForClip?.(clip.id);
-                                  }}
-                                  title={
-                                    lang === 'tr'
-                                      ? `Giriş geçişi (${(clip.transitionDuration ?? 0.55).toFixed(2)}s) — Süre ayarı için tıkla`
-                                      : `In transition (${(clip.transitionDuration ?? 0.55).toFixed(2)}s) — Click to adjust timing`
-                                  }
-                                  className="hover:underline leading-tight"
-                                >
-                                  {trInTag} {(clip.transitionDuration ?? 0.55).toFixed(1)}s
-                                </button>
-                                {!tr.locked && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onClearClipTransition?.(clip.id, 'in');
-                                    }}
-                                    title={lang === 'tr' ? 'Giriş geçişini kaldır' : 'Remove In transition'}
-                                    className="p-px rounded hover:bg-black/20 transition-colors"
-                                  >
-                                    <X className="w-2.5 h-2.5" />
-                                  </button>
-                                )}
-                              </div>
-                            )}
-                            {trOutTag && (
-                              <div
-                                onMouseDown={(e) => e.stopPropagation()}
-                                className="absolute right-0.5 top-0.5 flex items-center gap-0.5 px-1 py-0 text-[8px] font-mono font-bold bg-[#38BDF8]/95 text-[#09090B] rounded-xs z-20 shadow-xs"
-                              >
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onOpenTransitionPanelForClip?.(clip.id);
-                                  }}
-                                  title={
-                                    lang === 'tr'
-                                      ? `Çıkış geçişi (${(clip.transitionDuration ?? 0.55).toFixed(2)}s) — Süre ayarı için tıkla`
-                                      : `Out transition (${(clip.transitionDuration ?? 0.55).toFixed(2)}s) — Click to adjust timing`
-                                  }
-                                  className="hover:underline leading-tight"
-                                >
-                                  {trOutTag} {(clip.transitionDuration ?? 0.55).toFixed(1)}s
-                                </button>
-                                {!tr.locked && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onClearClipTransition?.(clip.id, 'out');
-                                    }}
-                                    title={lang === 'tr' ? 'Çıkış geçişini kaldır' : 'Remove Out transition'}
-                                    className="p-px rounded hover:bg-black/20 transition-colors"
-                                  >
-                                    <X className="w-2.5 h-2.5" />
-                                  </button>
-                                )}
-                              </div>
-                            )}
-                            {activeEffectTag && (
-                              <div
-                                onMouseDown={(e) => e.stopPropagation()}
-                                className="absolute left-1 bottom-1 flex items-center gap-1 px-1.5 py-0.5 text-[8px] font-semibold tracking-tight bg-[#7C3AED]/95 text-white border border-[#C4B5FD]/50 rounded-xs z-20 shadow-xs max-w-[calc(100%-8px)]"
-                              >
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onOpenEffectPanelForClip?.(clip.id);
-                                  }}
-                                  title={
-                                    lang === 'tr'
-                                      ? `Efekt: ${activeEffectTag} (${Math.round((clip.videoEffectIntensity ?? 0.75) * 100)}%) — Yoğunluk için tıkla`
-                                      : `Effect: ${activeEffectTag} (${Math.round((clip.videoEffectIntensity ?? 0.75) * 100)}%) — Click to edit intensity`
-                                  }
-                                  className="truncate hover:underline"
-                                >
-                                  FX · {activeEffectTag}
-                                </button>
-                                {!tr.locked && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onClearClipEffect?.(clip.id);
-                                    }}
-                                    title={lang === 'tr' ? 'Efekti kaldır' : 'Remove effect'}
-                                    className="p-px rounded hover:bg-white/25 transition-colors shrink-0"
-                                  >
-                                    <X className="w-2.5 h-2.5" />
-                                  </button>
-                                )}
-                              </div>
-                            )}
-
+                            {/* Clip Title & Metadata Header (Clean & Unobstructed — transitions live on cut seams, effects on FX overlay lane) */}
                             <div className="relative z-10 px-2 pt-0.5 flex items-center justify-between gap-2 pointer-events-none">
                               <div className="flex items-center gap-1 min-w-0">
                                 {clip.linkGroupId && (
@@ -3731,19 +3754,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                     <Link2 className="w-2.5 h-2.5" />
                                   </button>
                                 )}
-                                <span
-                                  className={`text-[11px] font-medium text-cc-text truncate drop-shadow-xs ${
-                                    trInTag && !clip.linkGroupId ? 'pl-5' : ''
-                                  }`}
-                                >
+                                <span className="text-[11px] font-medium text-cc-text truncate drop-shadow-xs">
                                   {clip.name}
                                 </span>
                               </div>
-                              <span
-                                className={`text-[10px] font-mono tabular-nums text-cc-secondary shrink-0 ${
-                                  trOutTag ? 'pr-5' : ''
-                                }`}
-                              >
+                              <span className="text-[10px] font-mono tabular-nums text-cc-secondary shrink-0">
                                 {clip.frozenAt != null ? 'FREEZE · ' : ''}
                                 {clip.reversed ? 'REV · ' : ''}
                                 {clip.speed !== 1 ? `${clip.speed.toFixed(1)}× · ` : ''}
@@ -3806,6 +3821,285 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         );
                       })
                     )}
+
+                    {/* Standard NLE Cut-Seam Transitions (rendered directly between adjacent video clips inside the video track) */}
+                    {tr.type === 'video' && (
+                      <>
+                        {/* Subtle hover-revealed + buttons on bare cut seams without transitions */}
+                        {trackEmptyCuts.map((cut) => (
+                          <button
+                            key={`cut_${cut.clipId}_${cut.edge}`}
+                            type="button"
+                            style={{ left: `${cut.time * pxPerSec}px` }}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDropTransitionOnClip?.(cut.clipId, 'cross_dissolve', 'in', 0.45);
+                              onSelectClip(cut.clipId);
+                              setSelectedTransition({ clipId: cut.clipId, edge: 'in' });
+                            }}
+                            title={
+                              lang === 'tr'
+                                ? `Kesim arasına geçiş ekle (${cut.time.toFixed(2)}s)`
+                                : `Add Cross Dissolve at cut seam (${cut.time.toFixed(2)}s)`
+                            }
+                            className="opacity-0 group-hover/lane:opacity-65 hover:!opacity-100 absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-sm border border-cc-strong bg-cc-surface/90 hover:bg-[#E5A93C] hover:text-[#09090B] hover:border-[#9A6E1C] text-cc-muted flex items-center justify-center transition-all z-25 shadow-xs"
+                          >
+                            <Plus className="w-2.5 h-2.5" />
+                          </button>
+                        ))}
+
+                        {/* External Transition Drop Magnetic Ghost Preview on this Video Track */}
+                        {isTrDropTargetTrack && transitionRowDrop && (
+                          <div
+                            style={{
+                              left: `${Math.max(0, (transitionRowDrop.targetAnchor.time - 0.22) * pxPerSec)}px`,
+                              width: `${Math.max(28, 0.44 * pxPerSec)}px`,
+                            }}
+                            className="absolute top-1/2 -translate-y-1/2 h-6 rounded-sm border-2 border-dashed border-[#00CAE0] bg-[#00CAE0]/30 pointer-events-none z-30 flex items-center justify-center text-[8.5px] font-mono font-bold text-[#051316]"
+                          >
+                            ⋈
+                          </div>
+                        )}
+
+                        {/* Active Draggable, Resizable, Clickable Cut-Seam Transitions */}
+                        {trackTransitions.map((item) => {
+                          const isBeingMoved =
+                            drag?.kind === 'move-transition' &&
+                            drag.sourceClipId === item.clipId &&
+                            drag.sourceEdge === item.edge &&
+                            transitionMovePreview?.hasMoved;
+                          const isBeingResized =
+                            drag?.kind === 'resize-transition' &&
+                            drag.clipId === item.clipId &&
+                            drag.edge === item.edge;
+                          const isSelectedTr =
+                            selectedTransition?.clipId === item.clipId &&
+                            selectedTransition?.edge === item.edge;
+
+                          const rawWidthPx = (item.endTime - item.startTime) * pxPerSec;
+                          const displayWidthPx = Math.max(22, rawWidthPx);
+                          const displayLeftPx =
+                            rawWidthPx < displayWidthPx
+                              ? Math.max(
+                                  0,
+                                  item.isCutJunction
+                                    ? item.anchorTime * pxPerSec - displayWidthPx / 2
+                                    : item.edge === 'out'
+                                      ? item.anchorTime * pxPerSec - displayWidthPx
+                                      : item.startTime * pxPerSec
+                                )
+                              : item.startTime * pxPerSec;
+
+                          const trFullLabel = getTransitionLabel(item.transition, lang);
+                          const trCode = transitionShortLabel(item.transition);
+
+                          return (
+                            <div
+                              key={item.id}
+                              style={{ left: `${displayLeftPx}px`, width: `${displayWidthPx}px` }}
+                              onMouseDown={(e) => {
+                                if (e.button === 2) return;
+                                e.stopPropagation();
+                                onSelectClip(item.clipId);
+                                setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                                if (item.locked) return;
+                                setDrag({
+                                  kind: 'move-transition',
+                                  sourceClipId: item.clipId,
+                                  sourceEdge: item.edge,
+                                  trackId: item.trackId,
+                                  transition: item.transition,
+                                  duration: item.duration,
+                                  initialX: e.clientX,
+                                  initialAnchorTime: item.anchorTime,
+                                });
+                              }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                onSelectClip(item.clipId);
+                                setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                                onOpenTransitionPanelForClip?.(item.clipId);
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onSelectClip(item.clipId);
+                                setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                                setContextMenu({
+                                  kind: 'transition',
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  clipId: item.clipId,
+                                  edge: item.edge,
+                                });
+                              }}
+                              title={`${trFullLabel} (${item.duration.toFixed(2)}s · ${
+                                item.isCutJunction
+                                  ? lang === 'tr'
+                                    ? 'Kesim Geçişi'
+                                    : 'Cut Transition'
+                                  : item.edge === 'in'
+                                    ? lang === 'tr'
+                                      ? 'Giriş'
+                                      : 'In'
+                                    : lang === 'tr'
+                                      ? 'Çıkış'
+                                      : 'Out'
+                              }) — ${
+                                lang === 'tr'
+                                  ? 'Sürükle taşı · Kenardan süre ayarla · Çift tıkla düzenle · Del sil'
+                                  : 'Drag to move · Resize edge for duration · Double-click to edit · Del to delete'
+                              }`}
+                              className={`group/trblock absolute top-1/2 -translate-y-1/2 h-[22px] rounded-sm border flex items-center justify-center gap-0.5 px-1 select-none transition-shadow z-25 ${
+                                item.locked
+                                  ? 'cursor-not-allowed opacity-60'
+                                  : 'cursor-grab active:cursor-grabbing'
+                              } ${isBeingMoved ? 'opacity-35 border-dashed' : ''} ${
+                                isSelectedTr
+                                  ? 'bg-[#00CAE0] border-[#051316] text-[#051316] ring-2 ring-[#00CAE0]/50 shadow-md z-30'
+                                  : 'bg-[#E5A93C]/95 hover:bg-[#F5B942] border-[#09090B]/70 text-[#09090B] shadow-sm'
+                              }`}
+                            >
+                              <svg
+                                viewBox="0 0 16 16"
+                                className="w-2.5 h-2.5 fill-current shrink-0 opacity-90 pointer-events-none"
+                                aria-hidden="true"
+                              >
+                                <path d="M2 3.5 L8 8 L2 12.5 Z M14 3.5 L8 8 L14 12.5 Z" />
+                              </svg>
+                              {displayWidthPx >= 38 && (
+                                <span className="text-[8.5px] font-mono font-bold truncate leading-none pointer-events-none">
+                                  {displayWidthPx >= 86 ? trFullLabel : trCode}
+                                </span>
+                              )}
+                              {displayWidthPx >= 64 && (
+                                <span className="text-[8px] font-mono tabular-nums font-semibold opacity-80 shrink-0 pointer-events-none">
+                                  {item.duration.toFixed(1)}s
+                                </span>
+                              )}
+
+                              {isBeingResized && (
+                                <span className="absolute -top-5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#051316] text-[#00CAE0] border border-[#00CAE0] text-[9px] font-mono font-bold whitespace-nowrap shadow z-40 pointer-events-none">
+                                  {item.duration.toFixed(2)}s
+                                </span>
+                              )}
+
+                              {!item.locked && (
+                                <button
+                                  type="button"
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onClearClipTransition?.(item.clipId, item.edge);
+                                    if (isSelectedTr) setSelectedTransition(null);
+                                  }}
+                                  title={lang === 'tr' ? 'Geçişi sil' : 'Delete transition'}
+                                  className={`${
+                                    isSelectedTr
+                                      ? 'opacity-100'
+                                      : 'opacity-0 group-hover/trblock:opacity-100'
+                                  } absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-[#E5484D] text-white flex items-center justify-center shadow transition-opacity z-30 hover:scale-110`}
+                                >
+                                  <X className="w-2.5 h-2.5" />
+                                </button>
+                              )}
+
+                              {!item.locked && (
+                                <div
+                                  onMouseDown={(e) => {
+                                    if (e.button === 2) return;
+                                    e.stopPropagation();
+                                    onSelectClip(item.clipId);
+                                    setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                                    const parentClip = clips.find((c) => c.id === item.clipId);
+                                    setDrag({
+                                      kind: 'resize-transition',
+                                      clipId: item.clipId,
+                                      trackId: item.trackId,
+                                      edge: item.edge,
+                                      side: 'left',
+                                      isCutJunction: item.isCutJunction,
+                                      anchorTime: item.anchorTime,
+                                      initialX: e.clientX,
+                                      initialDuration: item.duration,
+                                      maxDuration: Math.min(
+                                        2.5,
+                                        Math.max(0.5, (parentClip?.duration ?? 5) * 0.5)
+                                      ),
+                                    });
+                                  }}
+                                  title={
+                                    lang === 'tr'
+                                      ? 'Geçiş süresini ayarlamak için sürükleyin'
+                                      : 'Drag to adjust transition duration'
+                                  }
+                                  className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-black/25 rounded-l-sm z-20"
+                                />
+                              )}
+
+                              {!item.locked && (
+                                <div
+                                  onMouseDown={(e) => {
+                                    if (e.button === 2) return;
+                                    e.stopPropagation();
+                                    onSelectClip(item.clipId);
+                                    setSelectedTransition({ clipId: item.clipId, edge: item.edge });
+                                    const parentClip = clips.find((c) => c.id === item.clipId);
+                                    setDrag({
+                                      kind: 'resize-transition',
+                                      clipId: item.clipId,
+                                      trackId: item.trackId,
+                                      edge: item.edge,
+                                      side: 'right',
+                                      isCutJunction: item.isCutJunction,
+                                      anchorTime: item.anchorTime,
+                                      initialX: e.clientX,
+                                      initialDuration: item.duration,
+                                      maxDuration: Math.min(
+                                        2.5,
+                                        Math.max(0.5, (parentClip?.duration ?? 5) * 0.5)
+                                      ),
+                                    });
+                                  }}
+                                  title={
+                                    lang === 'tr'
+                                      ? 'Geçiş süresini ayarlamak için sürükleyin'
+                                      : 'Drag to adjust transition duration'
+                                  }
+                                  className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-black/25 rounded-r-sm z-20"
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {/* Live Magnetic Ghost Preview While Dragging a Transition Horizontally */}
+                        {drag?.kind === 'move-transition' &&
+                          transitionMovePreview?.hasMoved &&
+                          (transitionMovePreview.targetAnchor?.trackId ?? drag.trackId) === tr.id && (
+                            <div
+                              style={{
+                                left: `${Math.max(
+                                  0,
+                                  transitionMovePreview.cursorTime * pxPerSec -
+                                    Math.max(28, drag.duration * pxPerSec) / 2
+                                )}px`,
+                                width: `${Math.max(28, drag.duration * pxPerSec)}px`,
+                              }}
+                              className={`absolute top-1/2 -translate-y-1/2 h-6 rounded-sm border-2 pointer-events-none z-35 flex items-center justify-center gap-0.5 px-1 text-[8.5px] font-mono font-bold shadow-lg ${
+                                transitionMovePreview.isSnapped
+                                  ? 'bg-[#00CAE0]/90 border-white text-[#051316]'
+                                  : 'bg-[#E5A93C]/75 border-dashed border-[#09090B] text-[#09090B]'
+                              }`}
+                            >
+                              <span className="truncate">
+                                {transitionShortLabel(drag.transition)}
+                              </span>
+                            </div>
+                          )}
+                      </>
+                    )}
                   </div>
                 );
               })}
@@ -3821,6 +4115,166 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Premiere Pro Style Bottom Zoom-Navigator Scrollbar (Left/Right Handles Zoom · Middle Drags/Pans · Double-Click Fits All) */}
+      {(() => {
+        const viewStartRatio = Math.max(0, Math.min(1, scrollLeftPx / Math.max(1, timelineWidth)));
+        const viewSpanRatio = Math.max(0.015, Math.min(1, safeViewportW / Math.max(1, timelineWidth)));
+        const clampedStart = Math.min(1 - viewSpanRatio, viewStartRatio);
+        const clampedEnd = Math.min(1, clampedStart + viewSpanRatio);
+        const visibleDurSec = Math.min(timelineSeconds, safeViewportW / Math.max(0.01, effectivePxPerSec));
+        const isFullyFit = viewSpanRatio >= 0.985;
+
+        const beginZoomNavDrag = (mode: 'pan' | 'left' | 'right', e: React.MouseEvent) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const trackEl = zoomNavTrackRef.current;
+          if (!trackEl) return;
+          const rect = trackEl.getBoundingClientRect();
+          isZoomNavDraggingRef.current = true;
+          zoomNavDragRef.current = {
+            mode,
+            startX: e.clientX,
+            trackWidth: Math.max(40, rect.width),
+            initStartRatio: clampedStart,
+            initEndRatio: clampedEnd,
+          };
+          setZoomNavDragMode(mode);
+        };
+
+        return (
+          <div className="h-[22px] shrink-0 border-t border-cc-border bg-cc-surface flex items-center select-none">
+            {/* Left Info Cell aligned with 188px Track Header column */}
+            <div className="w-[188px] shrink-0 h-full border-r border-cc-border px-2 flex items-center justify-between text-[9.5px] font-mono tabular-nums text-cc-muted">
+              <span title={lang === 'tr' ? 'Görünür pencere süresi' : 'Visible timeline span'}>
+                {formatRulerTick(Math.round(visibleDurSec))} / {formatRulerTick(Math.round(totalDuration))}
+              </span>
+              <button
+                type="button"
+                onClick={handleFitTimeline}
+                title={
+                  lang === 'tr'
+                    ? 'Tüm videoyu ekrana sığdır (Shift+Z)'
+                    : 'Fit entire video to screen (Shift+Z)'
+                }
+                className={`px-1 rounded text-[9px] transition-colors ${
+                  isFullyFit
+                    ? 'text-cc-accent-ink bg-cc-accent-soft'
+                    : 'text-cc-muted hover:text-cc-text hover:bg-cc-subtle'
+                }`}
+              >
+                {isFullyFit ? '100%' : lang === 'tr' ? 'Sığdır' : 'Fit'}
+              </button>
+            </div>
+
+            {/* Right Interactive Zoom & Pan Navigator Track */}
+            <div
+              ref={zoomNavTrackRef}
+              onMouseDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const clickRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const targetStart = Math.max(0, Math.min(1 - viewSpanRatio, clickRatio - viewSpanRatio / 2));
+                const el = scrollContainerRef.current;
+                if (el) {
+                  const nextLeft = Math.round(targetStart * timelineWidth);
+                  el.scrollLeft = nextLeft;
+                  setScrollLeftPx(nextLeft);
+                }
+              }}
+              onDoubleClick={handleFitTimeline}
+              title={
+                lang === 'tr'
+                  ? 'Ortadan sürükleyerek kaydır · Sol/sağ uçlardan çekerek yakınlaştır/uzaklaştır · Çift tıkla tüm videoyu sığdır'
+                  : 'Drag center to pan · Drag left/right handles to zoom · Double-click to fit entire timeline'
+              }
+              className="flex-1 h-full relative mx-2 my-0.5 cursor-pointer flex items-center"
+            >
+              {/* Background Track Rail + Subtle Minimap of Clips & Playhead */}
+              <div className="absolute inset-x-0 top-[4px] bottom-[4px] rounded-full bg-cc-subtle/80 border border-cc-border/80 overflow-hidden pointer-events-none">
+                {clips.slice(0, 120).map((c) => {
+                  const leftPct = (c.startTime / Math.max(1, timelineSeconds)) * 100;
+                  const widthPct = Math.max(0.35, (c.duration / Math.max(1, timelineSeconds)) * 100);
+                  const barCls =
+                    c.type === 'audio'
+                      ? 'bg-emerald-500/35 bottom-0.5 h-[3px]'
+                      : c.trackId === 'V2'
+                        ? 'bg-amber-400/45 top-0.5 h-[3px]'
+                        : 'bg-sky-400/45 top-1 h-[4px]';
+                  return (
+                    <div
+                      key={`mini_${c.id}`}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      className={`absolute rounded-xs ${barCls}`}
+                    />
+                  );
+                })}
+                {/* Playhead position indicator on minimap */}
+                <div
+                  style={{ left: `${Math.min(100, (currentTime / Math.max(1, timelineSeconds)) * 100)}%` }}
+                  className="absolute top-0 bottom-0 w-[1.5px] bg-[#E5A93C] z-10"
+                />
+              </div>
+
+              {/* Draggable Viewport Thumb with Premiere-Style Left & Right Circular Zoom Handles */}
+              <div
+                style={{
+                  left: `${clampedStart * 100}%`,
+                  width: `${Math.max(1.5, viewSpanRatio * 100)}%`,
+                  minWidth: '28px',
+                }}
+                onMouseDown={(e) => beginZoomNavDrag('pan', e)}
+                className={`absolute top-[2px] bottom-[2px] rounded-full border transition-colors flex items-center justify-between ${
+                  zoomNavDragMode === 'pan'
+                    ? 'bg-cc-accent/35 border-[#00CAE0] cursor-grabbing shadow-xs'
+                    : 'bg-cc-strong/55 hover:bg-cc-strong/75 border-cc-muted/60 hover:border-[#00CAE0]/80 cursor-grab'
+                }`}
+              >
+                {/* Left Zoom Resize Grip (Premiere Circle Handle) */}
+                <div
+                  onMouseDown={(e) => beginZoomNavDrag('left', e)}
+                  title={
+                    lang === 'tr'
+                      ? 'Sola/sağa çekerek yakınlaştır veya uzaklaştır'
+                      : 'Drag handle left/right to zoom timeline'
+                  }
+                  className={`w-3 h-3 -ml-0.5 rounded-full border flex items-center justify-center cursor-ew-resize shrink-0 transition-transform hover:scale-115 ${
+                    zoomNavDragMode === 'left'
+                      ? 'bg-[#00CAE0] border-white scale-115'
+                      : 'bg-cc-surface border-cc-muted hover:border-[#00CAE0]'
+                  }`}
+                >
+                  <div className="w-[2px] h-1.5 rounded-full bg-cc-muted/80" />
+                </div>
+
+                {/* Center Subtle Grip Lines */}
+                <div className="flex items-center gap-[2px] opacity-60 pointer-events-none overflow-hidden px-1">
+                  <span className="w-[2px] h-2 rounded-full bg-cc-text/50" />
+                  <span className="w-[2px] h-2 rounded-full bg-cc-text/50" />
+                  <span className="w-[2px] h-2 rounded-full bg-cc-text/50" />
+                </div>
+
+                {/* Right Zoom Resize Grip (Premiere Circle Handle) */}
+                <div
+                  onMouseDown={(e) => beginZoomNavDrag('right', e)}
+                  title={
+                    lang === 'tr'
+                      ? 'Sağa/sola çekerek videoyu sığdır veya yakınlaştır'
+                      : 'Drag handle right/left to fit or zoom timeline'
+                  }
+                  className={`w-3 h-3 -mr-0.5 rounded-full border flex items-center justify-center cursor-ew-resize shrink-0 transition-transform hover:scale-115 ${
+                    zoomNavDragMode === 'right'
+                      ? 'bg-[#00CAE0] border-white scale-115'
+                      : 'bg-cc-surface border-cc-muted hover:border-[#00CAE0]'
+                  }`}
+                >
+                  <div className="w-[2px] h-1.5 rounded-full bg-cc-muted/80" />
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Dynamic Viewport-Safe Right-Click Context Menu */}
       {contextMenu &&

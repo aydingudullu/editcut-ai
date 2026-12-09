@@ -86,6 +86,7 @@ import {
   SUPPORTED_LANGUAGES,
 } from '../engine/localModelEngine';
 import { formatTimecode } from '../engine/harfiyenEngine';
+import { VerticalFramingKeyframePanel } from './VerticalFramingKeyframePanel';
 import {
   DUB_EMOTIONS,
   DUB_PROVIDER_MODELS,
@@ -1079,51 +1080,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ))}
               </div>
 
-              {aspectRatio === '9:16' && (
-                <div className="space-y-1.5 pt-1 border-t border-cc-border">
-                  <p className="text-[10px] font-medium text-cc-muted">
-                    {lang === 'tr' ? '9:16 Dikey Düzen' : '9:16 Vertical Layout'}
-                  </p>
-                  <div className="grid grid-cols-2 gap-1">
-                    {(
-                      [
-                        { id: 'auto_speaker', tr: 'Aktif Konuşmacı', en: 'Active Speaker' },
-                        { id: 'blurred_fill', tr: 'Bulanık Dolgu', en: 'Blurred Fill' },
-                        { id: 'split_top_face', tr: 'Üst Yüz / Alt İçerik', en: 'Top Face Split' },
-                        { id: 'split_bottom_face', tr: 'Alt Yüz / Üst İçerik', en: 'Bottom Face Split' },
-                        { id: 'pip_circle', tr: 'Yuvarlak PiP', en: 'Circle PiP' },
-                      ] as const
-                    ).map((preset) => {
-                      const active = (cropFrame.verticalLayout ?? 'auto_speaker') === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => onUpdateCropFrame({ verticalLayout: preset.id })}
-                          className={`py-1 px-1.5 text-[10px] font-medium rounded border transition-colors truncate ${
-                            active
-                              ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
-                              : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
-                          }`}
-                        >
-                          {lang === 'tr' ? preset.tr : preset.en}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <label className="flex items-center gap-2 text-[11px] text-cc-secondary cursor-pointer pt-0.5">
-                    <input
-                      type="checkbox"
-                      checked={!!cropFrame.showSafeZones}
-                      onChange={(e) => onUpdateCropFrame({ showSafeZones: e.target.checked })}
-                      className="accent-[#34D399]"
-                    />
-                    {lang === 'tr'
-                      ? 'Güvenli Çerçeve Rehberi (Yalnızca Önizleme)'
-                      : 'Safe-Frame Guide (Preview Only)'}
-                  </label>
-                </div>
-              )}
+              <VerticalFramingKeyframePanel
+                lang={lang}
+                aspectRatio={aspectRatio}
+                cropFrame={cropFrame}
+                currentTime={currentTime}
+                onUpdateCropFrame={onUpdateCropFrame}
+                onSeek={onSeek}
+              />
 
               <div className="grid grid-cols-2 gap-1.5">
                 <button

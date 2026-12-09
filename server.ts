@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -33,15 +33,15 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-// Dedicated module-scope v1beta Gemini TTS client (required for speechMetadata & speechConfig in SDK >= 3.0)
-let cachedTtsAi: GoogleGenAI | null = null;
-function getGeminiTtsClient(): GoogleGenAI {
+// Dedicated module-scope v1beta Gemini client (required for v1beta-only audio endpoints: gemini-3.5-transcribe & gemini-3.8 TTS in SDK >= 3.0)
+let cachedBetaAi: GoogleGenAI | null = null;
+function getGeminiBetaClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!hasRealKey(apiKey, 'MY_GEMINI_API_KEY')) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
-  if (!cachedTtsAi) {
-    cachedTtsAi = new GoogleGenAI({
+  if (!cachedBetaAi) {
+    cachedBetaAi = new GoogleGenAI({
       apiKey: apiKey!,
       apiVersion: 'v1beta',
       httpOptions: {
@@ -51,7 +51,11 @@ function getGeminiTtsClient(): GoogleGenAI {
       },
     });
   }
-  return cachedTtsAi;
+  return cachedBetaAi;
+}
+
+function getGeminiTtsClient(): GoogleGenAI {
+  return getGeminiBetaClient();
 }
 
 function getProviderStatuses() {
@@ -92,22 +96,283 @@ function getProviderStatuses() {
   ];
 }
 
-function extractJsonObject(rawText: string): Record<string, unknown> {
-  const trimmed = rawText.trim();
-  try {
-    return JSON.parse(trimmed) as Record<string, unknown>;
-  } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced && fenced[1]) {
-      return JSON.parse(fenced[1].trim()) as Record<string, unknown>;
+function stripJsonCommentsAndFixSyntax(candidate: string): string {
+  // Remove single-line // and multi-line /* */ comments outside JSON string literals,
+  // normalize trailing commas before } or ], and replace bare NaN/Infinity/undefined values.
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate[i];
+    const next = candidate[i + 1];
+
+    if (inStr) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inStr = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else {
+        out += ch;
+      }
+      continue;
     }
-    const firstBrace = trimmed.indexOf('{');
-    const lastBrace = trimmed.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
+
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
     }
-    throw new Error('Model response did not contain valid JSON.');
+
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < candidate.length && candidate[i] !== '\n') i++;
+      out += '\n';
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < candidate.length - 1 && !(candidate[i] === '*' && candidate[i + 1] === '/')) {
+        i++;
+      }
+      i++;
+      continue;
+    }
+
+    out += ch;
   }
+
+  return out
+    .replace(/,\s*([}\]])/g, '$1')
+    .replace(/:\s*(?:NaN|Infinity|-Infinity|undefined)\b/g, ': null')
+    .trim();
+}
+
+function tryParseJsonCandidate(candidate: string): Record<string, unknown> | null {
+  const sanitized = stripJsonCommentsAndFixSyntax(candidate);
+  if (!sanitized) return null;
+  try {
+    const parsed: unknown = JSON.parse(sanitized);
+    if (Array.isArray(parsed)) {
+      return { events: parsed };
+    }
+    if (parsed && typeof parsed === 'object') {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function extractBalancedJsonObjects(text: string): Record<string, unknown>[] {
+  const results: Record<string, unknown>[] = [];
+  let inStr = false;
+  let escaped = false;
+  let depth = 0;
+  let start = -1;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && start >= 0) {
+          const parsed = tryParseJsonCandidate(text.slice(start, i + 1));
+          if (parsed) results.push(parsed);
+          start = -1;
+        }
+      }
+    }
+  }
+  return results;
+}
+
+function salvageTruncatedJson(text: string): Record<string, unknown> | null {
+  const result: Record<string, unknown> = {};
+  const strFields = ['homeTeam', 'awayTeam', 'finalScore', 'summary', 'title'];
+  for (const field of strFields) {
+    const m = text.match(new RegExp(`"${field}"\\s*:\\s*"([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"`));
+    if (m && m[1] !== undefined) {
+      result[field] = m[1];
+    }
+  }
+
+  const arrayKeys = ['events', 'readings', 'shots', 'actions', 'scenes'];
+  let foundAnyArray = false;
+  for (const key of arrayKeys) {
+    const keyIdx = text.indexOf(`"${key}"`);
+    if (keyIdx < 0) continue;
+    const bracketIdx = text.indexOf('[', keyIdx);
+    if (bracketIdx < 0) continue;
+
+    const items: unknown[] = [];
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let objStart = -1;
+
+    for (let i = bracketIdx + 1; i < text.length; i++) {
+      const ch = text[i];
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+        continue;
+      }
+      if (ch === '{') {
+        if (depth === 0) objStart = i;
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0 && objStart >= 0) {
+          const parsedItem = tryParseJsonCandidate(text.slice(objStart, i + 1));
+          if (parsedItem) {
+            items.push(parsedItem);
+          }
+          objStart = -1;
+        }
+      } else if (ch === ']' && depth === 0) {
+        break;
+      }
+    }
+
+    result[key] = items;
+    foundAnyArray = true;
+  }
+
+  if (!foundAnyArray) {
+    // Fallback: collect standalone event-like JSON objects even if outer wrapper was truncated
+    const looseObjects = extractBalancedJsonObjects(text).filter(
+      (obj) => typeof obj.eventType === 'string' || typeof obj.triggerTime === 'number'
+    );
+    if (looseObjects.length > 0) {
+      result.events = looseObjects;
+      foundAnyArray = true;
+    }
+  }
+
+  return foundAnyArray || Object.keys(result).length > 0 ? result : null;
+}
+
+function tryExtractJsonObject(rawText: string): Record<string, unknown> | null {
+  if (!rawText || typeof rawText !== 'string') return null;
+
+  let cleaned = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/^\uFEFF/, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .trim();
+
+  // Handle unclosed <think> prefix if model stopped reasoning mid-tag before or around JSON
+  if (/^<think>/i.test(cleaned)) {
+    const firstJsonChar = cleaned.search(/[{\[]/);
+    cleaned = firstJsonChar >= 0 ? cleaned.slice(firstJsonChar).trim() : '';
+  }
+
+  if (!cleaned) return null;
+
+  const direct = tryParseJsonCandidate(cleaned);
+  if (direct) return direct;
+
+  // Check ALL markdown fenced code blocks (e.g. ```json ... ```, ```JSON ... ```, ``` ... ```)
+  const fenceRegex = /```[a-zA-Z0-9_-]*\s*([\s\S]*?)```/g;
+  const fencedCandidates: string[] = [];
+  let fenceMatch: RegExpExecArray | null;
+  while ((fenceMatch = fenceRegex.exec(cleaned)) !== null) {
+    if (fenceMatch[1]?.trim()) {
+      fencedCandidates.push(fenceMatch[1].trim());
+    }
+  }
+  for (const block of fencedCandidates) {
+    const parsedFence = tryParseJsonCandidate(block);
+    if (parsedFence) return parsedFence;
+  }
+
+  // Strip unclosed opening/closing markdown code fences
+  const unfenced = cleaned
+    .replace(/```[a-zA-Z0-9_-]*\s*/g, '')
+    .replace(/```/g, '')
+    .trim();
+  const parsedUnfenced = tryParseJsonCandidate(unfenced);
+  if (parsedUnfenced) return parsedUnfenced;
+
+  // Try balanced JSON object extraction (safe even if surrounding prose contains braces)
+  const balancedObjects = extractBalancedJsonObjects(unfenced);
+  if (balancedObjects.length > 0) {
+    // Prefer an object containing expected structured payload keys
+    const preferred = balancedObjects.find(
+      (o) =>
+        Array.isArray(o.events) ||
+        Array.isArray(o.readings) ||
+        Array.isArray(o.shots) ||
+        Array.isArray(o.actions) ||
+        Array.isArray(o.scenes)
+    );
+    if (preferred) return preferred;
+    return balancedObjects[balancedObjects.length - 1];
+  }
+
+  const firstBrace = unfenced.indexOf('{');
+  const lastBrace = unfenced.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = tryParseJsonCandidate(unfenced.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
+  }
+
+  const firstBracket = unfenced.indexOf('[');
+  const lastBracket = unfenced.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    const arrSliced = tryParseJsonCandidate(unfenced.slice(firstBracket, lastBracket + 1));
+    if (arrSliced) return arrSliced;
+  }
+
+  // Salvage complete objects from truncated JSON responses instead of losing the whole transcript part
+  const salvaged = salvageTruncatedJson(unfenced);
+  if (salvaged) return salvaged;
+
+  return null;
+}
+
+function extractJsonObject(rawText: string): Record<string, unknown> {
+  const parsed = tryExtractJsonObject(rawText);
+  if (parsed) return parsed;
+  throw new Error('Model response did not contain valid JSON.');
 }
 
 function sanitizeOllamaBaseUrl(raw?: string): string {
@@ -140,6 +405,8 @@ interface MultiProviderRequest {
   systemPrompt: string;
   userPrompt: string;
   imagesBase64?: Array<{ mimeType: string; data: string; label?: string }>;
+  allowJsonFallback?: boolean;
+  fallbackJson?: Record<string, unknown>;
 }
 
 async function runMultiProviderJson(
@@ -148,8 +415,44 @@ async function runMultiProviderJson(
   providerUsed: AiProviderId;
   modelUsed: string;
   json: Record<string, unknown>;
+  jsonFallbackUsed?: boolean;
 }> {
-  const { provider, ollamaModel, ollamaBaseUrl, systemPrompt, userPrompt, imagesBase64 = [] } = req;
+  const {
+    provider,
+    ollamaModel,
+    ollamaBaseUrl,
+    systemPrompt,
+    userPrompt,
+    imagesBase64 = [],
+    allowJsonFallback = false,
+    fallbackJson = { events: [] },
+  } = req;
+
+  const parseProviderContent = (
+    rawContent: string | undefined,
+    providerLabel: string
+  ): { json: Record<string, unknown>; jsonFallbackUsed?: boolean } => {
+    const trimmed = (rawContent ?? '').trim();
+    if (!trimmed) {
+      if (allowJsonFallback) {
+        console.warn(`[${providerLabel}] Empty model response; returning fallback JSON.`);
+        return { json: { ...fallbackJson }, jsonFallbackUsed: true };
+      }
+      return { json: {} };
+    }
+    const parsed = tryExtractJsonObject(trimmed);
+    if (parsed) {
+      return { json: parsed };
+    }
+    if (allowJsonFallback) {
+      console.warn(
+        `[${providerLabel}] Non-JSON model response; returning fallback JSON. Preview:`,
+        trimmed.slice(0, 180)
+      );
+      return { json: { ...fallbackJson }, jsonFallbackUsed: true };
+    }
+    throw new Error('Model response did not contain valid JSON.');
+  };
 
   if (provider === 'openai') {
     const key = process.env.OPENAI_API_KEY;
@@ -187,8 +490,9 @@ async function runMultiProviderJson(
     if (!resp.ok) {
       throw new Error(data.error?.message || `OpenAI API error (${resp.status})`);
     }
-    const content = data.choices?.[0]?.message?.content ?? '{}';
-    return { providerUsed: 'openai', modelUsed: model, json: extractJsonObject(content) };
+    const content = data.choices?.[0]?.message?.content;
+    const parsed = parseProviderContent(content, 'openai');
+    return { providerUsed: 'openai', modelUsed: model, ...parsed };
   }
 
   if (provider === 'claude') {
@@ -231,8 +535,9 @@ async function runMultiProviderJson(
     if (!resp.ok) {
       throw new Error(data.error?.message || `Anthropic Claude API error (${resp.status})`);
     }
-    const text = data.content?.find((c) => c.type === 'text')?.text ?? '{}';
-    return { providerUsed: 'claude', modelUsed: model, json: extractJsonObject(text) };
+    const text = data.content?.find((c) => c.type === 'text')?.text;
+    const parsed = parseProviderContent(text, 'claude');
+    return { providerUsed: 'claude', modelUsed: model, ...parsed };
   }
 
   if (provider === 'ollama') {
@@ -283,6 +588,7 @@ async function runMultiProviderJson(
           model,
           stream: false,
           format: 'json',
+          options: { num_predict: 4096 },
           messages: [
             { role: 'system', content: systemPrompt },
             userMessage,
@@ -302,10 +608,11 @@ async function runMultiProviderJson(
         );
       }
       const data = (await resp.json()) as { message?: { content?: string } };
+      const parsed = parseProviderContent(data.message?.content, 'ollama');
       return {
         providerUsed: 'ollama',
         modelUsed: model,
-        json: extractJsonObject(data.message?.content ?? '{}'),
+        ...parsed,
       };
     } catch (err) {
       clearTimeout(timer);
@@ -341,14 +648,15 @@ async function runMultiProviderJson(
     },
   });
 
+  const parsed = parseProviderContent(response.text, 'gemini');
   return {
     providerUsed: 'gemini',
     modelUsed: 'gemini-4-hydrogen',
-    json: extractJsonObject(response.text ?? '{}'),
+    ...parsed,
   };
 }
 
-// MCP / External Agent Bridge state
+// MCP / External Agent Bridge state (ring-buffered history + live snapshot + action queue)
 interface McpQueuedAction {
   id: string;
   createdAt: number;
@@ -356,16 +664,525 @@ interface McpQueuedAction {
   action: Record<string, unknown>;
 }
 
+interface McpCommandRecord {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  source: string;
+  actionType: string;
+  status: 'queued' | 'dispatched' | 'applied' | 'error';
+  detail?: string;
+}
+
+const ALLOWED_MCP_ACTION_TYPES = new Set([
+  'assemble_match_highlights',
+  'assemble_auto_edit',
+  'set_lut',
+  'set_color',
+  'set_speed',
+  'split_clip',
+  'trim_clip',
+  'move_clip',
+  'delete_clip',
+  'duplicate_clip',
+  'add_transition',
+  'clear_transitions',
+  'set_video_effect',
+  'clear_effect',
+  'set_audio',
+  'set_aspect_ratio',
+  'set_crop_fit',
+  'set_caption_style',
+  'bleep_words',
+  'remove_silences',
+  'jump_cut_silences',
+  'cut_to_beat',
+  'auto_balance_audio',
+  'reverse_clip',
+  'freeze_frame',
+  'detach_audio',
+  'add_text_layer',
+  'add_solid_layer',
+  'add_marker',
+  'set_in_out',
+  'ripple_delete',
+  'close_gaps',
+  'seek',
+  'zoom_timeline',
+  'undo',
+  'redo',
+]);
+
+const ALLOWED_THEME_TEMPLATE_IDS = new Set([
+  'trailer',
+  'teaser',
+  'movie_summary',
+  'video_summary',
+  'match_highlights',
+  'reels',
+  'music_montage',
+  'documentary',
+  'product_promo',
+]);
+
+const MCP_THEME_CATALOG = [
+  { id: 'trailer', name: 'Cinema Movie Trailer (Film Fragmanı)', defaultDurationSec: 35, aspectRatio: '16:9' },
+  { id: 'teaser', name: 'Atmospheric Teaser (Gizemli Tanıtım)', defaultDurationSec: 18, aspectRatio: '16:9' },
+  { id: 'movie_summary', name: 'Movie / Series Story Summary (Film / Dizi Özeti)', defaultDurationSec: 90, aspectRatio: '16:9' },
+  { id: 'video_summary', name: 'Smart Video Summary (Akıllı Video Özeti)', defaultDurationSec: 60, aspectRatio: '16:9' },
+  { id: 'match_highlights', name: 'Match Highlights Broadcast (Maç Özeti)', defaultDurationSec: 150, aspectRatio: '16:9' },
+  { id: 'reels', name: 'Viral Reels / Shorts (9:16)', defaultDurationSec: 20, aspectRatio: '9:16' },
+  { id: 'music_montage', name: 'Music Beat Montage (Müzik Klibi)', defaultDurationSec: 30, aspectRatio: '16:9' },
+  { id: 'documentary', name: 'Documentary Story (Belgesel)', defaultDurationSec: 45, aspectRatio: '16:9' },
+  { id: 'product_promo', name: 'Product Launch Promo (Ürün Tanıtımı)', defaultDurationSec: 20, aspectRatio: '16:9' },
+];
+
+const MCP_TOOL_DEFINITIONS = [
+  {
+    name: 'get_timeline_state',
+    description:
+      'Read the live studio timeline snapshot including project name, total duration, playhead position, aspect ratio, tracks, all clips (with id, name, trackId, startTime, duration, speed, volume, lut, videoEffect, transitions), markers, media assets, and caption count.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'execute_prompt',
+    description:
+      'Execute any natural-language editing instruction (Turkish or English) against the live timeline using the studio AI planner and immediately queue the resulting NLE actions onto the editor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Full natural-language editing instruction' },
+        language: { type: 'string', enum: ['tr', 'en'], default: 'tr' },
+        provider: { type: 'string', enum: ['gemini', 'openai', 'claude', 'ollama'] },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'assemble_theme_edit',
+    description:
+      'Assemble a complete multi-clip themed cut edit on the timeline (Film Trailer, Movie/Series Summary, Smart Video Summary, Match Highlights, Teaser, Reels, Music Montage, Documentary, Product Promo).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        templateId: {
+          type: 'string',
+          enum: [
+            'trailer',
+            'teaser',
+            'movie_summary',
+            'video_summary',
+            'match_highlights',
+            'reels',
+            'music_montage',
+            'documentary',
+            'product_promo',
+          ],
+        },
+        targetDurationSec: { type: 'number', description: 'Desired output length in seconds (10..600)' },
+        pacing: { type: 'string', enum: ['fast', 'balanced', 'cinematic'] },
+        includeTitleCards: { type: 'boolean' },
+        includeReplays: { type: 'boolean', description: 'Include V2 slow-mo L-cut replays for match highlights' },
+        prompt: { type: 'string', description: 'Optional creative direction or title hint' },
+        homeTeam: { type: 'string' },
+        awayTeam: { type: 'string' },
+      },
+      required: ['templateId'],
+    },
+  },
+  {
+    name: 'apply_edit_actions',
+    description:
+      'Batch-queue one or more structured NLE actions atomically (split_clip, trim_clip, move_clip, delete_clip, ripple_delete, duplicate_clip, add_transition, clear_transitions, set_video_effect, clear_effect, set_lut, set_color, set_speed, set_audio, set_aspect_ratio, set_crop_fit, set_caption_style, bleep_words, jump_cut_silences, cut_to_beat, auto_balance_audio, reverse_clip, freeze_frame, detach_audio, add_text_layer, add_solid_layer, add_marker, set_in_out, close_gaps, seek, zoom_timeline, undo, redo).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        actions: {
+          type: 'array',
+          items: { type: 'object', properties: { type: { type: 'string' } }, required: ['type'] },
+        },
+      },
+      required: ['actions'],
+    },
+  },
+  {
+    name: 'split_clip',
+    description: 'Split a clip on the timeline at a specific timestamp in seconds.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string', description: 'Optional clip ID; defaults to selected or active clip' },
+        timeSec: { type: 'number', description: 'Timestamp in seconds to cut at' },
+      },
+      required: ['timeSec'],
+    },
+  },
+  {
+    name: 'trim_clip',
+    description: 'Trim the start and/or end of a clip by seconds.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        trimStartSec: { type: 'number' },
+        trimEndSec: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'move_clip',
+    description: 'Move a clip to a new timeline start time and/or target track (e.g., V1, V2, A1).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        startTime: { type: 'number' },
+        trackId: { type: 'string' },
+      },
+      required: ['startTime'],
+    },
+  },
+  {
+    name: 'delete_clip',
+    description: 'Delete a clip (optionally ripple-deleting to close the resulting gap).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        ripple: { type: 'boolean', default: true },
+      },
+    },
+  },
+  {
+    name: 'add_transition',
+    description: 'Apply a video transition directly on a clip cut seam (cross_dissolve, dip_black, dip_white, slide_left, slide_right, wipe, zoom_in, whip_pan, blur_dissolve, glitch_cut).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        transitionIn: { type: 'string' },
+        transitionOut: { type: 'string' },
+        transitionDurationSec: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'set_video_effect',
+    description: 'Apply or remove a visual overlay effect on the FX overlay lane (vhs_retro, rgb_glitch, cinema_bars, dreamy_glow, light_leak, vignette_focus, shake, zoom_pulse, blur_focus, motion_sway, flash_strobe, chromatic_aberration, crt_scanlines, mirror_split, none).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        effectId: { type: 'string' },
+        effectIntensity: { type: 'number', description: '0.1 to 1.0' },
+      },
+      required: ['effectId'],
+    },
+  },
+  {
+    name: 'set_color_grade',
+    description: 'Apply a color LUT and/or fine color grading controls to a clip or all clips.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        lut: { type: 'string', enum: ['none', 'kodachrome', 'teal_orange', 'matte_film', 'noir', 'rec709'] },
+        exposure: { type: 'number' },
+        contrast: { type: 'number' },
+        saturation: { type: 'number' },
+        temperature: { type: 'number' },
+        tint: { type: 'number' },
+        vignette: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'set_speed',
+    description: 'Change clip playback speed (0.25x..4.0x) and optional speed ramp curve.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        speed: { type: 'number' },
+        speedRamp: { type: 'string', enum: ['constant', 'ease_in_out', 'bullet_dip', 'flash_fast'] },
+      },
+      required: ['speed'],
+    },
+  },
+  {
+    name: 'add_text_or_marker',
+    description: 'Add a text title overlay on the timeline or place a labeled timeline marker.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['text', 'marker'] },
+        text: { type: 'string' },
+        timeSec: { type: 'number' },
+      },
+      required: ['kind', 'text'],
+    },
+  },
+  {
+    name: 'set_aspect_and_framing',
+    description: 'Change canvas aspect ratio (16:9, 9:16, 4:5, 1:1, free) and crop fit mode (fill/fit).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        aspectRatio: { type: 'string', enum: ['16:9', '9:16', '4:5', '1:1', 'free'] },
+        fitMode: { type: 'string', enum: ['fill', 'fit'] },
+      },
+    },
+  },
+  {
+    name: 'navigate_timeline',
+    description: 'Seek playhead, zoom/fit timeline view, set In/Out range, close gaps, or undo/redo.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        seekSec: { type: 'number' },
+        zoomMode: { type: 'string', enum: ['fit', 'in', 'out'] },
+        pxPerSec: { type: 'number' },
+        inPoint: { type: 'number' },
+        outPoint: { type: 'number' },
+        closeGaps: { type: 'boolean' },
+        historyStep: { type: 'string', enum: ['undo', 'redo'] },
+      },
+    },
+  },
+];
+
 let latestTimelineSnapshot: Record<string, unknown> = {
   projectName: 'Yeni Proje',
   duration: 0,
   playhead: 0,
   aspectRatio: '16:9',
   clips: [],
+  tracks: [],
+  markers: [],
+  assets: [],
   captionsCount: 0,
   updatedAt: Date.now(),
 };
 const mcpActionQueue: McpQueuedAction[] = [];
+const mcpCommandHistory: McpCommandRecord[] = [];
+
+function recordMcpHistory(entry: McpCommandRecord) {
+  mcpCommandHistory.unshift(entry);
+  if (mcpCommandHistory.length > 60) {
+    mcpCommandHistory.length = 60;
+  }
+}
+
+function enqueueValidatedMcpAction(
+  action: Record<string, unknown>,
+  source = 'mcp-agent'
+): McpQueuedAction | null {
+  const rawType = typeof action?.type === 'string' ? action.type.trim() : '';
+  if (!ALLOWED_MCP_ACTION_TYPES.has(rawType)) {
+    return null;
+  }
+  const safeSource = String(source || 'mcp-agent').slice(0, 48);
+  const item: McpQueuedAction = {
+    id: `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: Date.now(),
+    source: safeSource,
+    action: { ...action, type: rawType },
+  };
+  mcpActionQueue.push(item);
+  if (mcpActionQueue.length > 100) {
+    mcpActionQueue.splice(0, mcpActionQueue.length - 100);
+  }
+  recordMcpHistory({
+    id: item.id,
+    createdAt: item.createdAt,
+    updatedAt: item.createdAt,
+    source: safeSource,
+    actionType: rawType,
+    status: 'queued',
+  });
+  return item;
+}
+
+async function planMagicEditActions(params: {
+  prompt: string;
+  language: 'tr' | 'en';
+  provider: AiProviderId;
+  ollamaModel?: string;
+  ollamaBaseUrl?: string;
+  timelineSummary?: Record<string, unknown>;
+  sceneAnalyses?: Array<Record<string, unknown>>;
+}): Promise<{
+  engine: AiProviderId;
+  modelUsed: string;
+  summary: string;
+  actions: Array<Record<string, unknown>>;
+}> {
+  const {
+    prompt,
+    language,
+    provider,
+    ollamaModel,
+    ollamaBaseUrl,
+    timelineSummary,
+    sceneAnalyses = [],
+  } = params;
+
+  const systemPrompt = `You are ClipCut Magic, an expert full-control non-linear video editor (NLE) and AI director agent.
+Translate any natural-language editing request into a precise JSON object containing "summary" and an executable "actions" array that fully accomplishes the user's goal in one turn.`;
+
+  const userPrompt = `User instruction (${language === 'tr' ? 'Turkish' : 'English'}): "${prompt}"
+
+Current timeline state JSON:
+${JSON.stringify(timelineSummary ?? {}, null, 2)}
+
+Video Scene Understanding (if available):
+${JSON.stringify(sceneAnalyses ?? [], null, 2)}
+
+Supported action types and their parameters:
+- "assemble_match_highlights": { targetDurationSec?: number (30..480), pacing?: "fast" | "balanced" | "cinematic", includeReplays?: boolean, includeTitleCards?: boolean, homeTeam?: string, awayTeam?: string, prompt?: string } — USE THIS for football/sports match highlights (maç özeti hazırla / golleri kes).
+- "assemble_auto_edit": { templateId: "trailer" | "teaser" | "movie_summary" | "video_summary" | "reels" | "music_montage" | "documentary" | "product_promo" | "match_highlights", targetDurationSec?: number (10..360), pacing?: "fast" | "balanced" | "cinematic", includeTitleCards?: boolean, prompt?: string } — USE THIS for film trailers (film fragmanı), movie/series summaries (film özeti / dizi özeti), smart video recaps (video özeti), teasers, reels, montages, or documentaries.
+- "set_lut": { clipId?: string, lut: "none" | "kodachrome" | "teal_orange" | "matte_film" | "noir" | "rec709" }
+- "set_color": { clipId?: string, exposure?: number (-100..100), contrast?: number (-100..100), saturation?: number (-100..100), temperature?: number (-100..100), tint?: number (-100..100), vignette?: number (0..100) }
+- "set_video_effect": { clipId?: string, effectId: "none" | "shake" | "zoom_pulse" | "blur_focus" | "motion_sway" | "flash_strobe" | "dreamy_glow" | "light_leak" | "rgb_glitch" | "chromatic_aberration" | "crt_scanlines" | "vhs_retro" | "cinema_bars" | "vignette_focus" | "mirror_split", effectIntensity?: number (0.1..1.0) }
+- "clear_effect": { clipId?: string }
+- "set_speed": { clipId?: string, speed?: number (0.25..4.0), speedRamp?: "constant" | "ease_in_out" | "bullet_dip" | "flash_fast" }
+- "split_clip": { clipId?: string, timeSec: number }
+- "trim_clip": { clipId?: string, trimStartSec?: number, trimEndSec?: number }
+- "move_clip": { clipId?: string, startTime: number, trackId?: string }
+- "delete_clip": { clipId?: string }
+- "duplicate_clip": { clipId?: string }
+- "add_transition": { clipId?: string, transitionIn?: "none" | "cross_dissolve" | "dip_black" | "dip_white" | "slide_left" | "slide_right" | "wipe" | "zoom_in" | "whip_pan" | "blur_dissolve" | "glitch_cut", transitionOut?: "none" | "cross_dissolve" | "dip_black" | "dip_white" | "slide_left" | "slide_right" | "wipe" | "zoom_in" | "whip_pan" | "blur_dissolve" | "glitch_cut", transitionDurationSec?: number (0.15..2.5), fadeInSec?: number, fadeOutSec?: number }
+- "clear_transitions": { clipId?: string, edge?: "in" | "out" | "both" }
+- "set_audio": { clipId?: string, volume?: number (0..2), muted?: boolean, targetLufs?: number (-23 | -16 | -14) }
+- "set_aspect_ratio": { aspectRatio: "16:9" | "9:16" | "4:5" | "1:1" | "free" }
+- "set_crop_fit": { fitMode: "fill" | "fit" }
+- "set_caption_style": { preset?: "karaoke" | "box" | "underline" | "typewriter" | "pop" | "fade", fontFamily?: string, fontWeight?: number (400..900), activeColor?: string (hex), censorMode?: "stars" | "blur" | "bar" | "hidden" | "open", positionY?: number (10..90) }
+- "bleep_words": { targetWords?: string[], censorMode?: "stars" | "blur" | "bar" | "hidden" | "open" }
+- "remove_silences": { thresholdDb?: number }
+- "jump_cut_silences": {}
+- "cut_to_beat": {}
+- "auto_balance_audio": {}
+- "reverse_clip": { clipId?: string }
+- "freeze_frame": { clipId?: string }
+- "detach_audio": { clipId?: string }
+- "add_text_layer": { textContent?: string, timeSec?: number, durationSec?: number }
+- "add_solid_layer": { solidColor?: string, timeSec?: number, durationSec?: number }
+- "add_marker": { label?: string, timeSec?: number }
+- "set_in_out": { inPoint?: number, outPoint?: number }
+- "ripple_delete": { clipId?: string }
+- "close_gaps": {}
+- "seek": { timeSec: number }
+- "zoom_timeline": { zoomMode: "fit" | "in" | "out", pxPerSec?: number }
+- "undo": {}
+- "redo": {}
+
+Return strictly valid JSON:
+{
+  "summary": "Concise 1-2 sentence explanation in ${language === 'tr' ? 'Turkish' : 'English'}",
+  "actions": [ { "type": "..." } ]
+}`;
+
+  const result = await runMultiProviderJson({
+    provider,
+    ollamaModel,
+    ollamaBaseUrl,
+    systemPrompt,
+    userPrompt,
+    allowJsonFallback: true,
+    fallbackJson: { summary: '', actions: [] },
+  });
+
+  let rawActions = Array.isArray(result.json.actions)
+    ? (result.json.actions as Array<Record<string, unknown>>).filter(
+        (a) => a && typeof a === 'object' && typeof a.type === 'string' && ALLOWED_MCP_ACTION_TYPES.has(a.type)
+      )
+    : [];
+
+  // Deterministic intent guard so explicit Match Highlights ("maç özeti") or specific themes
+  // are never misrouted into Cinema Trailer ("trailer") by an LLM omitting or guessing templateId.
+  const normPrompt = prompt.toLocaleLowerCase('tr-TR').replace(/\u0307/g, '');
+  const isExplicitMatchPrompt =
+    /(maç|mac|futbol|football|soccer|derbi|gol|penaltı|penalty)/.test(normPrompt) &&
+    /(özet|ozet|highlight|summary|kurgu|kes|hazırla|hazirla|çıkar|cikar|oluştur|olustur|yap|edit|clip)/.test(
+      normPrompt
+    );
+  const explicitThemeTemplate =
+    !isExplicitMatchPrompt &&
+    /(özet|ozet|recap|summary|fragman|trailer|teaser|montaj|montage|belgesel|documentary|tanıtım|tanitim|promo)/.test(
+      normPrompt
+    )
+      ? normPrompt.includes('fragman') || normPrompt.includes('trailer')
+        ? 'trailer'
+        : normPrompt.includes('teaser')
+          ? 'teaser'
+          : normPrompt.includes('film') ||
+              normPrompt.includes('dizi') ||
+              normPrompt.includes('movie') ||
+              normPrompt.includes('series') ||
+              normPrompt.includes('sinema')
+            ? 'movie_summary'
+            : normPrompt.includes('belgesel') || normPrompt.includes('documentary')
+              ? 'documentary'
+              : normPrompt.includes('montaj') || normPrompt.includes('montage')
+                ? 'music_montage'
+                : normPrompt.includes('ürün') || normPrompt.includes('urun') || normPrompt.includes('promo')
+                  ? 'product_promo'
+                  : 'video_summary'
+      : null;
+
+  if (isExplicitMatchPrompt) {
+    let matched = false;
+    rawActions = rawActions.map((a) => {
+      if (a.type === 'assemble_match_highlights' || a.type === 'assemble_auto_edit') {
+        matched = true;
+        return {
+          ...a,
+          type: 'assemble_match_highlights',
+          templateId: 'match_highlights',
+          prompt: typeof a.prompt === 'string' && a.prompt.trim() ? a.prompt : prompt,
+        };
+      }
+      return a;
+    });
+    if (!matched) {
+      rawActions.unshift({
+        type: 'assemble_match_highlights',
+        templateId: 'match_highlights',
+        includeReplays: true,
+        includeTitleCards: true,
+        prompt,
+      });
+    }
+  } else if (explicitThemeTemplate) {
+    let matched = false;
+    rawActions = rawActions.map((a) => {
+      if (a.type === 'assemble_auto_edit') {
+        matched = true;
+        return {
+          ...a,
+          templateId: explicitThemeTemplate,
+          prompt: typeof a.prompt === 'string' && a.prompt.trim() ? a.prompt : prompt,
+        };
+      }
+      return a;
+    });
+    if (!matched) {
+      rawActions.unshift({
+        type: 'assemble_auto_edit',
+        templateId: explicitThemeTemplate,
+        includeTitleCards: true,
+        prompt,
+      });
+    }
+  }
+
+  return {
+    engine: result.providerUsed,
+    modelUsed: result.modelUsed,
+    summary: String(result.json.summary ?? ''),
+    actions: rawActions,
+  };
+}
 
 async function startServer() {
   const app = express();
@@ -378,7 +1195,9 @@ async function startServer() {
       ok: true,
       geminiReady: providers.find((p) => p.id === 'gemini')?.configured ?? false,
       providers,
-      mcpEndpoint: '/api/mcp/timeline',
+      mcpEndpoint: '/api/mcp',
+      mcpTimelineEndpoint: '/api/mcp/timeline',
+      mcpToolsEndpoint: '/api/mcp/tools',
     });
   });
 
@@ -624,28 +1443,48 @@ async function startServer() {
       };
 
       const ai = getGeminiClient();
+      const betaAi = getGeminiBetaClient();
       let rawTranscript = (transcriptText ?? '').trim();
 
       if (audioBase64 && audioBase64.length > 0) {
         const langHint = SERVER_LANG_LABELS[language] || SERVER_LANG_LABELS.auto;
-
-        const transcribeResp = await ai.models.generateContent({
-          model: 'gemini-3.5-transcribe',
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: audioBase64,
-                },
-              },
-              {
-                text: `Transcribe this audio verbatim in ${langHint}. Preserve every spoken word clearly.`,
-              },
-            ],
+        const audioParts = [
+          {
+            inlineData: {
+              mimeType,
+              data: audioBase64,
+            },
           },
-        });
-        rawTranscript = (transcribeResp.text ?? '').trim();
+          {
+            text: `Transcribe this audio verbatim in ${langHint}. Preserve every spoken word clearly. Output only the spoken transcript text without timestamps or commentary.`,
+          },
+        ];
+
+        try {
+          const transcribeResp = await betaAi.models.generateContent({
+            model: 'gemini-3.5-transcribe',
+            contents: { parts: audioParts },
+          });
+          rawTranscript = (transcribeResp.text ?? '').trim();
+        } catch (transcribeErr: unknown) {
+          const errMsg =
+            transcribeErr instanceof Error ? transcribeErr.message : String(transcribeErr);
+          const isModelNotFound =
+            errMsg.includes('404') ||
+            errMsg.includes('NOT_FOUND') ||
+            errMsg.includes('is not found') ||
+            errMsg.includes('not supported for generateContent');
+          if (isModelNotFound) {
+            res.status(422).json({
+              error:
+                language === 'tr'
+                  ? 'Seçili bulut transkript modeli (gemini-3.5-transcribe) bu API anahtarında desteklenmiyor. Beklenmedik faturalandırma olmaması için otomatik model değişimi yapılmadı; lütfen Ayarlar > Transkripsiyon bölümünden yerel Whisper (Seda / Whisper Turbo / Medium) modelini seçin.'
+                  : 'Selected cloud transcription model (gemini-3.5-transcribe) is unavailable for this API key. Automatic model switching was skipped to avoid unexpected billing — please select a local Whisper model in Settings.',
+            });
+            return;
+          }
+          throw transcribeErr;
+        }
       }
 
       if (!rawTranscript) {
@@ -696,6 +1535,7 @@ Task:
 4. ${detectProfanity ? 'Set censored=true for profanity, slurs, or swear words. Otherwise false.' : 'Set censored=false for all words.'}
 5. Return strictly valid JSON matching the schema.`,
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1913,64 +2753,20 @@ For EACH candidate id, return strictly valid JSON:
         return;
       }
 
-      const systemPrompt = `You are ClipCut Magic, an intelligent non-linear video editor (NLE) and captioning controller.
-Translate natural-language requests into a precise JSON object containing "summary" and an executable "actions" array.`;
+      const validProviders: AiProviderId[] = ['gemini', 'openai', 'claude', 'ollama'];
+      const safeProvider: AiProviderId = validProviders.includes(provider) ? provider : 'gemini';
 
-      const userPrompt = `User instruction (${language === 'tr' ? 'Turkish' : 'English'}): "${prompt}"
-
-Current timeline state JSON:
-${JSON.stringify(timelineSummary ?? {}, null, 2)}
-
-Video Scene Understanding (if available):
-${JSON.stringify(sceneAnalyses ?? [], null, 2)}
-
-Supported action types and their parameters:
-- "set_lut": { clipId?: string, lut: "none" | "kodachrome" | "teal_orange" | "matte_film" | "noir" | "rec709" }
-- "set_color": { clipId?: string, exposure?: number (-100..100), contrast?: number (-100..100), saturation?: number (-100..100), temperature?: number (-100..100), tint?: number (-100..100), vignette?: number (0..100) }
-- "set_speed": { clipId?: string, speed?: number (0.25..4.0), speedRamp?: "constant" | "ease_in_out" | "bullet_dip" | "flash_fast" }
-- "split_clip": { clipId?: string, timeSec: number }
-- "trim_clip": { clipId?: string, trimStartSec?: number, trimEndSec?: number }
-- "add_transition": { clipId?: string, transitionIn?: "none" | "cross_dissolve" | "dip_black" | "slide_left" | "wipe", transitionOut?: "none" | "cross_dissolve" | "dip_black" | "slide_left" | "wipe", fadeInSec?: number, fadeOutSec?: number }
-- "set_audio": { clipId?: string, volume?: number (0..2), targetLufs?: number (-23 | -16 | -14) }
-- "set_aspect_ratio": { aspectRatio: "16:9" | "9:16" | "4:5" | "1:1" | "free" }
-- "set_crop_fit": { fitMode: "fill" | "fit" }
-- "set_caption_style": { preset?: "karaoke" | "box" | "underline" | "typewriter" | "pop" | "fade", fontFamily?: string, fontWeight?: number (400..900), activeColor?: string (hex), censorMode?: "stars" | "blur" | "bar" | "hidden" | "open", positionY?: number (10..90) }
-- "bleep_words": { targetWords?: string[], censorMode?: "stars" | "blur" | "bar" | "hidden" | "open" }
-- "remove_silences": { thresholdDb?: number }
-- "jump_cut_silences": {}
-- "cut_to_beat": {}
-- "auto_balance_audio": {}
-- "reverse_clip": { clipId?: string }
-- "freeze_frame": { clipId?: string }
-- "detach_audio": { clipId?: string }
-- "add_text_layer": { textContent?: string }
-- "add_solid_layer": { solidColor?: string }
-- "add_marker": { label?: string, timeSec?: number }
-- "set_in_out": { inPoint?: number, outPoint?: number }
-- "ripple_delete": { clipId?: string }
-- "close_gaps": {}
-- "seek": { timeSec: number }
-
-Return strictly valid JSON:
-{
-  "summary": "Concise 1-2 sentence explanation in ${language === 'tr' ? 'Turkish' : 'English'}",
-  "actions": [ { "type": "..." } ]
-}`;
-
-      const result = await runMultiProviderJson({
-        provider,
+      const planned = await planMagicEditActions({
+        prompt: prompt.trim().slice(0, 2000),
+        language: language === 'en' ? 'en' : 'tr',
+        provider: safeProvider,
         ollamaModel,
         ollamaBaseUrl,
-        systemPrompt,
-        userPrompt,
+        timelineSummary,
+        sceneAnalyses,
       });
 
-      res.json({
-        engine: result.providerUsed,
-        modelUsed: result.modelUsed,
-        summary: String(result.json.summary ?? ''),
-        actions: Array.isArray(result.json.actions) ? result.json.actions : [],
-      });
+      res.json(planned);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Magic edit request failed';
       console.error('[/api/magic-edit] Error:', message);
@@ -1983,7 +2779,7 @@ Return strictly valid JSON:
     try {
       const {
         frames = [],
-        corner = 'bottom-left',
+        corner = 'top-left',
         language = 'tr',
         provider = 'gemini',
         ollamaModel,
@@ -2014,7 +2810,7 @@ Return strictly valid JSON:
             f.timeSec >= 0 &&
             typeof f?.data === 'string' &&
             f.data.length > 32 &&
-            f.data.length <= 450_000 &&
+            f.data.length <= 750_000 &&
             typeof f?.mimeType === 'string' &&
             allowedMimes.has(f.mimeType)
         )
@@ -2029,18 +2825,25 @@ Return strictly valid JSON:
         return;
       }
 
-      const safeCorner = ['bottom-left', 'bottom-right', 'top-left', 'top-right'].includes(corner)
+      const safeCorner = ['top-left', 'top-right', 'bottom-left', 'bottom-right'].includes(corner)
         ? corner
-        : 'bottom-left';
-      const systemPrompt = `You are a precision sports broadcast OCR engine specializing in football/soccer match scorebugs cropped from the ${safeCorner} corner of video frames.
-For EACH provided frame (in exact order), carefully read any visible broadcast scoreboard, scorebug, goal graphic, penalty banner, VAR review banner, or red card graphic.
-Rules:
-- If no scoreboard/score graphic is visible in a frame, set visible: false, homeScore: -1, awayScore: -1, eventType: "none".
-- Extract 2–5 char team codes (e.g. "GS", "FB", "BJK", "TS", "RMA", "BAR", "MCI", "LIV") if readable.
-- Extract integer homeScore and awayScore (use -1 if unreadable).
-- Extract match clock/minute string (e.g. "34'", "45+2'", "78:12") if readable, otherwise "".
-- Set eventType to "goal" if a GOAL/GOL banner or celebration graphic is visible, "penalty" if PENALTY/PENALTI/PEN banner is visible, "var" if VAR check is visible, "red_card" if RED CARD/KIRMIZI is visible, otherwise "none".
-- Respond strictly with valid JSON matching the requested schema.`;
+        : 'top-left';
+      const systemPrompt = `You are a precision sports broadcast OCR engine specializing in football/soccer match scorebugs cropped from the ${safeCorner} corner of video frames (beIN Sports, Süper Lig, UEFA Champions League, Premier League, TRT Spor, Exxen, A Spor, LaLiga, etc.).
+For EACH provided frame (in exact 0-based order), carefully inspect the top/corner overlay graphic and read:
+1. visible (boolean): true ONLY if an actual broadcast match scoreboard / scorebug / event graphic is visibly present. During replays, close-ups, intros, or commercials where no scoreboard is shown, set visible: false, homeScore: -1, awayScore: -1, eventType: "none".
+2. homeTeam & awayTeam: 2–5 char team codes/abbreviations (e.g. "GS", "FB", "BJK", "TS", "GSA", "FNB", "RMA", "BAR", "MCI", "LIV", "TUR", "ESP") exactly as shown left-to-right (or top-to-bottom).
+3. homeScore & awayScore: exact integer goals (0..15) sitting directly next to the two team codes (e.g. "GS 2 - 1 FB" -> homeScore: 2, awayScore: 1).
+   CRITICAL: NEVER confuse the match clock/timer (e.g. "12:34", "45+2", "78:05") with the team scores! Scores are small single-digit (or rarely 10-15) integers right next to the team names/badges, separated by a dash, bar, or color box. If the score digits are occluded, blurry, or missing, return -1.
+4. minute: match clock string (e.g. "14:22", "34'", "45+2'", "88:10") if visible, otherwise "".
+5. eventType:
+   - "goal" if a GOAL / GOL banner, flashing goal animation, or scorer overlay is visible in the scoreboard area
+   - "penalty" if PENALTY / PENALTI / PEN banner is visible
+   - "var" if VAR / VAR CHECK / VAR İNCELEMESİ banner is visible
+   - "red_card" if RED CARD / KIRMIZI KART banner OR a small red-card rectangle icon appears next to a team code
+   - otherwise "none".
+6. rawText: verbatim text read from the scoreboard bar (e.g. "GS 1-0 FB 34:12").
+7. confidence: 0.0..1.0 honest reading certainty.
+Respond strictly with valid JSON matching the requested schema.`;
 
       const frameIndexText = sanitizedFrames
         .map((f, idx) => `Frame #${idx} at t=${f.timeSec}s`)
@@ -2052,7 +2855,7 @@ Rules:
           { text: string } | { inlineData: { mimeType: string; data: string } }
         > = [
           {
-            text: `Perform OCR on these ${sanitizedFrames.length} cropped scoreboard frames (${language === 'tr' ? 'Turkish/International broadcast' : 'Broadcast'}):\n${frameIndexText}`,
+            text: `Perform precision scoreboard OCR on these ${sanitizedFrames.length} ${safeCorner} cropped frames (${language === 'tr' ? 'Turkish / International football broadcast' : 'Football broadcast'}):\n${frameIndexText}`,
           },
         ];
         for (let i = 0; i < sanitizedFrames.length; i++) {
@@ -2066,6 +2869,7 @@ Rules:
           contents: { parts },
           config: {
             systemInstruction: systemPrompt,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -2102,8 +2906,14 @@ Rules:
             typeof r.frameIndex === 'number' && sanitizedFrames[r.frameIndex]
               ? r.frameIndex
               : Math.min(idx, sanitizedFrames.length - 1);
-          const hs = typeof r.homeScore === 'number' && r.homeScore >= 0 ? Math.round(r.homeScore) : null;
-          const as = typeof r.awayScore === 'number' && r.awayScore >= 0 ? Math.round(r.awayScore) : null;
+          const hs =
+            typeof r.homeScore === 'number' && r.homeScore >= 0 && r.homeScore <= 20
+              ? Math.round(r.homeScore)
+              : null;
+          const as =
+            typeof r.awayScore === 'number' && r.awayScore >= 0 && r.awayScore <= 20
+              ? Math.round(r.awayScore)
+              : null;
           const ev = String(r.eventType ?? 'none').toLowerCase();
           const safeEv = ['goal', 'penalty', 'var', 'red_card'].includes(ev) ? ev : 'none';
           return {
@@ -2115,8 +2925,8 @@ Rules:
             awayScore: as,
             minute: String(r.minute ?? '').trim().slice(0, 12),
             eventType: safeEv,
-            rawText: String(r.rawText ?? '').trim().slice(0, 80),
-            confidence: Math.max(0, Math.min(1, Number(r.confidence ?? 0.75))),
+            rawText: String(r.rawText ?? '').trim().slice(0, 96),
+            confidence: Math.max(0, Math.min(1, Number(r.confidence ?? 0.78))),
           };
         });
 
@@ -2134,7 +2944,7 @@ Rules:
         ollamaModel,
         ollamaBaseUrl,
         systemPrompt,
-        userPrompt: `Read the scoreboard in each of the ${sanitizedFrames.length} frames below and return JSON { "readings": [ { "frameIndex": 0, "timeSec": 0, "visible": true, "homeTeam": "GS", "awayTeam": "FB", "homeScore": 1, "awayScore": 0, "minute": "34'", "eventType": "none"|"goal"|"penalty"|"var"|"red_card", "rawText": "GS 1-0 FB 34'", "confidence": 0.9 } ] }.\n${frameIndexText}`,
+        userPrompt: `Read the ${safeCorner} scoreboard in each of the ${sanitizedFrames.length} frames below and return JSON { "readings": [ { "frameIndex": 0, "timeSec": 0, "visible": true, "homeTeam": "GS", "awayTeam": "FB", "homeScore": 1, "awayScore": 0, "minute": "34'", "eventType": "none"|"goal"|"penalty"|"var"|"red_card", "rawText": "GS 1-0 FB 34'", "confidence": 0.9 } ] }.\n${frameIndexText}`,
         imagesBase64: sanitizedFrames.map((f, idx) => ({
           mimeType: f.mimeType,
           data: f.data,
@@ -2149,8 +2959,14 @@ Rules:
           typeof r.frameIndex === 'number' && sanitizedFrames[r.frameIndex]
             ? r.frameIndex
             : Math.min(idx, sanitizedFrames.length - 1);
-        const hs = typeof r.homeScore === 'number' && r.homeScore >= 0 ? Math.round(r.homeScore) : null;
-        const as = typeof r.awayScore === 'number' && r.awayScore >= 0 ? Math.round(r.awayScore) : null;
+        const hs =
+          typeof r.homeScore === 'number' && r.homeScore >= 0 && r.homeScore <= 20
+            ? Math.round(r.homeScore)
+            : null;
+        const as =
+          typeof r.awayScore === 'number' && r.awayScore >= 0 && r.awayScore <= 20
+            ? Math.round(r.awayScore)
+            : null;
         const ev = String(r.eventType ?? 'none').toLowerCase();
         const safeEv = ['goal', 'penalty', 'var', 'red_card'].includes(ev) ? ev : 'none';
         return {
@@ -2162,8 +2978,8 @@ Rules:
           awayScore: as,
           minute: String(r.minute ?? '').trim().slice(0, 12),
           eventType: safeEv,
-          rawText: String(r.rawText ?? '').trim().slice(0, 80),
-          confidence: Math.max(0, Math.min(1, Number(r.confidence ?? 0.75))),
+          rawText: String(r.rawText ?? '').trim().slice(0, 96),
+          confidence: Math.max(0, Math.min(1, Number(r.confidence ?? 0.78))),
         };
       });
 
@@ -2179,9 +2995,577 @@ Rules:
     }
   });
 
-  // Editroom MCP / External Agent Bridge Routes
+  // Semantic Football Commentary Transcript & Multi-Signal Match Event Analyzer (Anchor + Margins + Ground-Truth Score Quota)
+  app.post('/api/ai/analyze-match-transcript', async (req, res) => {
+    try {
+      const {
+        segments = [],
+        totalDuration = 0,
+        partIndex = 1,
+        totalParts = 1,
+        ocrGoals = [],
+        matchRecon,
+        audioPeaks = [],
+        homeTeam = '',
+        awayTeam = '',
+        language = 'tr',
+        provider = 'gemini',
+        ollamaModel,
+        ollamaBaseUrl,
+      } = (req.body ?? {}) as {
+        segments?: Array<{ startTime: number; endTime: number; text: string }>;
+        totalDuration?: number;
+        partIndex?: number;
+        totalParts?: number;
+        ocrGoals?: Array<{ timeSec: number; scoreSnapshot?: string; minute?: string; label?: string }>;
+        matchRecon?: {
+          startScore?: string | null;
+          halfTimeScore?: string | null;
+          finalScore?: string | null;
+          matchStartSec?: number;
+          halfTimeSec?: number | null;
+          matchEndSec?: number;
+          expectedTotalGoals?: number;
+          expectedFirstHalfGoals?: number | null;
+          expectedSecondHalfGoals?: number | null;
+          scoreBrackets?: Array<{
+            prevTimeSec: number;
+            currTimeSec: number;
+            prevScore: string;
+            newScore: string;
+            goalsAdded: number;
+            minute?: string;
+          }>;
+        };
+        audioPeaks?: Array<{ timeSec: number; intensity: number }>;
+        homeTeam?: string;
+        awayTeam?: string;
+        language?: 'tr' | 'en';
+        provider?: AiProviderId;
+        ollamaModel?: string;
+        ollamaBaseUrl?: string;
+      };
+
+      const validSegments = Array.isArray(segments)
+        ? segments.filter(
+            (s) =>
+              typeof s?.startTime === 'number' &&
+              typeof s?.endTime === 'number' &&
+              typeof s?.text === 'string' &&
+              s.text.trim().length > 0
+          )
+        : [];
+
+      if (validSegments.length === 0) {
+        res.status(400).json({ error: 'No timestamped transcript segments provided.' });
+        return;
+      }
+
+      const validProviders: AiProviderId[] = ['gemini', 'openai', 'claude', 'ollama'];
+      const safeProvider: AiProviderId = validProviders.includes(provider) ? provider : 'gemini';
+
+      const formatSec = (sec: number): string => {
+        const s = Math.max(0, Math.floor(sec));
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+      };
+
+      const transcriptBlock = validSegments
+        .map(
+          (seg) =>
+            `[${seg.startTime.toFixed(1)}s - ${seg.endTime.toFixed(1)}s | ${formatSec(seg.startTime)}] ${seg.text.trim()}`
+        )
+        .join('\n');
+
+      const ocrBlock =
+        Array.isArray(ocrGoals) && ocrGoals.length > 0
+          ? JSON.stringify(ocrGoals.slice(0, 20))
+          : 'None';
+      const peaksBlock =
+        Array.isArray(audioPeaks) && audioPeaks.length > 0
+          ? JSON.stringify(audioPeaks.slice(0, 25))
+          : 'None';
+
+      const reconBlock = matchRecon
+        ? `SCOREBOARD RECONNAISSANCE GROUND TRUTH (90-min football match: 1st Half 0-45', 2nd Half 45'-90'+):
+- Start Score: ${matchRecon.startScore ?? 'unknown'} (match starts ~${(matchRecon.matchStartSec ?? 0).toFixed(1)}s)
+- Half-Time (45') Score: ${matchRecon.halfTimeScore ?? 'unknown'}${matchRecon.halfTimeSec != null ? ` (around ${matchRecon.halfTimeSec.toFixed(1)}s)` : ''}
+- Final (90'+) Score: ${matchRecon.finalScore ?? 'unknown'} (match ends ~${(matchRecon.matchEndSec ?? totalDuration).toFixed(1)}s)
+- MATHEMATICAL GOAL QUOTA: Expected TOTAL goals in this video = ${matchRecon.expectedTotalGoals ?? 'unknown'}${
+            matchRecon.expectedFirstHalfGoals != null && matchRecon.expectedSecondHalfGoals != null
+              ? ` (${matchRecon.expectedFirstHalfGoals} in 1st Half, ${matchRecon.expectedSecondHalfGoals} in 2nd Half)`
+              : ''
+          }
+- Wide Scoreboard Change Brackets (each bracket PROVES goal(s) occurred inside [prevTimeSec .. currTimeSec]!):
+${
+  Array.isArray(matchRecon.scoreBrackets) && matchRecon.scoreBrackets.length > 0
+    ? matchRecon.scoreBrackets
+        .map(
+          (b, idx) =>
+            `  Bracket #${idx + 1}: [${b.prevTimeSec.toFixed(1)}s .. ${b.currTimeSec.toFixed(1)}s] score changed ${b.prevScore} -> ${b.newScore} (+${b.goalsAdded} goal${b.goalsAdded > 1 ? 's' : ''}${b.minute ? `, clock ~${b.minute}` : ''})`
+        )
+        .join('\n')
+    : '  None detected yet'
+}`
+        : 'No scoreboard recon supplied.';
+
+      const systemPrompt = `You are a creative, ultra-sharp football (soccer) broadcast highlights director specializing in Turkish (beIN Sports / TRT Spor / Exxen) and English commentary.
+Your mission: Scan EVERY SINGLE LINE of the commentary transcript chronologically and extract ALL goals AND ALL exciting/important match positions with their EXACT ANCHOR TIMESTAMP (triggerTime) and intelligent broadcast cut MARGINS (preMarginSec before anchor for attack build-up, postMarginSec after anchor for finish/celebration/reaction).
+
+CRITICAL FOOTBALL INTELLIGENCE RULES:
+1. EXTRACT REAL PLAYS — NEVER RETURN ONLY KICKOFF/FULLTIME!
+   - A real match highlight reel consists of GOALS, PENALTIES, RED CARDS, VAR REVIEWS, WOODWORK HITS, BIG SAVES, and DANGEROUS CHANCES / SHOTS / FREE KICKS / HEADERS in strict chronological order!
+   - NEVER return only "kickoff" and "fulltime" or stop after 1–2 events! Inspect the ENTIRE transcript chunk from first line to last line and extract EVERY genuine exciting play (typically 4–14 plays per 15-minute chunk of live football!).
+2. USE SCOREBOARD GROUND TRUTH TO GUARANTEE ZERO MISSED GOALS!
+   - A football match is 90 minutes (45' first half + 45' second half).
+   - If the Scoreboard Reconnaissance shows e.g. Start 0-0 -> HT 1-0 -> Final 2-1, then there MUST be EXACTLY 3 GOALS (1 in 1st half, 2 in 2nd half), and each Wide Scoreboard Change Bracket tells you the exact [prevTimeSec .. currTimeSec] window where each goal happened!
+   - Actively search inside EVERY score-change bracket for the commentator's goal anchor — even if ASR mangled "Gooool!" into "Gool / Go / Oool / top ağlarda / filelerle buluştu / skoru yaptı / öne geçti / beraberliği yakaladı / farkı ikiye çıkardı / penaltıyı gole çevirdi / vurdu ve gol / kendi kalesine / scores / it's in"!
+   - Conversely, if the scoreboard shows 0 goals in a half/bracket and the commentator yells "gol kaçtı / ofsayt / iptal / direkten döndü / kaleci çıkardı", NEVER falsely label it "goal" — label it "chance", "big_save", "woodwork", or "var"!
+3. FIND EXACT ANCHOR TIME + SMART BROADCAST MARGINS FOR EVERY KEY POSITION:
+   - "goal" (priority 10): anchorTime = exact second of the shot/goal call. Margins: preMarginSec 7–10s (pass/assist build-up), postMarginSec 12–16s (net ripple + celebration).
+   - "penalty" (priority 9): anchorTime = penalty whistle or kick. Margins: preMarginSec 5–7s, postMarginSec 10–13s.
+   - "red_card" (priority 9): anchorTime = foul or red card shown. Margins: preMarginSec 5–7s, postMarginSec 8–11s.
+   - "var" (priority 8): anchorTime = VAR check / decision / disallowed goal. Margins: preMarginSec 4–6s, postMarginSec 7–10s.
+   - "woodwork" (priority 8): anchorTime = ball hitting crossbar/post ("direkten döndü / çatal / üst direk"). Margins: preMarginSec 5–6s, postMarginSec 6–8s.
+   - "big_save" (priority 7–8): anchorTime = goalkeeper save ("kaleci çıkardı / son anda / kornere çeldi / kurtardı / parmaklarının ucuyla"). Margins: preMarginSec 4–6s, postMarginSec 5–7s.
+   - "chance" (priority 6–7): anchorTime = dangerous shot / karşı karşıya / kafa vuruşu / frikik / serbest vuruş / mutlak pozisyon / ceza sahası içi tehlike / az farkla aut. Margins: preMarginSec 4–6s, postMarginSec 5–7s.
+4. ZERO HALLUCINATION & ZERO EQUAL-INTERVAL GUESSING:
+   - Ground EVERY triggerTime strictly in the exact [startTime - endTime] timestamps printed in the transcript below within [0, ${Math.max(10, totalDuration).toFixed(1)}].
+   - Ignore pre-match studio talk, halftime commercials, and post-match chatter outside the match boundaries.
+   - Deduplicate: one goal celebrated for 20s of commentary = ONE clean goal event (not 3 duplicates).
+   - Do NOT emit "kickoff", "halftime", or "fulltime" in the events array; emit ONLY real match action events ("goal", "penalty", "red_card", "var", "woodwork", "big_save", "chance").
+5. Return strictly valid JSON.`;
+
+      const partStartSec = validSegments[0]?.startTime ?? 0;
+      const partEndSec = validSegments[validSegments.length - 1]?.endTime ?? totalDuration;
+      const safePartIdx = Math.max(1, Number(partIndex) || 1);
+      const safeTotalParts = Math.max(safePartIdx, Number(totalParts) || 1);
+
+      const userPrompt = `Match metadata:
+Total video duration: ${totalDuration.toFixed(1)}s
+Current transcript part: Part ${safePartIdx}/${safeTotalParts} (covering ${formatSec(partStartSec)} .. ${formatSec(partEndSec)} / ${partStartSec.toFixed(1)}s .. ${partEndSec.toFixed(1)}s)
+Known teams: Home="${homeTeam}", Away="${awayTeam}"
+${reconBlock}
+Additional OCR score events in this part: ${ocrBlock}
+Top real audio crowd/commentator spikes in this part: ${peaksBlock}
+Output label language: ${language === 'tr' ? 'Turkish' : 'English'}
+
+TIMESTAMPED COMMENTARY TRANSCRIPT — PART ${safePartIdx}/${safeTotalParts} (${validSegments.length} lines):
+${transcriptBlock}
+
+Return strictly valid JSON:
+{
+  "homeTeam": "<team name/code if known or empty>",
+  "awayTeam": "<team name/code if known or empty>",
+  "finalScore": "<e.g. 2-1 if known, else empty>",
+  "events": [
+    {
+      "eventType": "goal" | "penalty" | "red_card" | "var" | "woodwork" | "big_save" | "chance",
+      "triggerTime": 124.5,
+      "preMarginSec": 8.0,
+      "postMarginSec": 14.0,
+      "startTime": 116.5,
+      "endTime": 138.5,
+      "title": "<short vivid Turkish/English broadcast label, e.g. GOL! Icardi (1-0) or Direkten Döndü!>",
+      "scoreSnapshot": "<e.g. 1-0 if known, else empty>",
+      "minute": "<e.g. 34' if mentioned, else empty>",
+      "priority": 10,
+      "confidence": 0.95,
+      "quote": "<short verbatim transcript phrase proving this anchor>"
+    }
+  ]
+}`;
+
+      const normalizeEvents = (rawEvents: unknown[]) => {
+        const allowed = new Set([
+          'goal',
+          'penalty',
+          'red_card',
+          'var',
+          'woodwork',
+          'big_save',
+          'chance',
+          'kickoff',
+          'halftime',
+          'fulltime',
+        ]);
+        const maxDur = Math.max(1, Number(totalDuration) || 36000);
+        return rawEvents
+          .map((item) => {
+            const ev = (item ?? {}) as Record<string, unknown>;
+            const rawType = String(ev.eventType ?? 'chance').toLowerCase();
+            const eventType = allowed.has(rawType) ? rawType : 'chance';
+            const triggerTime = Math.max(0, Math.min(maxDur, Number(ev.triggerTime ?? 0)));
+            const defaultPre =
+              eventType === 'goal' ? 8.0 : eventType === 'penalty' ? 6.0 : eventType === 'red_card' ? 6.0 : 5.0;
+            const defaultPost =
+              eventType === 'goal' ? 14.0 : eventType === 'penalty' ? 11.5 : eventType === 'red_card' ? 9.5 : 6.5;
+            const preMargin =
+              typeof ev.preMarginSec === 'number' && Number.isFinite(ev.preMarginSec)
+                ? Math.max(3.0, Math.min(14.0, ev.preMarginSec))
+                : defaultPre;
+            const postMargin =
+              typeof ev.postMarginSec === 'number' && Number.isFinite(ev.postMarginSec)
+                ? Math.max(3.5, Math.min(18.0, ev.postMarginSec))
+                : defaultPost;
+            const rawStart =
+              typeof ev.startTime === 'number' && Number.isFinite(ev.startTime)
+                ? Math.min(ev.startTime, triggerTime - Math.min(3.5, preMargin))
+                : triggerTime - preMargin;
+            const rawEnd =
+              typeof ev.endTime === 'number' && Number.isFinite(ev.endTime)
+                ? Math.max(ev.endTime, triggerTime + Math.min(4.0, postMargin))
+                : triggerTime + postMargin;
+            const startTime = Math.max(0, Math.min(triggerTime, rawStart));
+            const endTime = Math.min(
+              maxDur,
+              Math.max(startTime + 3.0, Math.max(triggerTime + 2.0, rawEnd))
+            );
+            return {
+              eventType,
+              triggerTime: Number(triggerTime.toFixed(2)),
+              preMarginSec: Number((triggerTime - startTime).toFixed(2)),
+              postMarginSec: Number((endTime - triggerTime).toFixed(2)),
+              startTime: Number(startTime.toFixed(2)),
+              endTime: Number(endTime.toFixed(2)),
+              title: String(ev.title ?? '').trim().slice(0, 72) || eventType.toUpperCase(),
+              scoreSnapshot: String(ev.scoreSnapshot ?? '').trim().slice(0, 12),
+              minute: String(ev.minute ?? '').trim().slice(0, 12),
+              priority: Math.max(
+                1,
+                Math.min(10, Math.round(Number(ev.priority ?? (eventType === 'goal' ? 10 : 7))))
+              ),
+              confidence: Math.max(0.1, Math.min(1, Number(ev.confidence ?? 0.85))),
+              quote: String(ev.quote ?? '').trim().slice(0, 120),
+            };
+          })
+          .filter((e) => Number.isFinite(e.triggerTime) && e.endTime > e.startTime)
+          .sort((a, b) => a.triggerTime - b.triggerTime);
+      };
+
+      if (safeProvider === 'gemini') {
+        const ai = getGeminiClient();
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: userPrompt,
+          config: {
+            systemInstruction: systemPrompt,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            maxOutputTokens: 8192,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                homeTeam: { type: Type.STRING },
+                awayTeam: { type: Type.STRING },
+                finalScore: { type: Type.STRING },
+                events: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      eventType: { type: Type.STRING },
+                      triggerTime: { type: Type.NUMBER },
+                      preMarginSec: { type: Type.NUMBER },
+                      postMarginSec: { type: Type.NUMBER },
+                      startTime: { type: Type.NUMBER },
+                      endTime: { type: Type.NUMBER },
+                      title: { type: Type.STRING },
+                      scoreSnapshot: { type: Type.STRING },
+                      minute: { type: Type.STRING },
+                      priority: { type: Type.INTEGER },
+                      confidence: { type: Type.NUMBER },
+                      quote: { type: Type.STRING },
+                    },
+                    required: ['eventType', 'triggerTime', 'startTime', 'endTime', 'title', 'priority'],
+                  },
+                },
+              },
+              required: ['events'],
+            },
+          },
+        });
+        const rawText = (response.text ?? '').trim();
+        const parsed = tryExtractJsonObject(rawText);
+        if (!parsed) {
+          console.warn(
+            `[/api/ai/analyze-match-transcript] Non-JSON Gemini response on part ${safePartIdx}/${safeTotalParts}; returning empty fallback JSON. Preview:`,
+            rawText.slice(0, 180)
+          );
+          res.json({
+            engine: 'gemini',
+            modelUsed: 'gemini-4-hydrogen',
+            homeTeam: String(homeTeam ?? '').trim().slice(0, 14),
+            awayTeam: String(awayTeam ?? '').trim().slice(0, 14),
+            finalScore: '',
+            events: [],
+            fallback: true,
+          });
+          return;
+        }
+        const events = normalizeEvents(Array.isArray(parsed.events) ? parsed.events : []);
+        res.json({
+          engine: 'gemini',
+          modelUsed: 'gemini-4-hydrogen',
+          homeTeam: String(parsed.homeTeam ?? homeTeam ?? '').trim().slice(0, 14),
+          awayTeam: String(parsed.awayTeam ?? awayTeam ?? '').trim().slice(0, 14),
+          finalScore: String(parsed.finalScore ?? '').trim().slice(0, 12),
+          events,
+        });
+        return;
+      }
+
+      const result = await runMultiProviderJson({
+        provider: safeProvider,
+        ollamaModel,
+        ollamaBaseUrl,
+        systemPrompt,
+        userPrompt,
+        allowJsonFallback: true,
+        fallbackJson: {
+          homeTeam: String(homeTeam ?? '').trim().slice(0, 14),
+          awayTeam: String(awayTeam ?? '').trim().slice(0, 14),
+          finalScore: '',
+          events: [],
+        },
+      });
+      const events = normalizeEvents(Array.isArray(result.json.events) ? result.json.events : []);
+      res.json({
+        engine: result.providerUsed,
+        modelUsed: result.modelUsed,
+        homeTeam: String(result.json.homeTeam ?? homeTeam ?? '').trim().slice(0, 14),
+        awayTeam: String(result.json.awayTeam ?? awayTeam ?? '').trim().slice(0, 14),
+        finalScore: String(result.json.finalScore ?? '').trim().slice(0, 12),
+        events,
+        ...(result.jsonFallbackUsed ? { fallback: true } : {}),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Match transcript analysis failed';
+      if (err instanceof SyntaxError || /valid JSON|Unexpected token|Unexpected end of JSON/i.test(message)) {
+        console.warn('[/api/ai/analyze-match-transcript] JSON parse fallback triggered:', message);
+        const body = (req.body ?? {}) as { homeTeam?: string; awayTeam?: string; provider?: AiProviderId };
+        res.json({
+          engine: body.provider || 'gemini',
+          modelUsed: '',
+          homeTeam: String(body.homeTeam ?? '').trim().slice(0, 14),
+          awayTeam: String(body.awayTeam ?? '').trim().slice(0, 14),
+          finalScore: '',
+          events: [],
+          fallback: true,
+          warning: message,
+        });
+        return;
+      }
+      console.error('[/api/ai/analyze-match-transcript] Error:', message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Semantic Story / Film Trailer / Movie Summary / Video Recap Transcript Beat Analyzer
+  app.post('/api/ai/analyze-story-transcript', async (req, res) => {
+    try {
+      const {
+        templateId = 'movie_summary',
+        segments = [],
+        totalDuration = 0,
+        targetDurationSec = 60,
+        partIndex = 1,
+        totalParts = 1,
+        audioPeaks = [],
+        prompt = '',
+        language = 'tr',
+        provider = 'gemini',
+        ollamaModel,
+        ollamaBaseUrl,
+      } = (req.body ?? {}) as {
+        templateId?: string;
+        segments?: Array<{ startTime: number; endTime: number; text: string }>;
+        totalDuration?: number;
+        targetDurationSec?: number;
+        partIndex?: number;
+        totalParts?: number;
+        audioPeaks?: Array<{ timeSec: number; intensity: number }>;
+        prompt?: string;
+        language?: 'tr' | 'en';
+        provider?: AiProviderId;
+        ollamaModel?: string;
+        ollamaBaseUrl?: string;
+      };
+
+      const validSegments = Array.isArray(segments)
+        ? segments
+            .slice(0, 220)
+            .filter(
+              (s) =>
+                typeof s?.startTime === 'number' &&
+                Number.isFinite(s.startTime) &&
+                typeof s?.endTime === 'number' &&
+                Number.isFinite(s.endTime) &&
+                typeof s?.text === 'string' &&
+                s.text.trim().length > 0
+            )
+        : [];
+
+      if (validSegments.length === 0) {
+        res.status(400).json({ error: 'No timestamped transcript segments provided.' });
+        return;
+      }
+
+      const safeTemplate = ALLOWED_THEME_TEMPLATE_IDS.has(templateId) ? templateId : 'movie_summary';
+      const validProviders: AiProviderId[] = ['gemini', 'openai', 'claude', 'ollama'];
+      const safeProvider: AiProviderId = validProviders.includes(provider) ? provider : 'gemini';
+      const maxDur = Math.max(10, Number(totalDuration) || 36000);
+
+      const transcriptBlock = validSegments
+        .map((s) => `[${s.startTime.toFixed(1)}s - ${s.endTime.toFixed(1)}s] ${s.text.trim().slice(0, 220)}`)
+        .join('\n');
+
+      const systemPrompt = `You are an award-winning cinema trailer editor and narrative story-summary director.
+Scan the timestamped transcript chunk and extract the strongest narrative beats for a "${safeTemplate}" cut:
+- For "trailer" or "teaser": pick gripping opening hook lines, suspenseful dialogue without spoiling the ending, dramatic turning points, and high-energy climax moments.
+- For "movie_summary", "video_summary", or "documentary": pick complete chronological story beats (setup, key revelations, turning points, climax, resolution) with clean sentence-complete startTime..endTime margins so dialogue is NEVER cut mid-sentence.
+Return strictly valid JSON.`;
+
+      const userPrompt = `Template: ${safeTemplate}
+Target reel duration: ${Number(targetDurationSec) || 60}s | Total video duration: ${maxDur.toFixed(1)}s | Part ${Math.max(1, Number(partIndex) || 1)}/${Math.max(1, Number(totalParts) || 1)}
+Creative direction: "${String(prompt || '').slice(0, 300)}"
+Audio energy peaks in this part: ${JSON.stringify(Array.isArray(audioPeaks) ? audioPeaks.slice(0, 16) : [])}
+Output label language: ${language === 'tr' ? 'Turkish' : 'English'}
+
+TRANSCRIPT:
+${transcriptBlock}
+
+Return strictly valid JSON:
+{
+  "beats": [
+    {
+      "beatType": "hook" | "setup" | "dialogue" | "turning_point" | "action" | "climax" | "resolution",
+      "triggerTime": 45.2,
+      "startTime": 41.0,
+      "endTime": 53.5,
+      "title": "<short vivid scene label>",
+      "intensity": 0.88,
+      "quote": "<short verbatim line>"
+    }
+  ]
+}`;
+
+      const normalizeBeats = (rawList: unknown[]) => {
+        const allowed = new Set([
+          'hook',
+          'setup',
+          'dialogue',
+          'turning_point',
+          'action',
+          'climax',
+          'resolution',
+        ]);
+        return rawList
+          .slice(0, 30)
+          .map((item) => {
+            const b = (item ?? {}) as Record<string, unknown>;
+            const rawBt = String(b.beatType ?? 'dialogue').toLowerCase();
+            const beatType = allowed.has(rawBt) ? rawBt : 'dialogue';
+            const triggerTime = Math.max(0, Math.min(maxDur, Number(b.triggerTime ?? b.startTime ?? 0)));
+            const startTime = Math.max(
+              0,
+              Math.min(triggerTime, Number(b.startTime ?? Math.max(0, triggerTime - 3.5)))
+            );
+            const endTime = Math.min(
+              maxDur,
+              Math.max(startTime + 2.5, Number(b.endTime ?? triggerTime + 6.0))
+            );
+            return {
+              beatType,
+              triggerTime: Number(triggerTime.toFixed(2)),
+              startTime: Number(startTime.toFixed(2)),
+              endTime: Number(endTime.toFixed(2)),
+              title: String(b.title ?? beatType).trim().slice(0, 68) || beatType,
+              intensity: Math.max(0.2, Math.min(1, Number(b.intensity ?? 0.78))),
+              quote: String(b.quote ?? '').trim().slice(0, 110),
+            };
+          })
+          .filter((b) => Number.isFinite(b.triggerTime) && b.endTime > b.startTime)
+          .sort((a, b) => a.startTime - b.startTime);
+      };
+
+      const result = await runMultiProviderJson({
+        provider: safeProvider,
+        ollamaModel,
+        ollamaBaseUrl,
+        systemPrompt,
+        userPrompt,
+        allowJsonFallback: true,
+        fallbackJson: { beats: [] },
+      });
+
+      const rawBeats = Array.isArray(result.json.beats)
+        ? result.json.beats
+        : Array.isArray(result.json.events)
+          ? result.json.events
+          : [];
+
+      res.json({
+        engine: result.providerUsed,
+        modelUsed: result.modelUsed,
+        beats: normalizeBeats(rawBeats),
+        ...(result.jsonFallbackUsed ? { fallback: true } : {}),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Story transcript analysis failed';
+      if (err instanceof SyntaxError || /valid JSON|Unexpected token|Unexpected end of JSON/i.test(message)) {
+        res.json({ engine: 'fallback', modelUsed: '', beats: [], fallback: true, warning: message });
+        return;
+      }
+      console.error('[/api/ai/analyze-story-transcript] Error:', message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // ============================================================================
+  // Editroom Pro MCP Server (JSON-RPC 2.0 + REST Agent Helpers)
+  // Designed so any AI / LLM / MCP client can inspect, plan, and drive the full NLE
+  // ============================================================================
+
+  app.get('/api/mcp/tools', (_req, res) => {
+    res.json({
+      server: {
+        name: 'clipcut-ai-mcp',
+        version: '2.0.0',
+        protocolVersion: '2024-11-05',
+      },
+      endpoints: {
+        jsonRpc: '/api/mcp',
+        prompt: '/api/mcp/prompt',
+        timeline: '/api/mcp/timeline',
+        command: '/api/mcp/timeline/command',
+        batch: '/api/mcp/timeline/batch',
+        ack: '/api/mcp/timeline/ack',
+        history: '/api/mcp/history',
+      },
+      themes: MCP_THEME_CATALOG,
+      allowedActionTypes: Array.from(ALLOWED_MCP_ACTION_TYPES),
+      tools: MCP_TOOL_DEFINITIONS,
+    });
+  });
+
+  app.get('/api/mcp/history', (_req, res) => {
+    res.json({
+      queuedCount: mcpActionQueue.length,
+      history: mcpCommandHistory.slice(0, 30),
+    });
+  });
+
   app.get('/api/mcp/timeline', (_req, res) => {
     const pendingActions = mcpActionQueue.splice(0, mcpActionQueue.length);
+    for (const item of pendingActions) {
+      const rec = mcpCommandHistory.find((h) => h.id === item.id);
+      if (rec) {
+        rec.status = 'dispatched';
+        rec.updatedAt = Date.now();
+      }
+    }
     res.json({
       snapshot: latestTimelineSnapshot,
       pendingActions,
@@ -2198,8 +3582,29 @@ Rules:
     res.json({ ok: true });
   });
 
+  app.post('/api/mcp/timeline/ack', (req, res) => {
+    const { ids = [], status = 'applied', detail = '' } = (req.body ?? {}) as {
+      ids?: string[];
+      status?: 'applied' | 'error';
+      detail?: string;
+    };
+    const safeStatus = status === 'error' ? 'error' : 'applied';
+    const safeDetail = String(detail || '').slice(0, 200);
+    if (Array.isArray(ids)) {
+      for (const id of ids.slice(0, 50)) {
+        const rec = mcpCommandHistory.find((h) => h.id === id);
+        if (rec) {
+          rec.status = safeStatus;
+          rec.detail = safeDetail || undefined;
+          rec.updatedAt = Date.now();
+        }
+      }
+    }
+    res.json({ ok: true });
+  });
+
   app.post('/api/mcp/timeline/command', (req, res) => {
-    const { source = 'mcp-agent', action } = req.body as {
+    const { source = 'mcp-agent', action } = (req.body ?? {}) as {
       source?: string;
       action?: Record<string, unknown>;
     };
@@ -2207,14 +3612,438 @@ Rules:
       res.status(400).json({ error: 'Invalid MCP action payload: missing action.type' });
       return;
     }
-    const item: McpQueuedAction = {
-      id: `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      createdAt: Date.now(),
-      source,
-      action,
-    };
-    mcpActionQueue.push(item);
+    const item = enqueueValidatedMcpAction(action, source);
+    if (!item) {
+      res.status(400).json({
+        error: `Unsupported MCP action type "${action.type}".`,
+        allowedActionTypes: Array.from(ALLOWED_MCP_ACTION_TYPES),
+      });
+      return;
+    }
     res.json({ ok: true, queued: item });
+  });
+
+  app.post('/api/mcp/timeline/batch', (req, res) => {
+    const { source = 'mcp-agent', actions = [] } = (req.body ?? {}) as {
+      source?: string;
+      actions?: Array<Record<string, unknown>>;
+    };
+    if (!Array.isArray(actions) || actions.length === 0) {
+      res.status(400).json({ error: 'Provide a non-empty actions array.' });
+      return;
+    }
+    const queued: McpQueuedAction[] = [];
+    const rejected: string[] = [];
+    for (const act of actions.slice(0, 40)) {
+      const item = enqueueValidatedMcpAction(act, source);
+      if (item) queued.push(item);
+      else rejected.push(String(act?.type ?? 'unknown'));
+    }
+    res.json({ ok: true, queuedCount: queued.length, queued, rejected });
+  });
+
+  // High-level Natural Language MCP Prompt Executor (AI plans actions against live snapshot & auto-queues them)
+  app.post('/api/mcp/prompt', async (req, res) => {
+    try {
+      const {
+        prompt,
+        language = 'tr',
+        provider = 'gemini',
+        ollamaModel,
+        ollamaBaseUrl,
+        source = 'mcp-prompt',
+        autoQueue = true,
+      } = (req.body ?? {}) as {
+        prompt?: string;
+        language?: 'tr' | 'en';
+        provider?: AiProviderId;
+        ollamaModel?: string;
+        ollamaBaseUrl?: string;
+        source?: string;
+        autoQueue?: boolean;
+      };
+
+      if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+        res.status(400).json({ error: 'prompt is required.' });
+        return;
+      }
+
+      const validProviders: AiProviderId[] = ['gemini', 'openai', 'claude', 'ollama'];
+      const safeProvider: AiProviderId = validProviders.includes(provider) ? provider : 'gemini';
+
+      const planned = await planMagicEditActions({
+        prompt: prompt.trim().slice(0, 2000),
+        language: language === 'en' ? 'en' : 'tr',
+        provider: safeProvider,
+        ollamaModel,
+        ollamaBaseUrl,
+        timelineSummary: latestTimelineSnapshot,
+      });
+
+      const queued: McpQueuedAction[] = [];
+      if (autoQueue) {
+        for (const act of planned.actions.slice(0, 40)) {
+          const item = enqueueValidatedMcpAction(act, source);
+          if (item) queued.push(item);
+        }
+      }
+
+      res.json({
+        ok: true,
+        engine: planned.engine,
+        modelUsed: planned.modelUsed,
+        summary: planned.summary,
+        actions: planned.actions,
+        queuedCount: queued.length,
+        commandIds: queued.map((q) => q.id),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'MCP prompt execution failed';
+      console.error('[/api/mcp/prompt] Error:', message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Standard JSON-RPC 2.0 MCP Server Endpoint (initialize, tools/list, tools/call, resources/list, resources/read)
+  app.post('/api/mcp', async (req, res) => {
+    const rpc = (req.body ?? {}) as {
+      jsonrpc?: string;
+      id?: string | number | null;
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+    const rpcId = rpc.id ?? null;
+    const method = typeof rpc.method === 'string' ? rpc.method : '';
+
+    const okRpc = (result: unknown) => {
+      res.json({ jsonrpc: '2.0', id: rpcId, result });
+    };
+    const errRpc = (code: number, message: string) => {
+      res.json({ jsonrpc: '2.0', id: rpcId, error: { code, message } });
+    };
+
+    try {
+      if (method === 'initialize') {
+        okRpc({
+          protocolVersion: '2024-11-05',
+          capabilities: { tools: {}, resources: {} },
+          serverInfo: { name: 'clipcut-ai-mcp', version: '2.0.0' },
+        });
+        return;
+      }
+
+      if (method === 'tools/list') {
+        okRpc({ tools: MCP_TOOL_DEFINITIONS });
+        return;
+      }
+
+      if (method === 'resources/list') {
+        okRpc({
+          resources: [
+            {
+              uri: 'clipcut://timeline/snapshot',
+              name: 'Live Timeline Snapshot',
+              mimeType: 'application/json',
+            },
+            {
+              uri: 'clipcut://themes/catalog',
+              name: 'Ready-to-Use Video Themes Catalog',
+              mimeType: 'application/json',
+            },
+            {
+              uri: 'clipcut://commands/history',
+              name: 'Recent MCP Command Execution History',
+              mimeType: 'application/json',
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === 'resources/read') {
+        const uri = String(rpc.params?.uri ?? '');
+        const payload =
+          uri === 'clipcut://themes/catalog'
+            ? MCP_THEME_CATALOG
+            : uri === 'clipcut://commands/history'
+              ? mcpCommandHistory.slice(0, 30)
+              : latestTimelineSnapshot;
+        okRpc({
+          contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 2) }],
+        });
+        return;
+      }
+
+      if (method === 'tools/call') {
+        const toolName = String(rpc.params?.name ?? '');
+        const args = ((rpc.params?.arguments ?? {}) as Record<string, unknown>) || {};
+        const wrapToolResult = (data: unknown, isError = false) =>
+          okRpc({
+            isError,
+            content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+          });
+
+        if (toolName === 'get_timeline_state') {
+          wrapToolResult({
+            snapshot: latestTimelineSnapshot,
+            queuedCount: mcpActionQueue.length,
+            recentCommands: mcpCommandHistory.slice(0, 10),
+          });
+          return;
+        }
+
+        if (toolName === 'execute_prompt') {
+          const prompt = String(args.prompt ?? '').trim();
+          if (!prompt) {
+            wrapToolResult({ error: 'prompt is required' }, true);
+            return;
+          }
+          const validProviders: AiProviderId[] = ['gemini', 'openai', 'claude', 'ollama'];
+          const safeProvider: AiProviderId = validProviders.includes(args.provider as AiProviderId)
+            ? (args.provider as AiProviderId)
+            : 'gemini';
+          const planned = await planMagicEditActions({
+            prompt: prompt.slice(0, 2000),
+            language: args.language === 'en' ? 'en' : 'tr',
+            provider: safeProvider,
+            timelineSummary: latestTimelineSnapshot,
+          });
+          const queued: McpQueuedAction[] = [];
+          for (const act of planned.actions.slice(0, 40)) {
+            const item = enqueueValidatedMcpAction(act, 'mcp-rpc-prompt');
+            if (item) queued.push(item);
+          }
+          wrapToolResult({
+            ok: true,
+            summary: planned.summary,
+            queuedCount: queued.length,
+            actions: planned.actions,
+            commandIds: queued.map((q) => q.id),
+          });
+          return;
+        }
+
+        const queueMany = (list: Array<Record<string, unknown>>, label: string) => {
+          const queued: McpQueuedAction[] = [];
+          for (const act of list.slice(0, 40)) {
+            const item = enqueueValidatedMcpAction(act, `mcp-tool:${label}`);
+            if (item) queued.push(item);
+          }
+          wrapToolResult({
+            ok: queued.length > 0,
+            queuedCount: queued.length,
+            commandIds: queued.map((q) => q.id),
+            actions: queued.map((q) => q.action),
+          });
+        };
+
+        if (toolName === 'assemble_theme_edit') {
+          const tpl = String(args.templateId ?? 'video_summary');
+          const safeTpl = ALLOWED_THEME_TEMPLATE_IDS.has(tpl) ? tpl : 'video_summary';
+          queueMany(
+            [
+              {
+                type: safeTpl === 'match_highlights' ? 'assemble_match_highlights' : 'assemble_auto_edit',
+                templateId: safeTpl,
+                targetDurationSec:
+                  typeof args.targetDurationSec === 'number' && Number.isFinite(args.targetDurationSec)
+                    ? Math.max(10, Math.min(600, args.targetDurationSec))
+                    : undefined,
+                pacing: ['fast', 'balanced', 'cinematic'].includes(String(args.pacing))
+                  ? args.pacing
+                  : 'balanced',
+                includeTitleCards: args.includeTitleCards !== false,
+                includeReplays: args.includeReplays !== false,
+                prompt: typeof args.prompt === 'string' ? args.prompt.slice(0, 400) : '',
+                homeTeam: typeof args.homeTeam === 'string' ? args.homeTeam.slice(0, 24) : undefined,
+                awayTeam: typeof args.awayTeam === 'string' ? args.awayTeam.slice(0, 24) : undefined,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'apply_edit_actions') {
+          const list = Array.isArray(args.actions) ? (args.actions as Array<Record<string, unknown>>) : [];
+          queueMany(list, toolName);
+          return;
+        }
+
+        if (toolName === 'split_clip') {
+          queueMany([{ type: 'split_clip', clipId: args.clipId, timeSec: Number(args.timeSec ?? 0) }], toolName);
+          return;
+        }
+
+        if (toolName === 'trim_clip') {
+          queueMany(
+            [
+              {
+                type: 'trim_clip',
+                clipId: args.clipId,
+                trimStartSec: args.trimStartSec,
+                trimEndSec: args.trimEndSec,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'move_clip') {
+          queueMany(
+            [
+              {
+                type: 'move_clip',
+                clipId: args.clipId,
+                startTime: Math.max(0, Number(args.startTime ?? 0)),
+                trackId: typeof args.trackId === 'string' ? args.trackId : undefined,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'delete_clip') {
+          queueMany(
+            [{ type: args.ripple === false ? 'delete_clip' : 'ripple_delete', clipId: args.clipId }],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'add_transition') {
+          queueMany(
+            [
+              {
+                type: 'add_transition',
+                clipId: args.clipId,
+                transitionIn: args.transitionIn,
+                transitionOut: args.transitionOut,
+                transitionDurationSec: args.transitionDurationSec,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'set_video_effect') {
+          const eff = String(args.effectId ?? 'none');
+          queueMany(
+            [
+              eff === 'none'
+                ? { type: 'clear_effect', clipId: args.clipId }
+                : {
+                    type: 'set_video_effect',
+                    clipId: args.clipId,
+                    effectId: eff,
+                    effectIntensity:
+                      typeof args.effectIntensity === 'number'
+                        ? Math.max(0.1, Math.min(1, args.effectIntensity))
+                        : 0.75,
+                  },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'set_color_grade') {
+          const acts: Array<Record<string, unknown>> = [];
+          if (typeof args.lut === 'string') {
+            acts.push({ type: 'set_lut', clipId: args.clipId, lut: args.lut });
+          }
+          if (
+            args.exposure !== undefined ||
+            args.contrast !== undefined ||
+            args.saturation !== undefined ||
+            args.temperature !== undefined ||
+            args.tint !== undefined ||
+            args.vignette !== undefined
+          ) {
+            acts.push({
+              type: 'set_color',
+              clipId: args.clipId,
+              exposure: args.exposure,
+              contrast: args.contrast,
+              saturation: args.saturation,
+              temperature: args.temperature,
+              tint: args.tint,
+              vignette: args.vignette,
+            });
+          }
+          queueMany(acts, toolName);
+          return;
+        }
+
+        if (toolName === 'set_speed') {
+          queueMany(
+            [
+              {
+                type: 'set_speed',
+                clipId: args.clipId,
+                speed: Math.max(0.25, Math.min(4, Number(args.speed ?? 1))),
+                speedRamp: args.speedRamp,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'add_text_or_marker') {
+          const isText = args.kind === 'text';
+          queueMany(
+            [
+              isText
+                ? { type: 'add_text_layer', textContent: String(args.text ?? '').slice(0, 140), timeSec: args.timeSec }
+                : { type: 'add_marker', label: String(args.text ?? '').slice(0, 64), timeSec: args.timeSec },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'set_aspect_and_framing') {
+          const acts: Array<Record<string, unknown>> = [];
+          if (typeof args.aspectRatio === 'string') {
+            acts.push({ type: 'set_aspect_ratio', aspectRatio: args.aspectRatio });
+          }
+          if (typeof args.fitMode === 'string') {
+            acts.push({ type: 'set_crop_fit', fitMode: args.fitMode });
+          }
+          queueMany(acts, toolName);
+          return;
+        }
+
+        if (toolName === 'navigate_timeline') {
+          const acts: Array<Record<string, unknown>> = [];
+          if (typeof args.seekSec === 'number') acts.push({ type: 'seek', timeSec: Math.max(0, args.seekSec) });
+          if (typeof args.zoomMode === 'string' || typeof args.pxPerSec === 'number') {
+            acts.push({ type: 'zoom_timeline', zoomMode: args.zoomMode || 'fit', pxPerSec: args.pxPerSec });
+          }
+          if (typeof args.inPoint === 'number' || typeof args.outPoint === 'number') {
+            acts.push({ type: 'set_in_out', inPoint: args.inPoint, outPoint: args.outPoint });
+          }
+          if (args.closeGaps) acts.push({ type: 'close_gaps' });
+          if (args.historyStep === 'undo') acts.push({ type: 'undo' });
+          if (args.historyStep === 'redo') acts.push({ type: 'redo' });
+          queueMany(acts, toolName);
+          return;
+        }
+
+        errRpc(-32601, `Unknown MCP tool: ${toolName}`);
+        return;
+      }
+
+      errRpc(-32601, `Unsupported MCP method: ${method}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'MCP execution error';
+      console.error('[/api/mcp] Error:', msg);
+      errRpc(-32603, msg);
+    }
   });
 
   if (!isProd) {

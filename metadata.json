@@ -1,6 +1,6 @@
 {
-  "name": "Editroom PC × Harfiyen",
-  "description": "Hafif PC video kurgu stüdyosu, kelime bazlı Harfiyen Türkçe konuşma tanıma, kinetik altyazı, sansür/bip motoru, Magic AI kurgu ve Tauri masaüstü desteği.",
+  "name": "ClipCut AI — Akıllı Video Kurgu Stüdyosu",
+  "description": "Yapay zeka destekli yeni nesil video kurgu stüdyosu: otomatik maç özeti, film fragmanı ve video özeti kurgusu, kelime bazlı transkript, kinetik altyazı, ses dublaj ve tam MCP/AI otomasyonu.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

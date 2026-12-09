@@ -119,6 +119,14 @@ const TEMPLATE_QUICK_PROMPTS: Record<TrailerTemplateId, { tr: string; en: string
     tr: 'Karanlık noir atmosferli, gizemli siyah başlık kartları ve sürpriz son vuruşlu 15 saniyelik teaser kurgula.',
     en: 'Craft a moody noir 15-second teaser with cryptic black title cards and a sudden punchy stinger reveal.',
   },
+  movie_summary: {
+    tr: 'Filmin veya dizinin giriş, gelişme, kırılma ve final sahnelerini kronolojik sırayla birleştirerek 90 saniyelik akıcı hikaye özeti oluştur.',
+    en: 'Assemble a 90-second chronological 4-act movie/series story summary covering setup, rising action, turning point, climax, and finale.',
+  },
+  video_summary: {
+    tr: 'Uzun videonun en vurucu konuşma ve aksiyon anlarını kronolojik sırayla keserek 60 saniyelik net özet (recap) videosu çıkar.',
+    en: 'Distill this long video into a crisp 60-second chronological recap focusing on the highest-impact dialogue and moments.',
+  },
   match_highlights: {
     tr: 'Başlama düdüğü, tüm goller, penaltı/VAR, kırmızı kart ve kritik kurtarışları kronolojik kurgula; pozisyon tekrarlarını spiker konuşurken V2 L-Cut olarak yerleştir, skorboard ve devre/maç sonu anonslarını koru.',
     en: 'Assemble chronological broadcast match highlights with kick-off, all goals, penalties/VAR, red cards, big saves, V2 muted L-cut replays under live commentary, scorebug tracking, and HT/FT announcements.',

@@ -120,6 +120,8 @@ export type CaptionTextTransform = 'none' | 'uppercase' | 'lowercase';
 export type TrailerTemplateId =
   | 'trailer'
   | 'teaser'
+  | 'movie_summary'
+  | 'video_summary'
   | 'match_highlights'
   | 'reels'
   | 'music_montage'
@@ -245,10 +247,15 @@ export interface AutoEditShotSpec {
 
 export type VerticalLayoutPreset =
   | 'auto_speaker'
+  | 'split_2up'
   | 'blurred_fill'
+  | 'wide_zoom_out'
   | 'split_top_face'
   | 'split_bottom_face'
-  | 'pip_circle';
+  | 'pip_circle'
+  | 'trio_grid';
+
+export type KeyframeInterpolation = 'smooth' | 'linear' | 'hold';
 
 export type ViralMixMode = 'balanced' | 'action' | 'dialogue';
 
@@ -396,24 +403,35 @@ export interface ManualFramingOverride {
 }
 
 export interface CameraTrackKeyframe {
+  id?: string;
   time: number; // timeline seconds
   focalX: number; // -1..1 manual/fallback focal
   focalY: number; // -1..1
   targetNormX?: number; // exact normalized source X (0..1) of tracked face center or duo midpoint
   targetNormY?: number; // exact normalized source Y (0..1) of tracked face eyes/head
-  zoom: number; // 0.65..2.2 (< 1.0 when smart duo-fit widens to keep 2 people in frame)
+  zoom: number; // 0.55..2.8 (< 1.0 when smart duo-fit widens to keep 2 people in frame)
   activeSpeakerId: number | null;
   faces: DetectedFaceBox[];
   isSceneCut?: boolean; // resets smoother across hard camera cuts
+  transitionType?: KeyframeInterpolation; // 'smooth' | 'linear' | 'hold'
   framingMode?: SmartFramingMode;
   duoSpanNorm?: number; // normalized horizontal span across 2 speakers (0..1) when framing duo
+  verticalLayout?: VerticalLayoutPreset; // per-keyframe vertical framing mode override (e.g. auto split_2up)
+  splitTopX?: number; // 0..1 normalized focal X for top pane (split_2up) or bottom-left (trio_grid)
+  splitTopY?: number; // 0..1
+  splitBottomX?: number; // 0..1 normalized focal X for bottom pane (split_2up) or bottom-right (trio_grid)
+  splitBottomY?: number; // 0..1
+  splitRatio?: number; // 0.30..0.70 split divider position (default 0.5)
+  splitZoom?: number; // 1.0..2.4 zoom inside split panes (default 1.24)
+  isUserEdited?: boolean; // true when editor manually added or adjusted this keyframe
+  label?: string;
 }
 
 export interface CropFrame {
   fitMode: FitMode;
   focalX: number; // -1 to 1 (manual pan offset — works BOTH without tracking and as fine-tune over tracking!)
   focalY: number; // -1 to 1
-  zoom: number; // 0.65 to 3.0
+  zoom: number; // 0.55 to 3.0
   freeWidthRatio: number; // used when aspectRatio === 'free' (0.4..1.0)
   freeHeightRatio: number; // used when aspectRatio === 'free' (0.4..1.0)
   trackingMode: CameraTrackMode;
@@ -424,9 +442,16 @@ export interface CropFrame {
   focalTrack: CameraTrackKeyframe[];
   rawFocalTrack?: CameraTrackKeyframe[]; // unsmoothed raw detections for instant live slider re-smoothing
   manualOverrides?: ManualFramingOverride[]; // per-shot/time-range manual framing corrections
-  verticalLayout?: VerticalLayoutPreset; // NeonClipping-style 9:16 layout modes
+  verticalLayout?: VerticalLayoutPreset; // Mobile vertical reframing layouts (auto_speaker, split_2up, blurred_fill, wide_zoom_out, trio_grid, etc.)
   facecamCorner?: ScoreboardCorner; // Facecam source corner for split-screen / PiP layouts
   showSafeZones?: boolean; // TikTok / Reels / Shorts UI safe-zone preview guides
+  autoSplitWideDuo?: boolean; // Auto-emit split_2up keyframes when 2 people are far apart horizontally
+  splitTopX?: number; // Default 0.27
+  splitTopY?: number; // Default 0.38
+  splitBottomX?: number; // Default 0.73
+  splitBottomY?: number; // Default 0.38
+  splitRatio?: number; // Default 0.50
+  splitZoom?: number; // Default 1.24
 }
 
 export interface CustomLut {
@@ -740,6 +765,24 @@ export interface MagicAction {
   label?: string;
   inPoint?: number;
   outPoint?: number;
+  templateId?: TrailerTemplateId;
+  targetDurationSec?: number;
+  pacing?: 'fast' | 'balanced' | 'cinematic';
+  includeReplays?: boolean;
+  includeTitleCards?: boolean;
+  homeTeam?: string;
+  awayTeam?: string;
+  prompt?: string;
+  effectId?: VideoEffectId;
+  effectIntensity?: number;
+  startTime?: number;
+  trackId?: string;
+  edge?: 'in' | 'out' | 'both';
+  transitionDurationSec?: number;
+  zoomMode?: 'fit' | 'in' | 'out';
+  pxPerSec?: number;
+  muted?: boolean;
+  durationSec?: number;
 }
 
 export interface RuntimeCapabilities {
@@ -767,6 +810,13 @@ export const DEFAULT_CROP_FRAME: CropFrame = {
   showTrackingOverlay: true,
   focalTrack: [],
   rawFocalTrack: [],
+  autoSplitWideDuo: true,
+  splitTopX: 0.27,
+  splitTopY: 0.38,
+  splitBottomX: 0.73,
+  splitBottomY: 0.38,
+  splitRatio: 0.5,
+  splitZoom: 1.24,
 };
 
 export const DEFAULT_COLOR_GRADE: ColorGrade = {

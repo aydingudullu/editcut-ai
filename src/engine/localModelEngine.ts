@@ -1236,61 +1236,74 @@ function distributeTokensIntoSpan(params: {
   return words;
 }
 
-export async function transcribeWithLocalOnnxModel(params: {
+export async function transcribePcmWithLocalOnnxModel(params: {
   modelId: LocalModelId;
-  audioBlob: Blob;
-  cacheKey?: string;
-  fallbackUrl?: string;
+  pcm: Float32Array;
+  durationSec?: number;
+  targetWindows?: Array<{ startSec: number; endSec: number }>;
   hasWebGpu: boolean;
   computeDevice?: ComputeDeviceMode;
   language: TranscriptionLangCode;
   accuracyMode: AccuracyMode;
   autoPunctuate: boolean;
-  customProfanity: string[];
+  customProfanity?: string[];
   profanitySensitivity?: ProfanitySensitivity;
   timeOffsetSec: number;
-  sourceOffsetSec?: number;
-  clipDurationSec?: number;
   speed?: number;
   onProgress?: (pct: number, statusText: string) => void;
 }): Promise<CaptionWord[]> {
   const {
     modelId,
-    audioBlob,
-    cacheKey,
-    fallbackUrl,
+    pcm,
+    durationSec,
+    targetWindows,
     hasWebGpu,
     computeDevice = 'auto',
     language,
     accuracyMode,
     autoPunctuate,
-    customProfanity,
+    customProfanity = [],
     profanitySensitivity = 'medium',
     timeOffsetSec,
-    sourceOffsetSec = 0,
-    clipDurationSec,
     speed = 1,
     onProgress,
   } = params;
 
   const safeSpeed = Math.max(0.25, speed || 1);
-
-  // Extract & cache 16kHz PCM FIRST while the browser's File read permission is fresh,
-  // before waiting potentially minutes for Whisper ONNX model weights to download!
-  onProgress?.(6, 'Ses 16kHz mono formatına çözülüyor ve belleğe alınıyor...');
-  const sourceSliceDur = clipDurationSec != null && clipDurationSec > 0 ? clipDurationSec * safeSpeed : undefined;
-  const { pcm, duration } = await resampleTo16kMonoFloat32(audioBlob, {
-    startSec: sourceOffsetSec,
-    durationSec: sourceSliceDur,
-    cacheKey,
-    fallbackUrl,
-  });
+  const SR = 16000;
+  const duration = durationSec && durationSec > 0 ? durationSec : pcm.length / SR;
+  if (pcm.length < SR * 0.2) return [];
 
   const asr = await loadLocalAsrPipeline(modelId, hasWebGpu, onProgress, computeDevice);
 
   onProgress?.(55, 'Konuşma aralıkları (VAD) tespit ediliyor...');
-  // Tight 10s speech windows prevent long-segment drift and give whisper_timestamped crisp boundaries
-  const speechSegments = detectSpeechSegmentsFromPcm(pcm, 16000, 10);
+  let speechSegments: Array<{ startSec: number; endSec: number }>;
+  if (Array.isArray(targetWindows) && targetWindows.length > 0) {
+    speechSegments = [];
+    for (const win of targetWindows) {
+      const s0 = Math.max(0, win.startSec);
+      const e0 = Math.min(duration, win.endSec);
+      if (e0 - s0 < 0.25) continue;
+      const startSample = Math.floor(s0 * SR);
+      const endSample = Math.min(pcm.length, Math.ceil(e0 * SR));
+      if (endSample - startSample < SR * 0.2) continue;
+      const slice = pcm.subarray(startSample, endSample);
+      const subSegs = detectSpeechSegmentsFromPcm(slice, SR, 12);
+      if (subSegs.length > 0) {
+        for (const sub of subSegs) {
+          speechSegments.push({
+            startSec: s0 + sub.startSec,
+            endSec: Math.min(e0, s0 + sub.endSec),
+          });
+        }
+      } else {
+        speechSegments.push({ startSec: s0, endSec: e0 });
+      }
+    }
+  } else {
+    // Tight 10s speech windows prevent long-segment drift and give whisper_timestamped crisp boundaries
+    speechSegments = detectSpeechSegmentsFromPcm(pcm, SR, 10);
+  }
 
   const numBeams = accuracyMode === 'accurate' ? 4 : accuracyMode === 'balanced' ? 2 : 1;
   const baseOptions: Record<string, unknown> = {
@@ -1307,6 +1320,7 @@ export async function transcribeWithLocalOnnxModel(params: {
   }
 
   const specForTs = HARFIYEN_MODEL_SPECS.find((m) => m.id === modelId);
+  const modelLabel = specForTs?.name ?? modelId;
   let timestampMode: 'word' | 'chunk' | 'none' =
     specForTs?.hfModelId && specForTs.hfModelId.includes('_timestamped') ? 'word' : 'chunk';
   const allWords: CaptionWord[] = [];
@@ -1315,15 +1329,15 @@ export async function transcribeWithLocalOnnxModel(params: {
   for (let segIdx = 0; segIdx < speechSegments.length; segIdx++) {
     const seg = speechSegments[segIdx];
     const segDur = Math.max(0.2, seg.endSec - seg.startSec);
-    const sStartSample = Math.max(0, Math.floor(seg.startSec * 16000));
-    const sEndSample = Math.min(pcm.length, Math.ceil(seg.endSec * 16000));
+    const sStartSample = Math.max(0, Math.floor(seg.startSec * SR));
+    const sEndSample = Math.min(pcm.length, Math.ceil(seg.endSec * SR));
     if (sEndSample - sStartSample < 1600) continue; // skip < 0.1s slices
 
     const segPcm = pcm.subarray(sStartSample, sEndSample);
     const pct = 58 + Math.round(((segIdx + 1) / Math.max(1, speechSegments.length)) * 38);
     onProgress?.(
       pct,
-      `Yerel model çözümlüyor (${segIdx + 1}/${speechSegments.length} konuşma bölümü)...`
+      `${modelLabel} çözümlüyor (${segIdx + 1}/${speechSegments.length} konuşma bölümü)...`
     );
 
     let output: {
@@ -1438,12 +1452,82 @@ export async function transcribeWithLocalOnnxModel(params: {
   allWords.sort((a, b) => a.startTime - b.startTime);
   for (let i = 1; i < allWords.length; i++) {
     if (allWords[i].startTime < allWords[i - 1].endTime) {
-      allWords[i - 1].endTime = Number(Math.max(allWords[i - 1].startTime + 0.06, allWords[i].startTime - 0.01).toFixed(2));
+      allWords[i - 1].endTime = Number(
+        Math.max(allWords[i - 1].startTime + 0.06, allWords[i].startTime - 0.01).toFixed(2)
+      );
     }
   }
 
   onProgress?.(100, 'Tamamlandı');
   return allWords;
+}
+
+export async function transcribeWithLocalOnnxModel(params: {
+  modelId: LocalModelId;
+  audioBlob: Blob;
+  cacheKey?: string;
+  fallbackUrl?: string;
+  hasWebGpu: boolean;
+  computeDevice?: ComputeDeviceMode;
+  language: TranscriptionLangCode;
+  accuracyMode: AccuracyMode;
+  autoPunctuate: boolean;
+  customProfanity: string[];
+  profanitySensitivity?: ProfanitySensitivity;
+  timeOffsetSec: number;
+  sourceOffsetSec?: number;
+  clipDurationSec?: number;
+  speed?: number;
+  onProgress?: (pct: number, statusText: string) => void;
+}): Promise<CaptionWord[]> {
+  const {
+    modelId,
+    audioBlob,
+    cacheKey,
+    fallbackUrl,
+    hasWebGpu,
+    computeDevice = 'auto',
+    language,
+    accuracyMode,
+    autoPunctuate,
+    customProfanity,
+    profanitySensitivity = 'medium',
+    timeOffsetSec,
+    sourceOffsetSec = 0,
+    clipDurationSec,
+    speed = 1,
+    onProgress,
+  } = params;
+
+  const safeSpeed = Math.max(0.25, speed || 1);
+
+  // Extract & cache 16kHz PCM FIRST while the browser's File read permission is fresh,
+  // before waiting potentially minutes for Whisper ONNX model weights to download!
+  onProgress?.(6, 'Ses 16kHz mono formatına çözülüyor ve belleğe alınıyor...');
+  const sourceSliceDur =
+    clipDurationSec != null && clipDurationSec > 0 ? clipDurationSec * safeSpeed : undefined;
+  const { pcm, duration } = await resampleTo16kMonoFloat32(audioBlob, {
+    startSec: sourceOffsetSec,
+    durationSec: sourceSliceDur,
+    cacheKey,
+    fallbackUrl,
+  });
+
+  return transcribePcmWithLocalOnnxModel({
+    modelId,
+    pcm,
+    durationSec: duration,
+    hasWebGpu,
+    computeDevice,
+    language,
+    accuracyMode,
+    autoPunctuate,
+    customProfanity,
+    profanitySensitivity,
+    timeOffsetSec,
+    speed: safeSpeed,
+    onProgress,
+  });
 }
 
 export interface CaptionPhraseSegment {

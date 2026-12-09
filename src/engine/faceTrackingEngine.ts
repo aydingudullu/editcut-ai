@@ -12,6 +12,7 @@ import {
   SMOOTHING_PRESET_PARAMS,
   SmartFramingMode,
   TimelineClip,
+  VerticalLayoutPreset,
 } from '../types/studio';
 import { computeSpeedRampTime } from './compositor';
 
@@ -22,7 +23,15 @@ export interface EvaluatedCropFocal {
   targetNormY: number | null;
   zoom: number;
   activeKeyframe: CameraTrackKeyframe | null;
+  activeKeyframeIndex: number;
   framingMode: SmartFramingMode;
+  verticalLayout: VerticalLayoutPreset;
+  splitTopX: number;
+  splitTopY: number;
+  splitBottomX: number;
+  splitBottomY: number;
+  splitRatio: number;
+  splitZoom: number;
   isManualOverride: boolean;
 }
 
@@ -53,24 +62,24 @@ function percentileOf(sorted: number[], p: number): number {
  * (`b.isSceneCut === true`), HOLD keyframe `a` cleanly right up to `b.time` instead of
  * whip-panning across the empty background between cuts.
  */
-function findNearestKeyframe(
+function findNearestKeyframeWithIndex(
   track: CameraTrackKeyframe[],
   currentTime: number
-): CameraTrackKeyframe | null {
-  if (!Array.isArray(track) || track.length === 0) return null;
-  if (track.length === 1 || currentTime <= track[0].time) return track[0];
-  const last = track[track.length - 1];
-  if (currentTime >= last.time) return last;
+): { kf: CameraTrackKeyframe | null; index: number } {
+  if (!Array.isArray(track) || track.length === 0) return { kf: null, index: -1 };
+  if (track.length === 1 || currentTime <= track[0].time) return { kf: track[0], index: 0 };
+  const lastIdx = track.length - 1;
+  if (currentTime >= track[lastIdx].time) return { kf: track[lastIdx], index: lastIdx };
   let lo = 0;
-  let hi = track.length - 1;
+  let hi = lastIdx;
   while (hi - lo > 1) {
     const mid = (lo + hi) >> 1;
     if (track[mid].time <= currentTime) lo = mid;
     else hi = mid;
   }
   return Math.abs(currentTime - track[lo].time) <= Math.abs(track[hi].time - currentTime)
-    ? track[lo]
-    : track[hi];
+    ? { kf: track[lo], index: lo }
+    : { kf: track[hi], index: hi };
 }
 
 export function evaluateCropFocalAtTime(
@@ -78,6 +87,13 @@ export function evaluateCropFocalAtTime(
   currentTime: number
 ): EvaluatedCropFocal {
   const track = cropFrame.focalTrack || [];
+  const defaultLayout: VerticalLayoutPreset = cropFrame.verticalLayout ?? 'auto_speaker';
+  const defSplitTopX = clamp(cropFrame.splitTopX ?? 0.27, 0.06, 0.94);
+  const defSplitTopY = clamp(cropFrame.splitTopY ?? 0.38, 0.1, 0.9);
+  const defSplitBottomX = clamp(cropFrame.splitBottomX ?? 0.73, 0.06, 0.94);
+  const defSplitBottomY = clamp(cropFrame.splitBottomY ?? 0.38, 0.1, 0.9);
+  const defSplitRatio = clamp(cropFrame.splitRatio ?? 0.5, 0.28, 0.72);
+  const defSplitZoom = clamp(cropFrame.splitZoom ?? 1.24, 1.0, 2.4);
 
   // 1. Highest priority: Per-scene / per-timestamp Manual Framing Override created by the user
   const overrides = cropFrame.manualOverrides;
@@ -87,22 +103,31 @@ export function evaluateCropFocalAtTime(
       if (currentTime >= ov.startTime && currentTime <= ov.endTime) {
         const nx = clamp(ov.targetNormX, 0.04, 0.96);
         const ny = clamp(ov.targetNormY, 0.08, 0.92);
+        const nearest = findNearestKeyframeWithIndex(track, currentTime);
         return {
           focalX: Number(clamp((0.5 - nx) * 2.0, -1, 1).toFixed(3)),
           focalY: Number(clamp((0.36 - ny) * 2.0, -1, 1).toFixed(3)),
           targetNormX: nx,
           targetNormY: ny,
           zoom: clamp(ov.zoom || 1, 0.55, 3.0),
-          activeKeyframe: findNearestKeyframe(track, currentTime),
+          activeKeyframe: nearest.kf,
+          activeKeyframeIndex: nearest.index,
           framingMode: ov.framingMode || 'manual',
+          verticalLayout: nearest.kf?.verticalLayout ?? defaultLayout,
+          splitTopX: clamp(nearest.kf?.splitTopX ?? defSplitTopX, 0.06, 0.94),
+          splitTopY: clamp(nearest.kf?.splitTopY ?? defSplitTopY, 0.1, 0.9),
+          splitBottomX: clamp(nearest.kf?.splitBottomX ?? defSplitBottomX, 0.06, 0.94),
+          splitBottomY: clamp(nearest.kf?.splitBottomY ?? defSplitBottomY, 0.1, 0.9),
+          splitRatio: clamp(nearest.kf?.splitRatio ?? defSplitRatio, 0.28, 0.72),
+          splitZoom: clamp(nearest.kf?.splitZoom ?? defSplitZoom, 1.0, 2.4),
           isManualOverride: true,
         };
       }
     }
   }
 
-  // 2. Manual-only framing when AI tracking is off or no track exists
-  if (cropFrame.trackingMode === 'off' || track.length === 0) {
+  // 2. Manual-only framing when no keyframes exist on focalTrack
+  if (track.length === 0) {
     const manualZoom = clamp(cropFrame.zoom || 1, 0.55, 3.0);
     return {
       focalX: cropFrame.focalX,
@@ -111,12 +136,20 @@ export function evaluateCropFocalAtTime(
       targetNormY: null,
       zoom: manualZoom,
       activeKeyframe: null,
+      activeKeyframeIndex: -1,
       framingMode: manualZoom < 0.98 ? 'wide_fit' : 'manual',
+      verticalLayout: defaultLayout,
+      splitTopX: defSplitTopX,
+      splitTopY: defSplitTopY,
+      splitBottomX: defSplitBottomX,
+      splitBottomY: defSplitBottomY,
+      splitRatio: defSplitRatio,
+      splitZoom: defSplitZoom,
       isManualOverride: false,
     };
   }
 
-  // Helper: apply live manual pan/zoom fine-tune offsets even while AI tracking is active
+  // Helper: apply live manual pan/zoom fine-tune offsets over evaluated keyframe state
   const applyManualFineTune = (
     baseFocalX: number,
     baseFocalY: number,
@@ -124,7 +157,15 @@ export function evaluateCropFocalAtTime(
     baseNormY: number | null,
     baseZoom: number,
     activeKeyframe: CameraTrackKeyframe | null,
-    baseMode: SmartFramingMode
+    activeKeyframeIndex: number,
+    baseMode: SmartFramingMode,
+    layout: VerticalLayoutPreset,
+    splitTopX: number,
+    splitTopY: number,
+    splitBottomX: number,
+    splitBottomY: number,
+    splitRatio: number,
+    splitZoom: number
   ): EvaluatedCropFocal => {
     const hasManualPan =
       Math.abs(cropFrame.focalX) > 0.005 || Math.abs(cropFrame.focalY) > 0.005;
@@ -140,40 +181,50 @@ export function evaluateCropFocalAtTime(
       targetNormY: adjNormY,
       zoom: adjZoom,
       activeKeyframe,
+      activeKeyframeIndex,
       framingMode: hasManualPan ? 'manual' : baseMode,
+      verticalLayout: layout,
+      splitTopX: clamp(splitTopX, 0.06, 0.94),
+      splitTopY: clamp(splitTopY, 0.1, 0.9),
+      splitBottomX: clamp(splitBottomX, 0.06, 0.94),
+      splitBottomY: clamp(splitBottomY, 0.1, 0.9),
+      splitRatio: clamp(splitRatio, 0.28, 0.72),
+      splitZoom: clamp(splitZoom, 1.0, 2.4),
       isManualOverride: false,
     };
   };
 
-  if (track.length === 1 || currentTime <= track[0].time) {
-    const first = track[0];
-    return applyManualFineTune(
-      first.focalX,
-      first.focalY,
-      typeof first.targetNormX === 'number' ? first.targetNormX : null,
-      typeof first.targetNormY === 'number' ? first.targetNormY : null,
-      first.zoom,
-      first,
-      first.framingMode ?? 'single_center'
+  const singleFromKf = (kf: CameraTrackKeyframe, idx: number): EvaluatedCropFocal =>
+    applyManualFineTune(
+      kf.focalX,
+      kf.focalY,
+      typeof kf.targetNormX === 'number' ? kf.targetNormX : null,
+      typeof kf.targetNormY === 'number' ? kf.targetNormY : null,
+      kf.zoom,
+      kf,
+      idx,
+      kf.framingMode ?? 'single_center',
+      kf.verticalLayout ?? defaultLayout,
+      kf.splitTopX ?? defSplitTopX,
+      kf.splitTopY ?? defSplitTopY,
+      kf.splitBottomX ?? defSplitBottomX,
+      kf.splitBottomY ?? defSplitBottomY,
+      kf.splitRatio ?? defSplitRatio,
+      kf.splitZoom ?? defSplitZoom
     );
+
+  if (track.length === 1 || currentTime <= track[0].time) {
+    return singleFromKf(track[0], 0);
   }
 
-  const last = track[track.length - 1];
-  if (currentTime >= last.time) {
-    return applyManualFineTune(
-      last.focalX,
-      last.focalY,
-      typeof last.targetNormX === 'number' ? last.targetNormX : null,
-      typeof last.targetNormY === 'number' ? last.targetNormY : null,
-      last.zoom,
-      last,
-      last.framingMode ?? 'single_center'
-    );
+  const lastIdx = track.length - 1;
+  if (currentTime >= track[lastIdx].time) {
+    return singleFromKf(track[lastIdx], lastIdx);
   }
 
   // Binary search for bracketing keyframes [lo, hi]
   let lo = 0;
-  let hi = track.length - 1;
+  let hi = lastIdx;
   while (hi - lo > 1) {
     const mid = (lo + hi) >> 1;
     if (track[mid].time <= currentTime) lo = mid;
@@ -183,37 +234,143 @@ export function evaluateCropFocalAtTime(
   const a = track[lo];
   const b = track[hi];
 
-  // Clean broadcast step-cut across hard scene cuts and speaker switches (zero whip-pan!)
-  if (b.isSceneCut) {
-    return applyManualFineTune(
-      a.focalX,
-      a.focalY,
-      typeof a.targetNormX === 'number' ? a.targetNormX : null,
-      typeof a.targetNormY === 'number' ? a.targetNormY : null,
-      a.zoom,
-      a,
-      a.framingMode ?? 'single_center'
-    );
+  // Clean broadcast step-cut across hard scene cuts, hold keyframes, or vertical layout switches
+  const layoutA = a.verticalLayout ?? defaultLayout;
+  const layoutB = b.verticalLayout ?? defaultLayout;
+  if (b.isSceneCut || a.transitionType === 'hold' || layoutA !== layoutB) {
+    return singleFromKf(a, lo);
   }
 
   const span = Math.max(0.0001, b.time - a.time);
   const rawT = clamp((currentTime - a.time) / span, 0, 1);
-  // Smoothstep easing prevents robotic linear cornering
-  const t = rawT * rawT * (3 - 2 * rawT);
+  const t =
+    a.transitionType === 'linear' ? rawT : rawT * rawT * (3 - 2 * rawT);
 
-  const hasNorm = typeof a.targetNormX === 'number' && typeof b.targetNormX === 'number';
-  const activeKf = rawT < 0.5 ? a : b;
+  const hasNormX = typeof a.targetNormX === 'number' && typeof b.targetNormX === 'number';
+  const hasNormY = typeof a.targetNormY === 'number' && typeof b.targetNormY === 'number';
+  const activeIdx = rawT < 0.5 ? lo : hi;
+  const activeKf = track[activeIdx];
+
+  const stxA = a.splitTopX ?? defSplitTopX;
+  const stxB = b.splitTopX ?? defSplitTopX;
+  const styA = a.splitTopY ?? defSplitTopY;
+  const styB = b.splitTopY ?? defSplitTopY;
+  const sbxA = a.splitBottomX ?? defSplitBottomX;
+  const sbxB = b.splitBottomX ?? defSplitBottomX;
+  const sbyA = a.splitBottomY ?? defSplitBottomY;
+  const sbyB = b.splitBottomY ?? defSplitBottomY;
+  const srA = a.splitRatio ?? defSplitRatio;
+  const srB = b.splitRatio ?? defSplitRatio;
+  const szA = a.splitZoom ?? defSplitZoom;
+  const szB = b.splitZoom ?? defSplitZoom;
+
   return applyManualFineTune(
     a.focalX + (b.focalX - a.focalX) * t,
     a.focalY + (b.focalY - a.focalY) * t,
-    hasNorm ? a.targetNormX! + (b.targetNormX! - a.targetNormX!) * t : null,
-    typeof a.targetNormY === 'number' && typeof b.targetNormY === 'number'
-      ? a.targetNormY + (b.targetNormY - a.targetNormY) * t
-      : null,
+    hasNormX ? a.targetNormX! + (b.targetNormX! - a.targetNormX!) * t : null,
+    hasNormY ? a.targetNormY! + (b.targetNormY! - a.targetNormY!) * t : null,
     a.zoom + (b.zoom - a.zoom) * t,
     activeKf,
-    activeKf.framingMode ?? 'single_center'
+    activeIdx,
+    activeKf.framingMode ?? 'single_center',
+    layoutA,
+    stxA + (stxB - stxA) * t,
+    styA + (styB - styA) * t,
+    sbxA + (sbxB - sbxA) * t,
+    sbyA + (sbyB - sbyA) * t,
+    srA + (srB - srA) * t,
+    szA + (szB - szA) * t
   );
+}
+
+/**
+ * Thins dense per-frame camera samples into clean, editor-friendly framing keyframes
+ * while preserving every scene cut, speaker handoff, layout change, user edit, and motion inflection.
+ */
+export function thinFocalTrackToEditableKeyframes(
+  track: CameraTrackKeyframe[],
+  maxAnchorGapSec = 2.4
+): CameraTrackKeyframe[] {
+  if (track.length <= 2) return track;
+
+  const kept: CameraTrackKeyframe[] = [track[0]];
+  let lastKept = track[0];
+
+  for (let i = 1; i < track.length - 1; i++) {
+    const cur = track[i];
+    const next = track[i + 1];
+    const dt = cur.time - lastKept.time;
+
+    const layoutChanged =
+      (cur.verticalLayout ?? 'auto_speaker') !== (lastKept.verticalLayout ?? 'auto_speaker') ||
+      (next.verticalLayout ?? 'auto_speaker') !== (cur.verticalLayout ?? 'auto_speaker');
+    const modeChanged =
+      (cur.framingMode ?? 'single_center') !== (lastKept.framingMode ?? 'single_center');
+    const isBeforeHardCut = Boolean(next.isSceneCut);
+    const posMoved =
+      Math.abs((cur.targetNormX ?? 0.5) - (lastKept.targetNormX ?? 0.5)) >= 0.024 ||
+      Math.abs((cur.targetNormY ?? 0.36) - (lastKept.targetNormY ?? 0.36)) >= 0.024;
+    const zoomMoved = Math.abs((cur.zoom || 1) - (lastKept.zoom || 1)) >= 0.04;
+    const splitMoved =
+      Math.abs((cur.splitTopX ?? 0.27) - (lastKept.splitTopX ?? 0.27)) >= 0.035 ||
+      Math.abs((cur.splitBottomX ?? 0.73) - (lastKept.splitBottomX ?? 0.73)) >= 0.035;
+
+    if (
+      cur.isSceneCut ||
+      cur.isUserEdited ||
+      layoutChanged ||
+      modeChanged ||
+      isBeforeHardCut ||
+      posMoved ||
+      zoomMoved ||
+      splitMoved ||
+      dt >= maxAnchorGapSec
+    ) {
+      kept.push(cur);
+      lastKept = cur;
+    }
+  }
+
+  kept.push(track[track.length - 1]);
+  return kept;
+}
+
+/**
+ * Inserts or updates a camera framing keyframe sorted by timestamp.
+ * If an existing keyframe lies within `mergeThresholdSec`, it is updated in-place.
+ */
+export function upsertCameraKeyframe(
+  track: CameraTrackKeyframe[],
+  incoming: CameraTrackKeyframe,
+  mergeThresholdSec = 0.16
+): CameraTrackKeyframe[] {
+  const safeTime = Number(Math.max(0, incoming.time).toFixed(3));
+  const nextKf: CameraTrackKeyframe = {
+    ...incoming,
+    id: incoming.id || `kf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    time: safeTime,
+  };
+  const copy = [...track];
+  const nearIdx = copy.findIndex((k) => Math.abs(k.time - safeTime) <= mergeThresholdSec);
+  if (nearIdx >= 0) {
+    copy[nearIdx] = {
+      ...copy[nearIdx],
+      ...nextKf,
+      time: copy[nearIdx].time,
+    };
+  } else {
+    copy.push(nextKf);
+  }
+  copy.sort((a, b) => a.time - b.time);
+  return copy;
+}
+
+export function deleteCameraKeyframeAt(
+  track: CameraTrackKeyframe[],
+  index: number
+): CameraTrackKeyframe[] {
+  if (index < 0 || index >= track.length) return track;
+  return track.filter((_, i) => i !== index);
 }
 
 interface RawFaceRect {
@@ -932,6 +1089,7 @@ export interface FaceTrackingScanParams {
   smoothingParams?: Partial<CameraSmoothingParams>;
   aspectRatio?: AspectRatio;
   preferGpu?: boolean;
+  autoSplitWideDuo?: boolean;
   onProgress?: (progress: number, statusLabel: string) => void;
 }
 
@@ -941,6 +1099,7 @@ export interface FaceTrackingScanResult {
   detectedFaceFrames: number;
   totalSampledFrames: number;
   maxSimultaneousFaces: number;
+  autoSplitFrames: number;
   engineLabel: string;
 }
 
@@ -957,6 +1116,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     smoothingParams,
     aspectRatio = '9:16',
     preferGpu = true,
+    autoSplitWideDuo = true,
     onProgress,
   } = params;
 
@@ -1476,11 +1636,22 @@ export async function scanVideoForFaceAndSpeakerTracking(
       .sort((a, b) => b[1].count - a[1].count);
 
     let twoShotPair: { ids: [number, number]; fitZoom: number; spanNorm: number } | null = null;
+    let wideSplitPair: {
+      leftId: number;
+      rightId: number;
+      leftX: number;
+      leftY: number;
+      rightX: number;
+      rightY: number;
+      spanNorm: number;
+    } | null = null;
     if (persistentTracks.length >= 2) {
       const [idA, stA] = persistentTracks[0];
       const [idB, stB] = persistentTracks[1];
       const cxA = medianOf(stA.xs);
+      const cyA = medianOf(stA.ys);
       const cxB = medianOf(stB.xs);
+      const cyB = medianOf(stB.ys);
       const wA = medianOf(stA.ws);
       const wB = medianOf(stB.ws);
       const leftEdge = Math.min(cxA - wA * 0.85, cxB - wB * 0.85);
@@ -1490,12 +1661,27 @@ export async function scanVideoForFaceAndSpeakerTracking(
       if (outerSpanX <= visibleNormW * 1.06) {
         // Both people fit cleanly in full-bleed crop!
         twoShotPair = { ids: [idA, idB], fitZoom: 1.0, spanNorm: outerSpanX };
-      } else if (outerSpanX <= visibleNormW * 1.68) {
+      } else if (outerSpanX <= visibleNormW * 1.56) {
         // Two-shot where slight adaptive wide-fit keeps BOTH speakers comfortably inside screen without clipping heads
-        const adaptiveZoom = Number(clamp(visibleNormW / (outerSpanX * 1.04), 0.62, 0.96).toFixed(3));
+        const adaptiveZoom = Number(clamp(visibleNormW / (outerSpanX * 1.04), 0.64, 0.96).toFixed(3));
         twoShotPair = { ids: [idA, idB], fitZoom: adaptiveZoom, spanNorm: outerSpanX };
+      } else if (isVerticalFormat) {
+        // Two speakers sit on opposite sides of the wide frame — cannot fit in 1 vertical crop!
+        // Record their Left/Right coordinates so split_2up or trio_grid frames both cleanly.
+        const aIsLeft = cxA <= cxB;
+        wideSplitPair = {
+          leftId: aIsLeft ? idA : idB,
+          rightId: aIsLeft ? idB : idA,
+          leftX: clamp(aIsLeft ? cxA : cxB, 0.08, 0.92),
+          leftY: clamp(aIsLeft ? cyA : cyB, 0.14, 0.84),
+          rightX: clamp(aIsLeft ? cxB : cxA, 0.08, 0.92),
+          rightY: clamp(aIsLeft ? cyB : cyA, 0.14, 0.84),
+          spanNorm: outerSpanX,
+        };
       }
     }
+
+    let prevEmittedLayout: VerticalLayoutPreset | undefined;
 
     for (let i = shot.start; i <= shot.end; i++) {
       const fr = frames[i];
@@ -1509,6 +1695,27 @@ export async function scanVideoForFaceAndSpeakerTracking(
       let speakerCut = false;
       let framingMode: SmartFramingMode = 'single_center';
       let duoSpanNorm: number | undefined;
+      let kfLayout: VerticalLayoutPreset | undefined;
+      let splitTopX: number | undefined;
+      let splitTopY: number | undefined;
+      let splitBottomX: number | undefined;
+      let splitBottomY: number | undefined;
+
+      // Always extract left/right face coordinates when 2+ faces exist so editor can toggle split_2up anytime
+      if (obsList.length >= 2) {
+        const sortedByX = [...obsList].sort((a, b) => a.cx - b.cx);
+        const leftF = sortedByX[0];
+        const rightF = sortedByX[sortedByX.length - 1];
+        splitTopX = Number(clamp(leftF.cx, 0.08, 0.92).toFixed(4));
+        splitTopY = Number(clamp(leftF.eyeY, 0.14, 0.84).toFixed(4));
+        splitBottomX = Number(clamp(rightF.cx, 0.08, 0.92).toFixed(4));
+        splitBottomY = Number(clamp(rightF.eyeY, 0.14, 0.84).toFixed(4));
+      } else if (wideSplitPair) {
+        splitTopX = Number(wideSplitPair.leftX.toFixed(4));
+        splitTopY = Number(wideSplitPair.leftY.toFixed(4));
+        splitBottomX = Number(wideSplitPair.rightX.toFixed(4));
+        splitBottomY = Number(wideSplitPair.rightY.toFixed(4));
+      }
 
       if (obsList.length > 0) {
         if (twoShotPair) {
@@ -1692,6 +1899,19 @@ export async function scanVideoForFaceAndSpeakerTracking(
         }
       }
 
+      // Auto-Split 2-Up Keyframe: when 2 people sit on opposite sides of a wide frame and
+      // cannot fit inside one vertical crop, emit clean split_2up keyframes automatically
+      if (isVerticalFormat && autoSplitWideDuo && wideSplitPair && obsList.length >= 2) {
+        kfLayout = 'split_2up';
+        duoSpanNorm = Number(wideSplitPair.spanNorm.toFixed(3));
+      } else if (isVerticalFormat) {
+        kfLayout = 'auto_speaker';
+      }
+
+      const layoutCut =
+        prevEmittedLayout !== undefined && kfLayout !== undefined && prevEmittedLayout !== kfLayout;
+      prevEmittedLayout = kfLayout;
+
       // If speaker switched cleanly across >18% frame width, use a crisp broadcast camera cut
       // instead of a dizzying whip-pan across empty room!
       if (
@@ -1708,6 +1928,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
       lastZoom = targetZoom;
 
       rawKeyframes.push({
+        id: `kf_auto_${rawKeyframes.length}_${Math.round(fr.time * 100)}`,
         time: fr.time,
         targetNormX: Number(targetNormX.toFixed(4)),
         targetNormY: Number(targetNormY.toFixed(4)),
@@ -1716,20 +1937,32 @@ export async function scanVideoForFaceAndSpeakerTracking(
         zoom: Number(targetZoom.toFixed(3)),
         activeSpeakerId,
         faces: obsList.map((o) => ({ ...o.face })),
-        isSceneCut: isShotStart || speakerCut,
+        isSceneCut: isShotStart || speakerCut || layoutCut,
+        transitionType: isShotStart || speakerCut || layoutCut ? 'hold' : 'smooth',
         framingMode,
         duoSpanNorm,
+        verticalLayout: kfLayout,
+        splitTopX,
+        splitTopY,
+        splitBottomX,
+        splitBottomY,
+        splitRatio: kfLayout === 'split_2up' ? 0.5 : undefined,
+        splitZoom: kfLayout === 'split_2up' ? 1.24 : undefined,
       });
     }
   }
 
-  const smoothed = resmoothFocalTrack(rawKeyframes, smoothing, resolvedSmooth, aspectRatio);
+  const smoothedDense = resmoothFocalTrack(rawKeyframes, smoothing, resolvedSmooth, aspectRatio);
+  const editableKeyframes = thinFocalTrackToEditableKeyframes(smoothedDense);
+  const autoSplitFrames = editableKeyframes.filter((k) => k.verticalLayout === 'split_2up').length;
+
   return {
-    keyframes: smoothed,
+    keyframes: editableKeyframes,
     rawKeyframes,
     detectedFaceFrames,
     totalSampledFrames: sampleTimes.length,
     maxSimultaneousFaces,
+    autoSplitFrames,
     engineLabel,
   };
 }

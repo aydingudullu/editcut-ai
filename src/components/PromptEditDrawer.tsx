@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  ChevronRight,
   Clapperboard,
   CornerDownLeft,
   History,
@@ -14,7 +15,6 @@ import {
 } from 'lucide-react';
 import {
   AiProviderId,
-  AiProviderStatus,
   AspectRatio,
   Language,
   TimelineClip,
@@ -30,6 +30,92 @@ export interface PromptEditHistoryItem {
   timestamp: string;
 }
 
+interface PromptHistoryListProps {
+  lang: Language;
+  history: PromptEditHistoryItem[];
+  isApplying: boolean;
+  maxItems?: number;
+  compact?: boolean;
+  onRerun: (item: PromptEditHistoryItem) => void;
+}
+
+export const PromptHistoryList: React.FC<PromptHistoryListProps> = ({
+  lang,
+  history,
+  isApplying,
+  maxItems = 8,
+  compact = false,
+  onRerun,
+}) => {
+  if (history.length === 0) {
+    return (
+      <div className="rounded-lg border border-dashed border-cc-border bg-cc-subtle/40 px-2.5 py-2 text-[10.5px] text-cc-muted leading-snug">
+        {lang === 'tr'
+          ? 'Henüz kurgu komutu yok. Yukarıdan bir komut yazdığınızda geçmiş burada görünür ve tek tıkla tekrar çalıştırabilirsiniz.'
+          : 'No prompt edits yet. Commands you run appear here with one-click re-run.'}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="flex items-center gap-1.5 font-semibold text-cc-text">
+          <History className="w-3 h-3 text-cc-muted" />
+          {lang === 'tr' ? 'Komut Geçmişi' : 'Prompt History'}
+        </span>
+        <span className="text-[10px] font-mono tabular-nums text-cc-muted">
+          {history.length}
+        </span>
+      </div>
+
+      <div className={compact ? 'space-y-1 max-h-44 overflow-y-auto pr-0.5' : 'space-y-1.5'}>
+        {history.slice(0, maxItems).map((item) => (
+          <div
+            key={item.id}
+            className={`rounded-lg border border-cc-border bg-cc-subtle/50 hover:border-cc-strong transition-colors ${
+              compact ? 'px-2 py-1.5 space-y-1' : 'p-2 space-y-1'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <p className="text-[11px] font-medium text-cc-text leading-snug line-clamp-2 min-w-0">
+                {item.prompt}
+              </p>
+              <button
+                type="button"
+                disabled={isApplying}
+                onClick={() => onRerun(item)}
+                title={lang === 'tr' ? 'Bu komutu tekrar çalıştır' : 'Re-run this command'}
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-cc-border bg-cc-surface hover:bg-cc-hover hover:border-cc-accent disabled:opacity-40 text-[10px] font-medium text-cc-text transition-colors shrink-0 whitespace-nowrap"
+              >
+                <RotateCcw className="w-2.5 h-2.5 text-cc-accent-ink" />
+                <span>{lang === 'tr' ? 'Tekrar' : 'Re-run'}</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[9.5px] text-cc-muted font-mono tabular-nums">
+              <span className="truncate">{item.providerLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span className="shrink-0">{item.timestamp}</span>
+            </div>
+
+            {item.summary && (
+              <p className="text-[10px] text-cc-secondary leading-snug line-clamp-2">
+                {item.summary}
+              </p>
+            )}
+            {item.error && (
+              <p className="text-[10px] text-rose-600 dark:text-rose-400 leading-snug line-clamp-2">
+                {item.error}
+              </p>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 interface PromptRecipe {
   id: string;
   category: 'edit' | 'color' | 'caption_audio' | 'social';
@@ -42,6 +128,66 @@ interface PromptRecipe {
 }
 
 const PROMPT_RECIPES: PromptRecipe[] = [
+  {
+    id: 'match_highlights_cut',
+    category: 'edit',
+    titleTr: 'Maç Özeti Kurgu (Otomatik Cut)',
+    titleEn: 'Match Highlight Summary (Auto Cut)',
+    promptTr:
+      'Maç özeti hazırla: goller, penaltı, VAR ve kritik pozisyonları keserek kronolojik özet kurgu oluştur',
+    promptEn:
+      'Create a chronological match highlight summary video with all goals, penalties, VAR, and key plays',
+    metaTr: 'Skorboard OCR · Transkript · V2 Tekrar',
+    metaEn: 'Scoreboard OCR · Transcript · V2 Replays',
+  },
+  {
+    id: 'film_trailer_cut',
+    category: 'edit',
+    titleTr: 'Film Fragmanı (Sinema Trailer)',
+    titleEn: 'Cinema Movie Trailer (3-Act)',
+    promptTr:
+      'Film fragmanı (trailer) hazırla: atmosferik açılış, yükselen gerilim, hızlanan aksiyon kesimleri ve final başlık kartıyla 45 saniyelik sinema fragmanı kurgula',
+    promptEn:
+      'Create a 45-second 3-act cinema movie trailer with atmospheric intro, rising tension, rapid climax cuts, and dramatic end title card',
+    metaTr: '3 Perde · Dip-Black · Teal & Orange',
+    metaEn: '3-Act · Dip-Black · Teal & Orange',
+  },
+  {
+    id: 'movie_summary_cut',
+    category: 'edit',
+    titleTr: 'Film / Dizi Özeti (Hikaye Kurgusu)',
+    titleEn: 'Movie / Series Story Summary',
+    promptTr:
+      'Film özeti hazırla: giriş, gelişme, kırılma ve final sahnelerini kronolojik sırayla keserek 90 saniyelik hikaye özeti oluştur',
+    promptEn:
+      'Create a 90-second chronological movie summary covering setup, rising action, turning point, climax, and finale',
+    metaTr: '4 Perde · Kronolojik · Matte Film',
+    metaEn: '4-Act · Chronological · Matte Film',
+  },
+  {
+    id: 'video_summary_cut',
+    category: 'edit',
+    titleTr: 'Akıllı Video Özeti (Hızlı Recap)',
+    titleEn: 'Smart Video Summary (Recap)',
+    promptTr:
+      'Video özeti çıkar: en önemli konuşma ve aksiyon anlarını kronolojik keserek 60 saniyelik özet video hazırla',
+    promptEn:
+      'Create a 60-second smart video summary recap extracting the most important dialogue and visual highlights chronologically',
+    metaTr: 'Önemli Anlar · Rec.709 · -14 LUFS',
+    metaEn: 'Key Moments · Rec.709 · -14 LUFS',
+  },
+  {
+    id: 'cinematic_teaser_cut',
+    category: 'edit',
+    titleTr: 'Sinematik Teaser (Gizemli Tanıtım)',
+    titleEn: 'Cinematic Teaser (Suspense)',
+    promptTr:
+      '20 saniyelik karanlık noir atmosferli gizemli teaser fragmanı hazırla',
+    promptEn:
+      'Build a moody 20-second noir cinematic teaser with suspense title cards and punchy final stinger',
+    metaTr: 'Noir · 20sn · Sürpriz Final',
+    metaEn: 'Noir · 20s · Stinger Reveal',
+  },
   {
     id: 'reels_pack',
     category: 'social',
@@ -136,11 +282,9 @@ const PROMPT_RECIPES: PromptRecipe[] = [
 interface PromptEditDrawerProps {
   lang: Language;
   activeProvider: AiProviderId;
-  aiProviders: AiProviderStatus[];
-  onSelectProvider: (id: AiProviderId) => void;
   ollamaModel: string;
   ollamaReachable: boolean;
-  onOpenOllamaSettings: () => void;
+  onOpenAiSettings: () => void;
   aspectRatio: AspectRatio;
   clipCount: number;
   selectedClip: TimelineClip | null;
@@ -159,11 +303,9 @@ interface PromptEditDrawerProps {
 export const PromptEditDrawer: React.FC<PromptEditDrawerProps> = ({
   lang,
   activeProvider,
-  aiProviders,
-  onSelectProvider,
   ollamaModel,
   ollamaReachable,
-  onOpenOllamaSettings,
+  onOpenAiSettings,
   aspectRatio,
   clipCount,
   selectedClip,
@@ -228,7 +370,7 @@ export const PromptEditDrawer: React.FC<PromptEditDrawerProps> = ({
             {lang === 'tr' ? 'Prompt ile Kurgu' : 'Prompt Editing'}
           </h2>
           <p className="text-[10.5px] text-cc-muted font-mono tabular-nums truncate mt-0.5">
-            {activeProviderLabel} · {clipCount} {lang === 'tr' ? 'klip' : 'clips'} · {aspectRatio}
+            {clipCount} {lang === 'tr' ? 'klip' : 'clips'} · {aspectRatio}
           </p>
         </div>
 
@@ -246,57 +388,6 @@ export const PromptEditDrawer: React.FC<PromptEditDrawerProps> = ({
 
       {/* Scrollable Body */}
       <div className="flex-1 overflow-y-auto p-3 space-y-4">
-        {/* AI Provider Segmented Selector */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-cc-muted">
-            <span>{lang === 'tr' ? 'AI Kurgu Motoru' : 'AI Edit Engine'}</span>
-            {activeProvider === 'ollama' && (
-              <button
-                type="button"
-                onClick={onOpenOllamaSettings}
-                className="flex items-center gap-1 text-[10.5px] font-mono text-cc-secondary hover:text-cc-text transition-colors"
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    ollamaReachable ? 'bg-[#2FB37E]' : 'bg-[#E5A93C]'
-                  }`}
-                />
-                <span>{ollamaReachable ? '11434 OK' : lang === 'tr' ? 'Ayarlar' : 'Setup'}</span>
-                <Settings className="w-2.5 h-2.5" />
-              </button>
-            )}
-          </div>
-          <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-cc-subtle border border-cc-border">
-            {(['gemini', 'openai', 'claude', 'ollama'] as AiProviderId[]).map((pid) => {
-              const st = aiProviders.find((p) => p.id === pid);
-              const label =
-                pid === 'gemini'
-                  ? 'Gemini'
-                  : pid === 'openai'
-                    ? 'OpenAI'
-                    : pid === 'claude'
-                      ? 'Claude'
-                      : 'Ollama';
-              const active = activeProvider === pid;
-              return (
-                <button
-                  key={pid}
-                  type="button"
-                  onClick={() => onSelectProvider(pid)}
-                  title={st?.defaultModel || label}
-                  className={`py-1 px-1 text-[10.5px] font-medium rounded-md transition-colors whitespace-nowrap ${
-                    active
-                      ? 'bg-cc-surface text-cc-text font-semibold shadow-xs'
-                      : 'text-cc-muted hover:text-cc-text'
-                  }`}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
         {/* Main Prompt Composer (Focal Anchor) */}
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -394,6 +485,51 @@ export const PromptEditDrawer: React.FC<PromptEditDrawerProps> = ({
           )}
         </div>
 
+        {/* Settings Redirect Row (No provider switchers in sidebar — managed in Settings Modal) */}
+        <button
+          type="button"
+          onClick={onOpenAiSettings}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border border-cc-border bg-cc-subtle/60 hover:bg-cc-subtle text-left transition-colors"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Settings className="w-3.5 h-3.5 text-cc-muted shrink-0" />
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-cc-text truncate">
+                {lang === 'tr' ? 'AI Motor Ayarları' : 'AI Engine Settings'}
+              </p>
+              <p className="text-[10px] font-mono text-cc-muted flex items-center gap-1.5 truncate">
+                {activeProvider === 'ollama' && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      ollamaReachable ? 'bg-[#2FB37E]' : 'bg-[#E5A93C]'
+                    }`}
+                  />
+                )}
+                <span className="truncate">{activeProviderLabel}</span>
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-3.5 h-3.5 text-cc-muted shrink-0" />
+        </button>
+
+        {/* Prompt Execution History */}
+        <div className="pt-3 border-t border-cc-border">
+          <PromptHistoryList
+            lang={lang}
+            history={history}
+            isApplying={isApplying}
+            maxItems={8}
+            onRerun={(item) => {
+              setPrompt(item.prompt);
+              if (item.mode === 'local') {
+                onRunLocalPrompt(item.prompt);
+              } else {
+                onRunAiPrompt(item.prompt);
+              }
+            }}
+          />
+        </div>
+
         {/* Categorized One-Click Prompt Recipes */}
         <div className="pt-3 border-t border-cc-border space-y-2.5">
           <div className="flex items-center justify-between">
@@ -477,65 +613,6 @@ export const PromptEditDrawer: React.FC<PromptEditDrawerProps> = ({
             })}
           </div>
         </div>
-
-        {/* Prompt Execution History */}
-        {history.length > 0 && (
-          <div className="pt-3 border-t border-cc-border space-y-2">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="flex items-center gap-1.5 font-semibold text-cc-text">
-                <History className="w-3 h-3 text-cc-muted" />
-                {lang === 'tr' ? 'Son Kurgu Komutları' : 'Recent Prompt Edits'}
-              </span>
-              <span className="text-[10px] font-mono tabular-nums text-cc-muted">
-                {history.length}
-              </span>
-            </div>
-
-            <div className="space-y-1.5">
-              {history.slice(0, 6).map((item) => (
-                <div
-                  key={item.id}
-                  className="p-2 rounded-lg border border-cc-border bg-cc-subtle/50 space-y-1"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <p className="text-[11px] font-medium text-cc-text leading-snug line-clamp-2">
-                      {item.prompt}
-                    </p>
-                    <button
-                      type="button"
-                      disabled={isApplying}
-                      onClick={() => {
-                        setPrompt(item.prompt);
-                        if (item.mode === 'local') {
-                          onRunLocalPrompt(item.prompt);
-                        } else {
-                          onRunAiPrompt(item.prompt);
-                        }
-                      }}
-                      title={lang === 'tr' ? 'Tekrar uygula' : 'Re-run prompt'}
-                      className="p-1 rounded hover:bg-cc-hover text-cc-muted hover:text-cc-text transition-colors shrink-0"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-1.5 text-[10px] text-cc-muted font-mono tabular-nums">
-                    <span>{item.providerLabel}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{item.timestamp}</span>
-                  </div>
-                  {item.summary && (
-                    <p className="text-[10.5px] text-cc-secondary leading-snug">{item.summary}</p>
-                  )}
-                  {item.error && (
-                    <p className="text-[10.5px] text-rose-600 dark:text-rose-400 leading-snug">
-                      {item.error}
-                    </p>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
 
         {/* Secondary AI Studio Links */}
         <div className="pt-3 border-t border-cc-border space-y-1.5">

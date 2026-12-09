@@ -352,6 +352,36 @@ export const TRAILER_TEMPLATES: TrailerTemplateSpec[] = [
     captionPresetId: 'minimal',
   },
   {
+    id: 'movie_summary',
+    nameTr: 'Film / Dizi Özeti (Hikaye Kurgusu)',
+    nameEn: 'Movie / Series Summary',
+    tagTr: '4 Perde · Kronolojik Anlatı · 1.5–4dk',
+    tagEn: '4-Act · Story Recap · 1.5–4m',
+    descTr: 'Uzun film veya dizi bölümlerinden giriş, gelişme, kırılma/çatışma ve final sahnelerini diyalog ve aksiyon zirvelerinden otomatik seçerek akıcı özet kurgular.',
+    descEn: 'Distills full movies or episodes into a 4-act chronological narrative recap (Setup, Rising Action, Climax, Resolution) from dialogue & energy peaks.',
+    defaultAspect: '16:9',
+    defaultDurationSec: 90,
+    defaultPacing: 'balanced',
+    defaultLut: 'matte_film',
+    defaultLufs: -16,
+    captionPresetId: 'cinema',
+  },
+  {
+    id: 'video_summary',
+    nameTr: 'Akıllı Video Özeti (Recap)',
+    nameEn: 'Smart Video Summary (Recap)',
+    tagTr: 'Önemli Anlar · Temiz Kesim · 45–120sn',
+    tagEn: 'Key Moments · Crisp Recap · 45–120s',
+    descTr: 'Uzun YouTube, vlog, konferans veya etkinlik videolarından en önemli konuşma ve vurucu anları kronolojik sırayla derleyerek hızlı özet video çıkarır.',
+    descEn: 'Condenses long YouTube, vlog, lecture, or event recordings into a crisp chronological highlight recap built from key dialogue and energy peaks.',
+    defaultAspect: '16:9',
+    defaultDurationSec: 60,
+    defaultPacing: 'balanced',
+    defaultLut: 'rec709',
+    defaultLufs: -14,
+    captionPresetId: 'classic',
+  },
+  {
     id: 'match_highlights',
     nameTr: 'Maç Özeti (Yayın Standardı)',
     nameEn: 'Match Highlights (Broadcast)',
@@ -860,6 +890,72 @@ export function buildLocalAutoEditPlan(params: {
       },
       shots,
     };
+  } else if (templateId === 'movie_summary' || templateId === 'video_summary') {
+    const isMovie = templateId === 'movie_summary';
+    const chapterSpecs = isMovie
+      ? [
+          { actTr: 'PERDE 1 · DÜNYA & AÇILIŞ', actEn: 'ACT 1 · OPENING & WORLD', offset: 0.05, weight: 0.13, card: true },
+          { actTr: 'PERDE 1 · TETİKLEYİCİ OLAY', actEn: 'ACT 1 · INCITING INCIDENT', offset: 0.17, weight: 0.12, card: false },
+          { actTr: 'PERDE 2 · GELİŞME & YOLCULUK', actEn: 'ACT 2 · RISING ACTION', offset: 0.32, weight: 0.14, card: false },
+          { actTr: 'PERDE 2 · ORTA KIRILMA', actEn: 'ACT 2 · MIDPOINT TURN', offset: 0.48, weight: 0.15, card: true },
+          { actTr: 'PERDE 3 · KRİZ & YÜZLEŞME', actEn: 'ACT 3 · CRISIS & CONFRONTATION', offset: 0.65, weight: 0.16, card: false },
+          { actTr: 'PERDE 3 · ZİRVE (CLIMAX)', actEn: 'ACT 3 · CLIMAX', offset: 0.8, weight: 0.17, card: false },
+          { actTr: 'PERDE 4 · FİNAL & ÇÖZÜM', actEn: 'ACT 4 · FINALE & RESOLUTION', offset: 0.91, weight: 0.13, card: true },
+        ]
+      : [
+          { actTr: 'GİRİŞ & KONU ÖZETİ', actEn: 'INTRO & OVERVIEW', offset: 0.04, weight: 0.14, card: true },
+          { actTr: 'ÖNEMLİ NOKTA 1', actEn: 'KEY HIGHLIGHT 1', offset: 0.2, weight: 0.17, card: false },
+          { actTr: 'ÖNEMLİ NOKTA 2', actEn: 'KEY HIGHLIGHT 2', offset: 0.4, weight: 0.18, card: false },
+          { actTr: 'ÖNEMLİ NOKTA 3', actEn: 'KEY HIGHLIGHT 3', offset: 0.6, weight: 0.18, card: false },
+          { actTr: 'KRİTİK BÖLÜM', actEn: 'CORE TAKEAWAY', offset: 0.78, weight: 0.18, card: false },
+          { actTr: 'ÖZET & KAPANIŞ', actEn: 'WRAP-UP & OUTRO', offset: 0.91, weight: 0.15, card: true },
+        ];
+
+    const totalW = chapterSpecs.reduce((s, c) => s + c.weight, 0) || 1;
+    chapterSpecs.forEach((ch, idx) => {
+      const dur = Math.max(3.5, Number(((targetDurationSec * (ch.weight / totalW)) * pacingMult).toFixed(2)));
+      shots.push({
+        actLabel: lang === 'tr' ? ch.actTr : ch.actEn,
+        assetIndex: idx % assetCount,
+        sourceOffsetRatio: ch.offset,
+        durationSec: dur,
+        speed: 1.0,
+        speedRamp: 'constant',
+        transitionIn: idx === 0 ? 'dip_black' : 'cross_dissolve',
+        transitionOut: idx === chapterSpecs.length - 1 ? 'dip_black' : 'none',
+        lut: tpl.defaultLut,
+        titleCard:
+          includeTitleCards && ch.card
+            ? {
+                headline:
+                  idx === 0
+                    ? cleanTitle
+                    : idx === chapterSpecs.length - 1
+                      ? lang === 'tr'
+                        ? isMovie
+                          ? 'FİNAL'
+                          : 'ÖZET SONU'
+                        : isMovie
+                          ? 'FINALE'
+                          : 'RECAP COMPLETE'
+                      : lang === 'tr'
+                        ? 'KIRILMA NOKTASI'
+                        : 'TURNING POINT',
+                subtext:
+                  idx === 0
+                    ? lang === 'tr'
+                      ? isMovie
+                        ? 'FİLM / DİZİ ÖZETİ'
+                        : 'AKILLI VİDEO ÖZETİ'
+                      : isMovie
+                        ? 'MOVIE SUMMARY'
+                        : 'VIDEO RECAP'
+                    : undefined,
+                fullScreenBlack: idx === chapterSpecs.length - 1 && isMovie,
+              }
+            : undefined,
+      });
+    });
   } else {
     // Reels, Music Montage, Documentary, Product Promo
     const shotCount = templateId === 'reels' || templateId === 'music_montage' ? 7 : 6;
@@ -949,6 +1045,20 @@ export function applyAutoEditPlanToProject(
   const scorebugEvents: MatchScorebugEvent[] = [];
   const isMatchHighlights = plan.templateId === 'match_highlights';
 
+  const cutVideoAssetIds = new Set<string>();
+  const cutRanges: Array<{
+    assetId: string;
+    srcStart: number;
+    srcEnd: number;
+    destStart: number;
+    speed: number;
+  }> = [];
+
+  // Detect which video assets had linked audio clips or audible waveform so we generate synced A1 cut clips
+  const linkedAudioAssetIds = new Set(
+    prev.clips.filter((c) => c.type === 'audio' && c.assetId).map((c) => c.assetId)
+  );
+
   plan.shots.forEach((shot, idx) => {
     const dur = Math.max(0.5, Number(shot.durationSec) || 2.0);
     const asset = visualAssets.length > 0 ? visualAssets[Math.abs(shot.assetIndex) % visualAssets.length] : null;
@@ -970,8 +1080,12 @@ export function applyAutoEditPlanToProject(
     nextMarkers.push({
       id: `mk_act_${Date.now()}_${idx}`,
       time: Number(cursor.toFixed(2)),
+      endTime: Number((cursor + dur).toFixed(2)),
       label: shot.matchMinute ? `${shot.matchMinute} ${shot.actLabel}` : shot.actLabel || `Shot ${idx + 1}`,
       color: markerColor,
+      kind: isMatchHighlights ? 'highlight' : 'manual',
+      eventType: shot.eventType,
+      scoreSnapshot: shot.scoreDisplay,
     });
 
     if (isMatchHighlights) {
@@ -1025,36 +1139,82 @@ export function applyAutoEditPlanToProject(
       const srcOff = Number(
         Math.min(Math.max(0, safeSrcDur - 0.8), Math.max(0, shot.sourceOffsetRatio) * safeSrcDur).toFixed(2)
       );
+      const clipSpeed = Math.max(0.25, Math.min(4, Number(shot.speed) || 1));
+      const shouldSpawnLinkedAudio =
+        asset.type === 'video' &&
+        (linkedAudioAssetIds.has(asset.id) || (asset.waveform && asset.waveform.some((p) => p > 0.004)));
+      const linkGroupId = shouldSpawnLinkedAudio ? `lnk_auto_${Date.now()}_${idx}` : undefined;
+
+      if (asset.type === 'video') {
+        cutVideoAssetIds.add(asset.id);
+        cutRanges.push({
+          assetId: asset.id,
+          srcStart: srcOff,
+          srcEnd: srcOff + dur * clipSpeed,
+          destStart: cursor,
+          speed: clipSpeed,
+        });
+      }
+
       nextClips.push({
         id: `clip_auto_v1_${Date.now()}_${idx}`,
         assetId: asset.id,
         trackId: 'V1',
+        linkGroupId,
         name: `${shot.actLabel} · ${asset.name}`,
         type: asset.type,
         startTime: Number(cursor.toFixed(3)),
         duration: dur,
         sourceOffset: srcOff,
         sourceDuration: safeSrcDur,
+        audioMuted: shouldSpawnLinkedAudio,
         color: {
           ...DEFAULT_COLOR_GRADE,
           lut: shot.lut || (isMatchHighlights ? 'rec709' : 'teal_orange'),
           contrast: plan.templateId === 'trailer' || plan.templateId === 'teaser' ? 14 : 6,
           vignette: plan.templateId === 'trailer' || plan.templateId === 'teaser' ? 28 : 8,
         },
-        speed: Math.max(0.25, Math.min(4, Number(shot.speed) || 1)),
+        speed: clipSpeed,
         speedRamp: shot.speedRamp || 'constant',
         transform: { ...DEFAULT_TRANSFORM },
         transitionIn: shot.transitionIn || 'none',
         transitionOut: shot.transitionOut || 'none',
         fadeIn: shot.transitionIn === 'dip_black' ? 0.18 : 0,
         fadeOut: shot.transitionOut === 'dip_black' ? 0.18 : 0,
-        volume: 1,
+        volume: shouldSpawnLinkedAudio ? 0 : 1,
         audioFadeIn: 0.08,
         audioFadeOut: 0.08,
       });
 
+      if (shouldSpawnLinkedAudio) {
+        nextClips.push({
+          id: `clip_auto_a1_${Date.now()}_${idx}`,
+          assetId: asset.id,
+          trackId: 'A1',
+          linkGroupId,
+          name: `${shot.actLabel} (${lang === 'tr' ? 'Ses' : 'Audio'})`,
+          type: 'audio',
+          startTime: Number(cursor.toFixed(3)),
+          duration: dur,
+          sourceOffset: srcOff,
+          sourceDuration: safeSrcDur,
+          audioMuted: false,
+          color: { ...DEFAULT_COLOR_GRADE },
+          speed: clipSpeed,
+          speedRamp: shot.speedRamp || 'constant',
+          transform: { ...DEFAULT_TRANSFORM },
+          transitionIn: 'none',
+          transitionOut: 'none',
+          fadeIn: 0,
+          fadeOut: 0,
+          volume: 1,
+          audioFadeIn: 0.12,
+          audioFadeOut: 0.16,
+        });
+      }
+
       // Match Highlights Commentary L-Cut Replay Cutaway on V2:
-      // Plays slow-motion muted replay over the commentator's voice on V1 WITHOUT adding extra runtime!
+      // Plays slow-motion muted replay over the commentator's voice on V1/A1 WITHOUT adding extra runtime!
       if (isMatchHighlights && shot.replayOverlay) {
         const delayRatio = Math.max(0.35, Math.min(0.75, shot.replayOverlay.startDelayRatio ?? 0.56));
         const replayStart = Number((cursor + dur * delayRatio).toFixed(3));
@@ -1088,10 +1248,10 @@ export function applyAutoEditPlanToProject(
           speedRamp: 'constant',
           audioMuted: true,
           transform: { ...DEFAULT_TRANSFORM },
-          transitionIn: 'wipe',
-          transitionOut: 'cross_dissolve',
-          fadeIn: 0.12,
-          fadeOut: 0.15,
+          transitionIn: 'none',
+          transitionOut: 'none',
+          fadeIn: 0.18,
+          fadeOut: 0.18,
           volume: 0,
           audioFadeIn: 0,
           audioFadeOut: 0,
@@ -1158,9 +1318,11 @@ export function applyAutoEditPlanToProject(
     cursor += dur;
   });
 
-  // Preserve audio tracks trimmed cleanly to match the assembled length
-  const existingAudioClips = prev.clips.filter((c) => c.type === 'audio');
-  for (const aud of existingAudioClips) {
+  // Preserve ONLY independent background music / voiceover audio clips (NOT uncut linked audio of the cut video!)
+  const existingMusicClips = prev.clips.filter(
+    (c) => c.type === 'audio' && !cutVideoAssetIds.has(c.assetId)
+  );
+  for (const aud of existingMusicClips) {
     if (aud.startTime < cursor) {
       nextClips.push({
         ...aud,
@@ -1168,6 +1330,39 @@ export function applyAutoEditPlanToProject(
         audioFadeIn: Math.max(aud.audioFadeIn, 0.3),
         audioFadeOut: Math.max(aud.audioFadeOut, 0.9),
       });
+    }
+  }
+
+  // Remap existing transcript captions into the new cut timeline positions so subtitles stay 100% in sync!
+  let nextCaptions = prev.captions;
+  if (isMatchHighlights && prev.captions.length > 0 && cutRanges.length > 0) {
+    const remapped: typeof prev.captions = [];
+    for (const r of cutRanges) {
+      for (const w of prev.captions) {
+        if (w.cut) continue;
+        if (w.endTime > r.srcStart && w.startTime < r.srcEnd) {
+          const newStart = Number(
+            (r.destStart + Math.max(0, w.startTime - r.srcStart) / r.speed).toFixed(2)
+          );
+          const newEnd = Number(
+            (
+              r.destStart +
+              Math.min(r.srcEnd - r.srcStart, Math.max(0.08, w.endTime - r.srcStart)) / r.speed
+            ).toFixed(2)
+          );
+          if (newEnd > newStart + 0.02) {
+            remapped.push({
+              ...w,
+              id: `${w.id}_cut_${Math.round(newStart * 100)}`,
+              startTime: newStart,
+              endTime: newEnd,
+            });
+          }
+        }
+      }
+    }
+    if (remapped.length > 0) {
+      nextCaptions = remapped.sort((a, b) => a.startTime - b.startTime);
     }
   }
 
@@ -1197,6 +1392,7 @@ export function applyAutoEditPlanToProject(
     },
     targetLufs: plan.targetLufs || prev.targetLufs,
     clips: nextClips,
+    captions: nextCaptions,
     markers: nextMarkers,
     inOut: { inPoint: 0, outPoint: Number(cursor.toFixed(2)) },
     captionStyle: nextCaptionStyle,

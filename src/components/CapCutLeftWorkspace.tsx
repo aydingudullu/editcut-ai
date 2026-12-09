@@ -13,12 +13,15 @@ import {
   Image as ImageIcon,
   Keyboard,
   Layers,
+  Loader2,
   Mic,
   Music,
   Play,
   Plus,
   ScanEye,
   Scissors,
+  Send,
+  Settings,
   Sliders,
   Sparkles,
   Square,
@@ -31,7 +34,6 @@ import {
 } from 'lucide-react';
 import {
   AiProviderId,
-  AiProviderStatus,
   AspectRatio,
   CaptionDisplayMode,
   CaptionStyle,
@@ -48,7 +50,11 @@ import {
 import { HARFIYEN_CAPTION_THEMES } from '../engine/trailerTemplateEngine';
 import { EffectsTransitionsDrawer } from './EffectsTransitionsDrawer';
 import { InspectorTab } from './InspectorPanel';
-import { PromptEditDrawer, PromptEditHistoryItem } from './PromptEditDrawer';
+import {
+  PromptEditDrawer,
+  PromptEditHistoryItem,
+  PromptHistoryList,
+} from './PromptEditDrawer';
 
 interface CapCutLeftWorkspaceProps {
   lang: Language;
@@ -103,13 +109,11 @@ interface CapCutLeftWorkspaceProps {
   onApplyTransitionToAllV1: (tr: TransitionType, durationSec: number) => void;
   onUpdateTransitionDuration: (durationSec: number) => void;
   onOpenInspectorTab: (tab: InspectorTab) => void;
-  // Prompt Edit tab
+  // Prompt Edit & Magic Prompt
   activeProvider: AiProviderId;
-  aiProviders: AiProviderStatus[];
-  onSelectProvider: (id: AiProviderId) => void;
   ollamaModel: string;
   ollamaReachable: boolean;
-  onOpenOllamaSettings: () => void;
+  onOpenAiSettings: () => void;
   aspectRatio: AspectRatio;
   clipCount: number;
   canUndo: boolean;
@@ -174,11 +178,9 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
   onUpdateTransitionDuration,
   onOpenInspectorTab,
   activeProvider,
-  aiProviders,
-  onSelectProvider,
   ollamaModel,
   ollamaReachable,
-  onOpenOllamaSettings,
+  onOpenAiSettings,
   aspectRatio,
   clipCount,
   canUndo,
@@ -236,6 +238,15 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
 
   const [mediaOriginFilter, setMediaOriginFilter] = useState<'all' | 'uploaded' | 'generated'>('all');
   const [mediaTypeFilter, setMediaTypeFilter] = useState<'all' | MediaAsset['type']>('all');
+  const [mediaMagicPrompt, setMediaMagicPrompt] = useState('');
+
+  const handleSubmitMediaMagicPrompt = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const cleaned = mediaMagicPrompt.trim();
+    if (!cleaned || isMagicApplying) return;
+    onRunMagicAiPrompt(cleaned);
+    setMediaMagicPrompt('');
+  };
 
   const audioAssets = assets.filter((a) => a.type === 'audio');
   const displayMode: CaptionDisplayMode = captionStyle.displayMode ?? 'dual';
@@ -304,11 +315,9 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
             <PromptEditDrawer
               lang={lang}
               activeProvider={activeProvider}
-              aiProviders={aiProviders}
-              onSelectProvider={onSelectProvider}
               ollamaModel={ollamaModel}
               ollamaReachable={ollamaReachable}
-              onOpenOllamaSettings={onOpenOllamaSettings}
+              onOpenAiSettings={onOpenAiSettings}
               aspectRatio={aspectRatio}
               clipCount={clipCount}
               selectedClip={selectedClip}
@@ -405,6 +414,81 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                       {lang === 'tr' ? '+ Düz Renk' : '+ Solid'}
                     </button>
                   </div>
+                </div>
+
+                {/* Magic Prompt Input & Past Command History (Direct in Media Sidebar) */}
+                <div className="p-2.5 rounded-xl border border-cc-border bg-cc-subtle/70 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Wand2 className="w-3.5 h-3.5 text-cc-accent-ink shrink-0" />
+                      <span className="text-[11px] font-semibold text-cc-text truncate">
+                        Magic Prompt
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onOpenAiSettings}
+                      title={lang === 'tr' ? 'AI Sağlayıcı Ayarları' : 'AI Provider Settings'}
+                      className="flex items-center gap-1 text-[10px] text-cc-muted hover:text-cc-text transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Settings className="w-3 h-3" />
+                      <span>{lang === 'tr' ? 'AI Ayarları' : 'AI Settings'}</span>
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleSubmitMediaMagicPrompt} className="space-y-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={mediaMagicPrompt}
+                        onChange={(e) => setMediaMagicPrompt(e.target.value)}
+                        placeholder={
+                          lang === 'tr'
+                            ? 'Örn: Daha hızlı yap, sinematik geçiş ekle...'
+                            : 'e.g. Make it faster, add cinematic transition...'
+                        }
+                        className="flex-1 min-w-0 bg-cc-canvas border border-cc-border focus:border-cc-accent rounded-lg px-2.5 py-1.5 text-[11px] text-cc-text placeholder:text-cc-muted focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!mediaMagicPrompt.trim() || isMagicApplying}
+                        title={lang === 'tr' ? 'Komutu AI ile çalıştır' : 'Run Magic Prompt'}
+                        className="flex items-center justify-center w-8 h-8 rounded-lg bg-cc-cta hover:bg-cc-cta-hover disabled:opacity-40 text-cc-cta-text transition-colors shrink-0"
+                      >
+                        {isMagicApplying ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Send className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </form>
+
+                  {magicSummary && !magicError && (
+                    <p className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-500/25 rounded-md px-2 py-1 leading-snug">
+                      {magicSummary}
+                    </p>
+                  )}
+                  {magicError && (
+                    <p className="text-[10px] text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-500/30 rounded-md px-2 py-1 leading-snug">
+                      {magicError}
+                    </p>
+                  )}
+
+                  <PromptHistoryList
+                    lang={lang}
+                    history={promptHistory}
+                    isApplying={isMagicApplying}
+                    maxItems={5}
+                    compact
+                    onRerun={(item) => {
+                      if (item.mode === 'local') {
+                        onRunMagicLocalPrompt(item.prompt);
+                      } else {
+                        onRunMagicAiPrompt(item.prompt);
+                      }
+                    }}
+                  />
                 </div>
 
                 {/* Automatic Image Library (Görüntü Kütüphanesi) populated by 'Kare Yakala' */}
