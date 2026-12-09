@@ -164,6 +164,7 @@ import {
 import { MediaHarfiyenPanel } from './components/MediaHarfiyenPanel';
 import { CapCutLeftWorkspace } from './components/CapCutLeftWorkspace';
 import { ChatEditPanel } from './components/ChatEditPanel';
+import type { AgentContext } from './app/chatAgentTools';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
 import type { SettingsTab } from './components/SettingsModal';
@@ -7640,56 +7641,18 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
 
   // Live, compact timeline snapshot sent with every chat-edit turn
-  const getChatTimelineSummary = useCallback((): Record<string, unknown> => {
-    const proj = projectRef.current;
-    const round = (n: number) => Number((n || 0).toFixed(2));
-    return {
-      projectName: proj.name,
-      aspectRatio: proj.aspectRatio,
-      fitMode: proj.cropFrame.fitMode,
-      playhead: round(currentTimeRef.current),
+  // Live data the chat agent's read tools work on
+  const getChatAgentContext = useCallback(
+    (): AgentContext => ({
+      project: projectRef.current,
+      assets,
+      scenes: sceneAnalyses,
       selectedClipId,
-      totalDuration: round(proj.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0)),
-      mediaAssets: assets.map((a) => ({ id: a.id, name: a.name, type: a.type, duration: round(a.duration || 0) })),
-      clips: proj.clips.slice(0, 150).map((c) => ({
-        id: c.id,
-        name: c.name,
-        type: c.type,
-        trackId: c.trackId,
-        startTime: round(c.startTime),
-        duration: round(c.duration),
-        speed: c.speed,
-        lut: c.color.lut,
-        ...(c.textConfig
-          ? {
-              text: c.textConfig.content,
-              fontSize: c.textConfig.fontSize,
-              textColor: c.textConfig.color,
-              bgColor: c.textConfig.bgColor,
-              y: c.transform.y,
-            }
-          : {}),
-        ...(c.solidConfig ? { solidColor: c.solidConfig.color, gradient: c.solidConfig.gradient } : {}),
-      })),
-      markers: proj.markers.slice(0, 50).map((m) => ({ label: m.label, time: round(m.time) })),
-      captionsCount: proj.captions.length,
-      translatedCaptionsCount: proj.translatedCaptions.length,
-      showCaptions: proj.captionStyle.showCaptions,
-      captionDisplayMode: proj.captionStyle.displayMode,
-      transcriptionModel: settings.selectedModel,
-      transcriptionLang: settings.transcriptionLang,
-      targetTranslationLang: settings.targetTranslationLang,
-      captionsSample: proj.captions.slice(0, 25).map((w) => w.text),
-      sceneAnalyses: sceneAnalyses.slice(0, 20),
-    };
-  }, [
-    assets,
-    sceneAnalyses,
-    selectedClipId,
-    settings.selectedModel,
-    settings.targetTranslationLang,
-    settings.transcriptionLang,
-  ]);
+      playhead: currentTimeRef.current,
+    }),
+    [assets, sceneAnalyses, selectedClipId]
+  );
+
 
   return (
     <div className="h-screen w-screen bg-cc-canvas text-cc-text flex flex-col overflow-hidden">
@@ -8095,7 +8058,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               ollamaModel={settings.ollamaModel}
               ollamaBaseUrl={settings.ollamaBaseUrl}
               engineMode={settings.magicEngineMode}
-              getTimelineSummary={getChatTimelineSummary}
+              getAgentContext={getChatAgentContext}
               onApplyActions={applyMagicActions}
               onRunLocal={runLocalChatEdit}
               inbox={chatInbox}

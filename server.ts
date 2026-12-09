@@ -6,6 +6,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
 import { registerChatEditRoute } from './server/chatEdit';
+import { registerChatAgentRoute } from './server/chatAgent';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2756,6 +2757,12 @@ For EACH candidate id, return strictly valid JSON:
   // Editroom "Magic" Natural-Language Timeline Editing Agent (Multi-Provider: Gemini, OpenAI, Claude, Ollama)
   // Conversational multi-turn chat editing (native tool calling for Claude / OpenAI / Gemini)
   registerChatEditRoute(app, {
+    allowedActionTypes: ALLOWED_MCP_ACTION_TYPES,
+    hasRealKey,
+    getGeminiClient,
+    runMultiProviderJson,
+  });
+  registerChatAgentRoute(app, {
     allowedActionTypes: ALLOWED_MCP_ACTION_TYPES,
     hasRealKey,
     getGeminiClient,

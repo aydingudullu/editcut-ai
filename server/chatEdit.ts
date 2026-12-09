@@ -16,7 +16,7 @@ export interface ChatTurn {
   actions?: Array<Record<string, unknown>>;
 }
 
-interface ChatEditDeps {
+export interface ChatEditDeps {
   allowedActionTypes: Set<string>;
   hasRealKey: (val?: string, placeholder?: string) => boolean;
   getGeminiClient: () => GoogleGenAI;
@@ -120,7 +120,7 @@ function buildActionItemSchema(actionTypes: string[]): Record<string, unknown> {
   };
 }
 
-function buildToolSchema(actionTypes: string[]): Record<string, unknown> {
+export function buildToolSchema(actionTypes: string[]): Record<string, unknown> {
   return {
     type: 'object',
     properties: {
@@ -196,7 +196,7 @@ function alternate(turns: ChatTurn[]): Array<{ role: 'user' | 'assistant'; text:
   return out;
 }
 
-function filterActions(raw: unknown, allowed: Set<string>): Array<Record<string, unknown>> {
+export function filterActions(raw: unknown, allowed: Set<string>): Array<Record<string, unknown>> {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((a): a is Record<string, unknown> => Boolean(a) && typeof a === 'object' && typeof (a as { type?: unknown }).type === 'string')
@@ -350,35 +350,21 @@ async function callOllama(
   };
 }
 
-export async function runChatEdit(
-  deps: ChatEditDeps,
-  params: {
-    provider: ChatProviderId;
-    language: 'tr' | 'en';
-    messages: unknown;
-    timelineSummary?: unknown;
-    ollamaModel?: string;
-    ollamaBaseUrl?: string;
-  }
-): Promise<ChatEditResult> {
-  const turns = sanitizeHistory(params.messages);
-  if (!turns.length || turns[turns.length - 1].role !== 'user') {
-    throw new Error(params.language === 'tr' ? 'Son mesaj kullanıcıdan gelmeli.' : 'The last message must come from the user.');
-  }
-  const system = buildSystemPrompt(params.language, params.timelineSummary);
-  const toolSchema = buildToolSchema(Array.from(deps.allowedActionTypes));
 
-  let out: Omit<ChatEditResult, 'providerUsed'>;
-  if (params.provider === 'claude') out = await callClaude(deps, system, turns, toolSchema);
-  else if (params.provider === 'openai') out = await callOpenAi(deps, system, turns, toolSchema);
-  else if (params.provider === 'ollama')
-    out = await callOllama(deps, system, turns, params.language, params.ollamaModel, params.ollamaBaseUrl);
-  else out = await callGemini(deps, system, turns, toolSchema);
-
+// Deterministic intent guard: ensures built-in studio tools (transcription, subtitle
+// translation, speakers, viral scan, match highlights) fire even when a model forgets
+// the tool call and asks the user for text instead. Mutates `out`.
+export function applyIntentGuard(
+  deps: Pick<ChatEditDeps, 'allowedActionTypes'>,
+  out: { reply: string; actions: Array<Record<string, unknown>> },
+  lastUserText: string,
+  timelineSummary: unknown,
+  language: 'tr' | 'en'
+): void {
+  const params = { timelineSummary, language };
   // Deterministic intent guard: ensures built-in studio tools (especially transcription,
   // subtitle generation, translation, and match highlights) ALWAYS fire even when a local
   // Ollama model forgets to emit the tool call and asks the user for text instead.
-  const lastUserText = turns[turns.length - 1]?.content ?? '';
   const norm = lastUserText.toLocaleLowerCase('tr-TR').replace(/\u0307/g, '');
   const summaryObj =
     params.timelineSummary && typeof params.timelineSummary === 'object'
@@ -513,6 +499,35 @@ export async function runChatEdit(
       }
     }
   }
+
+}
+
+export async function runChatEdit(
+  deps: ChatEditDeps,
+  params: {
+    provider: ChatProviderId;
+    language: 'tr' | 'en';
+    messages: unknown;
+    timelineSummary?: unknown;
+    ollamaModel?: string;
+    ollamaBaseUrl?: string;
+  }
+): Promise<ChatEditResult> {
+  const turns = sanitizeHistory(params.messages);
+  if (!turns.length || turns[turns.length - 1].role !== 'user') {
+    throw new Error(params.language === 'tr' ? 'Son mesaj kullanıcıdan gelmeli.' : 'The last message must come from the user.');
+  }
+  const system = buildSystemPrompt(params.language, params.timelineSummary);
+  const toolSchema = buildToolSchema(Array.from(deps.allowedActionTypes));
+
+  let out: Omit<ChatEditResult, 'providerUsed'>;
+  if (params.provider === 'claude') out = await callClaude(deps, system, turns, toolSchema);
+  else if (params.provider === 'openai') out = await callOpenAi(deps, system, turns, toolSchema);
+  else if (params.provider === 'ollama')
+    out = await callOllama(deps, system, turns, params.language, params.ollamaModel, params.ollamaBaseUrl);
+  else out = await callGemini(deps, system, turns, toolSchema);
+
+  applyIntentGuard(deps, out, turns[turns.length - 1]?.content ?? '', params.timelineSummary, params.language);
 
   if (!out.reply) {
     out.reply = out.actions.length
