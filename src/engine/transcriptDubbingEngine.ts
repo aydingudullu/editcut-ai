@@ -1,4 +1,4 @@
-import { CaptionWord, Language, SpeakerProfile } from '../types/studio';
+import { CaptionWord, SpeakerProfile } from '../types/studio';
 import {
   LocalTurkishTtsModelId,
   synthesizeLocalTurkishTts,

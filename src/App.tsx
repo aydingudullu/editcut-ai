@@ -1,52 +1,21 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioWaveform,
-  Camera,
-  Check,
   ChevronDown,
-  ChevronUp,
-  Clapperboard,
-  Cloud,
   Columns2,
   Cpu,
   Crop,
   Download,
-  Eye,
-  FilePlus2,
-  FileUp,
   FolderOpen,
-  FolderPlus,
-  Frame,
-  Globe,
-  Keyboard,
-  Moon,
   MoreHorizontal,
   MousePointer2,
-  PanelLeft,
-  PanelRight,
-  Pause,
-  Play,
   Redo2,
-  RefreshCw,
   RotateCcw,
-  Save,
-  ScanLine,
   Scissors,
   Server,
-  Settings,
-  SkipBack,
-  SkipForward,
   Sparkles,
-  Star,
-  StepBack,
-  StepForward,
-  Subtitles,
-  Sun,
-  Trash2,
   Undo2,
   Upload,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -61,9 +30,7 @@ import {
   ComputeDeviceMode,
   CropFrame,
   CustomLut,
-  DEFAULT_CAPTION_STYLE,
   DEFAULT_COLOR_GRADE,
-  DEFAULT_CROP_FRAME,
   DEFAULT_STUDIO_SETTINGS,
   DEFAULT_TRANSFORM,
   ExportFormat,
@@ -79,11 +46,9 @@ import {
   MediaAsset,
   OllamaModelInfo,
   ProjectState,
-  ScoreboardCorner,
   ScoreboardOcrConfig,
   ScoreboardOcrReading,
   ShortcutAction,
-  SMOOTHING_PRESET_PARAMS,
   SpeakerProfile,
   StudioSettings,
   TargetLangCode,
@@ -210,6 +175,15 @@ import {
   TrailerStudioModal,
 } from './components/lazyModals';
 import { useOpenedOnce } from './hooks/useOpenedOnce';
+import { AspectRatioMenu } from './components/stage/AspectRatioMenu';
+import { StageActionBar } from './components/stage/StageActionBar';
+import { TransportBar } from './components/stage/TransportBar';
+import { DirectorOcrPanel } from './components/stage/DirectorOcrPanel';
+import { OverflowMenu } from './components/header/OverflowMenu';
+import { ComputeDeviceMenu } from './components/header/ComputeDeviceMenu';
+import { AsrModelMenu } from './components/header/AsrModelMenu';
+import { AiProviderMenu } from './components/header/AiProviderMenu';
+import { ProjectsMenu } from './components/header/ProjectsMenu';
 import type {
   DubbingProgress,
   DubProviderStatusInfo,
@@ -221,7 +195,7 @@ import { t } from './i18n/translations';
 
 import { createEmptyProject, normalizeLoadedProject } from './app/projectFactory';
 import { formatKeyEventCombo } from './app/keyboard';
-import type { SpeechRecognitionEventLike, SpeechRecognitionLike } from './app/speechRecognition';
+import type { SpeechRecognitionLike } from './app/speechRecognition';
 
 export default function App() {
   const [lang, setLang] = useState<Language>('tr');
@@ -7731,171 +7705,24 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             </button>
 
             {projectsMenuOpen && (
-              <div className="absolute left-0 top-full mt-1.5 w-72 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2 z-50 space-y-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProjectsMenuOpen(false);
-                    handleCloseAndClearProject(
-                      lang === 'tr' ? 'Yeni boş proje oluşturuldu.' : 'Created new empty project.'
-                    );
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-cc-secondary hover:bg-cc-hover rounded transition-colors"
-                >
-                  <FilePlus2 className="w-3.5 h-3.5 text-[#2FB37E]" />
-                  {lang === 'tr' ? 'Yeni Boş Proje' : 'New Empty Project'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProjectsMenuOpen(false);
-                    handleCloseAndClearProject();
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:bg-rose-950/50 rounded transition-colors"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-[#E5484D]" />
-                  {lang === 'tr' ? 'Projeyi Kapat / Temizle' : 'Close & Clear Project'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProjectsMenuOpen(false);
-                    void handleSaveProjectLocal();
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-cc-secondary hover:bg-cc-hover rounded transition-colors"
-                >
-                  <Save className="w-3.5 h-3.5 text-cc-accent-ink" />
-                  {lang === 'tr' ? 'Projeyi Kaydet (Ctrl+S)' : 'Save Project (Ctrl+S)'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProjectsMenuOpen(false);
-                    void handleMountFolder();
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-cc-secondary hover:bg-cc-hover rounded transition-colors"
-                >
-                  <FolderPlus className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                  {lang === 'tr' ? 'Yerel Klasör Bağla' : 'Mount Local Folder'}
-                </button>
-
-                <div className="grid grid-cols-2 gap-1 pt-1 border-t border-cc-border">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setProjectsMenuOpen(false);
-                      void handleExportHarfiyenFile();
-                    }}
-                    className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-secondary rounded"
-                  >
-                    <Download className="w-3 h-3 text-[#2FB37E]" />
-                    .clipcut {lang === 'tr' ? 'Kaydet' : 'Save'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setProjectsMenuOpen(false);
-                      harfiyenImportRef.current?.click();
-                    }}
-                    className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-secondary rounded"
-                  >
-                    <FileUp className="w-3 h-3 text-cc-accent-ink" />
-                    .clipcut {lang === 'tr' ? 'Aç' : 'Open'}
-                  </button>
-                </div>
-
-                <div className="pt-1 border-t border-cc-border flex items-center justify-between gap-1 px-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setProjectsMenuOpen(false);
-                      setMagicOpen(true);
-                    }}
-                    className="flex items-center gap-1 px-2 py-1 text-[11px] text-amber-600 dark:text-amber-400 hover:bg-cc-hover rounded"
-                  >
-                    <Sparkles className="w-3 h-3" />
-                    {t(lang, 'magicBtn')}
-                  </button>
-
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
-                      }
-                      title={settings.theme === 'dark' ? t(lang, 'themeLight') : t(lang, 'themeDark')}
-                      className="p-1.5 bg-cc-surface hover:bg-cc-hover text-cc-secondary border border-cc-border rounded"
-                    >
-                      {settings.theme === 'dark' ? (
-                        <Sun className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                      ) : (
-                        <Moon className="w-3.5 h-3.5 text-cc-accent-ink" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLang((l) => (l === 'tr' ? 'en' : 'tr'))}
-                      className="px-2 py-1 text-[11px] font-mono bg-cc-surface hover:bg-cc-hover text-cc-secondary border border-cc-border rounded"
-                    >
-                      {lang.toUpperCase()}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Saved Local Projects with Direct Open & Delete */}
-                {savedProjects.length > 0 && (
-                  <div className="pt-1.5 border-t border-cc-border space-y-1 max-h-44 overflow-y-auto">
-                    <p className="px-2 text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
-                      {lang === 'tr' ? 'Kayıtlı Projeler' : 'Saved Projects'}
-                    </p>
-                    {savedProjects.map((sp) => (
-                      <div
-                        key={sp.id}
-                        className="flex items-center justify-between gap-1 px-2 py-1 rounded hover:bg-cc-hover group"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            commitProject(() => normalizeLoadedProject(sp, lang));
-                            setProjectsMenuOpen(false);
-                            showToast(
-                              lang === 'tr' ? `Proje açıldı: ${sp.name}` : `Opened: ${sp.name}`
-                            );
-                          }}
-                          className="flex-1 text-left text-xs text-cc-secondary truncate hover:text-cc-text"
-                        >
-                          {sp.name}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            await deleteLocalProject(sp.id);
-                            const list = await listLocalProjects();
-                            setSavedProjects(list.map((r) => normalizeLoadedProject(r, lang)));
-                            if (projectRef.current.id === sp.id) {
-                              handleCloseAndClearProject(
-                                lang === 'tr' ? 'Kayıtlı proje silindi.' : 'Saved project deleted.'
-                              );
-                            } else {
-                              showToast(
-                                lang === 'tr' ? `Silindi: ${sp.name}` : `Deleted: ${sp.name}`
-                              );
-                            }
-                          }}
-                          title={lang === 'tr' ? 'Kayıtlı projeyi sil' : 'Delete saved project'}
-                          className="p-1 text-cc-muted hover:text-[#E5484D] rounded"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <ProjectsMenu
+                commitProject={commitProject}
+                handleCloseAndClearProject={handleCloseAndClearProject}
+                handleExportHarfiyenFile={handleExportHarfiyenFile}
+                handleMountFolder={handleMountFolder}
+                handleSaveProjectLocal={handleSaveProjectLocal}
+                handleUpdateSettings={handleUpdateSettings}
+                harfiyenImportRef={harfiyenImportRef}
+                lang={lang}
+                projectRef={projectRef}
+                savedProjects={savedProjects}
+                setLang={setLang}
+                setMagicOpen={setMagicOpen}
+                setProjectsMenuOpen={setProjectsMenuOpen}
+                setSavedProjects={setSavedProjects}
+                settings={settings}
+                showToast={showToast}
+              />
             )}
           </div>
           {/* Editable Project Title + 1-Click Close */}
@@ -8024,212 +7851,22 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             </button>
 
             {aiMenuOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-80 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2.5 z-50 space-y-2.5">
-                {/* Explicit Provider Quick Toggle: Gemini ↔ Ollama */}
-                <div>
-                  <p className="px-1 text-[10px] font-semibold uppercase tracking-wider text-cc-muted mb-1.5">
-                    {lang === 'tr' ? 'HIZLI SAĞLAYICI GEÇİŞİ' : 'QUICK PROVIDER SWITCH'}
-                  </p>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleUpdateSettings({ aiProvider: 'gemini' });
-                        showToast(
-                          lang === 'tr'
-                            ? 'AI sağlayıcısı: Google Gemini (Bulut)'
-                            : 'AI Provider: Google Gemini (Cloud)'
-                        );
-                      }}
-                      className={`px-2.5 py-2 rounded-md border text-left transition-colors ${
-                        settings.aiProvider === 'gemini'
-                          ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C] text-amber-700 dark:text-amber-300'
-                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold flex items-center gap-1.5">
-                          <Cloud className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                          Gemini
-                        </span>
-                        {settings.aiProvider === 'gemini' && (
-                          <Check className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                        )}
-                      </div>
-                      <p className="text-[10px] opacity-75 mt-0.5">
-                        {lang === 'tr' ? 'Bulut · Çoklu-ortam' : 'Cloud · Multimodal'}
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleUpdateSettings({ aiProvider: 'ollama' });
-                        void refreshOllamaModels(false);
-                        showToast(
-                          lang === 'tr'
-                            ? `AI sağlayıcısı: Yerel Ollama (${settings.ollamaModel})`
-                            : `AI Provider: Local Ollama (${settings.ollamaModel})`
-                        );
-                      }}
-                      className={`px-2.5 py-2 rounded-md border text-left transition-colors ${
-                        settings.aiProvider === 'ollama'
-                          ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#2FB37E] text-emerald-700 dark:text-emerald-300'
-                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold flex items-center gap-1.5">
-                          <Server className="w-3.5 h-3.5 text-[#2FB37E]" />
-                          Ollama
-                        </span>
-                        {settings.aiProvider === 'ollama' && (
-                          <Check className="w-3.5 h-3.5 text-[#2FB37E]" />
-                        )}
-                      </div>
-                      <p className="text-[10px] opacity-75 mt-0.5">
-                        {ollamaReachable
-                          ? lang === 'tr'
-                            ? 'Yerel · Çevrimiçi'
-                            : 'Local · Online'
-                          : lang === 'tr'
-                            ? 'Yerel · Çevrimdışı'
-                            : 'Local · Offline'}
-                      </p>
-                    </button>
-                  </div>
-                  <p className="text-[10px] text-cc-muted mt-1 px-0.5">
-                    {lang === 'tr'
-                      ? 'Otomatik Gemini geçişi kapalıdır; sağlayıcı yalnızca sizin seçiminizle değişir.'
-                      : 'Auto-fallback to Gemini is disabled; provider switches only on your choice.'}
-                  </p>
-                </div>
-
-                {/* Ollama Models List with Vision Filter */}
-                <div className="border-t border-cc-border pt-2">
-                  <div className="flex items-center justify-between gap-1.5 mb-1.5">
-                    <span className="text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
-                      {lang === 'tr' ? 'OLLAMA MODELLERİ' : 'OLLAMA MODELS'}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={aiMenuVisionOnly}
-                        onClick={() => setAiMenuVisionOnly((v) => !v)}
-                        title={
-                          lang === 'tr'
-                            ? 'Yalnızca görsel işleme (Vision) destekli modelleri göster'
-                            : 'Show only Vision-capable models'
-                        }
-                        className={`flex items-center gap-1.5 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors ${
-                          aiMenuVisionOnly
-                            ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-sky-700 dark:text-sky-300'
-                            : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
-                        }`}
-                      >
-                        <Eye className="w-2.5 h-2.5" />
-                        <span>{lang === 'tr' ? 'Vision Yetenekli' : 'Vision-Capable'}</span>
-                        <span
-                          className={`w-5 h-3 rounded-full p-0.5 transition-colors flex items-center ${
-                            aiMenuVisionOnly ? 'bg-[#38BDF8] justify-end' : 'bg-cc-hover justify-start'
-                          }`}
-                        >
-                          <span className="w-2 h-2 rounded-full bg-white" />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleManualRefreshOllama}
-                        disabled={isLoadingOllamaModels}
-                        title={lang === 'tr' ? 'Yerel modelleri yenile' : 'Refresh local models'}
-                        className="p-1 rounded bg-cc-surface border border-cc-border text-cc-muted hover:text-cc-text transition-colors"
-                      >
-                        <RefreshCw
-                          className={`w-3 h-3 ${isLoadingOllamaModels ? 'animate-spin text-[#2FB37E]' : ''}`}
-                        />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
-                    {ollamaModels
-                      .filter((m) => (aiMenuVisionOnly ? m.supportsVision : true))
-                      .map((m) => {
-                        const isActive =
-                          settings.aiProvider === 'ollama' && settings.ollamaModel === m.name;
-                        return (
-                          <button
-                            key={m.name}
-                            type="button"
-                            onClick={() => {
-                              handleUpdateSettings({
-                                aiProvider: 'ollama',
-                                ollamaModel: m.name,
-                              });
-                              setAiMenuOpen(false);
-                              showToast(
-                                lang === 'tr'
-                                  ? `Ollama modeli seçildi: ${m.name}`
-                                  : `Selected Ollama model: ${m.name}`
-                              );
-                            }}
-                            className={`w-full text-left px-2 py-1.5 rounded-md border flex items-center justify-between gap-2 transition-colors ${
-                              isActive
-                                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#2FB37E] text-white'
-                                : 'bg-cc-surface border-transparent hover:border-cc-strong text-cc-secondary'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-[11px] font-mono truncate">{m.name}</span>
-                                {m.installed && (
-                                  <span className="text-[8px] font-semibold px-1 py-0.5 rounded bg-[#2FB37E]/20 text-emerald-700 dark:text-emerald-300 shrink-0">
-                                    {lang === 'tr' ? 'Yüklü' : 'Installed'}
-                                  </span>
-                                )}
-                                {m.supportsVision && (
-                                  <span className="text-[8px] font-semibold px-1 py-0.5 rounded bg-[#E5A93C]/20 text-amber-700 dark:text-amber-300 shrink-0">
-                                    Vision
-                                  </span>
-                                )}
-                              </div>
-                              <p className="text-[10px] text-cc-muted truncate">
-                                {m.sizeLabel}
-                                {m.family ? ` · ${m.family}` : ''}
-                                {m.supportsVision
-                                  ? lang === 'tr'
-                                    ? ' · Görüntü analizi'
-                                    : ' · Vision analysis'
-                                  : lang === 'tr'
-                                    ? ' · Metin / Kurgu'
-                                    : ' · Text / Editing'}
-                              </p>
-                            </div>
-                            {isActive && <Check className="w-3.5 h-3.5 text-[#2FB37E] shrink-0" />}
-                          </button>
-                        );
-                      })}
-                  </div>
-                </div>
-
-                <div className="border-t border-cc-border pt-2 flex items-center justify-between">
-                  <span className="text-[10px] font-mono text-cc-muted truncate max-w-[160px]">
-                    {settings.ollamaBaseUrl}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAiMenuOpen(false);
-                      setSettingsInitialTab('local_ai');
-                      setSettingsOpen(true);
-                    }}
-                    className="text-[11px] font-medium text-[#2FB37E] hover:text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
-                  >
-                    {lang === 'tr' ? 'Yerel AI Ayarları →' : 'Local AI Settings →'}
-                  </button>
-                </div>
-              </div>
+              <AiProviderMenu
+                aiMenuVisionOnly={aiMenuVisionOnly}
+                handleManualRefreshOllama={handleManualRefreshOllama}
+                handleUpdateSettings={handleUpdateSettings}
+                isLoadingOllamaModels={isLoadingOllamaModels}
+                lang={lang}
+                ollamaModels={ollamaModels}
+                ollamaReachable={ollamaReachable}
+                refreshOllamaModels={refreshOllamaModels}
+                setAiMenuOpen={setAiMenuOpen}
+                setAiMenuVisionOnly={setAiMenuVisionOnly}
+                setSettingsInitialTab={setSettingsInitialTab}
+                setSettingsOpen={setSettingsOpen}
+                settings={settings}
+                showToast={showToast}
+              />
             )}
           </div>
 
@@ -8250,48 +7887,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             </button>
 
             {modelMenuOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-72 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2 z-50 space-y-1">
-                <p className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
-                  {lang === 'tr' ? 'WHISPER & YAZIYA DÖKME MODELİ' : 'WHISPER & TRANSCRIPTION MODEL'}
-                </p>
-                {HARFIYEN_MODEL_SPECS.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      handleUpdateSettings({ selectedModel: m.id as LocalModelId });
-                      setModelMenuOpen(false);
-                      showToast(
-                        lang === 'tr'
-                          ? `Model seçildi: ${m.name}`
-                          : `Selected model: ${m.name}`
-                      );
-                    }}
-                    className={`w-full text-left px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 transition-colors ${
-                      settings.selectedModel === m.id
-                        ? 'bg-cc-hover text-cc-text'
-                        : 'hover:bg-cc-subtle text-cc-secondary'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <p className="text-xs font-medium truncate">{m.name}</p>
-                        {m.id === 'whisper_large_v3_turbo' && (
-                          <span className="px-1 py-px text-[9px] font-mono font-bold rounded bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 shrink-0">
-                            TURBO
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[10px] text-cc-muted truncate">
-                        {m.sizeLabel} · {lang === 'tr' ? m.languagesTr : m.languagesEn}
-                      </p>
-                    </div>
-                    {settings.selectedModel === m.id && (
-                      <Check className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                    )}
-                  </button>
-                ))}
-              </div>
+              <AsrModelMenu
+                handleUpdateSettings={handleUpdateSettings}
+                lang={lang}
+                setModelMenuOpen={setModelMenuOpen}
+                settings={settings}
+                showToast={showToast}
+              />
             )}
           </div>
 
@@ -8328,107 +7930,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             </button>
 
             {computeMenuOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-72 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2 z-50">
-                <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
-                  {lang === 'tr' ? 'MODEL NEREDE ÇALIŞSIN' : 'COMPUTE DEVICE'}
-                </p>
-
-                <div className="space-y-1 mt-1">
-                  <button
-                    type="button"
-                    onClick={() => handleChangeComputeDevice('auto')}
-                    className={`w-full text-left px-2.5 py-2 rounded-md flex items-start gap-2.5 transition-colors ${
-                      settings.computeDevice === 'auto'
-                        ? 'bg-cc-hover text-cc-text'
-                        : 'hover:bg-cc-subtle text-cc-secondary'
-                    }`}
-                  >
-                    <span className="w-3.5 h-4 flex items-center justify-center shrink-0 mt-0.5">
-                      {settings.computeDevice === 'auto' && (
-                        <Check className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                      )}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium flex items-center gap-1.5">
-                        <RefreshCw className="w-3 h-3 text-cc-secondary" />
-                        {lang === 'tr' ? 'Otomatik' : 'Automatic'}
-                      </p>
-                      <p className="text-[11px] text-cc-muted leading-snug mt-0.5">
-                        {lang === 'tr'
-                          ? 'Ekran kartı varsa onu kullanır, sorun çıkarsa işlemciye geçer.'
-                          : 'Uses GPU when available, falls back to CPU if needed.'}
-                      </p>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleChangeComputeDevice('webgpu')}
-                    className={`w-full text-left px-2.5 py-2 rounded-md flex items-start gap-2.5 transition-colors ${
-                      settings.computeDevice === 'webgpu'
-                        ? 'bg-cc-hover text-cc-text'
-                        : 'hover:bg-cc-subtle text-cc-secondary'
-                    }`}
-                  >
-                    <span className="w-3.5 h-4 flex items-center justify-center shrink-0 mt-0.5">
-                      {settings.computeDevice === 'webgpu' && (
-                        <Check className="w-3.5 h-3.5 text-cc-accent-ink" />
-                      )}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium flex items-center gap-1.5">
-                        <Cpu className="w-3 h-3 text-cc-accent-ink" />
-                        {lang === 'tr' ? 'Ekran kartı (WebGPU)' : 'GPU (WebGPU)'}
-                      </p>
-                      <p className="text-[11px] text-cc-muted leading-snug mt-0.5">
-                        {lang === 'tr'
-                          ? gpuAvailable
-                            ? 'En hızlısı.'
-                            : 'Bu tarayıcıda WebGPU algılanmadı (WASM yedeği kullanılır).'
-                          : gpuAvailable
-                            ? 'Fastest hardware acceleration.'
-                            : 'WebGPU not detected in this browser.'}
-                      </p>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleChangeComputeDevice('wasm')}
-                    className={`w-full text-left px-2.5 py-2 rounded-md flex items-start gap-2.5 transition-colors ${
-                      settings.computeDevice === 'wasm'
-                        ? 'bg-cc-hover text-cc-text'
-                        : 'hover:bg-cc-subtle text-cc-secondary'
-                    }`}
-                  >
-                    <span className="w-3.5 h-4 flex items-center justify-center shrink-0 mt-0.5">
-                      {settings.computeDevice === 'wasm' && (
-                        <Check className="w-3.5 h-3.5 text-[#2FB37E]" />
-                      )}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium flex items-center gap-1.5">
-                        <Cpu className="w-3 h-3 text-[#2FB37E]" />
-                        {lang === 'tr' ? 'İşlemci (WASM)' : 'CPU (WASM)'}
-                      </p>
-                      <p className="text-[11px] text-cc-muted leading-snug mt-0.5">
-                        {lang === 'tr'
-                          ? 'Daha yavaş, ama her cihazda çalışır.'
-                          : 'Slower, but compatible with every device.'}
-                      </p>
-                    </div>
-                  </button>
-                </div>
-
-                <div className="mt-2 pt-2 border-t border-cc-border px-2 flex items-center justify-between text-[11px] text-cc-muted">
-                  <span className="truncate font-mono">
-                    {lang === 'tr' ? 'Şu an:' : 'Active:'}{' '}
-                    <span className="text-cc-secondary">
-                      {settings.computeDevice === 'wasm' ? 'WASM (CPU)' : gpuAdapterLabel}
-                    </span>
-                  </span>
-                </div>
-              </div>
+              <ComputeDeviceMenu
+                gpuAdapterLabel={gpuAdapterLabel}
+                gpuAvailable={gpuAvailable}
+                handleChangeComputeDevice={handleChangeComputeDevice}
+                lang={lang}
+                settings={settings}
+              />
             )}
           </div>
 
@@ -8458,125 +7966,20 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             </button>
 
             {overflowMenuOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-60 bg-cc-surface border border-cc-border rounded-xl shadow-xl p-1.5 z-50 space-y-1 text-xs">
-                {/* Workspace Controls */}
-                <p className="px-2.5 pt-1 pb-0.5 text-[10px] font-medium text-cc-muted">
-                  {lang === 'tr' ? 'Çalışma Alanı' : 'Workspace'}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLeftDrawerOpen((v) => !v);
-                    setOverflowMenuOpen(false);
-                  }}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
-                >
-                  <span className="flex items-center gap-2">
-                    <PanelLeft className="w-3.5 h-3.5 text-cc-muted" />
-                    {lang === 'tr' ? 'Sol kenar çubuğu' : 'Left sidebar'}
-                  </span>
-                  <span className="text-[10px] font-mono text-cc-accent-ink">
-                    {leftDrawerOpen ? (lang === 'tr' ? 'Açık' : 'On') : (lang === 'tr' ? 'Gizli' : 'Off')}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRightDrawerOpen((v) => !v);
-                    setOverflowMenuOpen(false);
-                  }}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
-                >
-                  <span className="flex items-center gap-2">
-                    <PanelRight className="w-3.5 h-3.5 text-cc-muted" />
-                    {lang === 'tr' ? 'Sağ denetçi paneli' : 'Right inspector'}
-                  </span>
-                  <span className="text-[10px] font-mono text-cc-accent-ink">
-                    {rightDrawerOpen ? (lang === 'tr' ? 'Açık' : 'On') : (lang === 'tr' ? 'Gizli' : 'Off')}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOverflowMenuOpen(false);
-                    setTrailerOpen(true);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
-                >
-                  <Clapperboard className="w-3.5 h-3.5 text-cc-accent-ink" />
-                  {t(lang, 'directorBtn')}
-                </button>
-
-                {/* Preferences: Language, Theme, Shortcuts, Settings */}
-                <div className="my-1 border-t border-cc-border" />
-                <p className="px-2.5 pt-0.5 pb-0.5 text-[10px] font-medium text-cc-muted">
-                  {lang === 'tr' ? 'Ayarlar' : 'Settings'}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setLang((l) => (l === 'tr' ? 'en' : 'tr'))}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
-                >
-                  <span className="flex items-center gap-2">
-                    <Globe className="w-3.5 h-3.5 text-cc-muted" />
-                    {lang === 'tr' ? 'Dil: Türkçe' : 'Language: English'}
-                  </span>
-                  <span className="text-[10px] font-mono font-semibold text-cc-accent-ink">
-                    {lang === 'tr' ? 'TR → EN' : 'EN → TR'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleUpdateSettings({
-                      theme: settings.theme === 'dark' ? 'light' : 'dark',
-                    })
-                  }
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
-                >
-                  <span className="flex items-center gap-2">
-                    {settings.theme === 'dark' ? (
-                      <Sun className="w-3.5 h-3.5 text-cc-warning" />
-                    ) : (
-                      <Moon className="w-3.5 h-3.5 text-cc-accent-ink" />
-                    )}
-                    {lang === 'tr' ? 'Tema' : 'Theme'}
-                  </span>
-                  <span className="text-[10px] font-medium text-cc-muted">
-                    {settings.theme === 'dark'
-                      ? lang === 'tr'
-                        ? 'Koyu → Açık'
-                        : 'Dark → Light'
-                      : lang === 'tr'
-                        ? 'Açık → Koyu'
-                        : 'Light → Dark'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOverflowMenuOpen(false);
-                    setSettingsInitialTab('shortcuts');
-                    setSettingsOpen(true);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
-                >
-                  <Keyboard className="w-3.5 h-3.5 text-cc-muted" />
-                  {lang === 'tr' ? 'Klavye Kısayolları' : 'Keyboard Shortcuts'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOverflowMenuOpen(false);
-                    setSettingsInitialTab('models');
-                    setSettingsOpen(true);
-                  }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-cc-text hover:bg-cc-subtle transition-colors"
-                >
-                  <Settings className="w-3.5 h-3.5 text-cc-muted" />
-                  {lang === 'tr' ? 'Tüm Stüdyo Ayarları' : 'All Studio Settings'}
-                </button>
-              </div>
+              <OverflowMenu
+                handleUpdateSettings={handleUpdateSettings}
+                lang={lang}
+                leftDrawerOpen={leftDrawerOpen}
+                rightDrawerOpen={rightDrawerOpen}
+                setLang={setLang}
+                setLeftDrawerOpen={setLeftDrawerOpen}
+                setOverflowMenuOpen={setOverflowMenuOpen}
+                setRightDrawerOpen={setRightDrawerOpen}
+                setSettingsInitialTab={setSettingsInitialTab}
+                setSettingsOpen={setSettingsOpen}
+                setTrailerOpen={setTrailerOpen}
+                settings={settings}
+              />
             )}
           </div>
         </div>
@@ -8888,113 +8291,29 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               </button>
 
               {stageRatioMenuOpen && (
-                <div className="absolute left-0 top-full mt-1.5 w-44 bg-cc-surface border border-cc-border rounded-xl shadow-xl p-1.5 space-y-0.5 z-50">
-                  {(
-                    [
-                      { id: '16:9' as AspectRatio, labelTr: '16:9 Yatay', labelEn: '16:9 Landscape' },
-                      { id: '9:16' as AspectRatio, labelTr: '9:16 Dikey', labelEn: '9:16 Vertical' },
-                      { id: '4:5' as AspectRatio, labelTr: '4:5 Sosyal', labelEn: '4:5 Portrait' },
-                      { id: '1:1' as AspectRatio, labelTr: '1:1 Kare', labelEn: '1:1 Square' },
-                      { id: 'free' as AspectRatio, labelTr: 'Serbest', labelEn: 'Free' },
-                    ]
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        commitProject((prev) => ({
-                          ...prev,
-                          aspectRatio: opt.id,
-                          cropFrame: {
-                            ...prev.cropFrame,
-                            fitMode:
-                              opt.id === '9:16' || opt.id === '4:5' || opt.id === '1:1'
-                                ? 'fill'
-                                : prev.cropFrame.fitMode,
-                          },
-                        }));
-                        setStageRatioMenuOpen(false);
-                      }}
-                      className={`w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg transition-colors ${
-                        project.aspectRatio === opt.id
-                          ? 'bg-cc-accent-soft text-cc-accent-ink font-semibold'
-                          : 'text-cc-text hover:bg-cc-subtle'
-                      }`}
-                    >
-                      <span>{lang === 'tr' ? opt.labelTr : opt.labelEn}</span>
-                      {project.aspectRatio === opt.id && <Check className="w-3.5 h-3.5" />}
-                    </button>
-                  ))}
-                </div>
+                <AspectRatioMenu
+                  commitProject={commitProject}
+                  lang={lang}
+                  project={project}
+                  setStageRatioMenuOpen={setStageRatioMenuOpen}
+                />
               )}
             </div>
 
             {/* Floating Top-Center Contextual Action Bar — CapCut Web "Yapay zekâ ile düzenleyin" */}
-            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 px-2 py-1 rounded-xl bg-cc-surface border border-cc-border shadow-sm">
-              <button
-                type="button"
-                onClick={() => setMagicOpen(true)}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-cc-text hover:bg-cc-subtle transition-colors whitespace-nowrap"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-cc-accent-ink" />
-                <span>{lang === 'tr' ? 'Yapay zekâ ile düzenleyin' : 'Edit with AI'}</span>
-              </button>
-              <div className="h-4 w-px bg-cc-border mx-0.5" />
-              <button
-                type="button"
-                onClick={() => setCropOverlayOpen((v) => !v)}
-                title={lang === 'tr' ? 'Akıllı Kadraj / Kırpma (C)' : 'Smart Framing / Crop (C)'}
-                className={`p-1.5 rounded-lg transition-colors ${
-                  cropOverlayOpen
-                    ? 'bg-cc-accent-soft text-cc-accent-ink'
-                    : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
-                }`}
-              >
-                <Crop className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setDirectorPanelOpen((v) => !v)}
-                title={lang === 'tr' ? 'Yönetmen HUD & Skorboard OCR' : 'Director HUD & Scoreboard OCR'}
-                className={`p-1.5 rounded-lg transition-colors ${
-                  directorPanelOpen || directorOverlayEnabled
-                    ? 'bg-cc-accent-soft text-cc-accent-ink'
-                    : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
-                }`}
-              >
-                <Clapperboard className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setSplitCompare((v) => !v)}
-                title={t(lang, 'beforeAfter')}
-                className={`p-1.5 rounded-lg transition-colors ${
-                  splitCompare
-                    ? 'bg-cc-accent-soft text-cc-accent-ink'
-                    : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
-                }`}
-              >
-                <Columns2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCaptureFrameToLibrary()}
-                title={
-                  lang === 'tr'
-                    ? 'Önemli anı yakala ve Görüntü Kütüphanesine (Assets) ekle'
-                    : 'Capture current video frame into Image Library (Assets)'
-                }
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cc-subtle hover:bg-cc-accent-soft border border-cc-border hover:border-cc-accent text-[11px] font-medium text-cc-text hover:text-cc-accent-ink transition-colors whitespace-nowrap"
-              >
-                <Camera className="w-3.5 h-3.5 text-cc-accent-ink" />
-                <span>{lang === 'tr' ? 'Kare Yakala' : 'Capture Frame'}</span>
-                {assets.filter((a) => a.capturedKind === 'frame_capture').length > 0 && (
-                  <span className="px-1 py-px rounded bg-cc-accent text-[#051316] text-[9px] font-mono font-bold tabular-nums leading-none">
-                    {assets.filter((a) => a.capturedKind === 'frame_capture').length}
-                  </span>
-                )}
-              </button>
-            </div>
+            <StageActionBar
+              assets={assets}
+              cropOverlayOpen={cropOverlayOpen}
+              directorOverlayEnabled={directorOverlayEnabled}
+              directorPanelOpen={directorPanelOpen}
+              handleCaptureFrameToLibrary={handleCaptureFrameToLibrary}
+              lang={lang}
+              setCropOverlayOpen={setCropOverlayOpen}
+              setDirectorPanelOpen={setDirectorPanelOpen}
+              setMagicOpen={setMagicOpen}
+              setSplitCompare={setSplitCompare}
+              splitCompare={splitCompare}
+            />
 
             <div
               ref={stageBoxRef}
@@ -9510,231 +8829,28 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
             {/* Floating Director Overlay & Scoreboard OCR Control Panel */}
             {directorPanelOpen && (
-              <div
-                onMouseDown={(e) => e.stopPropagation()}
-                className="absolute bottom-3 right-3 w-[320px] bg-cc-surface backdrop-blur-md border border-cc-strong rounded-xl shadow-2xl p-3 z-40 space-y-2.5 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-cc-border">
-                  <div className="flex items-center gap-1.5 font-semibold text-cc-text">
-                    <Clapperboard className="w-3.5 h-3.5 text-[#38BDF8]" />
-                    <span>
-                      {lang === 'tr' ? 'Yönetmen & Skorboard OCR' : 'Director & Scoreboard OCR'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setDirectorPanelOpen(false)}
-                    className="p-0.5 text-cc-muted hover:text-cc-text rounded"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                {/* Director Overlay Toggle + Scene Cut Detector */}
-                <div className="flex items-center justify-between gap-2 bg-cc-subtle border border-cc-border rounded-lg px-2.5 py-2">
-                  <div>
-                    <p className="text-[11px] font-semibold text-cc-text">
-                      {lang === 'tr' ? 'Yönetmen Görünümü (HUD)' : 'Director Overlay HUD'}
-                    </p>
-                    <p className="text-[10px] text-cc-muted">
-                      {lang === 'tr'
-                        ? 'Sahneler, yüz noktaları & dikey timeline çizgileri'
-                        : 'Scenes, face points & vertical timeline lines'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setDirectorOverlayEnabled((v) => !v)}
-                    className={`px-2.5 py-1 rounded text-[10px] font-semibold border transition-colors ${
-                      directorOverlayEnabled
-                        ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-sky-700 dark:text-sky-300'
-                        : 'bg-cc-surface border-cc-strong text-cc-muted'
-                    }`}
-                  >
-                    {directorOverlayEnabled ? (lang === 'tr' ? 'AÇIK' : 'ON') : lang === 'tr' ? 'KAPALI' : 'OFF'}
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isScanningScenes}
-                  onClick={() => void handleDetectDirectorScenes()}
-                  className="w-full py-1.5 px-2.5 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-secondary text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
-                >
-                  <Clapperboard className="w-3.5 h-3.5 text-[#A78BFA]" />
-                  {isScanningScenes
-                    ? `${lang === 'tr' ? 'Sahneler taranıyor' : 'Detecting scenes'} ${sceneScanProgress}%`
-                    : lang === 'tr'
-                      ? `Sahne Geçişlerini Tespit Et (${directorSceneCuts.filter((c) => c.source !== 'highlight').length})`
-                      : `Detect Scene Cuts (${directorSceneCuts.filter((c) => c.source !== 'highlight').length})`}
-                </button>
-
-                {/* Match Highlight Analyzer (HarfiyenEngine + Periodic Scoreboard OCR) */}
-                <div className="pt-1.5 border-t border-cc-border space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <ScanLine className="w-3.5 h-3.5 text-[#F59E0B]" />
-                      <span className="text-[11px] font-semibold text-cc-text">
-                        {lang === 'tr' ? 'Maç Özeti Analizörü (OCR + ClipCut)' : 'Match Highlight Analyzer (OCR + ClipCut)'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setOcrConfig((prev) => ({ ...prev, enabled: !prev.enabled }))
-                      }
-                      className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
-                        ocrConfig.enabled
-                          ? 'bg-amber-50 dark:bg-amber-950/50 border-[#F59E0B] text-amber-700 dark:text-amber-300'
-                          : 'bg-cc-surface border-cc-strong text-cc-muted'
-                      }`}
-                    >
-                      {ocrConfig.enabled
-                        ? lang === 'tr'
-                          ? 'CANLI AÇIK'
-                          : 'LIVE ON'
-                        : lang === 'tr'
-                          ? 'CANLI KAPALI'
-                          : 'LIVE OFF'}
-                    </button>
-                  </div>
-                  <p className="text-[10px] text-cc-muted leading-snug">
-                    {lang === 'tr'
-                      ? 'Sol üst skorboard OCR (hassas gol doğrulama) + AI spiker transkripti ile tüm golleri, penaltıları, direkleri, kurtarışları ve kritik pozisyonları tespit eder.'
-                      : 'Reads the top-left scoreboard (with fine goal pinpointing) + AI commentary transcript to detect every goal, penalty, woodwork, big save & key chance.'}
-                  </p>
-
-                  {/* Corner ROI Selector (Top-Left first & default for football broadcasts) */}
-                  <div className="grid grid-cols-4 gap-1">
-                    {(
-                      [
-                        { id: 'top-left' as ScoreboardCorner, tr: 'Sol Üst', en: 'Top L' },
-                        { id: 'top-right' as ScoreboardCorner, tr: 'Sağ Üst', en: 'Top R' },
-                        { id: 'bottom-left' as ScoreboardCorner, tr: 'Sol Alt', en: 'Bot L' },
-                        { id: 'bottom-right' as ScoreboardCorner, tr: 'Sağ Alt', en: 'Bot R' },
-                      ]
-                    ).map((c) => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => {
-                          lastOcrSigRef.current = null;
-                          setOcrConfig((prev) => ({ ...prev, corner: c.id }));
-                        }}
-                        className={`py-1 text-[10px] rounded border transition-colors ${
-                          ocrConfig.corner === c.id
-                            ? 'bg-amber-50 dark:bg-amber-950/50 border-[#F59E0B] text-amber-700 dark:text-amber-300 font-semibold'
-                            : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text'
-                        }`}
-                      >
-                        {lang === 'tr' ? c.tr : c.en}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Interval Selector */}
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] text-cc-muted">
-                      {lang === 'tr' ? 'Okuma Aralığı:' : 'Scan Interval:'}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {[2, 3, 5, 10].map((sec) => (
-                        <button
-                          key={sec}
-                          type="button"
-                          onClick={() => setOcrConfig((prev) => ({ ...prev, intervalSec: sec }))}
-                          className={`px-2 py-0.5 text-[10px] font-mono rounded border ${
-                            ocrConfig.intervalSec === sec
-                              ? 'bg-cc-hover border-[#F59E0B] text-amber-700 dark:text-amber-300'
-                              : 'bg-cc-subtle border-cc-border text-cc-muted'
-                          }`}
-                        >
-                          {sec}s
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Full Match Highlight Analyzer CTA */}
-                  <button
-                    type="button"
-                    disabled={ocrScanning}
-                    onClick={() => void handleScanFullVideoScoreboardOcr()}
-                    className="w-full py-1.5 px-2.5 rounded-lg bg-[#E5A93C] hover:bg-[#F0B84D] text-[#09090B] font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60"
-                  >
-                    <Star className="w-3.5 h-3.5 fill-current" />
-                    {ocrScanning
-                      ? `${ocrProgress > 0 ? `${ocrProgress}% · ` : ''}${ocrStage || (lang === 'tr' ? 'Analiz ediliyor...' : 'Analyzing...')}`
-                      : lang === 'tr'
-                        ? 'Maç Özetini Analiz Et (Gol · Penaltı · Kırmızı)'
-                        : 'Analyze Match (Goal · Penalty · Red Card)'}
-                  </button>
-
-                  {lastOcrReading?.visible && (
-                    <div className="px-2 py-1.5 rounded bg-cc-subtle border border-[#262632] flex items-center justify-between text-[10px] font-mono">
-                      <span className="text-cc-muted">
-                        {lang === 'tr' ? 'Son Skorboard:' : 'Last Scoreboard:'}
-                      </span>
-                      <span className="text-[#10B981] font-bold">
-                        {lastOcrReading.homeTeam || 'H'} {lastOcrReading.homeScore ?? '-'} -{' '}
-                        {lastOcrReading.awayScore ?? '-'} {lastOcrReading.awayTeam || 'A'}
-                        {lastOcrReading.minute ? ` · ${lastOcrReading.minute}` : ''}
-                      </span>
-                    </div>
-                  )}
-
-                  {ocrError && (
-                    <p className="text-[10px] text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-[#5B2026] rounded px-2 py-1">
-                      {ocrError}
-                    </p>
-                  )}
-
-                  {/* Quick Highlight Jump Chips + 1-Click Highlight Reel Builder */}
-                  {project.markers.some((m) => m.kind === 'highlight' || Boolean(m.eventType)) && (
-                    <div className="space-y-1.5 pt-1">
-                      <p className="text-[10px] font-semibold text-cc-muted">
-                        {lang === 'tr'
-                          ? 'Yakalanan Highlight Aralıkları (-5sn / +15sn):'
-                          : 'Captured Highlight Ranges (-5s / +15s):'}
-                      </p>
-                      <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
-                        {project.markers
-                          .filter((m) => m.kind === 'highlight' || Boolean(m.eventType))
-                          .map((mk) => (
-                            <button
-                              key={mk.id}
-                              type="button"
-                              onClick={() => handleSeek(mk.time)}
-                              style={{ borderColor: mk.color || '#10B981' }}
-                              className="px-1.5 py-0.5 rounded bg-cc-subtle border text-[10px] font-mono text-cc-secondary hover:bg-cc-hover flex items-center gap-1"
-                            >
-                              <span
-                                style={{ backgroundColor: mk.color || '#10B981' }}
-                                className="w-1.5 h-1.5 rounded-full shrink-0"
-                              />
-                              <span>{mk.label}</span>
-                              <span className="text-cc-muted">
-                                {mk.endTime && mk.endTime > mk.time
-                                  ? `(${mk.time.toFixed(0)}s→${mk.endTime.toFixed(0)}s)`
-                                  : `(${mk.time.toFixed(1)}s)`}
-                              </span>
-                            </button>
-                          ))}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleBuildHighlightReelFromMarkers}
-                        className="w-full py-1.5 px-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-50 dark:bg-emerald-950/50 border border-[#10B981]/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-colors"
-                      >
-                        <Sparkles className="w-3.5 h-3.5" />
-                        {lang === 'tr'
-                          ? 'Özet Kurgusunu Oluştur (Highlight Reel)'
-                          : 'Build Highlight Reel on Timeline'}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
+              <DirectorOcrPanel
+                directorOverlayEnabled={directorOverlayEnabled}
+                directorSceneCuts={directorSceneCuts}
+                handleBuildHighlightReelFromMarkers={handleBuildHighlightReelFromMarkers}
+                handleDetectDirectorScenes={handleDetectDirectorScenes}
+                handleScanFullVideoScoreboardOcr={handleScanFullVideoScoreboardOcr}
+                handleSeek={handleSeek}
+                isScanningScenes={isScanningScenes}
+                lang={lang}
+                lastOcrReading={lastOcrReading}
+                lastOcrSigRef={lastOcrSigRef}
+                ocrConfig={ocrConfig}
+                ocrError={ocrError}
+                ocrProgress={ocrProgress}
+                ocrScanning={ocrScanning}
+                ocrStage={ocrStage}
+                project={project}
+                sceneScanProgress={sceneScanProgress}
+                setDirectorOverlayEnabled={setDirectorOverlayEnabled}
+                setDirectorPanelOpen={setDirectorPanelOpen}
+                setOcrConfig={setOcrConfig}
+              />
             )}
 
             {toast && (
@@ -9745,328 +8861,31 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           </div>
 
           {/* Precision Transport Bar with Compact Hover-Upward Option Popovers */}
-          <div className="h-11 px-3.5 border-t border-cc-border bg-cc-surface flex items-center justify-between gap-2.5 shrink-0 select-none overflow-visible relative z-30">
-            {/* Left: Timecode + Hover-Upward FPS Selector + Master Volume */}
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="font-mono text-xs font-medium tabular-nums text-cc-text">
-                {formatTimecode(currentTime, project.fps)}
-              </span>
-
-              {/* FPS Hover-Upward Popover */}
-              <div className="relative group/stage-fps">
-                <button
-                  type="button"
-                  onClick={() =>
-                    commitProject((prev) => ({ ...prev, fps: prev.fps === 30 ? 60 : 30 }))
-                  }
-                  className="flex items-center gap-1 text-[11px] font-mono tabular-nums text-cc-muted hover:text-cc-text px-1.5 py-0.5 rounded bg-cc-subtle border border-cc-border hover:border-cc-strong transition-colors"
-                >
-                  <span>{project.fps} fps</span>
-                  <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/stage-fps:text-amber-600 dark:text-amber-400 transition-colors" />
-                </button>
-                <div className="absolute bottom-full left-0 pb-1.5 hidden group-hover/stage-fps:block group-focus-within/stage-fps:block z-50">
-                  <div className="w-36 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1 space-y-0.5">
-                    <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
-                      {lang === 'tr' ? 'Kare Hızı (FPS)' : 'Frame Rate'}
-                    </div>
-                    {(
-                      [
-                        { fps: 24, descTr: 'Sinema', descEn: 'Cinema' },
-                        { fps: 25, descTr: 'Yayın PAL', descEn: 'PAL' },
-                        { fps: 30, descTr: 'Standart', descEn: 'Standard' },
-                        { fps: 60, descTr: 'Akıcı', descEn: 'Smooth' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.fps}
-                        type="button"
-                        onClick={() => commitProject((prev) => ({ ...prev, fps: opt.fps }))}
-                        className={`w-full flex items-center justify-between px-2 py-1 text-[11px] rounded transition-colors ${
-                          project.fps === opt.fps
-                            ? 'bg-cc-hover text-cc-text font-semibold'
-                            : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
-                        }`}
-                      >
-                        <span className="font-mono">{opt.fps} fps</span>
-                        <span className="flex items-center gap-1 text-[10px] text-cc-muted">
-                          {lang === 'tr' ? opt.descTr : opt.descEn}
-                          {project.fps === opt.fps && <Check className="w-3 h-3 text-amber-600 dark:text-amber-400" />}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Master Playback Volume Slider */}
-              <div className="flex items-center gap-1 pl-1">
-                <button
-                  type="button"
-                  onClick={() => handleChangeMasterVolume(masterVolume > 0 ? 0 : 1)}
-                  title={lang === 'tr' ? 'Ana ses seviyesi' : 'Master volume'}
-                  className="p-1 text-cc-muted hover:text-cc-text rounded"
-                >
-                  {masterVolume === 0 ? (
-                    <VolumeX className="w-3.5 h-3.5 text-[#E5484D]" />
-                  ) : (
-                    <Volume2 className="w-3.5 h-3.5" />
-                  )}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={masterVolume}
-                  onChange={(e) => handleChangeMasterVolume(parseFloat(e.target.value))}
-                  className="studio-slider w-14 h-1"
-                />
-              </div>
-            </div>
-
-            {/* Center: Transport Playback Controls */}
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => handleSeek(0)}
-                className="p-1.5 text-cc-muted hover:text-cc-text rounded hover:bg-cc-subtle transition-colors"
-              >
-                <SkipBack className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSeek(currentTimeRef.current - 1 / project.fps)}
-                className="p-1.5 text-cc-muted hover:text-cc-text rounded hover:bg-cc-subtle transition-colors"
-              >
-                <StepBack className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={togglePlayback}
-                className="mx-1 w-8 h-8 flex items-center justify-center rounded-full bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text shadow-xs transition-colors"
-              >
-                {isPlaying ? (
-                  <Pause className="w-3.5 h-3.5 fill-current" />
-                ) : (
-                  <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSeek(currentTimeRef.current + 1 / project.fps)}
-                className="p-1.5 text-cc-muted hover:text-cc-text rounded hover:bg-cc-subtle transition-colors"
-              >
-                <StepForward className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSeek(totalDuration)}
-                className="p-1.5 text-cc-muted hover:text-cc-text rounded hover:bg-cc-subtle transition-colors"
-              >
-                <SkipForward className="w-3.5 h-3.5" />
-              </button>
-              {playbackRate !== 1 && (
-                <span className="ml-1 text-[11px] font-mono tabular-nums text-amber-600 dark:text-amber-400">
-                  {playbackRate}×
-                </span>
-              )}
-            </div>
-
-            {/* Right: CC Toggle + HUD + Hover-Upward Aspect Ratios & View Options */}
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() =>
-                  commitProject((prev) => ({
-                    ...prev,
-                    captionStyle: {
-                      ...prev.captionStyle,
-                      showCaptions: prev.captionStyle.showCaptions === false ? true : false,
-                    },
-                  }))
-                }
-                title={lang === 'tr' ? 'Ekranda altyazıları göster / gizle (CC)' : 'Toggle captions (CC)'}
-                className={`flex items-center gap-1 px-1.5 py-1 text-[10px] font-mono font-bold rounded border transition-colors ${
-                  project.captionStyle.showCaptions !== false
-                    ? 'bg-cc-hover border-[#60A5FA] text-cc-accent-ink'
-                    : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text'
-                }`}
-              >
-                <Subtitles className="w-3 h-3" />
-                CC
-              </button>
-
-              {/* Director Overlay + Scoreboard OCR Panel Trigger in Transport Bar */}
-              <button
-                type="button"
-                onClick={() => setDirectorPanelOpen((v) => !v)}
-                title={
-                  lang === 'tr'
-                    ? 'Yönetmen Görünümü & Skorboard OCR Ayarları'
-                    : 'Director Overlay & Scoreboard OCR Settings'
-                }
-                className={`flex items-center gap-1 px-1.5 py-1 text-[10px] font-mono font-bold rounded border transition-colors ${
-                  directorOverlayEnabled || ocrConfig.enabled || directorPanelOpen
-                    ? 'bg-sky-50 dark:bg-sky-950/50 border-[#38BDF8] text-sky-700 dark:text-sky-300'
-                    : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text'
-                }`}
-              >
-                <Clapperboard className="w-3 h-3" />
-                {lang === 'tr' ? 'HUD' : 'DIR'}
-              </button>
-
-              {/* Hover-Upward Screen Aspect Ratio & Crop Selector */}
-              <div className="relative group/stage-aspect">
-                <button
-                  type="button"
-                  onClick={() => setCropOverlayOpen((v) => !v)}
-                  title={
-                    lang === 'tr'
-                      ? 'Ekran Ölçeği (Üzerine gelerek seçin · Tıkla: Kadraj Kutusu)'
-                      : 'Aspect Ratio (Hover to select · Click: Crop Overlay)'
-                  }
-                  className={`flex items-center gap-1 px-2 py-1 text-[10px] font-mono font-semibold rounded border transition-colors ${
-                    cropOverlayOpen
-                      ? 'bg-amber-50 dark:bg-amber-950/50 border-[#E5A93C] text-amber-700 dark:text-amber-300'
-                      : 'bg-cc-subtle border-cc-border text-cc-secondary hover:border-cc-strong'
-                  }`}
-                >
-                  <Crop className="w-3 h-3 text-amber-600 dark:text-amber-400" />
-                  <span>
-                    {project.aspectRatio === 'free'
-                      ? lang === 'tr'
-                        ? 'Serbest'
-                        : 'Free'
-                      : project.aspectRatio}
-                  </span>
-                  <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/stage-aspect:text-amber-600 dark:text-amber-400 transition-colors" />
-                </button>
-                <div className="absolute bottom-full right-0 pb-1.5 hidden group-hover/stage-aspect:block group-focus-within/stage-aspect:block z-50">
-                  <div className="w-48 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5">
-                    <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
-                      {lang === 'tr' ? 'Ekran Ölçeği' : 'Aspect Ratio'}
-                    </div>
-                    {(
-                      [
-                        { id: '16:9' as AspectRatio, labelTr: '16:9 Yatay', labelEn: '16:9 Landscape', box: 'w-4 h-2.5' },
-                        { id: '9:16' as AspectRatio, labelTr: '9:16 Dikey', labelEn: '9:16 Vertical', box: 'w-2.5 h-4' },
-                        { id: '4:5' as AspectRatio, labelTr: '4:5 Sosyal', labelEn: '4:5 Portrait', box: 'w-3 h-3.5' },
-                        { id: '1:1' as AspectRatio, labelTr: '1:1 Kare', labelEn: '1:1 Square', box: 'w-3 h-3' },
-                        { id: 'free' as AspectRatio, labelTr: 'Serbest', labelEn: 'Free', box: 'w-3.5 h-3 border-dashed' },
-                      ]
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => commitProject((prev) => ({ ...prev, aspectRatio: opt.id }))}
-                        className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 text-[11px] rounded transition-colors ${
-                          project.aspectRatio === opt.id
-                            ? 'bg-cc-hover text-cc-text font-semibold'
-                            : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2">
-                          <span className="w-4 flex items-center justify-center">
-                            <span
-                              className={`inline-block rounded-[2px] border ${opt.box} ${
-                                project.aspectRatio === opt.id
-                                  ? 'border-[#E5A93C] bg-[#E5A93C]/20'
-                                  : 'border-[#71717A]'
-                              }`}
-                            />
-                          </span>
-                          <span>{lang === 'tr' ? opt.labelTr : opt.labelEn}</span>
-                        </span>
-                        {project.aspectRatio === opt.id && (
-                          <Check className="w-3 h-3 text-amber-600 dark:text-amber-400" />
-                        )}
-                      </button>
-                    ))}
-                    <div className="my-1 border-t border-cc-border" />
-                    <button
-                      type="button"
-                      onClick={() => setCropOverlayOpen((v) => !v)}
-                      className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
-                        cropOverlayOpen
-                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
-                          : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <Crop className="w-3 h-3" />
-                        {lang === 'tr' ? 'Kadraj Kutusu (C)' : 'Crop Overlay (C)'}
-                      </span>
-                      <span className="text-[9px] font-mono">
-                        {cropOverlayOpen ? 'ON' : 'OFF'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Hover-Upward Preview View & Frame Capture Options */}
-              <div className="relative group/stage-view">
-                <button
-                  type="button"
-                  className={`flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded border transition-colors ${
-                    splitCompare || showSafeMargins
-                      ? 'bg-cc-hover border-[#E5A93C] text-amber-600 dark:text-amber-400'
-                      : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text hover:border-cc-strong'
-                  }`}
-                >
-                  <Frame className="w-3 h-3" />
-                  <span>{lang === 'tr' ? 'Görünüm' : 'View'}</span>
-                  <ChevronUp className="w-2.5 h-2.5 text-cc-muted group-hover/stage-view:text-amber-600 dark:text-amber-400 transition-colors" />
-                </button>
-                <div className="absolute bottom-full right-0 pb-1.5 hidden group-hover/stage-view:block group-focus-within/stage-view:block z-50">
-                  <div className="w-48 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-1.5 space-y-0.5">
-                    <div className="px-2 py-1 text-[9px] font-mono uppercase tracking-wider text-cc-muted">
-                      {lang === 'tr' ? 'Önizleme Seçenekleri' : 'Preview Options'}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setSplitCompare((v) => !v)}
-                      className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
-                        splitCompare
-                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
-                          : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <Columns2 className="w-3 h-3" />
-                        {t(lang, 'beforeAfter')}
-                      </span>
-                      <span className="text-[9px] font-mono text-cc-muted">\</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowSafeMargins((v) => !v)}
-                      className={`w-full flex items-center justify-between px-2 py-1.5 text-[11px] rounded transition-colors ${
-                        showSafeMargins
-                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-semibold'
-                          : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <Frame className="w-3 h-3" />
-                        {t(lang, 'safeMargins')}
-                      </span>
-                      {showSafeMargins && <Check className="w-3 h-3 text-amber-600 dark:text-amber-400" />}
-                    </button>
-                    <div className="my-1 border-t border-cc-border" />
-                    <button
-                      type="button"
-                      onClick={handleExportFramePng}
-                      className="w-full flex items-center gap-1.5 px-2 py-1.5 text-[11px] text-cc-secondary hover:bg-cc-subtle hover:text-cc-text rounded transition-colors"
-                    >
-                      <Camera className="w-3 h-3 text-sky-700 dark:text-sky-300" />
-                      {t(lang, 'exportFramePng')}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
+          <TransportBar
+            commitProject={commitProject}
+            cropOverlayOpen={cropOverlayOpen}
+            currentTime={currentTime}
+            currentTimeRef={currentTimeRef}
+            directorOverlayEnabled={directorOverlayEnabled}
+            directorPanelOpen={directorPanelOpen}
+            handleChangeMasterVolume={handleChangeMasterVolume}
+            handleExportFramePng={handleExportFramePng}
+            handleSeek={handleSeek}
+            isPlaying={isPlaying}
+            lang={lang}
+            masterVolume={masterVolume}
+            ocrConfig={ocrConfig}
+            playbackRate={playbackRate}
+            project={project}
+            setCropOverlayOpen={setCropOverlayOpen}
+            setDirectorPanelOpen={setDirectorPanelOpen}
+            setShowSafeMargins={setShowSafeMargins}
+            setSplitCompare={setSplitCompare}
+            showSafeMargins={showSafeMargins}
+            splitCompare={splitCompare}
+            togglePlayback={togglePlayback}
+            totalDuration={totalDuration}
+          />
         </section>
 
         {/* Right: CapCut Collapsible Inspector Drawer + Persistent Right Icon Rail */}
