@@ -51,6 +51,7 @@ import {
   ScoreboardOcrReading,
   ShortcutAction,
   SpeakerProfile,
+  FaceIndex,
   StudioSettings,
   TargetLangCode,
   TimelineClip,
@@ -147,6 +148,7 @@ import {
   scanVideoForFaceAndSpeakerTracking,
   thinFocalTrackToEditableKeyframes,
 } from './engine/faceTrackingEngine';
+import { applySpeakerFaceLinks, linkSpeakersToFaces } from './engine/faceIdentity';
 import {
   buildUnifiedDirectorCuts,
   computeRoiDelta,
@@ -202,6 +204,13 @@ import type { SpeechRecognitionLike } from './app/speechRecognition';
 
 // Helpers for AI-driven text / solid layer actions
 const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -300, center: 0, bottom: 300 };
+
+/** Matches diarized voices to on-screen people by lip movement and writes the links both ways. */
+function linkVoicesAndFaces(captions: CaptionWord[], speakers: SpeakerProfile[], faceIndex: FaceIndex) {
+  const links = linkSpeakersToFaces(captions, speakers, faceIndex);
+  const applied = applySpeakerFaceLinks(speakers, faceIndex, links);
+  return { ...applied, links: links.length };
+}
 
 function clampNum(v: unknown, min: number, max: number): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : undefined;
@@ -4427,7 +4436,7 @@ export default function App() {
           ? 'active_speaker'
           : projectRef.current.cropFrame.trackingMode);
 
-      setIsPlaying(false);
+      // The scan reads a hidden copy of the media, so playback can continue.
       setIsScanningFaceTrack(true);
       setFaceTrackProgress(0.05);
       setFaceTrackStage(
@@ -4446,14 +4455,21 @@ export default function App() {
           aspectRatio: projectRef.current.aspectRatio,
           preferGpu: settingsRef.current.computeDevice !== 'wasm',
           autoSplitWideDuo: projectRef.current.cropFrame.autoSplitWideDuo !== false,
+          lang,
           onProgress: (pct, stage) => {
             setFaceTrackProgress(pct);
             setFaceTrackStage(stage);
           },
         });
 
+        let linkedCount = 0;
         commitProject((prev) => ({
           ...prev,
+          ...(() => {
+            const linked = linkVoicesAndFaces(prev.captions, prev.speakers ?? [], result.faceIndex);
+            linkedCount = linked.links;
+            return { speakers: linked.speakers.length ? linked.speakers : prev.speakers, faceIndex: linked.faceIndex };
+          })(),
           cropFrame: {
             ...prev.cropFrame,
             fitMode: 'fill',
@@ -4472,10 +4488,12 @@ export default function App() {
           result.autoSplitFrames > 0 ? ` · ${result.autoSplitFrames} ikili Split keyframe` : '';
         const splitNoteEn =
           result.autoSplitFrames > 0 ? ` · ${result.autoSplitFrames} auto 2-Up Split keyframes` : '';
+        const peopleTr = ` · ${result.faceIndex.people.length} kişi${linkedCount ? `, ${linkedCount} ses eşleşti` : ''}`;
+        const peopleEn = ` · ${result.faceIndex.people.length} people${linkedCount ? `, ${linkedCount} voices matched` : ''}`;
         showToast(
           lang === 'tr'
-            ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}).`
-            : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}).`
+            ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}).`
+            : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}${peopleEn}).`
         );
       } catch (err: unknown) {
         showToast(
@@ -6796,11 +6814,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             fallbackUrl: target.asset?.url,
           }
         );
-        commitProject((prev) => ({
-          ...prev,
-          captions: res.words,
-          speakers: res.speakers,
-        }));
+        let linkedCount = 0;
+        commitProject((prev) => {
+          if (!prev.faceIndex) return { ...prev, captions: res.words, speakers: res.speakers };
+          const linked = linkVoicesAndFaces(res.words, res.speakers, prev.faceIndex);
+          linkedCount = linked.links;
+          return { ...prev, captions: res.words, speakers: linked.speakers, faceIndex: linked.faceIndex };
+        });
         const conf = typeof res.confidence === 'number' ? Math.round(res.confidence * 100) : null;
         const lowConf = conf !== null && conf < 25 && res.speakers.length > 1;
         const how =
@@ -6809,8 +6829,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             : lang === 'tr' ? 'basit ses özellikleri (model yüklenemedi)' : 'basic acoustic features (model unavailable)';
         const msg =
           lang === 'tr'
-            ? `${res.speakers.length} konuşmacı ayrıştırıldı (${how}${conf !== null ? `, ayrışma güveni %${conf}` : ''}).${lowConf ? ' Güven düşük: konuşmacı sayısını elle vermeyi deneyin.' : ''}`
-            : `Separated ${res.speakers.length} speaker(s) (${how}${conf !== null ? `, separation confidence ${conf}%` : ''}).${lowConf ? ' Low confidence: try giving the speaker count.' : ''}`;
+            ? `${res.speakers.length} konuşmacı ayrıştırıldı (${how}${conf !== null ? `, ayrışma güveni %${conf}` : ''}).${linkedCount ? ` ${linkedCount} ses ekrandaki yüzle eşleşti.` : ''}${lowConf ? ' Güven düşük: konuşmacı sayısını elle vermeyi deneyin.' : ''}`
+            : `Separated ${res.speakers.length} speaker(s) (${how}${conf !== null ? `, separation confidence ${conf}%` : ''}).${linkedCount ? ` ${linkedCount} voice(s) matched to faces.` : ''}${lowConf ? ' Low confidence: try giving the speaker count.' : ''}`;
         showToast(msg);
         return msg;
       } catch (err) {
@@ -9104,6 +9124,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           }}
           onClearCaptions={() => commitProject((prev) => ({ ...prev, captions: [] }))}
           speakers={project.speakers ?? []}
+          faceIndex={project.faceIndex}
           isDiarizing={isDiarizing}
           onRunDiarization={(count) => void handleDiarizeSpeakers(count)}
           onRenameSpeaker={handleRenameSpeaker}

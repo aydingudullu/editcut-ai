@@ -2,6 +2,7 @@
 // Everything here is pure (no React, no DOM) so it can be unit tested.
 import type {
   CaptionWord,
+  FacePerson,
   MagicAction,
   MediaAsset,
   ProjectState,
@@ -150,7 +151,16 @@ export function toolSearchTranscript(ctx: AgentContext, args: { query?: string; 
 
 export function toolFindMoments(
   ctx: AgentContext,
-  args: { kind?: string; query?: string; minDurationSec?: number; startSec?: number; endSec?: number }
+  args: {
+    kind?: string;
+    query?: string;
+    minDurationSec?: number;
+    startSec?: number;
+    endSec?: number;
+    speaker?: string;
+    person?: string;
+    speakingOnly?: boolean;
+  }
 ) {
   const from = typeof args.startSec === 'number' ? args.startSec : 0;
   const to = typeof args.endSec === 'number' ? args.endSec : Infinity;
@@ -227,8 +237,12 @@ export function toolFindMoments(
         ...(ctx.project.beatTimes.length === 0 ? { note: 'No beats detected yet (use edit_timeline cut_to_beat or analyse audio).' } : {}),
       };
     }
+    case 'speaker':
+      return findSpeakerMoments(ctx, args.speaker, from, to);
+    case 'face':
+      return findFaceMoments(ctx, args.person, !!args.speakingOnly, from, to, typeof args.minDurationSec === 'number' ? minDur : 0.5);
     default:
-      return { error: 'kind must be one of silence, speech, scene, marker, beat.' };
+      return { error: 'kind must be one of silence, speech, scene, marker, beat, speaker, face.' };
   }
 }
 
@@ -280,6 +294,7 @@ export function toolGetTimeline(ctx: AgentContext) {
     clips: clips.slice(0, 300).map(clipDetail),
     markers: p.markers.slice(0, 100).map((m) => ({ label: m.label, time: r2(m.time), kind: m.kind })),
     captions: { words: p.captions.length, translatedWords: p.translatedCaptions.length, show: p.captionStyle.showCaptions },
+    cast: describeCast(p),
   };
 }
 
@@ -320,6 +335,7 @@ export function buildTimelineBrief(ctx: AgentContext) {
     markers: p.markers.length,
     sceneAnalyses: ctx.scenes.length,
     beats: p.beatTimes.length,
+    ...((p.speakers?.length || p.faceIndex?.people.length) ? { cast: describeCast(p) } : {}),
   };
 }
 
@@ -400,6 +416,8 @@ export function describeToolCall(name: string, args: Record<string, unknown>, tr
         scene: ['Sahneler taranıyor', 'Scanning scenes'],
         marker: ['İşaretler taranıyor', 'Scanning markers'],
         beat: ['Vuruşlar okunuyor', 'Reading beats'],
+        speaker: [`Konuşmacının bölümleri bulunuyor${args.speaker ? `: ${String(args.speaker)}` : ''}`, 'Finding speaker turns'],
+        face: [`Yüzün göründüğü anlar bulunuyor${args.person ? `: ${String(args.person)}` : ''}`, 'Finding on-screen moments'],
       };
       const l = labels[String(args.kind)] ?? ['Anlar aranıyor', 'Finding moments'];
       return tr ? l[0] : l[1];
@@ -457,5 +475,132 @@ export function mergeSearchResults(
     matches: [...kwMatches, ...meaningMatches],
     ...(note ? { note } : {}),
     ...(keyword && 'error' in keyword && meaningMatches.length === 0 ? { error: keyword.error } : {}),
+  };
+}
+
+
+// ---------- speakers and on-screen people ----------
+
+function personLabel(p: FacePerson): string {
+  const where = p.position === 'left' ? 'left' : p.position === 'right' ? 'right' : 'centre';
+  return `${p.label} (${where})`;
+}
+
+/** Speakers and people, with their links, for the brief and the tools. */
+export function describeCast(project: ProjectState) {
+  const people = project.faceIndex?.people ?? [];
+  const speakers = (project.speakers ?? []).map((s) => {
+    const person = s.faceId ? people.find((p) => p.id === s.faceId) : undefined;
+    return { id: s.id, name: s.name, ...(person ? { face: personLabel(person), faceMatch: s.faceMatchConfidence } : {}) };
+  });
+  return {
+    speakers,
+    people: people.map((p) => ({
+      id: p.id,
+      label: p.label,
+      position: p.position,
+      screenTimeSec: p.screenTimeSec,
+      ...(p.speakerId ? { voice: (project.speakers ?? []).find((s) => s.id === p.speakerId)?.name ?? p.speakerId } : {}),
+    })),
+  };
+}
+
+function matchSpeaker(project: ProjectState, q: string | undefined) {
+  const list = project.speakers ?? [];
+  if (!q) return null;
+  const n = normalizeTr(q);
+  const people = project.faceIndex?.people ?? [];
+  return (
+    list.find((s) => s.id === q) ??
+    list.find((s) => normalizeTr(s.name) === n) ??
+    list.find((s) => normalizeTr(s.name).includes(n)) ??
+    // "the person on the left" -> the voice linked to that face
+    (() => {
+      const person = matchPerson(people, q);
+      return person?.speakerId ? list.find((s) => s.id === person.speakerId) ?? null : null;
+    })() ??
+    null
+  );
+}
+
+function matchPerson(people: FacePerson[], q: string | undefined): FacePerson | null {
+  if (!q) return null;
+  const n = normalizeTr(q);
+  const pos: FacePerson['position'] | null = /\b(sol|left)/.test(n) ? 'left' : /\b(sag|right)/.test(n) ? 'right' : /\b(orta|center|centre|middle)/.test(n) ? 'center' : null;
+  return (
+    people.find((p) => p.id === q) ??
+    people.find((p) => normalizeTr(p.label) === n) ??
+    (pos ? people.filter((p) => p.position === pos).sort((a, b) => b.screenTimeSec - a.screenTimeSec)[0] : undefined) ??
+    null
+  );
+}
+
+function findSpeakerMoments(ctx: AgentContext, speakerQ: string | undefined, from: number, to: number) {
+  const p = ctx.project;
+  const speakers = p.speakers ?? [];
+  if (speakers.length === 0)
+    return { kind: 'speaker', count: 0, note: 'No speakers yet. Run edit_timeline detect_speakers first (needs a transcript).' };
+  const spk = matchSpeaker(p, speakerQ);
+  if (!spk) return { kind: 'speaker', error: `Unknown speaker "${speakerQ ?? ''}".`, ...describeCast(p) };
+  const words = spokenWords(p.captions).filter((w) => w.speakerId === spk.id);
+  const ranges: Array<{ start: number; end: number; duration: number; text: string }> = [];
+  let cur: { start: number; end: number; words: string[] } | null = null;
+  for (const w of words) {
+    if (cur && w.startTime - cur.end <= 1.0) {
+      cur.end = w.endTime;
+      cur.words.push(w.text);
+    } else {
+      if (cur) ranges.push({ start: r2(cur.start), end: r2(cur.end), duration: r2(cur.end - cur.start), text: cur.words.join(' ').slice(0, 160) });
+      cur = { start: w.startTime, end: w.endTime, words: [w.text] };
+    }
+  }
+  if (cur) ranges.push({ start: r2(cur.start), end: r2(cur.end), duration: r2(cur.end - cur.start), text: cur.words.join(' ').slice(0, 160) });
+  const list = ranges.filter((r) => r.end >= from && r.start <= to).slice(0, 200);
+  const person = spk.faceId ? p.faceIndex?.people.find((x) => x.id === spk.faceId) : undefined;
+  return {
+    kind: 'speaker',
+    speaker: spk.name,
+    speakerId: spk.id,
+    ...(person ? { face: personLabel(person) } : {}),
+    count: list.length,
+    totalSec: r2(list.reduce((s, x) => s + x.duration, 0)),
+    ranges: list,
+  };
+}
+
+function findFaceMoments(ctx: AgentContext, personQ: string | undefined, speakingOnly: boolean, from: number, to: number, minDur: number) {
+  const idx = ctx.project.faceIndex;
+  if (!idx || idx.people.length === 0)
+    return { kind: 'face', count: 0, note: 'No face scan yet. The user can run face tracking (Yüz Takibi) on the video first.' };
+  const anyone = !personQ || /^(any|herkes|biri|anyone|someone)$/i.test(personQ.trim());
+  const person = anyone ? null : matchPerson(idx.people, personQ);
+  if (!anyone && !person) return { kind: 'face', error: `Unknown person "${personQ}".`, ...describeCast(ctx.project) };
+  const step = idx.stepSec || 0.3;
+  const hit = (s: (typeof idx.samples)[number]) =>
+    s.faces.some((f) => (anyone || f.p === person!.id) && (!speakingOnly || f.mouth >= 0.3));
+  const ranges: Array<{ start: number; end: number; duration: number }> = [];
+  let start = -1;
+  let last = -1;
+  for (const s of idx.samples) {
+    if (s.t < from - step || s.t > to + step) continue;
+    if (hit(s)) {
+      if (start < 0 || s.t - last > step * 2.5) {
+        if (start >= 0) ranges.push({ start: r2(start), end: r2(last + step / 2), duration: r2(last + step / 2 - start) });
+        start = Math.max(0, s.t - step / 2);
+      }
+      last = s.t;
+    }
+  }
+  if (start >= 0) ranges.push({ start: r2(start), end: r2(last + step / 2), duration: r2(last + step / 2 - start) });
+  const list = ranges.filter((r) => r.duration >= minDur).slice(0, 200);
+  return {
+    kind: 'face',
+    person: person ? personLabel(person) : 'anyone',
+    ...(person?.speakerId ? { voice: (ctx.project.speakers ?? []).find((s) => s.id === person.speakerId)?.name } : {}),
+    speakingOnly,
+    count: list.length,
+    totalSec: r2(list.reduce((s, x) => s + x.duration, 0)),
+    ranges: list,
+    note: `Sampled every ${r2(step)}s; edges are approximate.`,
   };
 }

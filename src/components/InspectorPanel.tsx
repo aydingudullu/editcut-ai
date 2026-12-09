@@ -70,6 +70,7 @@ import {
   SceneTextMode,
   SMOOTHING_PRESET_PARAMS,
   SpeakerProfile,
+  FaceIndex,
   SpeedRampPreset,
   TargetLangCode,
   TimelineClip,
@@ -170,6 +171,8 @@ interface InspectorPanelProps {
   onClearCaptions: () => void;
   // Harfiyen Speakers, Number Rules, Retake Cleaner, SRT/VTT, Logo Overlay
   speakers: SpeakerProfile[];
+  /** People found by the face scan, to show which face a voice belongs to. */
+  faceIndex?: FaceIndex;
   isDiarizing: boolean;
   onRunDiarization: (speakerCount: number) => void;
   onRenameSpeaker: (speakerId: string, name: string) => void;
@@ -521,6 +524,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onAddWord,
   onClearCaptions,
   speakers,
+  faceIndex,
   isDiarizing,
   onRunDiarization,
   onRenameSpeaker,
@@ -762,6 +766,28 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onChange={(e) => onRenameSpeaker(spk.id, e.target.value)}
             className="flex-1 min-w-0 bg-cc-canvas border border-cc-strong rounded px-1.5 py-0.5 text-[11px] font-medium text-cc-text focus:outline-none focus:border-[#E5A93C]"
           />
+          {(() => {
+            const person = spk.faceId ? faceIndex?.people.find((p) => p.id === spk.faceId) : undefined;
+            if (!person) return null;
+            const where =
+              lang === 'tr'
+                ? person.position === 'left' ? 'solda' : person.position === 'right' ? 'sağda' : 'ortada'
+                : person.position;
+            return (
+              <span
+                data-testid="speaker-face-link"
+                title={
+                  lang === 'tr'
+                    ? `Dudak hareketiyle eşleşti (güven %${Math.round((spk.faceMatchConfidence ?? 0) * 100)})`
+                    : `Matched by lip movement (confidence ${Math.round((spk.faceMatchConfidence ?? 0) * 100)}%)`
+                }
+                className="flex items-center gap-1 text-[9px] px-1 py-0.5 rounded border border-cc-border text-cc-secondary shrink-0"
+              >
+                {person.thumbnail && <img src={person.thumbnail} alt="" className="w-4 h-4 rounded-sm object-cover" />}
+                {person.label} · {where}
+              </span>
+            );
+          })()}
           {spk.cloneRefAudioBase64 && (
             <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-[#2FB37E]/50 text-emerald-700 dark:text-emerald-300 shrink-0">
               {lang === 'tr' ? 'Klon' : 'Clone'}

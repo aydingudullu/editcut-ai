@@ -43,6 +43,39 @@ export interface SpeakerProfile {
   dubEmotion?: string;
   cloneRefAudioBase64?: string;
   cloneRefAudioName?: string;
+  /** Person on screen matched to this voice by lip movement (FaceIndex person id). */
+  faceId?: string;
+  /** 0..1 confidence of the voice-to-face match. */
+  faceMatchConfidence?: number;
+}
+
+/** A recurring on-screen person found by the face scan, identified across shots. */
+export interface FacePerson {
+  id: string; // 'face_1', ...
+  label: string; // 'Kişi 1'
+  /** Typical horizontal place in frame. */
+  position: 'left' | 'center' | 'right';
+  /** Seconds visible on the timeline (sampled). */
+  screenTimeSec: number;
+  /** Small JPEG data URL of the clearest crop. */
+  thumbnail?: string;
+  /** Linked voice (SpeakerProfile id). */
+  speakerId?: string;
+}
+
+/** One sampled frame of the face scan: who is visible, where, and how much the mouth moves. */
+export interface FaceSample {
+  t: number; // timeline seconds
+  faces: Array<{ p: string; x: number; y: number; w: number; h: number; mouth: number }>;
+}
+
+export interface FaceIndex {
+  people: FacePerson[];
+  samples: FaceSample[];
+  stepSec: number;
+  scannedAt: number;
+  /** How identities were matched across shots. */
+  identityMethod: 'appearance+geometry' | 'geometry' | 'per-shot';
 }
 
 export type ClipKind = 'video' | 'audio' | 'image' | 'text' | 'solid';
@@ -720,6 +753,8 @@ export interface ProjectState {
   captions: CaptionWord[];
   translatedCaptions: CaptionWord[];
   speakers?: SpeakerProfile[];
+  /** People found by the face scan (identity across shots, voice links). */
+  faceIndex?: FaceIndex;
   logoOverlay?: LogoOverlayConfig;
   captionStyle: CaptionStyle;
   customFonts: string[];

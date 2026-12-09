@@ -96,11 +96,14 @@ export function buildAgentTools(allowedActionTypes: Set<string>): ToolDef[] {
     {
       name: 'find_moments',
       description:
-        'Find time ranges by kind: "silence" (pauses between spoken words), "speech" (continuous speech segments), "scene" (visual scene analyses, filter with query), "marker" (timeline markers and detected highlights such as goals), "beat" (music beat times).',
+        'Find time ranges by kind: "silence" (pauses between spoken words), "speech" (continuous speech segments), "scene" (visual scene analyses, filter with query), "marker" (timeline markers and detected highlights such as goals), "beat" (music beat times), "speaker" (when one voice talks; give speaker as name, id, or a place like "left" to use the voice linked to that face), "face" (when a person is on screen; give person as id, label, "left"/"right"/"center", or omit for anyone; speakingOnly=true keeps moments where their mouth moves). get_timeline lists the known speakers and people under cast.',
       parameters: {
         type: 'object',
         properties: {
-          kind: { type: 'string', enum: ['silence', 'speech', 'scene', 'marker', 'beat'] },
+          kind: { type: 'string', enum: ['silence', 'speech', 'scene', 'marker', 'beat', 'speaker', 'face'] },
+          speaker: { type: 'string', description: 'For kind "speaker": speaker name or id (e.g. "Konuşmacı 1"), or a face place ("soldaki").' },
+          person: { type: 'string', description: 'For kind "face": person id/label (e.g. "Kişi 1") or place ("left", "sağdaki").' },
+          speakingOnly: { type: 'boolean', description: 'For kind "face": only moments where that person is talking.' },
           query: { type: 'string', description: 'Optional text filter (scene tags/summary, marker labels).' },
           minDurationSec: { type: 'number', description: 'Minimum length for silence/speech ranges (default 0.8).' },
           startSec: { type: 'number' },
@@ -131,6 +134,7 @@ How to work:
 - If something needs a transcript and none exists, run ${EDIT_TOOL} with transcribe_media first; never ask the user to paste text.
 - "Bunu", "onu", "son eklediğin" refer to earlier turns; "[applied actions]" notes in history show what was done before.
 - Text: add_text_layer for new text, update_text_layer to change existing text. Colored backgrounds: add_solid_layer / update_solid_layer.
+- People: "Konuşmacı 1", "soldaki kişi", "konuğun konuştuğu yerler" → find_moments kind "speaker" (voice) or "face" (on screen). If there are no speakers yet, run ${EDIT_TOOL} detect_speakers first; if there is no face scan, tell the user to run face tracking.
 - Football match highlights ("maç özeti", "golleri kes") use assemble_match_highlights; trailers, recaps, reels, montages, documentaries and promos use assemble_auto_edit. Only rebuild the whole timeline when the user asks for a full edit.
 - Never invent clip ids. If the timeline and media pool are empty, tell the user what to add first.
 - Keep tool use efficient: at most a few read calls before editing.

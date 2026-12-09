@@ -230,3 +230,57 @@ describe('runAgentStep', () => {
     expect((r.toolCalls[0].args.actions as Array<{ type: string }>)[0].type).toBe('transcribe_media');
   });
 });
+
+describe('find_moments speaker and face', () => {
+  const speakers = [
+    { id: 'spk_1', name: 'Konuşmacı 1', color: '#fff', faceId: 'face_1', faceMatchConfidence: 0.8 },
+    { id: 'spk_2', name: 'Konuşmacı 2', color: '#000' },
+  ];
+  const faceIndex = {
+    people: [
+      { id: 'face_1', label: 'Kişi 1', position: 'left' as const, screenTimeSec: 6, speakerId: 'spk_1' },
+      { id: 'face_2', label: 'Kişi 2', position: 'right' as const, screenTimeSec: 3 },
+    ],
+    samples: [0, 0.5, 1, 1.5, 2, 6, 6.5, 7].map((t) => ({
+      t,
+      faces: [
+        { p: 'face_1', x: 0.1, y: 0.2, w: 0.2, h: 0.3, mouth: t < 3 ? 0.6 : 0.1 },
+        ...(t > 5 ? [{ p: 'face_2', x: 0.7, y: 0.2, w: 0.2, h: 0.3, mouth: 0.5 }] : []),
+      ],
+    })),
+    stepSec: 0.5,
+    scannedAt: 0,
+    identityMethod: 'appearance+geometry' as const,
+  };
+  const caps = [
+    w('Selam', 0, 0.5, 'spk_1'),
+    w('nasılsın', 0.6, 1.2, 'spk_1'),
+    w('İyiyim', 2, 2.5, 'spk_2'),
+    w('teşekkürler', 5, 5.6, 'spk_1'),
+  ];
+  const ctx = () => ctxWith({ captions: caps, speakers, faceIndex });
+
+  it('finds a speaker by name and by the face place', () => {
+    const r = toolFindMoments(ctx(), { kind: 'speaker', speaker: 'konusmaci 1' }) as any;
+    expect(r.speakerId).toBe('spk_1');
+    expect(r.ranges.map((x: any) => [x.start, x.end])).toEqual([[0, 1.2], [5, 5.6]]);
+    expect(r.face).toContain('left');
+    const byPlace = toolFindMoments(ctx(), { kind: 'speaker', speaker: 'soldaki' }) as any;
+    expect(byPlace.speakerId).toBe('spk_1');
+  });
+
+  it('finds when a person is on screen, and when they talk', () => {
+    const all = toolFindMoments(ctx(), { kind: 'face', person: 'sağdaki' }) as any;
+    expect(all.count).toBe(1);
+    expect(all.ranges[0].start).toBeCloseTo(5.75);
+    const talking = toolFindMoments(ctx(), { kind: 'face', person: 'Kişi 1', speakingOnly: true }) as any;
+    expect(talking.ranges).toEqual([{ start: 0, end: 2.25, duration: 2.25 }]);
+  });
+
+  it('explains what is missing', () => {
+    const none = toolFindMoments(ctxWith({ captions: caps }), { kind: 'face' }) as any;
+    expect(none.note).toMatch(/face scan/);
+    const noSpk = toolFindMoments(ctxWith({ captions: caps }), { kind: 'speaker', speaker: 'x' }) as any;
+    expect(noSpk.note).toMatch(/detect_speakers/);
+  });
+});

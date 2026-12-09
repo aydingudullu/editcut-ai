@@ -1,4 +1,4 @@
-import type { FaceDetector, FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import type { FaceDetector, FaceLandmarker, FilesetResolver, ImageEmbedder } from '@mediapipe/tasks-vision';
 
 // MediaPipe (~150 KB JS) is only needed when a face-tracking scan runs, so it is
 // loaded on demand instead of being part of the initial bundle.
@@ -21,6 +21,7 @@ import {
   CaptionWord,
   CropFrame,
   DetectedFaceBox,
+  FaceIndex,
   MediaAsset,
   SMOOTHING_PRESET_PARAMS,
   SmartFramingMode,
@@ -28,6 +29,7 @@ import {
   VerticalLayoutPreset,
 } from '../types/studio';
 import { computeSpeedRampTime } from './compositor';
+import { buildFaceIndex, clusterFaceTracks, FaceTrackSummary, landmarkGeometry, RawTrackSample } from './faceIdentity';
 
 export interface EvaluatedCropFocal {
   focalX: number;
@@ -398,6 +400,8 @@ interface RawFaceRect {
   jawBlendshape?: number; // 0..1 ARKit jawOpen + lip articulation blendshapes
   confidence: number;
   fromLandmarker?: boolean;
+  /** Shape descriptor for identity across shots (FaceLandmarker only). */
+  geometry?: number[];
 }
 
 interface BrowserFaceDetector {
@@ -410,10 +414,92 @@ interface BrowserFaceDetector {
 const MEDIAPIPE_WASM_ROOT = '/mediapipe/wasm';
 const BLAZEFACE_MODEL_URL = '/mediapipe/models/blaze_face_short_range.tflite';
 const FACE_LANDMARKER_MODEL_URL = '/mediapipe/models/face_landmarker.task';
+const IMAGE_EMBEDDER_MODEL_URL = '/mediapipe/models/mobilenet_v3_small_embedder.tflite';
 
 let cachedVisionWasmPromise: ReturnType<typeof FilesetResolver.forVisionTasks> | null = null;
 let cachedMediaPipeDetector: { detector: FaceDetector; delegate: 'GPU' | 'CPU' } | null = null;
 let cachedFaceLandmarker: { landmarker: FaceLandmarker; delegate: 'GPU' | 'CPU' } | null = null;
+let cachedImageEmbedder: ImageEmbedder | null = null;
+
+/** Appearance embedder for face crops (identity across shots). Null if it cannot load. */
+async function getMediaPipeImageEmbedder(): Promise<ImageEmbedder | null> {
+  if (cachedImageEmbedder) return cachedImageEmbedder;
+  return withSuppressedTfliteInfoLogs(async () => {
+    try {
+      const vision = await getVisionWasm();
+      const { ImageEmbedder } = await loadMediaPipeVision();
+      cachedImageEmbedder = await ImageEmbedder.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: IMAGE_EMBEDDER_MODEL_URL, delegate: 'CPU' },
+        runningMode: 'IMAGE',
+        l2Normalize: true,
+        quantize: false,
+      });
+      return cachedImageEmbedder;
+    } catch {
+      return null;
+    }
+  });
+}
+
+/**
+ * A private, hidden copy of the media for scanning, so the scan never seeks the
+ * preview the user is watching. Falls back to null if the copy cannot load.
+ */
+async function openScanVideo(src: string, crossOrigin: string | null): Promise<HTMLVideoElement | null> {
+  if (!src) return null;
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'auto';
+  if (crossOrigin) v.crossOrigin = crossOrigin;
+  v.src = src;
+  const ok = await new Promise<boolean>((resolve) => {
+    const done = (r: boolean) => {
+      v.removeEventListener('loadeddata', onOk);
+      v.removeEventListener('error', onErr);
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const onOk = () => done(true);
+    const onErr = () => done(false);
+    const timer = setTimeout(() => done(v.readyState >= 2), 8000);
+    v.addEventListener('loadeddata', onOk);
+    v.addEventListener('error', onErr);
+    v.load();
+  });
+  if (!ok) {
+    v.removeAttribute('src');
+    v.load();
+    return null;
+  }
+  return v;
+}
+
+function closeScanVideo(v: HTMLVideoElement) {
+  try {
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+  } catch {
+    // ignore
+  }
+}
+
+async function seekVideo(v: HTMLVideoElement, time: number, timeoutMs: number): Promise<void> {
+  if (Math.abs(v.currentTime - time) <= 0.02 && v.readyState >= 2) return;
+  await new Promise<void>((resolve) => {
+    const onSeeked = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      v.removeEventListener('seeked', onSeeked);
+      resolve();
+    }, timeoutMs);
+    v.addEventListener('seeked', onSeeked, { once: true });
+    v.currentTime = time;
+  });
+}
 
 // TensorFlow Lite / MediaPipe WASM writes C++ INFO/WARNING lines to stderr, which Emscripten
 // prints via console.error. Intercept only those known benign diagnostic lines while preserving real errors.
@@ -868,6 +954,7 @@ function detectWithFaceLandmarker(
   landmarker: FaceLandmarker,
   canvas: HTMLCanvasElement
 ): RawFaceRect[] {
+  const aspect = canvas.width / Math.max(1, canvas.height);
   const res = landmarker.detect(canvas);
   const landmarksList = res.faceLandmarks || [];
   const blendshapesList = res.faceBlendshapes || [];
@@ -945,6 +1032,7 @@ function detectWithFaceLandmarker(
       jawBlendshape: jawBlend,
       confidence: 0.96,
       fromLandmarker: true,
+      geometry: landmarkGeometry(lms, aspect) ?? undefined,
     });
   }
 
@@ -982,6 +1070,7 @@ export interface FaceTrackingScanParams {
   preferGpu?: boolean;
   autoSplitWideDuo?: boolean;
   onProgress?: (progress: number, statusLabel: string) => void;
+  lang?: 'tr' | 'en';
 }
 
 export interface FaceTrackingScanResult {
@@ -992,6 +1081,10 @@ export interface FaceTrackingScanResult {
   maxSimultaneousFaces: number;
   autoSplitFrames: number;
   engineLabel: string;
+  /** People found, identified across shots, with per-frame positions and mouth movement. */
+  faceIndex: FaceIndex;
+  /** True when the scan used a hidden copy of the media (the preview was left alone). */
+  usedHiddenScanVideo: boolean;
 }
 
 export async function scanVideoForFaceAndSpeakerTracking(
@@ -1009,6 +1102,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     preferGpu = true,
     autoSplitWideDuo = true,
     onProgress,
+    lang = 'tr',
   } = params;
 
   const resolvedSmooth = resolveCameraSmoothingParams(smoothing, smoothingParams);
@@ -1069,14 +1163,38 @@ export async function scanVideoForFaceAndSpeakerTracking(
       ? `MediaPipe BlazeFace (${mp.delegate})`
       : 'Tarayıcı FaceDetector';
 
-  // Save & restore live video element times after scanning
+  // Scan a hidden copy of each video so the preview is never seeked or frozen.
+  // If a copy cannot load, fall back to the live element and restore its time afterwards.
+  const scanVideos = new Map<string, HTMLVideoElement>();
+  const ownedScanVideos: HTMLVideoElement[] = [];
   const savedVideoTimes = new Map<HTMLVideoElement, number>();
-  v1Clips.forEach((c) => {
+  for (const c of v1Clips) {
+    if (scanVideos.has(c.assetId)) continue;
     const el = mediaElements.get(c.assetId);
-    if (el instanceof HTMLVideoElement && !savedVideoTimes.has(el)) {
+    if (!(el instanceof HTMLVideoElement)) continue;
+    const asset = assets.get(c.assetId);
+    const hidden = await openScanVideo(el.currentSrc || el.src || asset?.url || '', el.crossOrigin);
+    if (hidden) {
+      scanVideos.set(c.assetId, hidden);
+      ownedScanVideos.push(hidden);
+    } else {
+      scanVideos.set(c.assetId, el);
       savedVideoTimes.set(el, el.currentTime);
     }
-  });
+  }
+  const usedHiddenScanVideo = ownedScanVideos.length > 0 && savedVideoTimes.size === 0;
+
+  // Identity across shots: appearance embedding of face crops (+ landmark shape).
+  const imageEmbedder = await getMediaPipeImageEmbedder();
+  const cropCanvas = document.createElement('canvas');
+  cropCanvas.width = 112;
+  cropCanvas.height = 112;
+  const cropCtx = cropCanvas.getContext('2d');
+  const trackInfo = new Map<
+    number,
+    { frames: number[]; geoSum: number[] | null; geoN: number; app: number[][]; lastEmbedFrame: number; bestArea: number; thumb?: string }
+  >();
+  const rawTrackSamples: RawTrackSample[] = [];
 
   // =========================================================================
   // PASS 1: Scan frames, detect faces, associate persistent tracklets per shot
@@ -1116,7 +1234,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
 
       const asset = assets.get(clip.assetId);
       if (!asset) continue;
-      const mediaEl = mediaElements.get(asset.id);
+      const mediaEl = scanVideos.get(asset.id) ?? mediaElements.get(asset.id);
       if (!mediaEl) continue;
 
       if (mediaEl instanceof HTMLVideoElement) {
@@ -1133,17 +1251,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
           Math.max(0, targetSrc)
         );
 
-        if (Math.abs(mediaEl.currentTime - clampedSrc) > 0.02) {
-          mediaEl.currentTime = clampedSrc;
-          await new Promise<void>((resolve) => {
-            const onSeeked = () => {
-              mediaEl.removeEventListener('seeked', onSeeked);
-              resolve();
-            };
-            mediaEl.addEventListener('seeked', onSeeked, { once: true });
-            window.setTimeout(resolve, 160);
-          });
-        }
+        // A hidden copy can wait for the real frame; the live element keeps the old short wait.
+        await seekVideo(mediaEl, clampedSrc, savedVideoTimes.has(mediaEl) ? 160 : 1500);
 
         ctx.clearRect(0, 0, scanW, scanH);
         try {
@@ -1371,6 +1480,47 @@ export async function scanVideoForFaceAndSpeakerTracking(
             ? clamp(lipArticulation * audioGate * 0.84 + sizeProminence * 0.16, 0.04, 1)
             : clamp(sizeProminence * 0.72 + f.confidence * 0.28, 0.1, 1);
 
+        // Identity data for this track: frames seen, mouth movement, shape and appearance.
+        const info =
+          trackInfo.get(tracklet.trackId) ??
+          { frames: [], geoSum: null, geoN: 0, app: [], lastEmbedFrame: -99, bestArea: 0 };
+        trackInfo.set(tracklet.trackId, info);
+        info.frames.push(frames.length);
+        if (f.geometry) {
+          if (!info.geoSum) info.geoSum = new Array<number>(f.geometry.length).fill(0);
+          f.geometry.forEach((g, gi) => (info.geoSum![gi] += g));
+          info.geoN++;
+        }
+        const area = f.w * f.h;
+        const faceUsable = f.w * scanW >= 28 && f.h * scanH >= 28;
+        if (cropCtx && faceUsable && (area > info.bestArea * 1.15 || (info.app.length < 3 && frames.length - info.lastEmbedFrame >= 3))) {
+          // Square crop around the face with a little margin.
+          const side = Math.max(f.w * scanW, f.h * scanH) * 1.25;
+          const sx = clamp((f.x + f.w / 2) * scanW - side / 2, 0, scanW - side);
+          const sy = clamp((f.y + f.h / 2) * scanH - side / 2, 0, scanH - side);
+          cropCtx.drawImage(offCanvas, sx, sy, side, side, 0, 0, 112, 112);
+          if (imageEmbedder && info.app.length < 3 && frames.length - info.lastEmbedFrame >= 3) {
+            try {
+              const emb = withSuppressedTfliteInfoLogsSync(() => imageEmbedder.embed(cropCanvas)).embeddings[0]?.floatEmbedding;
+              if (emb?.length) {
+                info.app.push(emb);
+                info.lastEmbedFrame = frames.length;
+              }
+            } catch {
+              // skip this crop
+            }
+          }
+          if (area > info.bestArea) {
+            info.bestArea = area;
+            try {
+              info.thumb = cropCanvas.toDataURL('image/jpeg', 0.7);
+            } catch {
+              // tainted canvas: no thumbnail
+            }
+          }
+        }
+        rawTrackSamples.push({ t: tSec, trackId: tracklet.trackId, x: f.x, y: f.y, w: f.w, h: f.h, mouth: lipArticulation });
+
         observations.push({
           trackId: tracklet.trackId,
           cx,
@@ -1423,7 +1573,33 @@ export async function scanVideoForFaceAndSpeakerTracking(
         // Ignore seek errors
       }
     });
+    ownedScanVideos.forEach(closeScanVideo);
   }
+
+  // Identity across shots: group tracks into people.
+  const summaries: FaceTrackSummary[] = [];
+  trackInfo.forEach((info, trackId) => {
+    const appearance =
+      info.app.length > 0
+        ? info.app[0].map((_, d) => info.app.reduce((sum, v) => sum + v[d], 0) / info.app.length)
+        : undefined;
+    const geometry = info.geoSum && info.geoN > 0 ? info.geoSum.map((g) => g / info.geoN) : undefined;
+    summaries.push({ trackId, frames: info.frames, appearance, geometry });
+  });
+  const personOfTrack = clusterFaceTracks(summaries);
+  const trackPerson = new Map<number, number>(summaries.map((t, i) => [t.trackId, personOfTrack[i]]));
+  const thumbs = new Map<number, string>();
+  trackInfo.forEach((info, id) => info.thumb && thumbs.set(id, info.thumb));
+  const anyAppearance = summaries.some((t) => t.appearance);
+  const anyGeometry = summaries.some((t) => t.geometry);
+  const faceIndex = buildFaceIndex(
+    rawTrackSamples,
+    trackPerson,
+    stepSec,
+    anyAppearance ? 'appearance+geometry' : anyGeometry ? 'geometry' : 'per-shot',
+    lang,
+    thumbs
+  );
 
   // =========================================================================
   // PASS 2: Global Anti-Flip-Flop Active-Speaker State Machine (Per Shot)
@@ -1852,5 +2028,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     maxSimultaneousFaces,
     autoSplitFrames,
     engineLabel,
+    faceIndex,
+    usedHiddenScanVideo,
   };
 }
