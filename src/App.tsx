@@ -203,6 +203,7 @@ import {
 import { MediaHarfiyenPanel } from './components/MediaHarfiyenPanel';
 import { CapCutLeftWorkspace } from './components/CapCutLeftWorkspace';
 import { PromptEditHistoryItem } from './components/PromptEditDrawer';
+import { ChatEditPanel } from './components/ChatEditPanel';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
 import { ExportModal, MagicModal } from './components/StudioModals';
@@ -350,6 +351,53 @@ interface SpeechRecognitionLike {
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+}
+
+// Helpers for AI-driven text / solid layer actions
+const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -300, center: 0, bottom: 300 };
+
+function clampNum(v: unknown, min: number, max: number): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : undefined;
+}
+
+function safeColor(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const c = v.trim();
+  if (/^#[0-9a-f]{3,8}$/i.test(c) || /^rgba?\([\d\s.,%]+\)$/i.test(c) || c === 'transparent') return c;
+  return undefined;
+}
+
+// Pick an overlay video track that is free in [start, start+dur); add a new top track if none is.
+function allocOverlayTrack(next: ProjectState, start: number, dur: number): string {
+  const end = start + dur;
+  const overlays = next.tracks.filter((tr) => tr.type === 'video' && tr.id !== 'V1' && !tr.locked).reverse();
+  for (const tr of overlays) {
+    const busy = next.clips.some(
+      (c) => c.trackId === tr.id && c.startTime < end - 0.001 && c.startTime + c.duration > start + 0.001
+    );
+    if (!busy) return tr.id;
+  }
+  const videoCount = next.tracks.filter((tr) => tr.type === 'video').length;
+  let num = videoCount + 1;
+  while (next.tracks.some((tr) => tr.id === `V${num}`)) num += 1;
+  const track: TimelineTrack = {
+    id: `V${num}`,
+    name: `Video ${num}`,
+    type: 'video',
+    muted: false,
+    solo: false,
+    locked: false,
+    volume: 1,
+    pan: 0,
+  };
+  next.tracks = [track, ...next.tracks];
+  return track.id;
+}
+
+let layerIdSeq = 0;
+function newLayerId(kind: 'txt' | 'sol'): string {
+  layerIdSeq += 1;
+  return `clip_${kind}_m_${Date.now()}_${layerIdSeq}`;
 }
 
 export default function App() {
@@ -3969,82 +4017,142 @@ export default function App() {
                   },
                 ];
               }
-            } else if (act.type === 'add_text_layer') {
-              const atTime =
-                typeof act.timeSec === 'number' && Number.isFinite(act.timeSec)
-                  ? Math.max(0, act.timeSec)
-                  : currentTimeRef.current;
-              const dur =
-                typeof act.durationSec === 'number' && Number.isFinite(act.durationSec)
-                  ? Math.max(0.8, Math.min(30, act.durationSec))
-                  : 3.5;
-              next.clips.push({
-                id: `clip_txt_m_${Date.now()}`,
-                assetId: '',
-                trackId: 'V2',
-                name: act.textContent || 'Başlık',
-                type: 'text',
-                startTime: Number(atTime.toFixed(2)),
-                duration: dur,
-                sourceOffset: 0,
-                sourceDuration: 30,
-                color: { ...DEFAULT_COLOR_GRADE },
-                speed: 1,
-                speedRamp: 'constant',
-                transform: { ...DEFAULT_TRANSFORM },
-                transitionIn: 'cross_dissolve',
-                transitionOut: 'cross_dissolve',
-                fadeIn: 0.2,
-                fadeOut: 0.2,
-                volume: 0,
-                audioFadeIn: 0,
-                audioFadeOut: 0,
-                textConfig: {
-                  content: act.textContent || (lang === 'tr' ? 'YENİ BAŞLIK' : 'NEW TITLE'),
-                  fontFamily: 'Plus Jakarta Sans',
-                  fontSize: 64,
-                  fontWeight: 800,
-                  color: '#F4F4F5',
-                  bgColor: 'rgba(9, 9, 11, 0.72)',
-                  align: 'center',
-                },
-              });
-            } else if (act.type === 'add_solid_layer') {
-              const atTime =
-                typeof act.timeSec === 'number' && Number.isFinite(act.timeSec)
-                  ? Math.max(0, act.timeSec)
-                  : currentTimeRef.current;
-              const dur =
-                typeof act.durationSec === 'number' && Number.isFinite(act.durationSec)
-                  ? Math.max(0.8, Math.min(30, act.durationSec))
-                  : 3.5;
-              next.clips.push({
-                id: `clip_sol_m_${Date.now()}`,
-                assetId: '',
-                trackId: 'V2',
-                name: 'Solid',
-                type: 'solid',
-                startTime: Number(atTime.toFixed(2)),
-                duration: dur,
-                sourceOffset: 0,
-                sourceDuration: 30,
-                color: { ...DEFAULT_COLOR_GRADE },
-                speed: 1,
-                speedRamp: 'constant',
-                transform: { ...DEFAULT_TRANSFORM, opacity: 0.85 },
-                transitionIn: 'cross_dissolve',
-                transitionOut: 'cross_dissolve',
-                fadeIn: 0.2,
-                fadeOut: 0.2,
-                volume: 0,
-                audioFadeIn: 0,
-                audioFadeOut: 0,
-                solidConfig: {
-                  color: act.solidColor || '#141B2D',
-                  secondaryColor: '#09090B',
-                  gradient: true,
-                },
-              });
+            } else if (act.type === 'add_text_layer' || act.type === 'update_text_layer') {
+              const isUpdate = act.type === 'update_text_layer';
+              const target = isUpdate
+                ? (act.clipId && next.clips.find((c) => c.id === act.clipId && c.type === 'text')) ||
+                  next.clips.find((c) => c.id === selectedClipId && c.type === 'text') ||
+                  [...next.clips].reverse().find((c) => c.type === 'text')
+                : undefined;
+              if (isUpdate && !target) continue;
+              const baseCfg = target?.textConfig ?? {
+                content: lang === 'tr' ? 'YENİ BAŞLIK' : 'NEW TITLE',
+                fontFamily: 'Plus Jakarta Sans',
+                fontSize: 64,
+                fontWeight: 800,
+                color: '#F4F4F5',
+                bgColor: 'rgba(9, 9, 11, 0.72)',
+                align: 'center' as const,
+              };
+              const textConfig = {
+                ...baseCfg,
+                content: act.textContent?.trim() ? act.textContent : baseCfg.content,
+                subtext: act.subtext !== undefined ? act.subtext || undefined : baseCfg.subtext,
+                fontFamily: act.fontFamily?.trim() ? act.fontFamily : baseCfg.fontFamily,
+                fontSize: clampNum(act.fontSize, 12, 220) ?? baseCfg.fontSize,
+                fontWeight: clampNum(act.fontWeight, 300, 900) ?? baseCfg.fontWeight,
+                color: safeColor(act.textColor) ?? baseCfg.color,
+                bgColor: safeColor(act.bgColor) ?? baseCfg.bgColor,
+                align: act.align === 'left' || act.align === 'right' || act.align === 'center' ? act.align : baseCfg.align,
+              };
+              const baseTransform = target?.transform ?? { ...DEFAULT_TRANSFORM };
+              const transform = {
+                ...baseTransform,
+                y:
+                  clampNum(act.offsetY, -500, 500) ??
+                  (act.position ? LAYER_POSITION_Y[act.position] : baseTransform.y),
+                x: clampNum(act.offsetX, -500, 500) ?? baseTransform.x,
+                opacity: clampNum(act.opacity, 0, 1) ?? baseTransform.opacity,
+              };
+              const startTime = clampNum(act.timeSec, 0, 36000);
+              const duration = clampNum(act.durationSec, 0.5, 60);
+              if (target) {
+                next.clips = next.clips.map((c) =>
+                  c.id === target.id
+                    ? {
+                        ...c,
+                        name: textConfig.content.slice(0, 40),
+                        textConfig,
+                        transform,
+                        startTime: startTime !== undefined ? Number(startTime.toFixed(2)) : c.startTime,
+                        duration: duration ?? c.duration,
+                      }
+                    : c
+                );
+              } else {
+                const layerStart = Number((startTime ?? currentTimeRef.current).toFixed(2));
+                const layerDur = duration ?? 3.5;
+                next.clips.push({
+                  id: newLayerId('txt'),
+                  assetId: '',
+                  trackId: allocOverlayTrack(next, layerStart, layerDur),
+                  name: textConfig.content.slice(0, 40),
+                  type: 'text',
+                  startTime: layerStart,
+                  duration: layerDur,
+                  sourceOffset: 0,
+                  sourceDuration: 30,
+                  color: { ...DEFAULT_COLOR_GRADE },
+                  speed: 1,
+                  speedRamp: 'constant',
+                  transform,
+                  transitionIn: 'cross_dissolve',
+                  transitionOut: 'cross_dissolve',
+                  fadeIn: 0.2,
+                  fadeOut: 0.2,
+                  volume: 0,
+                  audioFadeIn: 0,
+                  audioFadeOut: 0,
+                  textConfig,
+                });
+              }
+            } else if (act.type === 'add_solid_layer' || act.type === 'update_solid_layer') {
+              const isUpdate = act.type === 'update_solid_layer';
+              const target = isUpdate
+                ? (act.clipId && next.clips.find((c) => c.id === act.clipId && c.type === 'solid')) ||
+                  next.clips.find((c) => c.id === selectedClipId && c.type === 'solid') ||
+                  [...next.clips].reverse().find((c) => c.type === 'solid')
+                : undefined;
+              if (isUpdate && !target) continue;
+              const baseCfg = target?.solidConfig ?? { color: '#141B2D', secondaryColor: '#09090B', gradient: false };
+              const solidConfig = {
+                color: safeColor(act.solidColor) ?? baseCfg.color,
+                secondaryColor: safeColor(act.secondaryColor) ?? baseCfg.secondaryColor,
+                gradient: typeof act.gradient === 'boolean' ? act.gradient : baseCfg.gradient,
+              };
+              const baseTransform = target?.transform ?? { ...DEFAULT_TRANSFORM, opacity: 0.85 };
+              const transform = { ...baseTransform, opacity: clampNum(act.opacity, 0, 1) ?? baseTransform.opacity };
+              const startTime = clampNum(act.timeSec, 0, 36000);
+              const duration = clampNum(act.durationSec, 0.5, 60);
+              if (target) {
+                next.clips = next.clips.map((c) =>
+                  c.id === target.id
+                    ? {
+                        ...c,
+                        solidConfig,
+                        transform,
+                        startTime: startTime !== undefined ? Number(startTime.toFixed(2)) : c.startTime,
+                        duration: duration ?? c.duration,
+                      }
+                    : c
+                );
+              } else {
+                const layerStart = Number((startTime ?? currentTimeRef.current).toFixed(2));
+                const layerDur = duration ?? 3.5;
+                next.clips.push({
+                  id: newLayerId('sol'),
+                  assetId: '',
+                  trackId: allocOverlayTrack(next, layerStart, layerDur),
+                  name: 'Solid',
+                  type: 'solid',
+                  startTime: layerStart,
+                  duration: layerDur,
+                  sourceOffset: 0,
+                  sourceDuration: 30,
+                  color: { ...DEFAULT_COLOR_GRADE },
+                  speed: 1,
+                  speedRamp: 'constant',
+                  transform,
+                  transitionIn: 'cross_dissolve',
+                  transitionOut: 'cross_dissolve',
+                  fadeIn: 0.2,
+                  fadeOut: 0.2,
+                  volume: 0,
+                  audioFadeIn: 0,
+                  audioFadeOut: 0,
+                  solidConfig,
+                });
+              }
             } else if (act.type === 'add_marker') {
               next.markers.push({
                 id: `mk_m_${Date.now()}`,
@@ -7774,6 +7882,45 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     project.translatedCaptions.length > 0;
   const resolvedTranscriptionTarget = resolveTranscriptionTarget();
 
+
+  // Live, compact timeline snapshot sent with every chat-edit turn
+  const getChatTimelineSummary = useCallback((): Record<string, unknown> => {
+    const proj = projectRef.current;
+    const round = (n: number) => Number((n || 0).toFixed(2));
+    return {
+      projectName: proj.name,
+      aspectRatio: proj.aspectRatio,
+      fitMode: proj.cropFrame.fitMode,
+      playhead: round(currentTimeRef.current),
+      selectedClipId,
+      totalDuration: round(proj.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0)),
+      mediaAssets: assets.map((a) => ({ id: a.id, name: a.name, type: a.type, duration: round(a.duration || 0) })),
+      clips: proj.clips.slice(0, 150).map((c) => ({
+        id: c.id,
+        name: c.name,
+        type: c.type,
+        trackId: c.trackId,
+        startTime: round(c.startTime),
+        duration: round(c.duration),
+        speed: c.speed,
+        lut: c.color.lut,
+        ...(c.textConfig
+          ? {
+              text: c.textConfig.content,
+              fontSize: c.textConfig.fontSize,
+              textColor: c.textConfig.color,
+              bgColor: c.textConfig.bgColor,
+              y: c.transform.y,
+            }
+          : {}),
+        ...(c.solidConfig ? { solidColor: c.solidConfig.color, gradient: c.solidConfig.gradient } : {}),
+      })),
+      markers: proj.markers.slice(0, 50).map((m) => ({ label: m.label, time: round(m.time) })),
+      captionsSample: proj.captions.slice(0, 25).map((w) => w.text),
+      sceneAnalyses: sceneAnalyses.slice(0, 20),
+    };
+  }, [assets, sceneAnalyses, selectedClipId]);
+
   return (
     <div className="h-screen w-screen bg-cc-canvas text-cc-text flex flex-col overflow-hidden">
       {/* Hidden Global File Inputs */}
@@ -8755,6 +8902,23 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           magicError={magicError}
           promptHistory={promptHistory}
           onRunMagicAiPrompt={(prompt) => void handleRunMagicGemini(prompt)}
+          chatNode={
+            <ChatEditPanel
+              key={project.id}
+              lang={lang}
+              projectId={project.id}
+              provider={settings.aiProvider}
+              ollamaModel={settings.ollamaModel}
+              ollamaBaseUrl={settings.ollamaBaseUrl}
+              getTimelineSummary={getChatTimelineSummary}
+              onApplyActions={applyMagicActions}
+              onUndo={handleUndo}
+              onOpenAiSettings={() => {
+                setSettingsInitialTab('local_ai');
+                setSettingsOpen(true);
+              }}
+            />
+          }
           onRunMagicLocalPrompt={handleRunMagicLocal}
           directorPanelOpen={directorPanelOpen}
           onToggleDirectorPanel={() => setDirectorPanelOpen((v) => !v)}

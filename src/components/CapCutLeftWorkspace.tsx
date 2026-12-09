@@ -9,6 +9,7 @@ import {
   Film,
   Flame,
   FolderOpen,
+  MessageSquare,
   FolderPlus,
   Image as ImageIcon,
   Keyboard,
@@ -124,6 +125,7 @@ interface CapCutLeftWorkspaceProps {
   promptHistory: PromptEditHistoryItem[];
   onRunMagicAiPrompt: (prompt: string) => void;
   onRunMagicLocalPrompt: (prompt: string) => void;
+  chatNode?: React.ReactNode;
 }
 
 function formatDuration(sec: number): string {
@@ -191,9 +193,11 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
   promptHistory,
   onRunMagicAiPrompt,
   onRunMagicLocalPrompt,
+  chatNode,
 }) => {
   const railItems: { id: LeftRailTab; label: string; icon: React.ReactNode; hasBadge?: boolean }[] = [
     { id: 'media', label: lang === 'tr' ? 'Medya' : 'Media', icon: <FolderOpen className="w-[18px] h-[18px]" /> },
+    { id: 'chat', label: lang === 'tr' ? 'Sohbet' : 'Chat', icon: <MessageSquare className="w-[18px] h-[18px]" /> },
     {
       id: 'prompt_edit',
       label: lang === 'tr' ? 'Prompt' : 'Prompt',
@@ -311,6 +315,10 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
       {drawerOpen && (
         <aside className="w-[296px] shrink-0 bg-cc-surface border-r border-cc-border flex flex-col min-h-0 overflow-hidden">
           {/* TAB: PROMPT EDIT (Dedicated AI Prompt Video Editing Studio) */}
+          {activeTab === 'chat' && chatNode && (
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{chatNode}</div>
+          )}
+
           {activeTab === 'prompt_edit' && (
             <PromptEditDrawer
               lang={lang}

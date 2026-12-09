@@ -4,6 +4,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
+import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
+import { registerChatEditRoute } from './server/chatEdit';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -81,7 +83,7 @@ function getProviderStatuses() {
       id: 'claude' as AiProviderId,
       name: 'Anthropic Claude (Sonnet Vision)',
       configured: hasRealKey(process.env.ANTHROPIC_API_KEY),
-      defaultModel: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514',
+      defaultModel: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
       supportsVision: true,
       envVar: 'ANTHROPIC_API_KEY',
     },
@@ -500,7 +502,7 @@ async function runMultiProviderJson(
     if (!hasRealKey(key)) {
       throw new Error('ANTHROPIC_API_KEY is not configured in server environment secrets.');
     }
-    const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514';
+    const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
     const contentBlocks: Array<Record<string, unknown>> = [];
     for (const img of imagesBase64.slice(0, 8)) {
       if (img.label) contentBlocks.push({ type: 'text', text: `Frame: ${img.label}` });
@@ -703,6 +705,8 @@ const ALLOWED_MCP_ACTION_TYPES = new Set([
   'detach_audio',
   'add_text_layer',
   'add_solid_layer',
+  'update_text_layer',
+  'update_solid_layer',
   'add_marker',
   'set_in_out',
   'ripple_delete',
@@ -1039,42 +1043,7 @@ Video Scene Understanding (if available):
 ${JSON.stringify(sceneAnalyses ?? [], null, 2)}
 
 Supported action types and their parameters:
-- "assemble_match_highlights": { targetDurationSec?: number (30..480), pacing?: "fast" | "balanced" | "cinematic", includeReplays?: boolean, includeTitleCards?: boolean, homeTeam?: string, awayTeam?: string, prompt?: string } — USE THIS for football/sports match highlights (maç özeti hazırla / golleri kes).
-- "assemble_auto_edit": { templateId: "trailer" | "teaser" | "movie_summary" | "video_summary" | "reels" | "music_montage" | "documentary" | "product_promo" | "match_highlights", targetDurationSec?: number (10..360), pacing?: "fast" | "balanced" | "cinematic", includeTitleCards?: boolean, prompt?: string } — USE THIS for film trailers (film fragmanı), movie/series summaries (film özeti / dizi özeti), smart video recaps (video özeti), teasers, reels, montages, or documentaries.
-- "set_lut": { clipId?: string, lut: "none" | "kodachrome" | "teal_orange" | "matte_film" | "noir" | "rec709" }
-- "set_color": { clipId?: string, exposure?: number (-100..100), contrast?: number (-100..100), saturation?: number (-100..100), temperature?: number (-100..100), tint?: number (-100..100), vignette?: number (0..100) }
-- "set_video_effect": { clipId?: string, effectId: "none" | "shake" | "zoom_pulse" | "blur_focus" | "motion_sway" | "flash_strobe" | "dreamy_glow" | "light_leak" | "rgb_glitch" | "chromatic_aberration" | "crt_scanlines" | "vhs_retro" | "cinema_bars" | "vignette_focus" | "mirror_split", effectIntensity?: number (0.1..1.0) }
-- "clear_effect": { clipId?: string }
-- "set_speed": { clipId?: string, speed?: number (0.25..4.0), speedRamp?: "constant" | "ease_in_out" | "bullet_dip" | "flash_fast" }
-- "split_clip": { clipId?: string, timeSec: number }
-- "trim_clip": { clipId?: string, trimStartSec?: number, trimEndSec?: number }
-- "move_clip": { clipId?: string, startTime: number, trackId?: string }
-- "delete_clip": { clipId?: string }
-- "duplicate_clip": { clipId?: string }
-- "add_transition": { clipId?: string, transitionIn?: "none" | "cross_dissolve" | "dip_black" | "dip_white" | "slide_left" | "slide_right" | "wipe" | "zoom_in" | "whip_pan" | "blur_dissolve" | "glitch_cut", transitionOut?: "none" | "cross_dissolve" | "dip_black" | "dip_white" | "slide_left" | "slide_right" | "wipe" | "zoom_in" | "whip_pan" | "blur_dissolve" | "glitch_cut", transitionDurationSec?: number (0.15..2.5), fadeInSec?: number, fadeOutSec?: number }
-- "clear_transitions": { clipId?: string, edge?: "in" | "out" | "both" }
-- "set_audio": { clipId?: string, volume?: number (0..2), muted?: boolean, targetLufs?: number (-23 | -16 | -14) }
-- "set_aspect_ratio": { aspectRatio: "16:9" | "9:16" | "4:5" | "1:1" | "free" }
-- "set_crop_fit": { fitMode: "fill" | "fit" }
-- "set_caption_style": { preset?: "karaoke" | "box" | "underline" | "typewriter" | "pop" | "fade", fontFamily?: string, fontWeight?: number (400..900), activeColor?: string (hex), censorMode?: "stars" | "blur" | "bar" | "hidden" | "open", positionY?: number (10..90) }
-- "bleep_words": { targetWords?: string[], censorMode?: "stars" | "blur" | "bar" | "hidden" | "open" }
-- "remove_silences": { thresholdDb?: number }
-- "jump_cut_silences": {}
-- "cut_to_beat": {}
-- "auto_balance_audio": {}
-- "reverse_clip": { clipId?: string }
-- "freeze_frame": { clipId?: string }
-- "detach_audio": { clipId?: string }
-- "add_text_layer": { textContent?: string, timeSec?: number, durationSec?: number }
-- "add_solid_layer": { solidColor?: string, timeSec?: number, durationSec?: number }
-- "add_marker": { label?: string, timeSec?: number }
-- "set_in_out": { inPoint?: number, outPoint?: number }
-- "ripple_delete": { clipId?: string }
-- "close_gaps": {}
-- "seek": { timeSec: number }
-- "zoom_timeline": { zoomMode: "fit" | "in" | "out", pxPerSec?: number }
-- "undo": {}
-- "redo": {}
+${MAGIC_ACTION_CATALOG}
 
 Return strictly valid JSON:
 {
@@ -2725,6 +2694,14 @@ For EACH candidate id, return strictly valid JSON:
   });
 
   // Editroom "Magic" Natural-Language Timeline Editing Agent (Multi-Provider: Gemini, OpenAI, Claude, Ollama)
+  // Conversational multi-turn chat editing (native tool calling for Claude / OpenAI / Gemini)
+  registerChatEditRoute(app, {
+    allowedActionTypes: ALLOWED_MCP_ACTION_TYPES,
+    hasRealKey,
+    getGeminiClient,
+    runMultiProviderJson,
+  });
+
   app.post('/api/magic-edit', async (req, res) => {
     try {
       const {

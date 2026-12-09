@@ -761,7 +761,18 @@ export interface MagicAction {
   targetWords?: string[];
   thresholdDb?: number;
   textContent?: string;
+  subtext?: string;
+  fontSize?: number;
+  textColor?: string;
+  bgColor?: string;
+  align?: 'left' | 'center' | 'right';
+  position?: 'top' | 'center' | 'bottom';
+  offsetX?: number;
+  offsetY?: number;
+  opacity?: number;
   solidColor?: string;
+  secondaryColor?: string;
+  gradient?: boolean;
   label?: string;
   inPoint?: number;
   outPoint?: number;
@@ -899,6 +910,7 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
 
 export type LeftRailTab =
   | 'media'
+  | 'chat'
   | 'prompt_edit'
   | 'transcript'
   | 'viral'
