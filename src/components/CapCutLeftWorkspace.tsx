@@ -51,11 +51,6 @@ import {
 import { HARFIYEN_CAPTION_THEMES } from '../engine/trailerTemplateEngine';
 import { EffectsTransitionsDrawer } from './EffectsTransitionsDrawer';
 import { InspectorTab } from './InspectorPanel';
-import {
-  PromptEditDrawer,
-  PromptEditHistoryItem,
-  PromptHistoryList,
-} from './PromptEditDrawer';
 
 interface CapCutLeftWorkspaceProps {
   lang: Language;
@@ -111,20 +106,7 @@ interface CapCutLeftWorkspaceProps {
   onUpdateTransitionDuration: (durationSec: number) => void;
   onOpenInspectorTab: (tab: InspectorTab) => void;
   // Prompt Edit & Magic Prompt
-  activeProvider: AiProviderId;
-  ollamaModel: string;
-  ollamaReachable: boolean;
-  onOpenAiSettings: () => void;
-  aspectRatio: AspectRatio;
-  clipCount: number;
-  canUndo: boolean;
-  onUndo: () => void;
-  isMagicApplying: boolean;
-  magicSummary: string | null;
-  magicError: string | null;
-  promptHistory: PromptEditHistoryItem[];
   onRunMagicAiPrompt: (prompt: string) => void;
-  onRunMagicLocalPrompt: (prompt: string) => void;
   chatNode?: React.ReactNode;
 }
 
@@ -179,31 +161,12 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
   onApplyTransitionToAllV1,
   onUpdateTransitionDuration,
   onOpenInspectorTab,
-  activeProvider,
-  ollamaModel,
-  ollamaReachable,
-  onOpenAiSettings,
-  aspectRatio,
-  clipCount,
-  canUndo,
-  onUndo,
-  isMagicApplying,
-  magicSummary,
-  magicError,
-  promptHistory,
   onRunMagicAiPrompt,
-  onRunMagicLocalPrompt,
   chatNode,
 }) => {
   const railItems: { id: LeftRailTab; label: string; icon: React.ReactNode; hasBadge?: boolean }[] = [
     { id: 'media', label: lang === 'tr' ? 'Medya' : 'Media', icon: <FolderOpen className="w-[18px] h-[18px]" /> },
-    { id: 'chat', label: lang === 'tr' ? 'Sohbet' : 'Chat', icon: <MessageSquare className="w-[18px] h-[18px]" /> },
-    {
-      id: 'prompt_edit',
-      label: lang === 'tr' ? 'Prompt' : 'Prompt',
-      icon: <Wand2 className="w-[18px] h-[18px]" />,
-      hasBadge: promptHistory.length > 0,
-    },
+    { id: 'chat', label: lang === 'tr' ? 'AI Kurgu' : 'AI Edit', icon: <MessageSquare className="w-[18px] h-[18px]" /> },
     {
       id: 'transcript',
       label: lang === 'tr' ? 'Deşifre' : 'Script',
@@ -247,7 +210,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
   const handleSubmitMediaMagicPrompt = (e?: React.FormEvent) => {
     e?.preventDefault();
     const cleaned = mediaMagicPrompt.trim();
-    if (!cleaned || isMagicApplying) return;
+    if (!cleaned) return;
     onRunMagicAiPrompt(cleaned);
     setMediaMagicPrompt('');
   };
@@ -317,29 +280,6 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
           {/* TAB: PROMPT EDIT (Dedicated AI Prompt Video Editing Studio) */}
           {activeTab === 'chat' && chatNode && (
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{chatNode}</div>
-          )}
-
-          {activeTab === 'prompt_edit' && (
-            <PromptEditDrawer
-              lang={lang}
-              activeProvider={activeProvider}
-              ollamaModel={ollamaModel}
-              ollamaReachable={ollamaReachable}
-              onOpenAiSettings={onOpenAiSettings}
-              aspectRatio={aspectRatio}
-              clipCount={clipCount}
-              selectedClip={selectedClip}
-              canUndo={canUndo}
-              onUndo={onUndo}
-              isApplying={isMagicApplying}
-              lastSummary={magicSummary}
-              lastError={magicError}
-              history={promptHistory}
-              onRunAiPrompt={onRunMagicAiPrompt}
-              onRunLocalPrompt={onRunMagicLocalPrompt}
-              onOpenTrailerStudio={onOpenTrailerStudio}
-              onOpenMagicModal={onOpenMagicAi}
-            />
           )}
 
           {/* TAB: TRANSCRIPT (Full Embedded Harfiyen Panel — Zero Feature Loss) */}
@@ -430,17 +370,17 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Wand2 className="w-3.5 h-3.5 text-cc-accent-ink shrink-0" />
                       <span className="text-[11px] font-semibold text-cc-text truncate">
-                        Magic Prompt
+                        {lang === 'tr' ? 'AI Kurgu\'ya yaz' : 'Ask AI Edit'}
                       </span>
                     </div>
                     <button
                       type="button"
-                      onClick={onOpenAiSettings}
-                      title={lang === 'tr' ? 'AI Sağlayıcı Ayarları' : 'AI Provider Settings'}
+                      onClick={() => onSelectTab('chat')}
+                      title={lang === 'tr' ? 'Sohbeti aç' : 'Open chat'}
                       className="flex items-center gap-1 text-[10px] text-cc-muted hover:text-cc-text transition-colors whitespace-nowrap shrink-0"
                     >
-                      <Settings className="w-3 h-3" />
-                      <span>{lang === 'tr' ? 'AI Ayarları' : 'AI Settings'}</span>
+                      <MessageSquare className="w-3 h-3" />
+                      <span>{lang === 'tr' ? 'Sohbeti aç' : 'Open chat'}</span>
                     </button>
                   </div>
 
@@ -459,44 +399,15 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                       />
                       <button
                         type="submit"
-                        disabled={!mediaMagicPrompt.trim() || isMagicApplying}
+                        disabled={!mediaMagicPrompt.trim()}
                         title={lang === 'tr' ? 'Komutu AI ile çalıştır' : 'Run Magic Prompt'}
                         className="flex items-center justify-center w-8 h-8 rounded-lg bg-cc-cta hover:bg-cc-cta-hover disabled:opacity-40 text-cc-cta-text transition-colors shrink-0"
                       >
-                        {isMagicApplying ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Send className="w-3.5 h-3.5" />
-                        )}
+                        <Send className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </form>
 
-                  {magicSummary && !magicError && (
-                    <p className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-500/25 rounded-md px-2 py-1 leading-snug">
-                      {magicSummary}
-                    </p>
-                  )}
-                  {magicError && (
-                    <p className="text-[10px] text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-500/30 rounded-md px-2 py-1 leading-snug">
-                      {magicError}
-                    </p>
-                  )}
-
-                  <PromptHistoryList
-                    lang={lang}
-                    history={promptHistory}
-                    isApplying={isMagicApplying}
-                    maxItems={5}
-                    compact
-                    onRerun={(item) => {
-                      if (item.mode === 'local') {
-                        onRunMagicLocalPrompt(item.prompt);
-                      } else {
-                        onRunMagicAiPrompt(item.prompt);
-                      }
-                    }}
-                  />
                 </div>
 
                 {/* Automatic Image Library (Görüntü Kütüphanesi) populated by 'Kare Yakala' */}

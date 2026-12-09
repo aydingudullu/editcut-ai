@@ -2,6 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowUp,
+  BookOpen,
+  Clapperboard,
+  Play,
+  Terminal,
   Loader2,
   Mic,
   MicOff,
@@ -12,6 +16,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { AiProviderId, Language, MagicAction } from '../types/studio';
+import { PROMPT_RECIPES, PROMPT_RECIPE_CATEGORIES } from '../engine/promptRecipes';
 
 // ChatGPT/Claude-style conversational editor: the conversation is kept per
 // project in localStorage, every turn is sent with its history, and the model's
@@ -34,11 +39,21 @@ interface ChatEditPanelProps {
   provider: AiProviderId;
   ollamaModel: string;
   ollamaBaseUrl: string;
+  /** 'local' = rule-based engine only, 'hybrid' = AI with local fallback, 'gemini' = AI only */
+  engineMode: 'hybrid' | 'local' | 'gemini';
   getTimelineSummary: () => Record<string, unknown>;
   onApplyActions: (actions: MagicAction[]) => Promise<string | null>;
+  onRunLocal: (text: string) => Promise<{ summary: string; actions: MagicAction[] }>;
+  /** A prompt typed somewhere else in the studio, to be sent as the next chat turn */
+  inbox: { id: number; text: string; local?: boolean } | null;
   onUndo: () => void;
   onOpenAiSettings: () => void;
+  onOpenTrailerStudio: () => void;
+  onOpenMcpBridge: () => void;
 }
+
+// Inbox ids already sent, so a remount (project switch) never re-sends one.
+const handledInbox = new Set<number>();
 
 const STORAGE_PREFIX = 'clipcut_chat_v1_';
 const MAX_STORED = 200;
@@ -96,16 +111,23 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   provider,
   ollamaModel,
   ollamaBaseUrl,
+  engineMode,
   getTimelineSummary,
   onApplyActions,
+  onRunLocal,
+  inbox,
   onUndo,
   onOpenAiSettings,
+  onOpenTrailerStudio,
+  onOpenMcpBridge,
 }) => {
   const tr = lang === 'tr';
   const [messages, setMessages] = useState<ChatEditMessage[]>(() => loadMessages(projectId));
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
+  const [showRecipes, setShowRecipes] = useState(false);
+  const [recipeCategory, setRecipeCategory] = useState<(typeof PROMPT_RECIPE_CATEGORIES)[number]['id']>('all');
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -142,15 +164,48 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   }, [input]);
 
   const send = useCallback(
-    async (text: string, baseHistory?: ChatEditMessage[]) => {
+    async (text: string, baseHistory?: ChatEditMessage[], forceLocal = false) => {
       const content = text.trim();
       if (!content || busy) return;
+      setShowRecipes(false);
       const history = baseHistory ?? messagesRef.current;
       const userMsg: ChatEditMessage = { id: newId(), role: 'user', content, createdAt: Date.now() };
       const convo = [...history, userMsg];
       setMessages(convo);
       setInput('');
       setBusy(true);
+
+      const localLabel = tr ? 'Yerel motor' : 'Local engine';
+      const runLocal = async (note?: string) => {
+        const res = await onRunLocal(content);
+        const understood = res.actions.length > 0;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: newId(),
+            role: 'assistant',
+            content:
+              (note ? `${note}\n\n` : '') +
+              (understood
+                ? res.summary
+                : tr
+                  ? 'Yerel motor bu komutu anlayamadı. AI sağlayıcısını açarsan daha serbest komutlar verebilirsin.'
+                  : 'The local engine did not understand this. Turn on an AI provider for free-form commands.'),
+            actions: understood ? res.actions : undefined,
+            provider: localLabel,
+            createdAt: Date.now(),
+          },
+        ]);
+      };
+
+      if (forceLocal || engineMode === 'local') {
+        try {
+          await runLocal();
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
 
       const controller = new AbortController();
       abortRef.current = controller;
@@ -190,13 +245,20 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
         ]);
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === 'AbortError') return;
+        const errText = err instanceof Error ? err.message : String(err);
+        if (engineMode === 'hybrid') {
+          await runLocal(
+            tr ? `AI'a ulaşılamadı (${errText}), yerel motorla yaptım.` : `AI unavailable (${errText}); used the local engine.`
+          );
+          return;
+        }
         setMessages((prev) => [
           ...prev,
           {
             id: newId(),
             role: 'assistant',
             content: '',
-            error: err instanceof Error ? err.message : String(err),
+            error: errText,
             provider: PROVIDER_LABEL[provider],
             createdAt: Date.now(),
           },
@@ -206,7 +268,18 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
         abortRef.current = null;
       }
     },
-    [busy, getTimelineSummary, lang, ollamaBaseUrl, ollamaModel, onApplyActions, provider]
+    [busy, engineMode, getTimelineSummary, lang, ollamaBaseUrl, ollamaModel, onApplyActions, onRunLocal, provider, tr]
+  );
+
+  useEffect(() => {
+    if (!inbox || busy || handledInbox.has(inbox.id)) return;
+    handledInbox.add(inbox.id);
+    void send(inbox.text, undefined, inbox.local);
+  }, [inbox, busy, send]);
+
+  const recipes = useMemo(
+    () => (recipeCategory === 'all' ? PROMPT_RECIPES : PROMPT_RECIPES.filter((r) => r.category === recipeCategory)),
+    [recipeCategory]
   );
 
   const retryLast = useCallback(() => {
@@ -276,7 +349,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
         <div className="flex items-center gap-1.5 min-w-0">
           <Sparkles className="w-3.5 h-3.5 text-cc-accent-ink shrink-0" />
           <span className="text-[12px] font-semibold text-cc-text truncate">
-            {tr ? 'Sohbetle Kurgu' : 'Chat Edit'}
+            {tr ? 'AI Kurgu' : 'AI Edit'}
           </span>
           <button
             type="button"
@@ -284,10 +357,27 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             className="flex items-center gap-1 text-[10px] text-cc-muted hover:text-cc-text px-1.5 py-0.5 rounded-md border border-cc-border"
             title={tr ? 'Yapay zekâ sağlayıcısını değiştir' : 'Change AI provider'}
           >
-            {PROVIDER_LABEL[provider]}
+            {engineMode === 'local' ? (tr ? 'Yerel motor' : 'Local engine') : PROVIDER_LABEL[provider]}
             <Settings className="w-3 h-3" />
           </button>
         </div>
+        <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onOpenTrailerStudio}
+          className="text-cc-muted hover:text-cc-text"
+          title={tr ? 'Yönetmen & Çoklu Sahne Fragman Stüdyosu' : 'Director & Multi-Scene Studio'}
+        >
+          <Clapperboard className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onOpenMcpBridge}
+          className="text-cc-muted hover:text-cc-text"
+          title={tr ? 'MCP & bashcut otomasyon köprüsü' : 'MCP & bashcut bridge'}
+        >
+          <Terminal className="w-3.5 h-3.5" />
+        </button>
         <button
           type="button"
           onClick={newChat}
@@ -298,6 +388,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           <SquarePen className="w-3.5 h-3.5" />
           {tr ? 'Yeni' : 'New'}
         </button>
+        </div>
       </div>
 
       <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">
@@ -308,6 +399,14 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
                 ? 'Ne yapmak istediğini yaz ya da mikrofona söyle. Kesme, renk, geçiş, yazı, solid, altyazı ve otomatik kurguları sohbet ederek yapabilirsin. Önceki mesajları hatırlarım.'
                 : 'Type or say what you want. Cuts, color, transitions, text, solids, captions and auto edits all work through chat, and I remember earlier messages.'}
             </p>
+            <button
+              type="button"
+              onClick={() => setShowRecipes(true)}
+              className="flex items-center gap-1 text-[11px] text-cc-accent-ink hover:underline"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              {tr ? `Hazır kurgu tarifleri (${PROMPT_RECIPES.length})` : `Ready-made recipes (${PROMPT_RECIPES.length})`}
+            </button>
             {suggestions.map((s) => (
               <button
                 key={s}
@@ -323,7 +422,16 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
 
         {messages.map((m) =>
           m.role === 'user' ? (
-            <div key={m.id} className="flex justify-end">
+            <div key={m.id} className="group flex justify-end items-center gap-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void send(m.content)}
+                className="opacity-0 group-hover:opacity-100 text-cc-muted hover:text-cc-text disabled:opacity-0"
+                title={tr ? 'Bu komutu tekrar gönder' : 'Send this again'}
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
               <div className="max-w-[88%] bg-cc-accent-soft text-cc-text text-[12px] leading-relaxed rounded-2xl rounded-br-md px-3 py-2 whitespace-pre-wrap break-words">
                 {m.content}
               </div>
@@ -382,6 +490,58 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
         )}
       </div>
 
+      {showRecipes && (
+        <div className="border-t border-cc-border max-h-[45%] min-h-0 flex flex-col">
+          <div className="flex items-center gap-1 overflow-x-auto px-2 pt-2 pb-1">
+            {PROMPT_RECIPE_CATEGORIES.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setRecipeCategory(cat.id)}
+                className={`text-[10.5px] px-2 py-0.5 rounded-md whitespace-nowrap ${
+                  recipeCategory === cat.id
+                    ? 'bg-cc-accent-soft text-cc-accent-ink font-semibold'
+                    : 'bg-cc-subtle text-cc-muted hover:text-cc-text'
+                }`}
+              >
+                {tr ? cat.tr : cat.en}
+              </button>
+            ))}
+          </div>
+          <div className="overflow-y-auto px-2 pb-2 space-y-1">
+            {recipes.map((r) => {
+              const text = tr ? r.promptTr : r.promptEn;
+              return (
+                <div key={r.id} className="flex items-stretch gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInput(text);
+                      setShowRecipes(false);
+                      inputRef.current?.focus();
+                    }}
+                    className="flex-1 min-w-0 text-left bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded-lg px-2 py-1.5"
+                    title={tr ? 'Düzenlemek için kutuya aktar' : 'Load into the box to edit'}
+                  >
+                    <p className="text-[11px] font-semibold text-cc-text truncate">{tr ? r.titleTr : r.titleEn}</p>
+                    <p className="text-[10px] text-cc-muted line-clamp-2">{text}</p>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void send(text)}
+                    className="px-2 rounded-lg border border-cc-border text-cc-accent-ink hover:bg-cc-hover disabled:opacity-40"
+                    title={tr ? 'Hemen uygula' : 'Run now'}
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <form
         className="border-t border-cc-border p-2"
         onSubmit={(e) => {
@@ -408,6 +568,14 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             }
             className="flex-1 bg-transparent text-[12px] text-cc-text placeholder:text-cc-muted focus:outline-none resize-none leading-relaxed py-1 max-h-40"
           />
+          <button
+            type="button"
+            onClick={() => setShowRecipes((v) => !v)}
+            className={`p-1.5 rounded-lg ${showRecipes ? 'text-cc-accent-ink' : 'text-cc-muted hover:text-cc-text'}`}
+            title={tr ? 'Hazır kurgu tarifleri' : 'Ready-made recipes'}
+          >
+            <BookOpen className="w-4 h-4" />
+          </button>
           {speechSupported && (
             <button
               type="button"

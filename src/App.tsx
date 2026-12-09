@@ -202,7 +202,6 @@ import {
 } from './engine/ollamaClient';
 import { MediaHarfiyenPanel } from './components/MediaHarfiyenPanel';
 import { CapCutLeftWorkspace } from './components/CapCutLeftWorkspace';
-import { PromptEditHistoryItem } from './components/PromptEditDrawer';
 import { ChatEditPanel } from './components/ChatEditPanel';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
@@ -551,7 +550,6 @@ export default function App() {
   const [isMagicApplying, setIsMagicApplying] = useState(false);
   const [magicSummary, setMagicSummary] = useState<string | null>(null);
   const [magicError, setMagicError] = useState<string | null>(null);
-  const [promptHistory, setPromptHistory] = useState<PromptEditHistoryItem[]>([]);
 
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
@@ -7062,252 +7060,25 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     [commitProject, lang, registerSubtitleAsset, settings.targetTranslationLang, settings.transcriptionLang, showToast]
   );
 
-  // Magic AI Runner (Server Gemini + Local Fallback)
-  const handleRunMagicGemini = useCallback(
-    async (prompt: string) => {
-      const cleanedPrompt = prompt.trim();
-      if (!cleanedPrompt) return;
-      const pushHistory = (
-        mode: 'ai' | 'local',
-        providerLabel: string,
-        summary: string | null,
-        error: string | null
-      ) => {
-        const entry: PromptEditHistoryItem = {
-          id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          prompt: cleanedPrompt,
-          mode,
-          providerLabel,
-          summary,
-          error,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        };
-        setPromptHistory((prev) => [entry, ...prev].slice(0, 20));
-      };
-
-      const providerLabel =
-        settings.aiProvider === 'ollama'
-          ? `Ollama (${settings.ollamaModel.split(':')[0] || 'local'})`
-          : settings.aiProvider === 'openai'
-            ? 'OpenAI'
-            : settings.aiProvider === 'claude'
-              ? 'Claude'
-              : 'Gemini';
-
-      if (settings.magicEngineMode === 'local') {
-        const res = parseLocalMagicPrompt(cleanedPrompt, lang, currentTimeRef.current);
-        const asyncResultSummary = await applyMagicActions(res.actions);
-        const resolvedSummary = asyncResultSummary || res.summary;
-        setMagicSummary(resolvedSummary);
-        setMagicError(null);
-        pushHistory('local', lang === 'tr' ? 'Yerel Motor' : 'Local Engine', resolvedSummary, null);
-        return;
-      }
-
-      setIsMagicApplying(true);
-      setMagicError(null);
-      setMagicSummary(null);
-      try {
-        let actions: MagicAction[] | null = null;
-        let summaryText = '';
-
-        if (settings.aiProvider === 'ollama') {
-          try {
-            const directRes = await callOllamaDirectJson({
-              baseUrl: settings.ollamaBaseUrl,
-              model: settings.ollamaModel,
-              systemPrompt:
-                'You are ClipCut AI Magic NLE Agent. Translate user command into JSON {"summary":"...","actions":[{"type":"..."}]}. Supported types include assemble_match_highlights, assemble_auto_edit (templateId: trailer|teaser|movie_summary|video_summary|match_highlights|reels|music_montage|documentary|product_promo), set_lut, set_color, set_video_effect, clear_effect, set_speed, split_clip, trim_clip, move_clip, delete_clip, ripple_delete, duplicate_clip, add_transition, clear_transitions, set_audio, set_aspect_ratio, set_crop_fit, set_caption_style, bleep_words, jump_cut_silences, cut_to_beat, auto_balance_audio, reverse_clip, freeze_frame, detach_audio, add_text_layer, add_solid_layer, add_marker, set_in_out, close_gaps, seek, zoom_timeline, undo, redo.',
-              userPrompt: `Command (${lang}): "${cleanedPrompt}". Timeline: ${JSON.stringify({
-                aspectRatio: project.aspectRatio,
-                playhead: currentTimeRef.current,
-                selectedClipId,
-                clipCount: project.clips.length,
-                mediaAssets: assets.map((a) => ({
-                  id: a.id,
-                  name: a.name,
-                  type: a.type,
-                  duration: Number((a.duration || 0).toFixed(1)),
-                })),
-              })}`,
-            });
-            if (Array.isArray(directRes.json.actions)) {
-              actions = directRes.json.actions as MagicAction[];
-              summaryText = String(directRes.json.summary || '');
-            }
-          } catch {
-            // Fall through to server proxy
-          }
-        }
-
-        if (!actions) {
-          const resp = await fetch('/api/magic-edit', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              prompt: cleanedPrompt,
-              language: lang,
-              provider: settings.aiProvider,
-              ollamaModel: settings.ollamaModel,
-              ollamaBaseUrl: settings.ollamaBaseUrl,
-              sceneAnalyses,
-              timelineSummary: {
-                aspectRatio: project.aspectRatio,
-                fitMode: project.cropFrame.fitMode,
-                playhead: currentTimeRef.current,
-                selectedClipId,
-                mediaAssets: assets.map((a) => ({
-                  id: a.id,
-                  name: a.name,
-                  type: a.type,
-                  duration: Number((a.duration || 0).toFixed(1)),
-                })),
-                clips: project.clips.map((c) => ({
-                  id: c.id,
-                  name: c.name,
-                  type: c.type,
-                  startTime: c.startTime,
-                  duration: c.duration,
-                  lut: c.color.lut,
-                  speed: c.speed,
-                })),
-                captionsSample: project.captions.slice(0, 25).map((w) => w.text),
-              },
-            }),
-          });
-          const data = await resp.json();
-          if (!resp.ok) throw new Error(data.error || 'Magic edit failed');
-          actions = (data.actions ?? []) as MagicAction[];
-          summaryText = data.summary || '';
-        }
-
-        // Safety net: strictly enforce explicit Match Highlight or named Theme intent so an LLM
-        // returning generic assemble_auto_edit (or wrong templateId like "trailer") NEVER hijacks "maç özeti"!
-        const localIntent = parseLocalMagicPrompt(cleanedPrompt, lang, currentTimeRef.current);
-        const localMatchAction = localIntent.actions.find(
-          (a) => a.type === 'assemble_match_highlights'
-        );
-        const localAutoEditAction = localIntent.actions.find(
-          (a) => a.type === 'assemble_auto_edit'
-        );
-
-        if (!actions || actions.length === 0) {
-          if (localIntent.actions.length > 0) {
-            actions = localIntent.actions;
-            summaryText = localIntent.summary;
-          }
-        } else if (localMatchAction) {
-          let replaced = false;
-          actions = actions.map((a) => {
-            if (a.type === 'assemble_match_highlights' || a.type === 'assemble_auto_edit') {
-              replaced = true;
-              return {
-                ...localMatchAction,
-                ...a,
-                type: 'assemble_match_highlights',
-                templateId: 'match_highlights',
-                prompt: a.prompt || cleanedPrompt,
-              };
-            }
-            return a;
-          });
-          if (!replaced) {
-            actions = [localMatchAction, ...actions];
-          }
-        } else if (localAutoEditAction) {
-          let replaced = false;
-          actions = actions.map((a) => {
-            if (a.type === 'assemble_auto_edit') {
-              replaced = true;
-              return {
-                ...localAutoEditAction,
-                ...a,
-                type: 'assemble_auto_edit',
-                templateId: localAutoEditAction.templateId || a.templateId || 'video_summary',
-                prompt: a.prompt || cleanedPrompt,
-              };
-            }
-            return a;
-          });
-          if (!replaced) {
-            actions = [localAutoEditAction, ...actions];
-          }
-        }
-
-        const asyncResultSummary = await applyMagicActions(actions);
-        const finalSummary =
-          asyncResultSummary ||
-          summaryText ||
-          (lang === 'tr' ? 'Kurgu uygulandı.' : 'Edits applied.');
-        setMagicSummary(finalSummary);
-        pushHistory('ai', providerLabel, finalSummary, null);
-      } catch (err: unknown) {
-        if (settings.magicEngineMode === 'hybrid') {
-          const fallback = parseLocalMagicPrompt(cleanedPrompt, lang, currentTimeRef.current);
-          if (fallback.actions.length > 0) {
-            const asyncResultSummary = await applyMagicActions(fallback.actions);
-            const resolvedSummary = asyncResultSummary || fallback.summary;
-            setMagicSummary(resolvedSummary);
-            pushHistory(
-              'local',
-              lang === 'tr' ? 'Hibrit Yerel' : 'Hybrid Local',
-              resolvedSummary,
-              null
-            );
-            return;
-          }
-        }
-        const errMsg = err instanceof Error ? err.message : 'Magic error';
-        setMagicError(errMsg);
-        pushHistory('ai', providerLabel, null, errMsg);
-      } finally {
-        setIsMagicApplying(false);
-      }
-    },
-    [
-      applyMagicActions,
-      assets,
-      lang,
-      project.aspectRatio,
-      project.captions,
-      project.clips,
-      project.cropFrame.fitMode,
-      sceneAnalyses,
-      selectedClipId,
-      settings.aiProvider,
-      settings.magicEngineMode,
-      settings.ollamaBaseUrl,
-      settings.ollamaModel,
-    ]
-  );
-
-  const handleRunMagicLocal = useCallback(
-    async (prompt: string) => {
-      const cleanedPrompt = prompt.trim();
-      if (!cleanedPrompt) return;
-      setMagicError(null);
-      const res = parseLocalMagicPrompt(cleanedPrompt, lang, currentTimeRef.current);
-      const asyncSummary =
-        res.actions.length > 0 ? await applyMagicActions(res.actions) : null;
-      const resolvedSummary = asyncSummary || res.summary;
-      setMagicSummary(resolvedSummary);
-      setPromptHistory((prev) =>
-        [
-          {
-            id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            prompt: cleanedPrompt,
-            mode: 'local' as const,
-            providerLabel: lang === 'tr' ? 'Hızlı Yerel' : 'Instant Local',
-            summary: resolvedSummary,
-            error: null,
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          },
-          ...prev,
-        ].slice(0, 20)
-      );
+  // Instant local (rule-based) edit engine used by the chat in "local" mode or as hybrid fallback
+  const runLocalChatEdit = useCallback(
+    async (text: string): Promise<{ summary: string; actions: MagicAction[] }> => {
+      const res = parseLocalMagicPrompt(text.trim(), lang, currentTimeRef.current);
+      const asyncSummary = res.actions.length > 0 ? await applyMagicActions(res.actions) : null;
+      return { summary: asyncSummary || res.summary, actions: res.actions };
     },
     [applyMagicActions, lang]
   );
+
+  // Every AI prompt entry point (media box, Magic modal) lands in the one chat conversation
+  const [chatInbox, setChatInbox] = useState<{ id: number; text: string; local?: boolean } | null>(null);
+  const sendToChat = useCallback((text: string, local = false) => {
+    const clean = text.trim();
+    if (!clean) return;
+    setChatInbox({ id: Date.now(), text: clean, local });
+    setLeftRailTab('chat');
+    setLeftDrawerOpen(true);
+  }, []);
 
   // Custom Font Uploader (.ttf / .otf / .woff2)
   const handleUploadCustomFont = useCallback(
@@ -8886,22 +8657,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           isScanningViral={isScanningViral}
           onOpenTrailerStudio={() => setTrailerOpen(true)}
           onOpenMagicAi={() => setMagicOpen(true)}
-          activeProvider={settings.aiProvider}
-          ollamaModel={settings.ollamaModel}
-          ollamaReachable={ollamaReachable}
-          onOpenAiSettings={() => {
-            setSettingsInitialTab('local_ai');
-            setSettingsOpen(true);
-          }}
-          aspectRatio={project.aspectRatio}
-          clipCount={project.clips.length}
-          canUndo={historyPast.length > 0}
-          onUndo={handleUndo}
-          isMagicApplying={isMagicApplying}
-          magicSummary={magicSummary}
-          magicError={magicError}
-          promptHistory={promptHistory}
-          onRunMagicAiPrompt={(prompt) => void handleRunMagicGemini(prompt)}
+          onRunMagicAiPrompt={(prompt) => sendToChat(prompt)}
           chatNode={
             <ChatEditPanel
               key={project.id}
@@ -8910,8 +8666,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               provider={settings.aiProvider}
               ollamaModel={settings.ollamaModel}
               ollamaBaseUrl={settings.ollamaBaseUrl}
+              engineMode={settings.magicEngineMode}
               getTimelineSummary={getChatTimelineSummary}
               onApplyActions={applyMagicActions}
+              onRunLocal={runLocalChatEdit}
+              inbox={chatInbox}
+              onOpenTrailerStudio={() => setTrailerOpen(true)}
+              onOpenMcpBridge={() => setMagicOpen(true)}
               onUndo={handleUndo}
               onOpenAiSettings={() => {
                 setSettingsInitialTab('local_ai');
@@ -8919,7 +8680,6 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               }}
             />
           }
-          onRunMagicLocalPrompt={handleRunMagicLocal}
           directorPanelOpen={directorPanelOpen}
           onToggleDirectorPanel={() => setDirectorPanelOpen((v) => !v)}
           onSeek={handleSeek}
@@ -10826,8 +10586,14 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         isApplying={isMagicApplying}
         lastSummary={magicSummary}
         lastError={magicError}
-        onRunGemini={handleRunMagicGemini}
-        onRunLocal={handleRunMagicLocal}
+        onRunGemini={(prompt: string) => {
+          setMagicOpen(false);
+          sendToChat(prompt);
+        }}
+        onRunLocal={(prompt: string) => {
+          setMagicOpen(false);
+          sendToChat(prompt, true);
+        }}
       />
 
       <TrailerStudioModal

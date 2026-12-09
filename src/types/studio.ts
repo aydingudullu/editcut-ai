@@ -911,7 +911,6 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
 export type LeftRailTab =
   | 'media'
   | 'chat'
-  | 'prompt_edit'
   | 'transcript'
   | 'viral'
   | 'audio'

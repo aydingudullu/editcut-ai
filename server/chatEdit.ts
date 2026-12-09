@@ -142,6 +142,7 @@ Rules:
 - If a request is ambiguous (which clip, what text, which color), make a sensible choice and say so; ask only when a guess would likely be wrong.
 - "Bunu", "onu", "son eklediğin" etc. refer to earlier turns: use the conversation history and the "[applied actions]" notes to resolve them.
 - For text: use add_text_layer for new text and update_text_layer to change existing text (content, font, size, color, background, position). For colored backgrounds/overlays use add_solid_layer / update_solid_layer.
+- Football/sports match highlights ("maç özeti", "golleri kes") use assemble_match_highlights, never assemble_auto_edit. Film trailers, movie/series recaps, reels, montages, documentaries and promos use assemble_auto_edit with the matching templateId. Only assemble a full edit when the user asks for one; small requests (add text, change color) must not rebuild the timeline.
 - Never invent clip ids. If the timeline is empty, explain what media the user should add first.
 - Do not output JSON in your reply text; actions go only through the tool.
 
