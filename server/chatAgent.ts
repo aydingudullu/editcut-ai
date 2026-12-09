@@ -82,11 +82,12 @@ export function buildAgentTools(allowedActionTypes: Set<string>): ToolDef[] {
     {
       name: 'search_transcript',
       description:
-        'Find where words or a phrase are spoken. Matching ignores case and Turkish accents and accepts word stems ("fiyat" matches "fiyatı", "fiyatlar"). Returns timed lines with a match score. For meaning-based requests ("the funny part", "where they complain") read get_transcript and judge yourself.',
+        'Find where something is said or shown. mode "keyword": exact words, ignoring case and Turkish accents, accepting stems ("fiyat" matches "fiyatı"). mode "meaning": on-device semantic index over transcript windows and scene descriptions, for requests described by meaning ("where they complain", "the exciting part", "talks about the price"). mode "auto" (default) runs both and merges. If the meaning index is not ready yet the result says so; then fall back to get_transcript.',
       parameters: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: 'Words or phrase to look for.' },
+          query: { type: 'string', description: 'Words, phrase, or a description of the moment.' },
+          mode: { type: 'string', enum: ['auto', 'keyword', 'meaning'] },
           maxResults: { type: 'number', description: 'Default 20.' },
         },
         required: ['query'],
@@ -123,7 +124,7 @@ export function buildAgentSystemPrompt(language: 'tr' | 'en', timelineBrief: unk
 
 How to work:
 - Reply in ${langName}. Talk like a concise human editor.
-- Look before you edit: use get_timeline for exact clip ids and times; use search_transcript / get_transcript / find_moments to locate content ("where they mention the price", "the silences", "the goals"). Never guess times that a tool can tell you.
+- Look before you edit: use get_timeline for exact clip ids and times; use search_transcript (mode "meaning" for described moments) / get_transcript / find_moments to locate content ("where they mention the price", "the silences", "the goals"). Never guess times that a tool can tell you.
 - Then call ${EDIT_TOOL} with all actions needed. Read its result: if an action failed, fix it and call again. Do not repeat actions that already succeeded.
 - When the task is done, stop calling tools and answer with 1-3 sentences: what you changed (with times), or the one question you need answered.
 - Pure questions about the video ("what is said at 1:20?", "how long is it?") are answered from read tools without editing.

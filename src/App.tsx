@@ -164,7 +164,8 @@ import {
 import { MediaHarfiyenPanel } from './components/MediaHarfiyenPanel';
 import { CapCutLeftWorkspace } from './components/CapCutLeftWorkspace';
 import { ChatEditPanel } from './components/ChatEditPanel';
-import type { AgentContext } from './app/chatAgentTools';
+import { buildTranscriptLines, type AgentContext } from './app/chatAgentTools';
+import { getSemanticIndex } from './engine/semanticIndexClient';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
 import type { SettingsTab } from './components/SettingsModal';
@@ -7641,6 +7642,12 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
 
   // Live, compact timeline snapshot sent with every chat-edit turn
+  // Keep the on-device meaning index in step with the transcript and scene analyses
+  // (the client debounces and does the embedding in a background worker).
+  useEffect(() => {
+    getSemanticIndex().sync(buildTranscriptLines(project), sceneAnalyses);
+  }, [project.captions, project.speakers, sceneAnalyses]);
+
   // Live data the chat agent's read tools work on
   const getChatAgentContext = useCallback(
     (): AgentContext => ({

@@ -44,6 +44,10 @@ export default defineConfig(() => {
         },
       },
     },
+    // The meaning-index worker lazy-loads transformers.js: needs ES module workers.
+    worker: {
+      format: 'es' as const,
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

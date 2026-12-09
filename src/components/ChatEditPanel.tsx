@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUp,
   BookOpen,
+  Brain,
   Check,
   Square,
   Clapperboard,
@@ -24,6 +25,7 @@ import {
   buildTimelineBrief,
   describeToolCall,
   diffTimeline,
+  mergeSearchResults,
   toolFindMoments,
   toolGetMedia,
   toolGetTimeline,
@@ -31,6 +33,7 @@ import {
   toolSearchTranscript,
   validateActions,
 } from '../app/chatAgentTools';
+import { getSemanticIndex, SemanticState } from '../engine/semanticIndexClient';
 
 // ChatGPT/Claude-style conversational editor: the conversation is kept per
 // project in localStorage, every turn is sent with its history, and the model's
@@ -70,6 +73,23 @@ type AgentWireMessage =
   | { role: 'tool'; toolCallId: string; name: string; content: string };
 
 const MAX_AGENT_STEPS = 8;
+
+function semanticLabel(s: SemanticState, tr: boolean): string {
+  switch (s.status) {
+    case 'off':
+      return tr ? 'Kapalı' : 'Off';
+    case 'downloading':
+      return `${s.progress}%`;
+    case 'indexing':
+      return `${s.indexed}/${s.total}`;
+    case 'ready':
+      return tr ? 'Hazır' : 'Ready';
+    case 'error':
+      return tr ? 'Hata' : 'Error';
+    default:
+      return tr ? 'Bekliyor' : 'Waiting';
+  }
+}
 
 function summarizeResult(name: string, r: Record<string, unknown>, tr: boolean): string {
   if (typeof r.error === 'string') return r.error.slice(0, 140);
@@ -184,6 +204,8 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [showRecipes, setShowRecipes] = useState(false);
+  const [semantic, setSemantic] = useState<SemanticState>(() => getSemanticIndex().state);
+  useEffect(() => getSemanticIndex().subscribe(setSemantic), []);
   const [recipeCategory, setRecipeCategory] = useState<(typeof PROMPT_RECIPE_CATEGORIES)[number]['id']>('all');
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -233,8 +255,14 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             return toolGetMedia(ctx);
           case 'get_transcript':
             return toolGetTranscript(ctx, args);
-          case 'search_transcript':
-            return toolSearchTranscript(ctx, args);
+          case 'search_transcript': {
+            const mode = args.mode === 'keyword' || args.mode === 'meaning' ? args.mode : 'auto';
+            const keyword = mode === 'meaning' ? null : toolSearchTranscript(ctx, args);
+            if (mode === 'keyword') return keyword!;
+            const query = String(args.query ?? '');
+            const meaning = await getSemanticIndex().search(query);
+            return mergeSearchResults(keyword, meaning, query);
+          }
           case 'find_moments':
             return toolFindMoments(ctx, args);
           case 'edit_timeline': {
@@ -541,6 +569,22 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           </button>
         </div>
         <div className="flex items-center gap-2">
+        <button
+          type="button"
+          data-testid="semantic-status"
+          onClick={() => getSemanticIndex().setEnabled(!semantic.enabled)}
+          className={`flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border border-cc-border ${
+            semantic.status === 'error' ? 'text-cc-danger' : semantic.status === 'ready' ? 'text-cc-success' : 'text-cc-muted'
+          } hover:text-cc-text`}
+          title={
+            tr
+              ? `Anlam indeksi: transkript ve sahneleri cihazda, arka planda indeksler; "şikâyet ettiği yer" gibi aramaları mümkün kılar. İlk açılışta ~120 MB model indirir. ${semantic.error ? `Hata: ${semantic.error}. ` : ''}Açmak/kapatmak için tıkla.`
+              : `Meaning index: indexes transcript and scenes on this device in the background so the agent can search by meaning. Downloads a ~120 MB model once. ${semantic.error ? `Error: ${semantic.error}. ` : ''}Click to turn on/off.`
+          }
+        >
+          <Brain className="w-3 h-3" />
+          {semanticLabel(semantic, tr)}
+        </button>
         <button
           type="button"
           onClick={onOpenTrailerStudio}

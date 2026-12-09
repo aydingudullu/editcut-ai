@@ -413,3 +413,49 @@ export function describeToolCall(name: string, args: Record<string, unknown>, tr
       return name;
   }
 }
+
+// ---------- keyword + meaning search merge ----------
+
+export interface MeaningSearchResult {
+  hits: Array<{ kind: 'transcript' | 'scene'; start: number; end: number; text: string; assetName?: string; score: number }>;
+  indexed: number;
+  total: number;
+  status: string;
+  error?: string;
+}
+
+/** Combine keyword matches with meaning-index hits, dropping meaning hits that repeat a keyword match. */
+export function mergeSearchResults(
+  keyword: ReturnType<typeof toolSearchTranscript> | null,
+  meaning: MeaningSearchResult,
+  query: string
+) {
+  const kwMatches =
+    keyword && 'matches' in keyword
+      ? keyword.matches.map((m) => ({ ...m, source: 'keyword' as const }))
+      : [];
+  const meaningMatches = meaning.hits
+    .filter((h) => !kwMatches.some((k) => h.kind === 'transcript' && h.start < k.end && k.start < h.end))
+    .map((h) => ({
+      source: 'meaning' as const,
+      kind: h.kind,
+      start: h.start,
+      end: h.end,
+      text: h.text,
+      ...(h.assetName ? { assetName: h.assetName } : {}),
+      score: h.score,
+    }));
+  let note: string | undefined;
+  if (meaning.status === 'off') note = 'Meaning index is turned off by the user; only keyword matching was used.';
+  else if (meaning.status === 'error') note = `Meaning index unavailable (${meaning.error ?? 'error'}); only keyword matching was used.`;
+  else if (meaning.total === 0) note = 'Nothing to index yet (no transcript or scene analysis).';
+  else if (meaning.indexed < meaning.total)
+    note = `Meaning index is still building (${meaning.indexed}/${meaning.total} windows, ${meaning.status}); results may be incomplete. Use get_transcript if nothing fits.`;
+  return {
+    query,
+    matchCount: kwMatches.length + meaningMatches.length,
+    matches: [...kwMatches, ...meaningMatches],
+    ...(note ? { note } : {}),
+    ...(keyword && 'error' in keyword && meaningMatches.length === 0 ? { error: keyword.error } : {}),
+  };
+}
