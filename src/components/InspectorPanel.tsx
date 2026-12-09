@@ -84,7 +84,7 @@ import {
   groupCaptionWordsIntoPhrases,
   HARFIYEN_TRANSLATION_MODELS,
   SUPPORTED_LANGUAGES,
-} from '../engine/localModelEngine';
+} from '../engine/localModelCatalog';
 import { formatTimecode } from '../engine/harfiyenEngine';
 import { VerticalFramingKeyframePanel } from './VerticalFramingKeyframePanel';
 import {
@@ -100,9 +100,9 @@ import {
   ELEVENLABS_VOICE_PRESETS,
   OPENAI_VOICE_PRESETS,
   OriginalAudioHandling,
-  synthesizeDubSegment,
   TtsVoiceName,
-} from '../engine/transcriptDubbingEngine';
+} from '../engine/dubbingCatalog';
+import { loadTranscriptDubbingEngine } from '../engine/lazyEngines';
 
 export type InspectorTab =
   | 'appearance'
@@ -965,7 +965,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     setVoGenerating(true);
     setVoError(null);
     try {
-      const result = await synthesizeDubSegment({
+      const result = await (await loadTranscriptDubbingEngine()).synthesizeDubSegment({
         text: content,
         secondText: dubProvider === 'gemini' && voMode === 'dual' ? voSecondText.trim() : '',
         mode: dubProvider === 'gemini' ? voMode : 'single',

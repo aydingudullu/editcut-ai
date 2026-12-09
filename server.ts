@@ -4,11 +4,15 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
+import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
+import { registerChatEditRoute } from './server/chatEdit';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+// The desktop (Tauri) sidecar sets HOST=127.0.0.1 so the API is not exposed on the LAN.
+const HOST = process.env.HOST || '0.0.0.0';
 const isProd = process.env.NODE_ENV === 'production';
 
 type AiProviderId = 'gemini' | 'openai' | 'claude' | 'ollama';
@@ -81,7 +85,7 @@ function getProviderStatuses() {
       id: 'claude' as AiProviderId,
       name: 'Anthropic Claude (Sonnet Vision)',
       configured: hasRealKey(process.env.ANTHROPIC_API_KEY),
-      defaultModel: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514',
+      defaultModel: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
       supportsVision: true,
       envVar: 'ANTHROPIC_API_KEY',
     },
@@ -500,7 +504,7 @@ async function runMultiProviderJson(
     if (!hasRealKey(key)) {
       throw new Error('ANTHROPIC_API_KEY is not configured in server environment secrets.');
     }
-    const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514';
+    const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
     const contentBlocks: Array<Record<string, unknown>> = [];
     for (const img of imagesBase64.slice(0, 8)) {
       if (img.label) contentBlocks.push({ type: 'text', text: `Frame: ${img.label}` });
@@ -692,6 +696,11 @@ const ALLOWED_MCP_ACTION_TYPES = new Set([
   'set_audio',
   'set_aspect_ratio',
   'set_crop_fit',
+  'transcribe_media',
+  'translate_captions',
+  'toggle_captions',
+  'detect_speakers',
+  'scan_viral_clips',
   'set_caption_style',
   'bleep_words',
   'remove_silences',
@@ -703,6 +712,8 @@ const ALLOWED_MCP_ACTION_TYPES = new Set([
   'detach_audio',
   'add_text_layer',
   'add_solid_layer',
+  'update_text_layer',
+  'update_solid_layer',
   'add_marker',
   'set_in_out',
   'ripple_delete',
@@ -793,7 +804,7 @@ const MCP_TOOL_DEFINITIONS = [
   {
     name: 'apply_edit_actions',
     description:
-      'Batch-queue one or more structured NLE actions atomically (split_clip, trim_clip, move_clip, delete_clip, ripple_delete, duplicate_clip, add_transition, clear_transitions, set_video_effect, clear_effect, set_lut, set_color, set_speed, set_audio, set_aspect_ratio, set_crop_fit, set_caption_style, bleep_words, jump_cut_silences, cut_to_beat, auto_balance_audio, reverse_clip, freeze_frame, detach_audio, add_text_layer, add_solid_layer, add_marker, set_in_out, close_gaps, seek, zoom_timeline, undo, redo).',
+      'Batch-queue one or more structured NLE actions atomically (transcribe_media, translate_captions, toggle_captions, detect_speakers, scan_viral_clips, split_clip, trim_clip, move_clip, delete_clip, ripple_delete, duplicate_clip, add_transition, clear_transitions, set_video_effect, clear_effect, set_lut, set_color, set_speed, set_audio, set_aspect_ratio, set_crop_fit, set_caption_style, bleep_words, jump_cut_silences, cut_to_beat, auto_balance_audio, reverse_clip, freeze_frame, detach_audio, add_text_layer, add_solid_layer, update_text_layer, update_solid_layer, add_marker, set_in_out, close_gaps, seek, zoom_timeline, undo, redo).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -934,6 +945,59 @@ const MCP_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: 'transcribe_media',
+    description:
+      'Run the studio built-in speech-to-text engine (configured local Whisper/Seda ONNX model) on the loaded video/audio clip to generate word-synced transcript and T1 subtitles automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        transcriptionLang: {
+          type: 'string',
+          enum: ['auto', 'tr', 'en', 'de', 'fr', 'es', 'ar', 'ru', 'ja', 'ko', 'zh', 'pt', 'it'],
+          default: 'auto',
+        },
+        showCaptions: { type: 'boolean', default: true },
+      },
+    },
+  },
+  {
+    name: 'translate_captions',
+    description:
+      'Translate the active T1 transcript/subtitles into a target language on Track T2 (original / translated / dual display).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetLang: {
+          type: 'string',
+          enum: ['tr', 'en', 'de', 'fr', 'es', 'ar', 'ru', 'ja', 'ko', 'zh', 'pt', 'it'],
+        },
+        displayMode: { type: 'string', enum: ['original', 'translation', 'dual'] },
+      },
+    },
+  },
+  {
+    name: 'toggle_captions',
+    description: 'Show or hide subtitles on video preview and configure original/translated/dual mode.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        showCaptions: { type: 'boolean' },
+        displayMode: { type: 'string', enum: ['original', 'translation', 'dual'] },
+        showSpeakerNames: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'detect_speakers',
+    description: 'Run acoustic speaker diarization on the transcript to identify and label speakers.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'scan_viral_clips',
+    description: 'Scan the loaded video and transcript for high-engagement 9:16 viral short clip candidates.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     name: 'navigate_timeline',
     description: 'Seek playhead, zoom/fit timeline view, set In/Out range, close gaps, or undo/redo.',
     inputSchema: {
@@ -1039,42 +1103,7 @@ Video Scene Understanding (if available):
 ${JSON.stringify(sceneAnalyses ?? [], null, 2)}
 
 Supported action types and their parameters:
-- "assemble_match_highlights": { targetDurationSec?: number (30..480), pacing?: "fast" | "balanced" | "cinematic", includeReplays?: boolean, includeTitleCards?: boolean, homeTeam?: string, awayTeam?: string, prompt?: string } — USE THIS for football/sports match highlights (maç özeti hazırla / golleri kes).
-- "assemble_auto_edit": { templateId: "trailer" | "teaser" | "movie_summary" | "video_summary" | "reels" | "music_montage" | "documentary" | "product_promo" | "match_highlights", targetDurationSec?: number (10..360), pacing?: "fast" | "balanced" | "cinematic", includeTitleCards?: boolean, prompt?: string } — USE THIS for film trailers (film fragmanı), movie/series summaries (film özeti / dizi özeti), smart video recaps (video özeti), teasers, reels, montages, or documentaries.
-- "set_lut": { clipId?: string, lut: "none" | "kodachrome" | "teal_orange" | "matte_film" | "noir" | "rec709" }
-- "set_color": { clipId?: string, exposure?: number (-100..100), contrast?: number (-100..100), saturation?: number (-100..100), temperature?: number (-100..100), tint?: number (-100..100), vignette?: number (0..100) }
-- "set_video_effect": { clipId?: string, effectId: "none" | "shake" | "zoom_pulse" | "blur_focus" | "motion_sway" | "flash_strobe" | "dreamy_glow" | "light_leak" | "rgb_glitch" | "chromatic_aberration" | "crt_scanlines" | "vhs_retro" | "cinema_bars" | "vignette_focus" | "mirror_split", effectIntensity?: number (0.1..1.0) }
-- "clear_effect": { clipId?: string }
-- "set_speed": { clipId?: string, speed?: number (0.25..4.0), speedRamp?: "constant" | "ease_in_out" | "bullet_dip" | "flash_fast" }
-- "split_clip": { clipId?: string, timeSec: number }
-- "trim_clip": { clipId?: string, trimStartSec?: number, trimEndSec?: number }
-- "move_clip": { clipId?: string, startTime: number, trackId?: string }
-- "delete_clip": { clipId?: string }
-- "duplicate_clip": { clipId?: string }
-- "add_transition": { clipId?: string, transitionIn?: "none" | "cross_dissolve" | "dip_black" | "dip_white" | "slide_left" | "slide_right" | "wipe" | "zoom_in" | "whip_pan" | "blur_dissolve" | "glitch_cut", transitionOut?: "none" | "cross_dissolve" | "dip_black" | "dip_white" | "slide_left" | "slide_right" | "wipe" | "zoom_in" | "whip_pan" | "blur_dissolve" | "glitch_cut", transitionDurationSec?: number (0.15..2.5), fadeInSec?: number, fadeOutSec?: number }
-- "clear_transitions": { clipId?: string, edge?: "in" | "out" | "both" }
-- "set_audio": { clipId?: string, volume?: number (0..2), muted?: boolean, targetLufs?: number (-23 | -16 | -14) }
-- "set_aspect_ratio": { aspectRatio: "16:9" | "9:16" | "4:5" | "1:1" | "free" }
-- "set_crop_fit": { fitMode: "fill" | "fit" }
-- "set_caption_style": { preset?: "karaoke" | "box" | "underline" | "typewriter" | "pop" | "fade", fontFamily?: string, fontWeight?: number (400..900), activeColor?: string (hex), censorMode?: "stars" | "blur" | "bar" | "hidden" | "open", positionY?: number (10..90) }
-- "bleep_words": { targetWords?: string[], censorMode?: "stars" | "blur" | "bar" | "hidden" | "open" }
-- "remove_silences": { thresholdDb?: number }
-- "jump_cut_silences": {}
-- "cut_to_beat": {}
-- "auto_balance_audio": {}
-- "reverse_clip": { clipId?: string }
-- "freeze_frame": { clipId?: string }
-- "detach_audio": { clipId?: string }
-- "add_text_layer": { textContent?: string, timeSec?: number, durationSec?: number }
-- "add_solid_layer": { solidColor?: string, timeSec?: number, durationSec?: number }
-- "add_marker": { label?: string, timeSec?: number }
-- "set_in_out": { inPoint?: number, outPoint?: number }
-- "ripple_delete": { clipId?: string }
-- "close_gaps": {}
-- "seek": { timeSec: number }
-- "zoom_timeline": { zoomMode: "fit" | "in" | "out", pxPerSec?: number }
-- "undo": {}
-- "redo": {}
+${MAGIC_ACTION_CATALOG}
 
 Return strictly valid JSON:
 {
@@ -2725,6 +2754,14 @@ For EACH candidate id, return strictly valid JSON:
   });
 
   // Editroom "Magic" Natural-Language Timeline Editing Agent (Multi-Provider: Gemini, OpenAI, Claude, Ollama)
+  // Conversational multi-turn chat editing (native tool calling for Claude / OpenAI / Gemini)
+  registerChatEditRoute(app, {
+    allowedActionTypes: ALLOWED_MCP_ACTION_TYPES,
+    hasRealKey,
+    getGeminiClient,
+    runMultiProviderJson,
+  });
+
   app.post('/api/magic-edit', async (req, res) => {
     try {
       const {
@@ -4018,6 +4055,59 @@ Return strictly valid JSON:
           return;
         }
 
+        if (toolName === 'transcribe_media') {
+          queueMany(
+            [
+              {
+                type: 'transcribe_media',
+                transcriptionLang: typeof args.transcriptionLang === 'string' ? args.transcriptionLang : 'auto',
+                showCaptions: args.showCaptions !== false,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'translate_captions') {
+          queueMany(
+            [
+              {
+                type: 'translate_captions',
+                targetLang: typeof args.targetLang === 'string' ? args.targetLang : 'tr',
+                displayMode: typeof args.displayMode === 'string' ? args.displayMode : 'dual',
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'toggle_captions') {
+          queueMany(
+            [
+              {
+                type: 'toggle_captions',
+                showCaptions: typeof args.showCaptions === 'boolean' ? args.showCaptions : undefined,
+                displayMode: typeof args.displayMode === 'string' ? args.displayMode : undefined,
+                showSpeakerNames: typeof args.showSpeakerNames === 'boolean' ? args.showSpeakerNames : undefined,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'detect_speakers') {
+          queueMany([{ type: 'detect_speakers' }], toolName);
+          return;
+        }
+
+        if (toolName === 'scan_viral_clips') {
+          queueMany([{ type: 'scan_viral_clips' }], toolName);
+          return;
+        }
+
         if (toolName === 'navigate_timeline') {
           const acts: Array<Record<string, unknown>> = [];
           if (typeof args.seekSec === 'number') acts.push({ type: 'seek', timeSec: Math.max(0, args.seekSec) });
@@ -4056,14 +4146,23 @@ Return strictly valid JSON:
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    // SPA fallback. Express 4 (path-to-regexp 0.1) does not understand the
+    // Express 5 '/{*splat}' syntax, so match with a regex and leave /api alone.
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  app.listen(PORT, HOST, () => {
     console.log(`ClipCut studio server listening on http://localhost:${PORT}`);
   });
+}
+
+// Set by the desktop app: its sidecar pipe closes when the app exits.
+if (process.env.EXIT_ON_STDIN_CLOSE === '1') {
+  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('error', () => process.exit(0));
+  process.stdin.resume();
 }
 
 startServer().catch((err) => {

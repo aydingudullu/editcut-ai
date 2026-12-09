@@ -1389,6 +1389,58 @@ export function parseLocalMagicPrompt(
     });
   }
 
+  // Built-in Studio Media Tools: Transcription, Subtitle Generation, Translation, Speakers, Viral Scan
+  const detectLang = (): 'tr' | 'en' | 'de' | 'fr' | 'es' | 'ar' | 'ru' | 'ja' | 'ko' | 'zh' | 'pt' | 'it' | undefined => {
+    if (/(türkçe|turkce|\btr\b|turkish)/.test(p)) return 'tr';
+    if (/(ingilizce|\ben\b|english)/.test(p)) return 'en';
+    if (/(almanca|\bde\b|german)/.test(p)) return 'de';
+    if (/(fransızca|fransizca|\bfr\b|french)/.test(p)) return 'fr';
+    if (/(ispanyolca|\bes\b|spanish)/.test(p)) return 'es';
+    if (/(arapça|arapca|\bar\b|arabic)/.test(p)) return 'ar';
+    if (/(rusça|rusca|\bru\b|russian)/.test(p)) return 'ru';
+    if (/(japonca|\bja\b|japanese)/.test(p)) return 'ja';
+    if (/(korece|\bko\b|korean)/.test(p)) return 'ko';
+    if (/(çince|cince|\bzh\b|chinese)/.test(p)) return 'zh';
+    if (/(portekizce|\bpt\b|portuguese)/.test(p)) return 'pt';
+    if (/(italyanca|\bit\b|italian)/.test(p)) return 'it';
+    return undefined;
+  };
+  const requestedLang = detectLang();
+  const wantsTranscribe =
+    /(transkript|transkip|deşifre|desifre|yazıya dök|yaziya dok|sesi metne|transcribe|speech to text)/.test(p) ||
+    (/(altyazı|altyazi|alyazı|alyazi|subtitle|caption)/.test(p) &&
+      /(oluştur|olustur|çıkar|cikar|üret|uret|hazırla|hazirla|ekle|yap|create|generate|extract|auto)/.test(p) &&
+      !/(stil|style|renk|color|font|yazı tipi|büyüt|küçült|konum|position|gizle|kapat|hide|kutu|sarı)/.test(p));
+  const wantsTranslate =
+    /(çevir|cevir|tercüme|tercume|translate|çift altyazı|cift altyazi|dual subtitle)/.test(p) &&
+    /(altyazı|altyazi|alyazı|alyazi|transkript|transkip|subtitle|caption|türkçe|turkce|ingilizce|almanca|fransızca|ispanyolca|arapça|rusça|\btr\b|\ben\b|\bde\b|english|turkish)/.test(p);
+
+  if (wantsTranscribe) {
+    actions.push({
+      type: 'transcribe_media',
+      transcriptionLang: requestedLang ?? 'auto',
+      showCaptions: true,
+    });
+  }
+  if (wantsTranslate) {
+    actions.push({
+      type: 'translate_captions',
+      targetLang: requestedLang ?? (lang === 'tr' ? 'tr' : 'en'),
+      displayMode: /(çift|cift|dual)/.test(p) ? 'dual' : 'translation',
+    });
+  }
+  if (/(altyazı.*gizle|altyazı.*kapat|hide caption|hide subtitle)/.test(p)) {
+    actions.push({ type: 'toggle_captions', showCaptions: false });
+  } else if (/(altyazı.*göster|altyazı.*aç|show caption|show subtitle)/.test(p)) {
+    actions.push({ type: 'toggle_captions', showCaptions: true });
+  }
+  if (/(konuşmacı|konusmaci|speaker).*(ayır|ayir|bul|tespit|diariz)/.test(p)) {
+    actions.push({ type: 'detect_speakers' });
+  }
+  if (/(viral|shorts|reels).*(tara|bul|çıkar|cikar|scan|find|analiz)/.test(p)) {
+    actions.push({ type: 'scan_viral_clips' });
+  }
+
   // Timeline Fit / Zoom commands
   if (/(timeline.*sığdır|zaman.*sığdır|ekrana sığdır|fit timeline|zoom fit|tüm videoyu göster)/.test(p)) {
     actions.push({ type: 'zoom_timeline', zoomMode: 'fit' });
