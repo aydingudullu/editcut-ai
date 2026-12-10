@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { NextFunction, Request, Response } from 'express';
 
 export interface RateLimiterOptions {
@@ -142,12 +144,24 @@ function timingSafeCompare(a: string, b: string): boolean {
 /**
  * Protects MCP mutation routes:
  * - If `MCP_AUTH_TOKEN` is configured, requires a matching `X-MCP-Token` or `Authorization: Bearer <token>` header.
- * - If no token is configured, permits local/same-origin studio usage seamlessly.
+ * - If no token is configured and `requireToken` is false (server bound to loopback), permits local studio usage.
+ * - If no token is configured and `requireToken` is true (server reachable from the network), fails closed
+ *   with 503 so remote clients cannot queue timeline commands or spend AI credits through `/api/mcp/prompt`.
  */
-export function createMcpAuthMiddleware(configuredToken?: string) {
+export function createMcpAuthMiddleware(
+  configuredToken?: string,
+  options: { requireToken?: boolean } = {}
+) {
   return function mcpAuthMiddleware(req: Request, res: Response, next: NextFunction) {
     const token = (configuredToken ?? process.env.MCP_AUTH_TOKEN ?? '').trim();
     if (!token) {
+      if (options.requireToken) {
+        res.status(503).json({
+          error:
+            'MCP uç noktaları ağa açık sunucuda kapalı. Kullanmak için sunucuda MCP_AUTH_TOKEN tanımlayın.',
+        });
+        return;
+      }
       next();
       return;
     }
@@ -174,4 +188,187 @@ export function createMcpAuthMiddleware(configuredToken?: string) {
 
     next();
   };
+}
+
+function parseHostHeaderHostname(hostHeader: string): string {
+  const raw = hostHeader.trim().toLowerCase();
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    return end > 0 ? raw.slice(1, end) : raw;
+  }
+  const colon = raw.lastIndexOf(':');
+  return colon > -1 ? raw.slice(0, colon) : raw;
+}
+
+function parseList(value?: string): string[] {
+  return (value || '')
+    .split(',')
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * DNS-rebinding guard. When the server only listens on loopback, a malicious page can still
+ * point its own domain at 127.0.0.1 and talk to the API "same-origin". Rejecting any Host
+ * header that is not a loopback name (or explicitly allowed via `ALLOWED_HOSTS`) closes that.
+ */
+export function createHostHeaderGuard(boundHost: string, allowedHostsEnv = process.env.ALLOWED_HOSTS) {
+  const enabled = isLoopbackHost(boundHost);
+  const allowed = new Set(parseList(allowedHostsEnv));
+  return function hostHeaderGuard(req: Request, res: Response, next: NextFunction) {
+    if (!enabled) {
+      next();
+      return;
+    }
+    const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : '';
+    const hostname = parseHostHeaderHostname(hostHeader);
+    if (hostname && (isLoopbackHost(hostname) || allowed.has(hostname))) {
+      next();
+      return;
+    }
+    res.status(421).json({ error: 'Bu sunucu yalnızca yerel adresten (localhost) erişime açık.' });
+  };
+}
+
+/**
+ * Cross-site request guard for the API. Browsers send `Sec-Fetch-Site` and `Origin` on requests;
+ * any request that a browser marks as coming from another site (or another localhost port) is
+ * rejected. Non-browser clients (MCP agents, curl) send neither header and are unaffected; their
+ * mutation routes stay behind `MCP_AUTH_TOKEN`. Extra trusted origins can be listed in
+ * `ALLOWED_ORIGINS` (comma separated, e.g. `https://studio.example.com`).
+ */
+export function createCrossSiteGuard(allowedOriginsEnv = process.env.ALLOWED_ORIGINS) {
+  const allowedOrigins = new Set(parseList(allowedOriginsEnv));
+  return function crossSiteGuard(req: Request, res: Response, next: NextFunction) {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim().toLowerCase() : '';
+    if (origin && allowedOrigins.has(origin)) {
+      next();
+      return;
+    }
+
+    const fetchSite =
+      typeof req.headers['sec-fetch-site'] === 'string'
+        ? req.headers['sec-fetch-site'].trim().toLowerCase()
+        : '';
+    if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
+      res.status(403).json({ error: 'Başka bir siteden gelen istek reddedildi.' });
+      return;
+    }
+
+    if (origin && origin !== 'null') {
+      const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+      let originHost = '';
+      try {
+        originHost = new URL(origin).host.toLowerCase();
+      } catch {
+        originHost = '';
+      }
+      if (!originHost || originHost !== hostHeader) {
+        res.status(403).json({ error: 'Başka bir siteden gelen istek reddedildi.' });
+        return;
+      }
+    } else if (origin === 'null') {
+      res.status(403).json({ error: 'Başka bir siteden gelen istek reddedildi.' });
+      return;
+    }
+
+    next();
+  };
+}
+
+function ipv4ToNumber(ip: string): number {
+  return ip.split('.').reduce((acc, part) => (acc << 8) + Number(part), 0) >>> 0;
+}
+
+function inIpv4Cidr(ip: string, base: string, bits: number): boolean {
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  return (ipv4ToNumber(ip) & mask) === (ipv4ToNumber(base) & mask);
+}
+
+export type IpClass = 'loopback' | 'private' | 'blocked' | 'public';
+
+/**
+ * Classifies a literal IP address for outbound-request (SSRF) checks.
+ * - `blocked`: never a valid target (unspecified, link-local incl. cloud metadata, multicast, reserved).
+ * - `loopback`: 127.0.0.0/8, ::1.
+ * - `private`: RFC1918, CGNAT, IPv6 ULA.
+ */
+export function classifyIp(ip: string): IpClass {
+  let addr = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zone = addr.indexOf('%');
+  if (zone > -1) addr = addr.slice(0, zone);
+
+  const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(addr);
+  if (mapped) addr = mapped[1];
+
+  if (net.isIPv4(addr)) {
+    if (inIpv4Cidr(addr, '127.0.0.0', 8)) return 'loopback';
+    if (
+      inIpv4Cidr(addr, '0.0.0.0', 8) ||
+      inIpv4Cidr(addr, '169.254.0.0', 16) ||
+      inIpv4Cidr(addr, '224.0.0.0', 4) ||
+      inIpv4Cidr(addr, '240.0.0.0', 4)
+    ) {
+      return 'blocked';
+    }
+    if (
+      inIpv4Cidr(addr, '10.0.0.0', 8) ||
+      inIpv4Cidr(addr, '172.16.0.0', 12) ||
+      inIpv4Cidr(addr, '192.168.0.0', 16) ||
+      inIpv4Cidr(addr, '100.64.0.0', 10) ||
+      inIpv4Cidr(addr, '198.18.0.0', 15)
+    ) {
+      return 'private';
+    }
+    return 'public';
+  }
+
+  if (net.isIPv6(addr)) {
+    if (addr === '::1') return 'loopback';
+    if (addr === '::') return 'blocked';
+    const first = parseInt(addr.split(':')[0] || '0', 16);
+    if ((first & 0xffc0) === 0xfe80) return 'blocked'; // link-local
+    if ((first & 0xff00) === 0xff00) return 'blocked'; // multicast
+    if (addr.startsWith('fd00:ec2::')) return 'blocked'; // AWS metadata (IPv6)
+    if ((first & 0xfe00) === 0xfc00) return 'private'; // ULA
+    if (addr.startsWith('64:ff9b:')) return 'blocked'; // NAT64 can reach IPv4 internals
+    return 'public';
+  }
+
+  return 'blocked';
+}
+
+export interface OutboundHostPolicy {
+  allowLoopback: boolean;
+  allowPrivateLan: boolean;
+}
+
+function isAllowedIpClass(cls: IpClass, policy: OutboundHostPolicy): boolean {
+  if (cls === 'public') return true;
+  if (cls === 'loopback') return policy.allowLoopback;
+  if (cls === 'private') return policy.allowPrivateLan;
+  return false;
+}
+
+/**
+ * Resolves a hostname and checks every address it resolves to, so a public-looking name that
+ * points at 127.0.0.1, a LAN address or the cloud metadata service is rejected.
+ * Returns false when the name does not resolve.
+ */
+export async function isSafeOutboundHostResolved(
+  hostname: string,
+  policy: OutboundHostPolicy,
+  lookup: (host: string) => Promise<Array<{ address: string }>> = (host) =>
+    dns.lookup(host, { all: true, verbatim: true })
+): Promise<boolean> {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (net.isIP(h)) return isAllowedIpClass(classifyIp(h), policy);
+  try {
+    const addresses = await lookup(h);
+    if (!addresses.length) return false;
+    return addresses.every((a) => isAllowedIpClass(classifyIp(a.address), policy));
+  } catch {
+    return false;
+  }
 }

@@ -12,7 +12,6 @@
     "allow-get-ollama-health-status",
     "allow-save-project-json",
     "allow-load-project-json",
-    "allow-get-system-info",
-    "allow-run-ffmpeg-export"
+    "allow-get-system-info"
   ]
 }
