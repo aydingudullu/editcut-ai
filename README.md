@@ -44,13 +44,15 @@ Tam liste ve açıklamalar `.env.example` içinde. Önemli olanlar:
 | `HOST` | Varsayılan `127.0.0.1`. Docker/VPS için `0.0.0.0` olmalı. |
 | `MCP_AUTH_TOKEN` | Sunucu ağa açıkken zorunlu; yoksa MCP komut uçları 503 döner. |
 | `ALLOWED_HOSTS`, `ALLOWED_ORIGINS` | Yerel ağ adı veya başka bir alan adından erişim gerekiyorsa |
+| `CSP_MODE` | İçerik güvenlik politikası: `report` (varsayılan, yalnızca konsol uyarısı), `enforce` veya `off` |
 
 ## Güvenlik notları
 
 - Sunucu varsayılan olarak yalnızca bu makineden erişilebilir (`127.0.0.1`).
 - `/api` uçları başka sitelerden gelen tarayıcı isteklerini reddeder; DNS rebinding'e karşı Host başlığı denetlenir.
 - Ollama ve VoxCPM2 adresleri DNS çözümlendikten sonra denetlenir, yönlendirmeler izlenmez.
-- Sunucuyu internete açacaksanız önüne TLS'li bir ters vekil (Caddy, Nginx, Traefik) koyun ve `MCP_AUTH_TOKEN` belirleyin.
+- Derlenmiş uygulama bir içerik güvenlik politikası (CSP) gönderir; şimdilik yalnızca rapor modunda. Masaüstü penceresi de aynı sunucuyu açtığı için politika orada da geçerlidir (`tauri.conf.json` içindeki `csp` ayarı yalnızca Tauri'nin kendi sunduğu dosyalara uygulanır). Konsolda CSP uyarısı kalmadığında `CSP_MODE=enforce` yapın.
+- Uygulamada henüz kullanıcı girişi yok. Sunucuyu internete açacaksanız önüne TLS'li bir ters vekil (Caddy, Nginx, Traefik) koyun ve `MCP_AUTH_TOKEN` belirleyin.
 
 ## Docker ile çalıştırma
 

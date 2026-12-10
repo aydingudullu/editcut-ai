@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  buildContentSecurityPolicy,
   classifyIp,
+  createCspMiddleware,
+  resolveCspMode,
   createCrossSiteGuard,
   createHostHeaderGuard,
   createMcpAuthMiddleware,
@@ -139,5 +142,38 @@ describe('Outbound IP classification and DNS-resolved SSRF check', () => {
     expect(await isSafeOutboundHostResolved('192.168.1.50', { allowLoopback: true, allowPrivateLan: false }, lookup)).toBe(false);
     expect(await isSafeOutboundHostResolved('[::1]', { allowLoopback: true, allowPrivateLan: false }, lookup)).toBe(true);
     expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe('content security policy', () => {
+  const run = (mode: 'off' | 'report' | 'enforce') => {
+    const headers: Record<string, string> = {};
+    const res = { setHeader: (k: string, v: string) => (headers[k] = v) } as unknown as Response;
+    const next = vi.fn();
+    createCspMiddleware(mode)({} as Request, res, next as unknown as NextFunction);
+    expect(next).toHaveBeenCalled();
+    return headers;
+  };
+
+  it('defaults to report-only', () => {
+    expect(resolveCspMode(undefined)).toBe('report');
+    expect(resolveCspMode('garbage')).toBe('report');
+    expect(Object.keys(run('report'))).toEqual(['Content-Security-Policy-Report-Only']);
+  });
+
+  it('enforces or turns off on request', () => {
+    expect(resolveCspMode('ENFORCE')).toBe('enforce');
+    expect(Object.keys(run('enforce'))).toEqual(['Content-Security-Policy']);
+    expect(run('off')).toEqual({});
+  });
+
+  it('blocks inline scripts and plugins but allows WebAssembly', () => {
+    const csp = buildContentSecurityPolicy();
+    const scriptSrc = csp.split('; ').find((d) => d.startsWith('script-src')) ?? '';
+    expect(scriptSrc).not.toContain('unsafe-inline');
+    expect(scriptSrc).not.toContain("'unsafe-eval'");
+    expect(scriptSrc).toContain("'wasm-unsafe-eval'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).not.toContain('frame-ancestors');
   });
 });
