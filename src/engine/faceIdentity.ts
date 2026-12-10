@@ -133,6 +133,53 @@ export interface RawTrackSample {
   mouth: number;
 }
 
+function computePersonIdOrder(
+  samples: RawTrackSample[],
+  trackPerson: Map<number, number>,
+  stepSec: number
+): {
+  order: Array<[number, { time: number; cxSum: number; n: number }]>;
+  personId: Map<number, string>;
+} {
+  const byPerson = new Map<number, { time: number; cxSum: number; n: number }>();
+  for (const s of samples) {
+    const p = trackPerson.get(s.trackId);
+    if (p === undefined) continue;
+    const e = byPerson.get(p) ?? { time: 0, cxSum: 0, n: 0 };
+    e.time += stepSec;
+    e.cxSum += s.x + s.w / 2;
+    e.n++;
+    byPerson.set(p, e);
+  }
+  const minTime = Math.max(stepSec * 2, 0.6);
+  const order = [...byPerson.entries()]
+    .filter(([, e]) => e.time >= minTime)
+    .sort((a, b) => b[1].time - a[1].time);
+  const personId = new Map<number, string>();
+  order.forEach(([p], idx) => {
+    personId.set(p, `face_${idx + 1}`);
+  });
+  return { order, personId };
+}
+
+/**
+ * Maps each raw trackId to its final FaceIndex person ID (`face_1`, `face_2`, ...),
+ * matching the exact screen-time-sorted IDs emitted by `buildFaceIndex`.
+ */
+export function buildTrackToPersonIdMap(
+  samples: RawTrackSample[],
+  trackPerson: Map<number, number>,
+  stepSec: number
+): Map<number, string> {
+  const { personId } = computePersonIdOrder(samples, trackPerson, stepSec);
+  const out = new Map<number, string>();
+  trackPerson.forEach((clusterIdx, trackId) => {
+    const pid = personId.get(clusterIdx);
+    if (pid) out.set(trackId, pid);
+  });
+  return out;
+}
+
 /**
  * Builds the project's face index: maps tracks to people, drops people seen too
  * briefly to matter, orders people by screen time and names them.
@@ -145,22 +192,9 @@ export function buildFaceIndex(
   lang: 'tr' | 'en',
   thumbnails: Map<number, string> = new Map()
 ): FaceIndex {
-  const byPerson = new Map<number, { time: number; cxSum: number; n: number }>();
-  for (const s of samples) {
-    const p = trackPerson.get(s.trackId);
-    if (p === undefined) continue;
-    const e = byPerson.get(p) ?? { time: 0, cxSum: 0, n: 0 };
-    e.time += stepSec;
-    e.cxSum += s.x + s.w / 2;
-    e.n++;
-    byPerson.set(p, e);
-  }
-  const minTime = Math.max(stepSec * 2, 0.6);
-  const order = [...byPerson.entries()].filter(([, e]) => e.time >= minTime).sort((a, b) => b[1].time - a[1].time);
-  const personId = new Map<number, string>();
+  const { order, personId } = computePersonIdOrder(samples, trackPerson, stepSec);
   const people: FacePerson[] = order.map(([p, e], idx) => {
-    const id = `face_${idx + 1}`;
-    personId.set(p, id);
+    const id = personId.get(p) ?? `face_${idx + 1}`;
     // Thumbnail from any track of this person.
     let thumbnail: string | undefined;
     for (const [tr, pp] of trackPerson) if (pp === p && thumbnails.has(tr)) thumbnail = thumbnail ?? thumbnails.get(tr);

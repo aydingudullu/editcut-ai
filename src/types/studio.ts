@@ -922,7 +922,7 @@ export const DEFAULT_CROP_FRAME: CropFrame = {
   showTrackingOverlay: true,
   focalTrack: [],
   rawFocalTrack: [],
-  autoSplitWideDuo: true,
+  autoSplitWideDuo: false,
   splitTopX: 0.27,
   splitTopY: 0.38,
   splitBottomX: 0.73,

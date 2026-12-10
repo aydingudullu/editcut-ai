@@ -135,6 +135,70 @@ export function computeSpeedRampTime(
   return Math.max(0, factor * clipDuration * speed);
 }
 
+export interface CropMediaPanInput {
+  width: number;
+  height: number;
+  drawW: number;
+  drawH: number;
+  effZoom: number;
+  targetNormX: number | null;
+  targetNormY: number | null;
+  effFocalX: number;
+  effFocalY: number;
+  targetAnchorY: number;
+  useOverflowPan: boolean;
+}
+
+/**
+ * Computes exact pixel-centered media pan offsets inside the outer-scaled canvas
+ * (`ctx.scale(effZoom)` around canvas center) so `(targetNormX, targetNormY)`
+ * lands precisely at `(width * 0.5, height * targetAnchorY)` with zero black bars.
+ */
+export function computeCropMediaPan(input: CropMediaPanInput): {
+  mediaPanX: number;
+  mediaPanY: number;
+  maxPanX: number;
+  maxPanY: number;
+} {
+  const {
+    width,
+    height,
+    drawW,
+    drawH,
+    effZoom,
+    targetNormX,
+    targetNormY,
+    effFocalX,
+    effFocalY,
+    targetAnchorY,
+    useOverflowPan,
+  } = input;
+  const safeZoom = Math.max(0.01, effZoom);
+  const maxPanX = useOverflowPan ? Math.max(0, (drawW * safeZoom - width) / (2 * safeZoom)) : 0;
+  const maxPanY = useOverflowPan ? Math.max(0, (drawH * safeZoom - height) / (2 * safeZoom)) : 0;
+
+  let mediaPanX = 0;
+  let mediaPanY = 0;
+  if (useOverflowPan) {
+    if (targetNormX != null) {
+      const desiredPanX = (0.5 - targetNormX) * drawW;
+      mediaPanX = Math.max(-maxPanX, Math.min(maxPanX, desiredPanX));
+    } else {
+      mediaPanX = Math.max(-maxPanX, Math.min(maxPanX, effFocalX * maxPanX));
+    }
+    if (targetNormY != null) {
+      // Exact screen-space solve: height/2 + ((targetNormY - 0.5)*drawH + mediaPanY)*safeZoom = targetAnchorY*height
+      const desiredPanY =
+        (targetAnchorY - 0.5) * (height / safeZoom) - (targetNormY - 0.5) * drawH;
+      mediaPanY = Math.max(-maxPanY, Math.min(maxPanY, desiredPanY));
+    } else {
+      mediaPanY = Math.max(-maxPanY, Math.min(maxPanY, effFocalY * maxPanY));
+    }
+  }
+
+  return { mediaPanX, mediaPanY, maxPanX, maxPanY };
+}
+
 export interface CompositorInput {
   ctx: CanvasRenderingContext2D;
   width: number;
@@ -653,31 +717,25 @@ function drawVisualLayersPass(
 
       const drawW = mediaW * scaleFactor;
       const drawH = mediaH * scaleFactor;
-      // Overflow limits ensure ZERO black edges even when zoomed & panned in 9:16
-      const maxPanX = useOverflowPan ? Math.max(0, (drawW * effZoom - width) / (2 * effZoom)) : 0;
-      const maxPanY = useOverflowPan ? Math.max(0, (drawH * effZoom - height) / (2 * effZoom)) : 0;
+      const isPortraitCanvas = height > width;
+      const targetAnchorY = isPortraitCanvas
+        ? (cropFrame.smoothingParams?.verticalHeadroom ?? 0.35)
+        : 0.42;
 
       // Exact pixel-centered face pan when MediaPipe tracking is active; otherwise manual focalX/Y
-      let mediaPanX = 0;
-      let mediaPanY = 0;
-      if (useOverflowPan) {
-        if (evaluatedCrop.targetNormX != null) {
-          const desiredPanX = (0.5 - evaluatedCrop.targetNormX) * drawW;
-          mediaPanX = Math.max(-maxPanX, Math.min(maxPanX, desiredPanX));
-        } else {
-          mediaPanX = Math.max(-maxPanX, Math.min(maxPanX, effFocalX * maxPanX));
-        }
-        if (evaluatedCrop.targetNormY != null) {
-          const isPortraitCanvas = height > width;
-          const targetAnchorY = isPortraitCanvas
-            ? (cropFrame.smoothingParams?.verticalHeadroom ?? 0.35)
-            : 0.42;
-          const desiredPanY = (targetAnchorY - evaluatedCrop.targetNormY) * drawH;
-          mediaPanY = Math.max(-maxPanY, Math.min(maxPanY, desiredPanY));
-        } else {
-          mediaPanY = Math.max(-maxPanY, Math.min(maxPanY, effFocalY * maxPanY));
-        }
-      }
+      const { mediaPanX, mediaPanY } = computeCropMediaPan({
+        width,
+        height,
+        drawW,
+        drawH,
+        effZoom,
+        targetNormX: evaluatedCrop.targetNormX,
+        targetNormY: evaluatedCrop.targetNormY,
+        effFocalX,
+        effFocalY,
+        targetAnchorY,
+        useOverflowPan,
+      });
 
       const drawX = (width - drawW) / 2 + mediaPanX;
       const drawY = (height - drawH) / 2 + mediaPanY;
@@ -705,7 +763,8 @@ function drawVisualLayersPass(
         const pW = mediaW * pScale;
         const pH = mediaH * pScale;
         const dx = px + Math.max(pw - pW, Math.min(0, pw / 2 - focusX * pW));
-        const dy = py + Math.max(ph - pH, Math.min(0, ph / 2 - focusY * pH));
+        // Anchor eyes at 40% headroom inside split panes instead of dead-middle 50%
+        const dy = py + Math.max(ph - pH, Math.min(0, ph * 0.4 - focusY * pH));
         ctx.drawImage(clipMediaEl, dx, dy, pW, pH);
         ctx.restore();
       };
@@ -1255,7 +1314,14 @@ export function renderStudioFrame(input: CompositorInput): void {
     (input.showFaceTrackingOverlay && input.cropFrame.trackingMode !== 'off') ||
     (directorOn && input.cropFrame.focalTrack.length > 0);
   const evaluatedTracking = showFaces ? evaluateCropFocalAtTime(input.cropFrame, currentTime) : null;
-  if (evaluatedTracking?.activeKeyframe && evaluatedTracking.activeKeyframe.faces.length > 0) {
+  const isSingleFrameLayout =
+    !evaluatedTracking ||
+    !(height >= width && evaluatedTracking.verticalLayout && evaluatedTracking.verticalLayout !== 'auto_speaker');
+  if (
+    isSingleFrameLayout &&
+    evaluatedTracking?.activeKeyframe &&
+    evaluatedTracking.activeKeyframe.faces.length > 0
+  ) {
     renderFaceTrackingOverlay(
       ctx,
       width,

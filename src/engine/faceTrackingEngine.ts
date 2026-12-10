@@ -33,6 +33,7 @@ import {
 import { computeSpeedRampTime } from './compositor';
 import {
   buildFaceIndex,
+  buildTrackToPersonIdMap,
   clusterFaceTracks,
   FaceTrackSummary,
   landmarkGeometry,
@@ -321,6 +322,7 @@ export function thinFocalTrackToEditableKeyframes(
   let lastKept = track[0];
 
   for (let i = 1; i < track.length - 1; i++) {
+    const prev = track[i - 1];
     const cur = track[i];
     const next = track[i + 1];
     const dt = cur.time - lastKept.time;
@@ -330,21 +332,47 @@ export function thinFocalTrackToEditableKeyframes(
       (next.verticalLayout ?? 'auto_speaker') !== (cur.verticalLayout ?? 'auto_speaker');
     const modeChanged =
       (cur.framingMode ?? 'single_center') !== (lastKept.framingMode ?? 'single_center');
+    const speakerChanged =
+      cur.activeSpeakerId !== lastKept.activeSpeakerId ||
+      next.activeSpeakerId !== cur.activeSpeakerId;
     const isBeforeHardCut = Boolean(next.isSceneCut);
-    const posMoved =
-      Math.abs((cur.targetNormX ?? 0.5) - (lastKept.targetNormX ?? 0.5)) >= 0.024 ||
-      Math.abs((cur.targetNormY ?? 0.36) - (lastKept.targetNormY ?? 0.36)) >= 0.024;
-    const zoomMoved = Math.abs((cur.zoom || 1) - (lastKept.zoom || 1)) >= 0.04;
+
+    const dxKept = Math.abs((cur.targetNormX ?? 0.5) - (lastKept.targetNormX ?? 0.5));
+    const dyKept = Math.abs((cur.targetNormY ?? 0.36) - (lastKept.targetNormY ?? 0.36));
+    const dzKept = Math.abs((cur.zoom || 1) - (lastKept.zoom || 1));
+    const posMoved = dxKept >= 0.018 || dyKept >= 0.018;
+    const zoomMoved = dzKept >= 0.03;
     const splitMoved =
-      Math.abs((cur.splitTopX ?? 0.27) - (lastKept.splitTopX ?? 0.27)) >= 0.035 ||
-      Math.abs((cur.splitBottomX ?? 0.73) - (lastKept.splitBottomX ?? 0.73)) >= 0.035;
+      Math.abs((cur.splitTopX ?? 0.27) - (lastKept.splitTopX ?? 0.27)) >= 0.025 ||
+      Math.abs((cur.splitBottomX ?? 0.73) - (lastKept.splitBottomX ?? 0.73)) >= 0.025 ||
+      Math.abs((cur.splitTopY ?? 0.38) - (lastKept.splitTopY ?? 0.38)) >= 0.025 ||
+      Math.abs((cur.splitBottomY ?? 0.38) - (lastKept.splitBottomY ?? 0.38)) >= 0.025;
+
+    // Anchor the exact last frame of a stationary plateau right before motion begins (prevents pre-pan drift!)
+    const nextMovesFromCur =
+      Math.abs((next.targetNormX ?? 0.5) - (cur.targetNormX ?? 0.5)) >= 0.009 ||
+      Math.abs((next.targetNormY ?? 0.36) - (cur.targetNormY ?? 0.36)) >= 0.009 ||
+      Math.abs((next.zoom || 1) - (cur.zoom || 1)) >= 0.02;
+    const isPreMotionAnchor = !posMoved && !zoomMoved && nextMovesFromCur;
+
+    // Anchor the exact landing frame when a smooth pan settles onto a new plateau
+    const curMovedFromPrev =
+      Math.abs((cur.targetNormX ?? 0.5) - (prev.targetNormX ?? 0.5)) >= 0.008 ||
+      Math.abs((cur.targetNormY ?? 0.36) - (prev.targetNormY ?? 0.36)) >= 0.008;
+    const nextIsStill =
+      Math.abs((next.targetNormX ?? 0.5) - (cur.targetNormX ?? 0.5)) < 0.004 &&
+      Math.abs((next.targetNormY ?? 0.36) - (cur.targetNormY ?? 0.36)) < 0.004;
+    const isPostMotionSettle = curMovedFromPrev && nextIsStill;
 
     if (
       cur.isSceneCut ||
       cur.isUserEdited ||
       layoutChanged ||
       modeChanged ||
+      speakerChanged ||
       isBeforeHardCut ||
+      isPreMotionAnchor ||
+      isPostMotionSettle ||
       posMoved ||
       zoomMoved ||
       splitMoved ||
@@ -600,9 +628,9 @@ async function getMediaPipeFaceLandmarker(
           },
           runningMode: 'IMAGE',
           numFaces: 4,
-          minFaceDetectionConfidence: 0.34,
-          minFacePresenceConfidence: 0.34,
-          minTrackingConfidence: 0.34,
+          minFaceDetectionConfidence: 0.42,
+          minFacePresenceConfidence: 0.42,
+          minTrackingConfidence: 0.42,
           outputFaceBlendshapes: true,
           outputFacialTransformationMatrixes: false,
         });
@@ -645,8 +673,8 @@ async function getMediaPipeFaceDetector(
             delegate,
           },
           runningMode: 'IMAGE',
-          minDetectionConfidence: 0.3,
-          minSuppressionThreshold: 0.32,
+          minDetectionConfidence: 0.46,
+          minSuppressionThreshold: 0.35,
         });
       };
 
@@ -1065,19 +1093,68 @@ export function resmoothFocalTrack(
   const outX = new Array<number>(raw.length);
   const outY = new Array<number>(raw.length);
   const outZ = new Array<number>(raw.length);
+  const outSplitTopX = new Array<number | undefined>(raw.length);
+  const outSplitTopY = new Array<number | undefined>(raw.length);
+  const outSplitBotX = new Array<number | undefined>(raw.length);
+  const outSplitBotY = new Array<number | undefined>(raw.length);
 
   // Stationary tripod-lock envelope scales naturally with user's deadzone setting
   const tripodExcursionX = Math.max(0.085, cfg.deadzone * 2.25);
   const tripodExcursionY = Math.max(0.075, cfg.deadzone * 2.05);
+
+  // dt-normalized smooth critically-damped follow with soft continuous deadband
+  // (eliminates start-stop stair-stepping AND ensures camera cleanly re-centers when subject pauses)
+  const followAxisSmooth = (
+    targets: number[],
+    times: number[],
+    deadzone: number,
+    maxSpeed: number
+  ): number[] => {
+    const n = targets.length;
+    const out = new Array<number>(n);
+    if (n === 0) return out;
+    let cam = targets[0];
+    let vel = 0;
+    out[0] = cam;
+    // Convert per-0.25s alpha into continuous rate constant so behavior is identical at any sample rate
+    const baseRate = Math.max(0.6, -Math.log(Math.max(0.05, 1 - cfg.alpha)) / 0.25);
+    for (let k = 1; k < n; k++) {
+      const dt = clamp(times[k] - times[k - 1], 0.05, 0.85);
+      const err = targets[k] - cam;
+      const absErr = Math.abs(err);
+      // Soft continuous gain: tiny creep (0.14x) inside deadzone gently re-centers stationary subjects
+      // instead of leaving them permanently stuck off-center; smoothly ramps to 1.0x outside deadzone.
+      const dzRatio = deadzone > 0.001 ? clamp(absErr / deadzone, 0, 1.5) : 1;
+      const softGain =
+        dzRatio < 1 ? 0.14 + 0.86 * dzRatio * dzRatio * (3 - 2 * dzRatio) : 1.0;
+      const desiredVel = clamp(err * baseRate * softGain, -maxSpeed, maxSpeed);
+      // Critically-damped velocity smoothing prevents abrupt acceleration snaps
+      const maxAccel = maxSpeed * 3.4;
+      const dv = clamp(desiredVel - vel, -maxAccel * dt, maxAccel * dt);
+      vel += dv;
+      // Never overshoot the target
+      const step = vel * dt;
+      if (Math.sign(step) === Math.sign(err) && Math.abs(step) > absErr) {
+        cam = targets[k];
+        vel = 0;
+      } else {
+        cam += step;
+      }
+      out[k] = cam;
+    }
+    return out;
+  };
 
   for (const seg of segments) {
     const len = seg.end - seg.start + 1;
     const segRawX = new Array<number>(len);
     const segRawY = new Array<number>(len);
     const segRawZ = new Array<number>(len);
+    const segTimes = new Array<number>(len);
 
     for (let k = 0; k < len; k++) {
       const kf = raw[seg.start + k];
+      segTimes[k] = kf.time;
       segRawX[k] = clamp(kf.targetNormX ?? 0.5, 0.06, 0.94);
       segRawY[k] = clamp(kf.targetNormY ?? headroomY, 0.1, 0.86);
       segRawZ[k] = clamp(kf.zoom || 1.0, 0.58, 1.6);
@@ -1093,8 +1170,35 @@ export function resmoothFocalTrack(
       cleanY[k] = medianOf(segRawY.slice(wLo, wHi + 1));
     }
 
-    // 3. Constant per-segment zoom (preserves smart <1.0 duo-fit zoom without pumping)
-    const segZoom = Number(clamp(medianOf(segRawZ), 0.58, 1.45).toFixed(3));
+    // 3. Constant per-segment zoom (eliminates frame-to-frame zoom popping)
+    const segZoom = Number(clamp(medianOf(segRawZ), 0.58, 1.48).toFixed(3));
+
+    // Smooth optional 2-up split pane coordinates per segment so split panes never jitter
+    const hasSplit = raw[seg.start].splitTopX != null && raw[seg.start].splitBottomX != null;
+    if (hasSplit) {
+      const stxArr = new Array<number>(len);
+      const styArr = new Array<number>(len);
+      const sbxArr = new Array<number>(len);
+      const sbyArr = new Array<number>(len);
+      for (let k = 0; k < len; k++) {
+        const kf = raw[seg.start + k];
+        stxArr[k] = clamp(kf.splitTopX ?? 0.27, 0.08, 0.92);
+        styArr[k] = clamp(kf.splitTopY ?? 0.36, 0.12, 0.84);
+        sbxArr[k] = clamp(kf.splitBottomX ?? 0.73, 0.08, 0.92);
+        sbyArr[k] = clamp(kf.splitBottomY ?? 0.36, 0.12, 0.84);
+      }
+      const medStx = medianOf(stxArr);
+      const medSty = medianOf(styArr);
+      const medSbx = medianOf(sbxArr);
+      const medSby = medianOf(sbyArr);
+      for (let k = 0; k < len; k++) {
+        const idx = seg.start + k;
+        outSplitTopX[idx] = Number(medStx.toFixed(4));
+        outSplitTopY[idx] = Number(medSty.toFixed(4));
+        outSplitBotX[idx] = Number(medSbx.toFixed(4));
+        outSplitBotY[idx] = Number(medSby.toFixed(4));
+      }
+    }
 
     // 4. AutoFlip Stationary Tripod-Lock check (independent for X and Y)
     // CRITICAL: If this segment includes a smooth close-range speaker PAN (activeSpeakerId changed
@@ -1116,17 +1220,10 @@ export function resmoothFocalTrack(
     const medianY = medianOf(sortedY);
 
     if (hasCloseSpeakerPan) {
-      // L1 Optimal Piecewise-Constant Tripod Plateaus + Minimum-Jerk Quintic S-Curve Pans:
-      // 1. Split the continuous shot into consecutive speaker runs.
-      // 2. Lock each speaker's plateau cleanly (median tripod if seated, deadband follow if moving).
-      // 3. Bridge each speaker handoff with a fluid-head quintic S-curve (0 velocity & 0 accel at endpoints)
-      //    eliminating exponential lag tails and hunting drift.
       interface SpeakerRun {
         startK: number;
         endK: number;
         speakerId: number | null;
-        plateX: number[];
-        plateY: number[];
       }
       const runs: SpeakerRun[] = [];
       let rStart = 0;
@@ -1134,7 +1231,7 @@ export function resmoothFocalTrack(
         const curSpk = raw[seg.start + k].activeSpeakerId ?? null;
         const prevSpk = raw[seg.start + k - 1].activeSpeakerId ?? null;
         if (curSpk !== prevSpk && curSpk !== null && prevSpk !== null) {
-          runs.push({ startK: rStart, endK: k - 1, speakerId: prevSpk, plateX: [], plateY: [] });
+          runs.push({ startK: rStart, endK: k - 1, speakerId: prevSpk });
           rStart = k;
         }
       }
@@ -1142,8 +1239,6 @@ export function resmoothFocalTrack(
         startK: rStart,
         endK: len - 1,
         speakerId: raw[seg.start + rStart].activeSpeakerId ?? null,
-        plateX: [],
-        plateY: [],
       });
 
       const runBaseX = new Array<number>(len);
@@ -1153,6 +1248,7 @@ export function resmoothFocalTrack(
         const rLen = run.endK - run.startK + 1;
         const rCleanX = cleanX.slice(run.startK, run.endK + 1);
         const rCleanY = cleanY.slice(run.startK, run.endK + 1);
+        const rTimes = segTimes.slice(run.startK, run.endK + 1);
         const rSortedX = [...rCleanX].sort((a, b) => a - b);
         const rSortedY = [...rCleanY].sort((a, b) => a - b);
         const rExcX = percentileOf(rSortedX, 0.9) - percentileOf(rSortedX, 0.1);
@@ -1162,42 +1258,19 @@ export function resmoothFocalTrack(
         const rLockX = rExcX <= tripodExcursionX || rLen <= 4;
         const rLockY = rExcY <= tripodExcursionY || rLen <= 4;
 
-        let cx = rCleanX[0];
-        let cy = rCleanY[0];
-        for (let m = 0; m < rLen; m++) {
-          const k = run.startK + m;
-          const idx = seg.start + k;
-          if (rLockX) {
-            runBaseX[k] = rMedX;
-          } else {
-            if (m > 0) {
-              const dt = Math.max(0.05, raw[idx].time - raw[idx - 1].time);
-              const errX = rCleanX[m] - cx;
-              if (Math.abs(errX) > cfg.deadzone) {
-                const excess = errX - Math.sign(errX) * (cfg.deadzone * 0.5);
-                cx += clamp(excess * cfg.alpha, -cfg.maxPanSpeed * dt, cfg.maxPanSpeed * dt);
-              }
-            }
-            runBaseX[k] = cx;
-          }
+        const smoothRX = rLockX
+          ? new Array<number>(rLen).fill(rMedX)
+          : followAxisSmooth(rCleanX, rTimes, cfg.deadzone, cfg.maxPanSpeed);
+        const smoothRY = rLockY
+          ? new Array<number>(rLen).fill(rMedY)
+          : followAxisSmooth(rCleanY, rTimes, cfg.deadzone * 1.1, cfg.maxPanSpeed * 0.65);
 
-          if (rLockY) {
-            runBaseY[k] = rMedY;
-          } else {
-            if (m > 0) {
-              const dt = Math.max(0.05, raw[idx].time - raw[idx - 1].time);
-              const errY = rCleanY[m] - cy;
-              if (Math.abs(errY) > cfg.deadzone * 1.1) {
-                const excess = errY - Math.sign(errY) * (cfg.deadzone * 0.55);
-                cy += clamp(excess * cfg.alpha, -cfg.maxPanSpeed * 0.65 * dt, cfg.maxPanSpeed * 0.65 * dt);
-              }
-            }
-            runBaseY[k] = cy;
-          }
+        for (let m = 0; m < rLen; m++) {
+          runBaseX[run.startK + m] = smoothRX[m];
+          runBaseY[run.startK + m] = smoothRY[m];
         }
       }
 
-      // Copy plateaus first
       for (let k = 0; k < len; k++) {
         outX[seg.start + k] = runBaseX[k];
         outY[seg.start + k] = runBaseY[k];
@@ -1215,7 +1288,7 @@ export function resmoothFocalTrack(
         if (dist < 0.006) continue;
 
         const tSwitch = raw[seg.start + rightRun.startK].time;
-        const panDur = clamp(0.42 + dist * 1.95, 0.45, 0.85);
+        const panDur = clamp(0.45 + dist * 1.85, 0.48, 0.88);
         const leftMidT =
           (raw[seg.start + leftRun.startK].time + raw[seg.start + leftRun.endK].time) * 0.5;
         const rightMidT =
@@ -1234,43 +1307,16 @@ export function resmoothFocalTrack(
         }
       }
     } else {
-      if (lockX) {
-        for (let k = 0; k < len; k++) outX[seg.start + k] = medianX;
-      } else {
-        // Hysteresis deadband follow: motionless inside ±deadzone, silky critically-damped pan outside.
-        let camX = cleanX[0];
-        outX[seg.start] = camX;
-        for (let k = 1; k < len; k++) {
-          const idx = seg.start + k;
-          const dt = Math.max(0.05, raw[idx].time - raw[idx - 1].time);
-          const maxStep = cfg.maxPanSpeed * dt;
-          const err = cleanX[k] - camX;
-          if (Math.abs(err) > cfg.deadzone) {
-            const excess = err - Math.sign(err) * (cfg.deadzone * 0.5);
-            const step = clamp(excess * cfg.alpha, -maxStep, maxStep);
-            camX += step;
-          }
-          outX[idx] = camX;
-        }
-      }
+      const segOutX = lockX
+        ? new Array<number>(len).fill(medianX)
+        : followAxisSmooth(cleanX, segTimes, cfg.deadzone, cfg.maxPanSpeed);
+      const segOutY = lockY
+        ? new Array<number>(len).fill(medianY)
+        : followAxisSmooth(cleanY, segTimes, cfg.deadzone * 1.1, cfg.maxPanSpeed * 0.65);
 
-      if (lockY) {
-        for (let k = 0; k < len; k++) outY[seg.start + k] = medianY;
-      } else {
-        let camY = cleanY[0];
-        outY[seg.start] = camY;
-        for (let k = 1; k < len; k++) {
-          const idx = seg.start + k;
-          const dt = Math.max(0.05, raw[idx].time - raw[idx - 1].time);
-          const maxStep = cfg.maxPanSpeed * 0.65 * dt;
-          const err = cleanY[k] - camY;
-          if (Math.abs(err) > cfg.deadzone * 1.1) {
-            const excess = err - Math.sign(err) * (cfg.deadzone * 0.55);
-            const step = clamp(excess * cfg.alpha, -maxStep, maxStep);
-            camY += step;
-          }
-          outY[idx] = camY;
-        }
+      for (let k = 0; k < len; k++) {
+        outX[seg.start + k] = segOutX[k];
+        outY[seg.start + k] = segOutY[k];
       }
     }
 
@@ -1289,6 +1335,10 @@ export function resmoothFocalTrack(
       focalX: Number(clamp((0.5 - nx) * 2.0, -1, 1).toFixed(3)),
       focalY: Number(clamp((headroomY - ny) * 2.0, -1, 1).toFixed(3)),
       zoom: Number(clamp(outZ[idx], 0.58, 1.5).toFixed(3)),
+      splitTopX: outSplitTopX[idx] ?? kf.splitTopX,
+      splitTopY: outSplitTopY[idx] ?? kf.splitTopY,
+      splitBottomX: outSplitBotX[idx] ?? kf.splitBottomX,
+      splitBottomY: outSplitBotY[idx] ?? kf.splitBottomY,
     };
   });
 }
@@ -1505,7 +1555,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     smoothingParams,
     aspectRatio = '9:16',
     preferGpu = true,
-    autoSplitWideDuo = true,
+    autoSplitWideDuo = false,
     onProgress,
     lang = 'tr',
   } = params;
@@ -1527,8 +1577,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
     v1Clips.reduce((acc, c) => Math.max(acc, c.startTime + c.duration), 0)
   );
 
-  // Sample densely (~0.20s–0.42s, up to 150 frames) for reliable lip-motion temporal smoothing
-  const stepSec = Math.max(0.2, Math.min(0.42, totalDur / 145));
+  // Sample densely (~0.20s–0.40s, up to 160 frames) for reliable lip-motion temporal smoothing
+  const stepSec = Math.max(0.2, Math.min(0.4, totalDur / 155));
   const sampleTimes: number[] = [];
   for (let t = 0; t < totalDur; t += stepSec) {
     sampleTimes.push(Number(t.toFixed(2)));
@@ -1537,8 +1587,10 @@ export async function scanVideoForFaceAndSpeakerTracking(
     sampleTimes.push(Number((totalDur - 0.05).toFixed(2)));
   }
 
-  const scanW = 640;
-  const scanH = 360;
+  // Dynamic aspect-preserving scan canvas (prevents squashing 9:16, 4:3, 1:1, or 21:9 videos!)
+  let scanW = 640;
+  let scanH = 360;
+  let dominantSrcAspect = 16 / 9;
   const offCanvas = document.createElement('canvas');
   offCanvas.width = scanW;
   offCanvas.height = scanH;
@@ -1643,6 +1695,33 @@ export async function scanVideoForFaceAndSpeakerTracking(
       const mediaEl = scanVideos.get(asset.id) ?? mediaElements.get(asset.id);
       if (!mediaEl) continue;
 
+      // Match offCanvas dimensions to the actual clip's natural aspect ratio (never stretch non-16:9 media)
+      const natW =
+        mediaEl instanceof HTMLVideoElement
+          ? mediaEl.videoWidth || asset.width || 1280
+          : mediaEl.naturalWidth || asset.width || 1280;
+      const natH =
+        mediaEl instanceof HTMLVideoElement
+          ? mediaEl.videoHeight || asset.height || 720
+          : mediaEl.naturalHeight || asset.height || 720;
+      const clipAspect = clamp(natW / Math.max(1, natH), 0.35, 3.0);
+      dominantSrcAspect = clipAspect;
+      const nextScanW =
+        clipAspect >= 1
+          ? 640
+          : Math.max(180, Math.round((640 * clipAspect) / 2) * 2);
+      const nextScanH =
+        clipAspect >= 1
+          ? Math.max(180, Math.round((640 / clipAspect) / 2) * 2)
+          : 640;
+      if (nextScanW !== scanW || nextScanH !== scanH) {
+        scanW = nextScanW;
+        scanH = nextScanH;
+        offCanvas.width = scanW;
+        offCanvas.height = scanH;
+        prevRgba = null;
+      }
+
       if (mediaEl instanceof HTMLVideoElement) {
         const local = tSec - clip.startTime;
         const targetSrc =
@@ -1691,7 +1770,9 @@ export async function scanVideoForFaceAndSpeakerTracking(
         }
       }
 
-      // 2. Supplement / Fallback: BlazeFace full frame + left/right tiles for wide/distant speakers
+      // 2. Supplement / Fallback: BlazeFace full frame + aspect-safe tiles for wide/distant speakers,
+      //    then refine any BlazeFace-only face with FaceLandmarker on a padded crop so ALL speakers
+      //    get equal-scale lip blendshapes & exact eye coordinates!
       if (mp && (rawFaces.length === 0 || (trackingMode === 'active_speaker' && rawFaces.length < 2))) {
         try {
           const mapDetections = (
@@ -1704,7 +1785,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
             canvasH: number
           ): RawFaceRect[] =>
             (dets || [])
-              .filter((d) => d.boundingBox && d.boundingBox.width > 5 && d.boundingBox.height > 5)
+              .filter((d) => d.boundingBox && d.boundingBox.width > 8 && d.boundingBox.height > 8)
               .map((d) => {
                 const bb = d.boundingBox!;
                 const nx = clamp((srcX + (bb.originX / canvasW) * srcW) / scanW, 0, 0.96);
@@ -1728,27 +1809,84 @@ export async function scanVideoForFaceAndSpeakerTracking(
                 };
               });
 
+          const refineWithLandmarker = (cand: RawFaceRect): RawFaceRect => {
+            if (!landmarkerObj || !tileCtx) return cand;
+            try {
+              const facePxW = cand.w * scanW;
+              const facePxH = cand.h * scanH;
+              const cropSide = Math.max(96, Math.min(Math.min(scanW, scanH), Math.max(facePxW, facePxH) * 2.1));
+              const cxPx = (cand.x + cand.w * 0.5) * scanW;
+              const cyPx = (cand.y + cand.h * 0.5) * scanH;
+              const sx = clamp(cxPx - cropSide * 0.5, 0, Math.max(0, scanW - cropSide));
+              const sy = clamp(cyPx - cropSide * 0.5, 0, Math.max(0, scanH - cropSide));
+              tileCanvas.width = 320;
+              tileCanvas.height = 320;
+              tileCtx.clearRect(0, 0, 320, 320);
+              tileCtx.drawImage(offCanvas, sx, sy, cropSide, cropSide, 0, 0, 320, 320);
+              const subFaces = withSuppressedTfliteInfoLogsSync(() =>
+                detectWithFaceLandmarker(landmarkerObj.landmarker, tileCanvas)
+              );
+              if (subFaces.length > 0) {
+                // Pick the landmarked face closest to the center of our padded crop
+                const bestSub = [...subFaces].sort(
+                  (a, b) =>
+                    Math.hypot(a.x + a.w * 0.5 - 0.5, a.y + a.h * 0.5 - 0.5) -
+                    Math.hypot(b.x + b.w * 0.5 - 0.5, b.y + b.h * 0.5 - 0.5)
+                )[0];
+                return {
+                  ...bestSub,
+                  x: clamp((sx + bestSub.x * cropSide) / scanW, 0, 0.96),
+                  y: clamp((sy + bestSub.y * cropSide) / scanH, 0, 0.96),
+                  w: clamp((bestSub.w * cropSide) / scanW, 0.025, 1),
+                  h: clamp((bestSub.h * cropSide) / scanH, 0.035, 1),
+                  mouthX:
+                    bestSub.mouthX != null
+                      ? clamp((sx + bestSub.mouthX * cropSide) / scanW, 0, 1)
+                      : cand.mouthX,
+                  mouthY:
+                    bestSub.mouthY != null
+                      ? clamp((sy + bestSub.mouthY * cropSide) / scanH, 0, 1)
+                      : cand.mouthY,
+                  eyeY:
+                    bestSub.eyeY != null
+                      ? clamp((sy + bestSub.eyeY * cropSide) / scanH, 0.08, 0.88)
+                      : undefined,
+                };
+              }
+            } catch {
+              // keep BlazeFace box
+            }
+            return cand;
+          };
+
           const addUnique = (cands: RawFaceRect[]) => {
             for (const cand of cands) {
               const dup = rawFaces.some((existing) => rectOverlapMinRatio(existing, cand) > 0.35);
-              if (!dup && rawFaces.length < 6) rawFaces.push(cand);
+              if (!dup && rawFaces.length < 6) {
+                rawFaces.push(refineWithLandmarker(cand));
+              }
             }
           };
 
           const fullRes = withSuppressedTfliteInfoLogsSync(() => mp.detector.detect(offCanvas));
           addUnique(mapDetections(fullRes.detections, 0, 0, scanW, scanH, scanW, scanH));
 
-          if (tileCtx && (rawFaces.length === 0 || (trackingMode === 'active_speaker' && rawFaces.length < 2))) {
+          if (tileCtx && scanW >= scanH && (rawFaces.length === 0 || (trackingMode === 'active_speaker' && rawFaces.length < 2))) {
+            const tileW = Math.min(scanW, Math.max(Math.round(scanH * 1.0), Math.round(scanW * 0.56)));
             const tileRegions = [
-              { sx: 0, sy: 0, sw: Math.round(scanW * 0.56), sh: scanH },
-              { sx: Math.round(scanW * 0.44), sy: 0, sw: Math.round(scanW * 0.56), sh: scanH },
+              { sx: 0, sy: 0, sw: tileW, sh: scanH },
+              { sx: Math.max(0, scanW - tileW), sy: 0, sw: tileW, sh: scanH },
             ];
             for (const reg of tileRegions) {
-              tileCtx.clearRect(0, 0, 360, 360);
-              tileCtx.drawImage(offCanvas, reg.sx, reg.sy, reg.sw, reg.sh, 0, 0, 360, 360);
+              const tw = 360;
+              const th = Math.max(180, Math.round((360 * reg.sh) / Math.max(1, reg.sw)));
+              tileCanvas.width = tw;
+              tileCanvas.height = th;
+              tileCtx.clearRect(0, 0, tw, th);
+              tileCtx.drawImage(offCanvas, reg.sx, reg.sy, reg.sw, reg.sh, 0, 0, tw, th);
               const tileRes = withSuppressedTfliteInfoLogsSync(() => mp.detector.detect(tileCanvas));
               addUnique(
-                mapDetections(tileRes.detections, reg.sx, reg.sy, reg.sw, reg.sh, 360, 360)
+                mapDetections(tileRes.detections, reg.sx, reg.sy, reg.sw, reg.sh, tw, th)
               );
             }
           }
@@ -1775,16 +1913,45 @@ export async function scanVideoForFaceAndSpeakerTracking(
         }
       }
 
+      // Universal false-positive geometry filter (rejects tiny background artifacts / posters / implausible boxes)
+      rawFaces = rawFaces.filter((f) => {
+        const pxW = f.w * scanW;
+        const pxH = f.h * scanH;
+        const area = f.w * f.h;
+        const trueAspect = pxW / Math.max(1, pxH);
+        const minPx = f.fromLandmarker ? 14 : 18;
+        if (pxW < minPx || pxH < minPx) return false;
+        if (area < (f.fromLandmarker ? 0.0016 : 0.0024)) return false;
+        if (trueAspect < 0.42 || trueAspect > 1.95) return false;
+        return true;
+      });
+
       // Filter out tiny background bystanders/posters when a prominent primary face exists
       if (rawFaces.length > 1) {
         const maxArea = Math.max(...rawFaces.map((f) => f.w * f.h));
-        if (maxArea > 0.009) {
-          rawFaces = rawFaces.filter((f) => f.w * f.h >= Math.max(0.0022, maxArea * 0.14));
+        if (maxArea > 0.01) {
+          rawFaces = rawFaces.filter((f) => f.w * f.h >= Math.max(0.0024, maxArea * 0.18));
         }
       }
 
       const frameCutDelta = computeFrameCutDelta(curRgba, prevRgba, scanW, scanH);
-      const isVisualCut = frames.length > 0 && (clipChanged || frameCutDelta > 0.22);
+      // Prevent false visual cuts during brisk camera pans or hand waves when an existing face still overlaps!
+      const hasContinuityFaceOverlap =
+        !clipChanged &&
+        activeTracklets.length > 0 &&
+        rawFaces.some((f) =>
+          activeTracklets.some(
+            (tr) =>
+              rectOverlapMinRatio(f, {
+                x: tr.cx - tr.w * 0.5,
+                y: tr.cy - tr.h * 0.5,
+                w: tr.w,
+                h: tr.h,
+              }) > 0.35
+          )
+        );
+      const isVisualCut =
+        frames.length > 0 && (clipChanged || (frameCutDelta > 0.28 && !hasContinuityFaceOverlap));
       if (isVisualCut) {
         activeTracklets = [];
       }
@@ -2033,6 +2200,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
     lang,
     thumbs
   );
+  // Exact mapping trackId -> 'face_1' | 'face_2' matching faceIndex.people & linkSpeakersToFaces!
+  const trackToPersonId = buildTrackToPersonIdMap(rawTrackSamples, trackPerson, stepSec);
 
   // =========================================================================
   // PASS 2: Global Anti-Flip-Flop Active-Speaker State Machine (Per Shot)
@@ -2173,8 +2342,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
           resolvedSmooth.speakerDecisionMode !== 'visual_lips' &&
           matchedPersonId
         ) {
-          const pIdx = trackPerson.get(obs.trackId);
-          const obsPersonId = pIdx !== undefined ? `p${pIdx + 1}` : null;
+          const obsPersonId = trackToPersonId.get(obs.trackId) ?? null;
           const voiceBoost = resolvedSmooth.speakerDecisionMode === 'diarization_priority' ? 0.52 : 0.36;
           const otherPenalty = resolvedSmooth.speakerDecisionMode === 'diarization_priority' ? 0.45 : 0.72;
           if (obsPersonId === matchedPersonId) {
@@ -2198,28 +2366,38 @@ export async function scanVideoForFaceAndSpeakerTracking(
   const hasLinkedDiarization = speakerToPersonId.size > 0;
   const switchConfirmSec = resolvedSmooth.switchConfirmSec;
 
-  // Compute visible normalized source width of a 16:9 frame inside the target aspect ratio
-  const visibleNormW =
+  // Compute actual visible normalized source width inside the target aspect ratio
+  const targetCanvasAspect =
     aspectRatio === '9:16'
-      ? 9 / 16 / (16 / 9) // ~0.3164
+      ? 9 / 16
       : aspectRatio === '4:5'
-        ? 4 / 5 / (16 / 9) // ~0.45
+        ? 4 / 5
         : aspectRatio === '1:1'
-          ? 1 / (16 / 9) // ~0.5625
-          : 1.0;
+          ? 1
+          : 16 / 9;
+  const visibleNormW = clamp(targetCanvasAspect / Math.max(0.35, dominantSrcAspect), 0.16, 1.0);
 
-  // Helper: auto-reframe zoom so landscape/same-aspect videos genuinely punch in and frame the talking face
-  // (on 16:9 canvas with 16:9 source, zoom=1.0 has maxPanX=0, so no reframing would happen without zoom > 1.0!)
-  const computeSingleSpeakerZoom = (faceCx: number, faceH: number, multiFaceCount: number): number => {
+  // Helper: auto-reframe zoom so faces are cleanly sized AND have vertical slack when eyes sit far from headroomY
+  const computeSingleSpeakerZoom = (
+    faceCx: number,
+    faceEyeY: number,
+    faceH: number,
+    multiFaceCount: number
+  ): number => {
     if (isVerticalFormat) {
-      return faceH < 0.11 ? 1.24 : faceH < 0.16 ? 1.1 : 1.0;
+      const sizeZoom = faceH < 0.11 ? 1.2 : faceH < 0.155 ? 1.1 : 1.0;
+      const eyeOffset = Math.abs(faceEyeY - headroomY);
+      // When vertical source matches canvas height (drawH === height), slight zoom gives vertical headroom slack
+      const headroomSlack =
+        eyeOffset > 0.08 && faceH < 0.28 ? clamp(1.0 + eyeOffset * 1.05, 1.0, 1.16) : 1.0;
+      return Number(clamp(Math.max(sizeZoom, headroomSlack), 1.0, 1.24).toFixed(3));
     }
     if (visibleNormW >= 0.85) {
       const offCenter = Math.abs(faceCx - 0.5);
       // Enough zoom so the off-center speaker can be framed toward center without black edges
-      const neededForPan = offCenter > 0.05 ? clamp(1 / Math.max(0.58, 1 - offCenter * 1.45), 1.22, 1.56) : 1.0;
-      const basePunch = multiFaceCount >= 2 ? 1.32 : faceH < 0.16 ? 1.24 : offCenter > 0.08 ? 1.22 : 1.04;
-      return Number(clamp(Math.max(neededForPan, basePunch), 1.0, 1.56).toFixed(3));
+      const neededForPan = offCenter > 0.05 ? clamp(1 / Math.max(0.58, 1 - offCenter * 1.45), 1.22, 1.54) : 1.0;
+      const basePunch = multiFaceCount >= 2 ? 1.3 : faceH < 0.16 ? 1.22 : offCenter > 0.08 ? 1.2 : 1.04;
+      return Number(clamp(Math.max(neededForPan, basePunch), 1.0, 1.54).toFixed(3));
     }
     return faceH < 0.13 ? 1.14 : 1.0;
   };
@@ -2231,7 +2409,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     let challengerId: number | null = null;
     let challengerStreak = 0;
 
-    // Smart Duo-Fit Check: measure combined outer bounding box of the 2 prominent speakers in this shot.
+    // Smart Duo-Fit / Wide-Split shot-level check (never flickers frame-by-frame)
     const trackCounts = new Map<
       number,
       { count: number; xs: number[]; ys: number[]; ws: number[]; hs: number[] }
@@ -2249,7 +2427,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     }
     const shotLen = shot.end - shot.start + 1;
     const persistentTracks = [...trackCounts.entries()]
-      .filter(([, st]) => st.count >= Math.max(2, Math.floor(shotLen * 0.32)))
+      .filter(([, st]) => st.count >= Math.max(2, Math.floor(shotLen * 0.35)))
       .sort((a, b) => b[1].count - a[1].count);
 
     let twoShotPair: { ids: [number, number]; fitZoom: number; spanNorm: number } | null = null;
@@ -2271,17 +2449,15 @@ export async function scanVideoForFaceAndSpeakerTracking(
       const cyB = medianOf(stB.ys);
       const wA = medianOf(stA.ws);
       const wB = medianOf(stB.ws);
-      const leftEdge = Math.min(cxA - wA * 0.85, cxB - wB * 0.85);
-      const rightEdge = Math.max(cxA + wA * 0.85, cxB + wB * 0.85);
+      const leftEdge = Math.min(cxA - wA * 0.75, cxB - wB * 0.75);
+      const rightEdge = Math.max(cxA + wA * 0.75, cxB + wB * 0.75);
       const outerSpanX = clamp(rightEdge - leftEdge, 0.12, 0.96);
 
-      // In active_speaker mode on landscape (16:9), focus on the ACTIVE speaker rather than locking a static two-shot!
-      if (isVerticalFormat && outerSpanX <= visibleNormW * 1.06) {
+      // In active_speaker mode, ALWAYS focus cleanly on the active speaker unless autoSplitWideDuo is explicitly enabled!
+      // Only lock a comfortable 1.0x two-shot in `face` mode when both faces fit naturally without zoom-out bars.
+      if (trackingMode === 'face' && isVerticalFormat && outerSpanX <= visibleNormW * 0.92) {
         twoShotPair = { ids: [idA, idB], fitZoom: 1.0, spanNorm: outerSpanX };
-      } else if (isVerticalFormat && outerSpanX <= visibleNormW * 1.48) {
-        const adaptiveZoom = Number(clamp(visibleNormW / (outerSpanX * 1.04), 0.66, 0.96).toFixed(3));
-        twoShotPair = { ids: [idA, idB], fitZoom: adaptiveZoom, spanNorm: outerSpanX };
-      } else if (isVerticalFormat) {
+      } else if (isVerticalFormat && autoSplitWideDuo && outerSpanX > visibleNormW * 1.28) {
         const aIsLeft = cxA <= cxB;
         wideSplitPair = {
           leftId: aIsLeft ? idA : idB,
@@ -2299,10 +2475,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     const shotTimes: number[] = [];
     const shotChosenIds: Array<number | null> = [];
     let challengerElapsedSec = 0;
-    const personIdOfTrack = (tid: number): string | null => {
-      const pIdx = trackPerson.get(tid);
-      return pIdx !== undefined ? `p${pIdx + 1}` : null;
-    };
+    const personIdOfTrack = (tid: number): string | null => trackToPersonId.get(tid) ?? null;
 
     for (let i = shot.start; i <= shot.end; i++) {
       const fr = frames[i];
@@ -2452,6 +2625,20 @@ export async function scanVideoForFaceAndSpeakerTracking(
           )
         : islandCleanedIds;
 
+    // Pre-scan first valid face inside this shot so leading no-face frames start cleanly framed (no startup snap!)
+    for (let k = 0; k < shotLen; k++) {
+      const fr0 = frames[shot.start + k];
+      const desired0 = cleanChosenIds[k];
+      const hit =
+        fr0.observations.find((o) => o.trackId === desired0) ?? fr0.observations[0] ?? null;
+      if (hit) {
+        lastNormX = clamp(hit.cx, 0.06, 0.94);
+        lastNormY = clamp(hit.eyeY, 0.1, 0.86);
+        lastZoom = computeSingleSpeakerZoom(hit.cx, hit.eyeY, hit.h, fr0.observations.length);
+        break;
+      }
+    }
+
     // PASS 2C: Emit framing keyframes with distance-aware PAN (close) vs CUT (far)
     let prevShotTargetX: number | null = null;
     let prevShotTargetY: number | null = null;
@@ -2478,7 +2665,14 @@ export async function scanVideoForFaceAndSpeakerTracking(
       let splitBottomX: number | undefined;
       let splitBottomY: number | undefined;
 
-      if (obsList.length >= 2) {
+      if (wideSplitPair) {
+        const leftObs = obsList.find((o) => o.trackId === wideSplitPair!.leftId);
+        const rightObs = obsList.find((o) => o.trackId === wideSplitPair!.rightId);
+        splitTopX = Number(clamp(leftObs?.cx ?? wideSplitPair.leftX, 0.08, 0.92).toFixed(4));
+        splitTopY = Number(clamp(leftObs?.eyeY ?? wideSplitPair.leftY, 0.14, 0.84).toFixed(4));
+        splitBottomX = Number(clamp(rightObs?.cx ?? wideSplitPair.rightX, 0.08, 0.92).toFixed(4));
+        splitBottomY = Number(clamp(rightObs?.eyeY ?? wideSplitPair.rightY, 0.14, 0.84).toFixed(4));
+      } else if (obsList.length >= 2) {
         const sortedByX = [...obsList].sort((a, b) => a.cx - b.cx);
         const leftF = sortedByX[0];
         const rightF = sortedByX[sortedByX.length - 1];
@@ -2486,11 +2680,6 @@ export async function scanVideoForFaceAndSpeakerTracking(
         splitTopY = Number(clamp(leftF.eyeY, 0.14, 0.84).toFixed(4));
         splitBottomX = Number(clamp(rightF.cx, 0.08, 0.92).toFixed(4));
         splitBottomY = Number(clamp(rightF.eyeY, 0.14, 0.84).toFixed(4));
-      } else if (wideSplitPair) {
-        splitTopX = Number(wideSplitPair.leftX.toFixed(4));
-        splitTopY = Number(wideSplitPair.leftY.toFixed(4));
-        splitBottomX = Number(wideSplitPair.rightX.toFixed(4));
-        splitBottomY = Number(wideSplitPair.rightY.toFixed(4));
       }
 
       if (obsList.length > 0) {
@@ -2498,8 +2687,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
           const obsA = obsList.find((o) => o.trackId === twoShotPair!.ids[0]);
           const obsB = obsList.find((o) => o.trackId === twoShotPair!.ids[1]);
           if (obsA && obsB) {
-            const leftE = Math.min(obsA.face.x - obsA.face.w * 0.3, obsB.face.x - obsB.face.w * 0.3);
-            const rightE = Math.max(obsA.face.x + obsA.face.w * 1.3, obsB.face.x + obsB.face.w * 1.3);
+            const leftE = Math.min(obsA.face.x - obsA.face.w * 0.25, obsB.face.x - obsB.face.w * 0.25);
+            const rightE = Math.max(obsA.face.x + obsA.face.w * 1.25, obsB.face.x + obsB.face.w * 1.25);
             targetNormX = clamp((leftE + rightE) * 0.5, 0.12, 0.88);
             targetNormY = clamp((obsA.eyeY + obsB.eyeY) * 0.5, 0.14, 0.82);
             targetZoom = twoShotPair.fitZoom;
@@ -2509,13 +2698,14 @@ export async function scanVideoForFaceAndSpeakerTracking(
             framingMode = 'duo_fit';
             duoSpanNorm = Number(clamp(rightE - leftE, 0.1, 1).toFixed(3));
           } else {
-            const single = obsList.find((o) => o.trackId === desiredTrackId) ?? obsA ?? obsB ?? obsList[0];
-            targetNormX = clamp(single.cx, 0.06, 0.94);
-            targetNormY = clamp(single.eyeY, 0.1, 0.86);
-            targetZoom = computeSingleSpeakerZoom(single.cx, single.h, obsList.length);
-            single.face.isActiveSpeaker = true;
-            activeSpeakerId = single.trackId;
-            framingMode = 'single_center';
+            // Brief 1-frame miss of second person in a steady two-shot -> hold smoothly without jumping!
+            targetNormX = lastNormX;
+            targetNormY = lastNormY;
+            targetZoom = twoShotPair.fitZoom;
+            const visible = obsA ?? obsB ?? obsList[0];
+            visible.face.isActiveSpeaker = true;
+            activeSpeakerId = desiredTrackId ?? visible.trackId;
+            framingMode = 'duo_fit';
           }
         } else {
           const chosen = obsList.find((o) => o.trackId === desiredTrackId) ?? null;
@@ -2526,42 +2716,20 @@ export async function scanVideoForFaceAndSpeakerTracking(
             targetZoom = lastZoom;
             activeSpeakerId = desiredTrackId;
             framingMode = 'single_center';
-          } else if (isVerticalFormat && obsList.length === 2) {
-            const [f1, f2] = obsList;
-            const leftE = Math.min(f1.face.x - f1.face.w * 0.25, f2.face.x - f2.face.w * 0.25);
-            const rightE = Math.max(f1.face.x + f1.face.w * 1.25, f2.face.x + f2.face.w * 1.25);
-            if (rightE - leftE <= visibleNormW * 1.02) {
-              f1.face.isActiveSpeaker = true;
-              f2.face.isActiveSpeaker = true;
-              activeSpeakerId = chosen.trackId;
-              targetNormX = clamp((leftE + rightE) * 0.5, 0.1, 0.9);
-              targetNormY = clamp((f1.eyeY + f2.eyeY) * 0.5, 0.12, 0.84);
-              targetZoom = 1.0;
-              framingMode = 'duo_fit';
-              duoSpanNorm = Number(clamp(rightE - leftE, 0.1, 1).toFixed(3));
-            } else {
-              chosen.face.isActiveSpeaker = true;
-              activeSpeakerId = chosen.trackId;
-              const leadOffset = clamp((chosen.gazeYaw || 0) * 0.036, -0.04, 0.04);
-              targetNormX = clamp(chosen.cx + leadOffset, 0.06, 0.94);
-              targetNormY = clamp(chosen.eyeY, 0.1, 0.86);
-              framingMode = 'single_center';
-              targetZoom = computeSingleSpeakerZoom(chosen.cx, chosen.h, obsList.length);
-            }
           } else {
+            // Clean dead-center focus directly on the active speaker's face & eye line (zero gaze-sway!)
             chosen.face.isActiveSpeaker = true;
             activeSpeakerId = chosen.trackId;
-            const leadOffset = clamp((chosen.gazeYaw || 0) * 0.036, -0.04, 0.04);
-            targetNormX = clamp(chosen.cx + leadOffset, 0.06, 0.94);
+            targetNormX = clamp(chosen.cx, 0.06, 0.94);
             targetNormY = clamp(chosen.eyeY, 0.1, 0.86);
             framingMode = 'single_center';
-            targetZoom = computeSingleSpeakerZoom(chosen.cx, chosen.h, obsList.length);
+            targetZoom = computeSingleSpeakerZoom(chosen.cx, chosen.eyeY, chosen.h, obsList.length);
           }
         }
       }
 
-      // Hold split_2up stably across the whole wide-duo shot when enabled (never flicker on 1-frame occlusions!)
-      if (isVerticalFormat && autoSplitWideDuo && wideSplitPair && obsList.length >= 1) {
+      // Hold split_2up stably across the ENTIRE wide-duo shot when explicitly enabled (even over 0-face frames!)
+      if (isVerticalFormat && autoSplitWideDuo && wideSplitPair) {
         kfLayout = 'split_2up';
         duoSpanNorm = Number(wideSplitPair.spanNorm.toFixed(3));
       } else if (isVerticalFormat) {
@@ -2585,7 +2753,10 @@ export async function scanVideoForFaceAndSpeakerTracking(
           targetNormY,
           resolvedSmooth.cutDistanceThreshold
         );
-        if (transitionKind === 'cut' && (speakerSwitched || Math.abs(targetNormX - prevShotTargetX) > resolvedSmooth.cutDistanceThreshold)) {
+        if (
+          transitionKind === 'cut' &&
+          (speakerSwitched || Math.abs(targetNormX - prevShotTargetX) > resolvedSmooth.cutDistanceThreshold)
+        ) {
           speakerCut = true;
         }
       }
@@ -2597,6 +2768,9 @@ export async function scanVideoForFaceAndSpeakerTracking(
       lastNormY = targetNormY;
       lastZoom = targetZoom;
 
+      // CRITICAL: Always use transitionType: 'smooth' on auto keyframes!
+      // `isSceneCut: true` already creates a crisp step-cut INTO this keyframe (`[k-1, k)` holds `k-1`),
+      // whereas setting `transitionType: 'hold'` would wrongly freeze `[k, k+1)` and cause a violent jump at `k+1`!
       rawKeyframes.push({
         id: `kf_auto_${rawKeyframes.length}_${Math.round(fr.time * 100)}`,
         time: fr.time,
@@ -2608,7 +2782,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
         activeSpeakerId,
         faces: obsList.map((o) => ({ ...o.face })),
         isSceneCut: isShotStart || speakerCut || layoutCut,
-        transitionType: isShotStart || speakerCut || layoutCut ? 'hold' : 'smooth',
+        transitionType: 'smooth',
         framingMode,
         duoSpanNorm,
         verticalLayout: kfLayout,

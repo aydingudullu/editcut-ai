@@ -266,6 +266,7 @@ interface ExportModalProps {
   sourceLangCode?: string;
   translationLangCode?: string;
   onExportVideo: (format: ExportFormat, resolution: ExportResolution, useInOut: boolean) => void;
+  onCancelExport?: () => void;
   onExportAudioWav: (useInOut: boolean) => void;
   onExportFramePng: () => void;
   onExportSrt: (channel: SubtitleExportChannel) => void;
@@ -289,6 +290,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   sourceLangCode,
   translationLangCode,
   onExportVideo,
+  onCancelExport,
   onExportAudioWav,
   onExportFramePng,
   onExportSrt,
@@ -463,14 +465,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   ? 'Renk/.cube LUT, dikey kadraj, ClipCut kinetik altyazı, ses miksajı ve 1 kHz bip tonu doğrudan tarayıcıda işlenir.'
                   : 'Renders color/.cube LUT, vertical crop, ClipCut kinetic captions, audio mix, and 1 kHz bleep locally in browser.'}
               </p>
-              <button
-                type="button"
-                disabled={isRendering}
-                onClick={() => onExportVideo(format, resolution, useInOut && hasInOut)}
-                className="px-4 py-2 text-xs font-semibold bg-[#F4F4F5] hover:bg-white disabled:opacity-50 text-[#09090B] rounded-md transition-colors whitespace-nowrap shrink-0"
-              >
-                {isRendering ? t(lang, 'rendering') : `${t(lang, 'startRender')} (.${format})`}
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {isRendering && onCancelExport && (
+                  <button
+                    type="button"
+                    onClick={onCancelExport}
+                    className="px-3 py-2 text-xs font-medium bg-cc-danger-soft hover:bg-cc-danger/20 text-cc-danger border border-cc-danger/40 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    {lang === 'tr' ? 'İptal Et' : 'Cancel'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isRendering}
+                  onClick={() => onExportVideo(format, resolution, useInOut && hasInOut)}
+                  className="px-4 py-2 text-xs font-semibold bg-[#F4F4F5] hover:bg-white disabled:opacity-50 text-[#09090B] rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isRendering ? t(lang, 'rendering') : `${t(lang, 'startRender')} (.${format})`}
+                </button>
+              </div>
             </div>
 
             {isRendering && (

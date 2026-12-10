@@ -9,6 +9,12 @@ import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
 import { registerChatEditRoute } from './server/chatEdit';
 import { registerChatAgentRoute } from './server/chatAgent';
 import { generateGeminiWithFallback } from './server/geminiRetry';
+import {
+  createMcpAuthMiddleware,
+  createRateLimiter,
+  isSafeOutboundOllamaHost,
+  securityHeadersMiddleware,
+} from './server/securityMiddleware';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -382,21 +388,6 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
   throw new Error('Model response did not contain valid JSON.');
 }
 
-function isBlockedMetadataHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    h === '169.254.169.254' ||
-    h.startsWith('169.254.') ||
-    h === 'fd00:ec2::254' ||
-    h === 'metadata.google.internal' ||
-    h === 'metadata.goog' ||
-    h.endsWith('.internal')
-  ) {
-    return true;
-  }
-  return false;
-}
-
 function sanitizeOllamaBaseUrl(raw?: string): string {
   const fallback = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
   if (!raw || typeof raw !== 'string' || !raw.trim()) return fallback;
@@ -406,10 +397,12 @@ function sanitizeOllamaBaseUrl(raw?: string): string {
     // Support bare "192.168.1.50", "192.168.1.50:11434", "ollama.myhost.com:11434"
     candidate = `http://${candidate}`;
   }
+  const allowPrivateLan =
+    process.env.ALLOW_PRIVATE_OLLAMA_PROXY === 'true' || !isProd || HOST === '127.0.0.1';
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback;
-    if (isBlockedMetadataHost(parsed.hostname)) {
+    if (!isSafeOutboundOllamaHost(parsed.hostname, allowPrivateLan)) {
       return fallback;
     }
     // Default Ollama port 11434 when user enters a bare IP/host over HTTP without a port
@@ -1333,7 +1326,57 @@ Return strictly valid JSON:
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '30mb' }));
+  app.use(securityHeadersMiddleware);
+
+  // Scoped payload limits: large JSON payloads are accepted only on media/frame endpoints;
+  // all other API routes enforce a tight 2 MB cap.
+  const largeMediaJson = express.json({ limit: '30mb' });
+  const visionJson = express.json({ limit: '15mb' });
+  const defaultJson = express.json({ limit: '2mb' });
+  const largeMediaPaths = new Set([
+    '/api/transcribe',
+    '/api/video-understand',
+    '/api/ai/scoreboard-ocr',
+  ]);
+  app.use((req, res, next) => {
+    if (largeMediaPaths.has(req.path)) {
+      largeMediaJson(req, res, next);
+      return;
+    }
+    if (req.path === '/api/ollama/chat') {
+      visionJson(req, res, next);
+      return;
+    }
+    defaultJson(req, res, next);
+  });
+
+  // Sliding-window rate limits for AI & automation endpoints
+  const aiRateLimit = createRateLimiter({ windowMs: 60_000, max: 60, keyPrefix: 'ai' });
+  const mcpRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, keyPrefix: 'mcp' });
+  const mcpAuth = createMcpAuthMiddleware();
+
+  app.use(
+    [
+      '/api/chat-agent',
+      '/api/chat-edit',
+      '/api/magic-edit',
+      '/api/transcribe',
+      '/api/translate-transcript',
+      '/api/video-understand',
+      '/api/auto-edit-template',
+      '/api/viral-score',
+      '/api/tts',
+      '/api/ai',
+      '/api/ollama',
+    ],
+    aiRateLimit
+  );
+  app.use('/api/mcp', mcpRateLimit);
+  app.use(
+    ['/api/mcp/timeline/command', '/api/mcp/timeline/batch', '/api/mcp/prompt'],
+    mcpAuth
+  );
+  app.post('/api/mcp', mcpAuth);
 
   // Health & Multi-Provider Status Endpoint
   app.get('/api/health', (_req, res) => {

@@ -18,7 +18,8 @@ import {
   SquarePen,
   Undo2,
 } from 'lucide-react';
-import { AiProviderId, Language, MagicAction } from '../types/studio';
+import { AiProviderId, Language, MagicAction, ProjectState } from '../types/studio';
+import { stripHeavyDerivedFieldsForHistory } from '../engine/mediaVault';
 import { PROMPT_RECIPES, PROMPT_RECIPE_CATEGORIES } from '../engine/promptRecipes';
 import {
   AgentContext,
@@ -52,6 +53,10 @@ export interface ChatEditMessage {
   steps?: ChatStep[];
   /** How many edit_timeline calls changed the timeline (Undo reverts them all). */
   editCount?: number;
+  /** Compact duration & clip-count delta produced by this turn (e.g. "-12.4s · 4 → 2 klip"). */
+  checkpointDiff?: string;
+  /** Whether this turn has already been rolled back. */
+  rolledBack?: boolean;
   pending?: boolean;
 }
 
@@ -123,9 +128,36 @@ interface ChatEditPanelProps {
   /** A prompt typed somewhere else in the studio, to be sent as the next chat turn */
   inbox: { id: number; text: string; local?: boolean } | null;
   onUndo: () => void;
+  onRestoreCheckpoint?: (snapshot: ProjectState) => void;
   onOpenAiSettings: () => void;
   onOpenTrailerStudio: () => void;
   onOpenMcpBridge: () => void;
+}
+
+function summarizeTimelineMetrics(project: ProjectState): { clipCount: number; durationSec: number } {
+  let maxEnd = 0;
+  for (const c of project.clips) {
+    if (c.startTime + c.duration > maxEnd) maxEnd = c.startTime + c.duration;
+  }
+  return { clipCount: project.clips.length, durationSec: maxEnd };
+}
+
+function formatCheckpointDiff(before: ProjectState, after: ProjectState, tr: boolean): string | undefined {
+  const b = summarizeTimelineMetrics(before);
+  const a = summarizeTimelineMetrics(after);
+  const durDelta = a.durationSec - b.durationSec;
+  const parts: string[] = [];
+  if (Math.abs(durDelta) >= 0.1) {
+    const sign = durDelta > 0 ? '+' : '';
+    parts.push(`${sign}${durDelta.toFixed(1)}s`);
+  }
+  if (a.clipCount !== b.clipCount) {
+    parts.push(`${b.clipCount} → ${a.clipCount} ${tr ? 'klip' : 'clips'}`);
+  }
+  if (before.aspectRatio !== after.aspectRatio) {
+    parts.push(`${before.aspectRatio} → ${after.aspectRatio}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
 // Inbox ids already sent, so a remount (project switch) never re-sends one.
@@ -193,12 +225,14 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   onRunLocal,
   inbox,
   onUndo,
+  onRestoreCheckpoint,
   onOpenAiSettings,
   onOpenTrailerStudio,
   onOpenMcpBridge,
 }) => {
   const tr = lang === 'tr';
   const [messages, setMessages] = useState<ChatEditMessage[]>(() => loadMessages(projectId));
+  const checkpointsRef = useRef<Map<string, ProjectState>>(new Map());
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
@@ -322,6 +356,8 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
       setInput('');
       setBusy(true);
 
+      const turnBeforeProject = stripHeavyDerivedFieldsForHistory(getAgentContext().project);
+
       const localLabel = tr ? 'Yerel motor' : 'Local engine';
       const runLocal = async (note?: string) => {
         const res = await onRunLocal(content);
@@ -333,13 +369,22 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             (tr
               ? 'Yerel motor bu komutu anlayamadı. AI sağlayıcısını açarsan daha serbest komutlar verebilirsin.'
               : 'The local engine did not understand this. Turn on an AI provider for free-form commands.');
+        const localMsgId = newId();
+        let checkpointDiff: string | undefined;
+        if (understood) {
+          checkpointsRef.current.set(localMsgId, turnBeforeProject);
+          await new Promise((r) => setTimeout(r, 40));
+          checkpointDiff = formatCheckpointDiff(turnBeforeProject, getAgentContext().project, tr);
+        }
         setMessages((prev) => [
           ...prev,
           {
-            id: newId(),
+            id: localMsgId,
             role: 'assistant',
             content: (note ? `${note}\n\n` : '') + body,
             actions: understood ? res.actions : undefined,
+            editCount: understood ? 1 : 0,
+            checkpointDiff,
             provider: localLabel,
             createdAt: Date.now(),
           },
@@ -450,8 +495,14 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               : 'I hit the step limit. What I did is listed above; tell me to continue if needed.';
           }
         }
+        let checkpointDiff: string | undefined;
+        if (editCount > 0 || appliedActions.length > 0) {
+          checkpointsRef.current.set(assistantId, turnBeforeProject);
+          checkpointDiff = formatCheckpointDiff(turnBeforeProject, getAgentContext().project, tr);
+        }
         patch({
           pending: false,
+          checkpointDiff,
           content:
             finalReply ||
             (editCount ? (tr ? 'Değişiklikleri uyguladım.' : 'Applied the changes.') : tr ? 'Tamam.' : 'Done.'),
@@ -491,17 +542,27 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
     [recipeCategory]
   );
 
-  // One chat turn can commit several edits: undo all of them.
+  // Atomic 1-click rollback using pre-turn checkpoint when available; falls back to sequential Undo.
   const undoTurn = useCallback(
     async (m: ChatEditMessage) => {
-      const n = Math.max(1, m.editCount ?? 1);
-      for (let i = 0; i < n; i++) {
-        onUndo();
-        await new Promise((r) => setTimeout(r, 30));
+      const checkpoint = checkpointsRef.current.get(m.id);
+      if (checkpoint && onRestoreCheckpoint) {
+        onRestoreCheckpoint(checkpoint);
+        checkpointsRef.current.delete(m.id);
+      } else {
+        const n = Math.max(1, m.editCount ?? 1);
+        for (let i = 0; i < n; i++) {
+          onUndo();
+          await new Promise((r) => setTimeout(r, 30));
+        }
       }
-      setMessages((prev) => prev.map((x) => (x.id === m.id ? { ...x, actions: undefined, editCount: 0 } : x)));
+      setMessages((prev) =>
+        prev.map((x) =>
+          x.id === m.id ? { ...x, actions: undefined, editCount: 0, rolledBack: true } : x
+        )
+      );
     },
-    [onUndo]
+    [onRestoreCheckpoint, onUndo]
   );
 
   const retryLast = useCallback(() => {
@@ -900,14 +961,31 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
                   )}
                 </div>
               )}
-              <div className="flex items-center gap-2 text-[10px] text-cc-muted">
+              <div className="flex flex-wrap items-center gap-2 text-[10px] text-cc-muted">
                 {m.provider && <span>{m.provider}</span>}
-                {m.actions && m.actions.length > 0 && !m.pending && m.id === messages[messages.length - 1]?.id && (
-                  <button type="button" onClick={() => void undoTurn(m)} className="flex items-center gap-0.5 hover:text-cc-text">
-                    <Undo2 className="w-3 h-3" />
-                    {tr ? 'Geri al' : 'Undo'}
-                  </button>
+                {m.checkpointDiff && !m.rolledBack && (
+                  <span className="font-mono tabular-nums text-cc-secondary">
+                    · {m.checkpointDiff}
+                  </span>
                 )}
+                {m.rolledBack && (
+                  <span className="text-cc-muted">
+                    · {tr ? 'Geri alındı' : 'Rolled back'}
+                  </span>
+                )}
+                {m.actions &&
+                  m.actions.length > 0 &&
+                  !m.pending &&
+                  (checkpointsRef.current.has(m.id) || m.id === messages[messages.length - 1]?.id) && (
+                    <button
+                      type="button"
+                      onClick={() => void undoTurn(m)}
+                      className="flex items-center gap-0.5 text-cc-accent-ink hover:underline"
+                    >
+                      <Undo2 className="w-3 h-3" />
+                      {tr ? 'Bu AI adımını geri al' : 'Undo AI edit'}
+                    </button>
+                  )}
                 {m.error && m.id === messages[messages.length - 1]?.id && (
                   <button type="button" onClick={retryLast} className="flex items-center gap-0.5 hover:text-cc-text">
                     <RotateCcw className="w-3 h-3" />

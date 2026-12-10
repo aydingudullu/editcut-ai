@@ -329,7 +329,7 @@ export const VerticalFramingKeyframePanel: React.FC<VerticalFramingKeyframePanel
             <label className="flex items-center gap-2 text-[10.5px] text-cc-secondary cursor-pointer">
               <input
                 type="checkbox"
-                checked={cropFrame.autoSplitWideDuo !== false}
+                checked={Boolean(cropFrame.autoSplitWideDuo)}
                 onChange={(e) => onUpdateCropFrame({ autoSplitWideDuo: e.target.checked })}
                 className="accent-[#38BDF8]"
               />

@@ -1,12 +1,15 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   AudioWaveform,
   ChevronDown,
   Columns2,
+  Command,
   Cpu,
   Crop,
   Download,
   FolderOpen,
+  Link2,
   MoreHorizontal,
   MousePointer2,
   Redo2,
@@ -221,7 +224,22 @@ import { t } from './i18n/translations';
 
 import { createEmptyProject, normalizeLoadedProject } from './app/projectFactory';
 import { formatKeyEventCombo } from './app/keyboard';
+import { playheadStore } from './app/playheadStore';
 import type { SpeechRecognitionLike } from './app/speechRecognition';
+import { StudioErrorBoundary } from './components/StudioErrorBoundary';
+import { CommandPaletteModal, PaletteCommand } from './components/CommandPaletteModal';
+import {
+  AutosaveRecord,
+  clearAutosaveSnapshot,
+  deleteMediaFromVault,
+  loadAutosaveSnapshot,
+  loadMediaFromVault,
+  matchFilesToMissingAssets,
+  restoreHeavyDerivedFields,
+  saveAutosaveSnapshot,
+  saveMediaToVault,
+  stripHeavyDerivedFieldsForHistory,
+} from './engine/mediaVault';
 
 // Helpers for AI-driven text / solid layer actions
 const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -300, center: 0, bottom: 300 };
@@ -325,6 +343,11 @@ export default function App() {
   const [trailerOpen, setTrailerOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [activeWorkspace, setActiveWorkspace] = useState<'edit' | 'captions' | 'framing' | 'ai'>('edit');
+  const [recoverySnapshot, setRecoverySnapshot] = useState<AutosaveRecord | null>(null);
+  const relinkInputRef = useRef<HTMLInputElement | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
   // Lazily-loaded modals mount on first open and then stay mounted (same state behaviour as before).
   const magicOpenMounted = useOpenedOnce(magicOpen);
   const trailerOpenMounted = useOpenedOnce(trailerOpen);
@@ -726,7 +749,8 @@ export default function App() {
       setProject((prev) => {
         const next = updater(prev);
         if (recordHistory) {
-          setHistoryPast((p) => [...p.slice(-39), prev]);
+          const lightPrev = stripHeavyDerivedFieldsForHistory(prev);
+          setHistoryPast((p) => [...p.slice(-39), lightPrev]);
           setHistoryFuture([]);
         }
         const updated = { ...next, updatedAt: Date.now() };
@@ -740,8 +764,10 @@ export default function App() {
   const handleUndo = useCallback(() => {
     setHistoryPast((past) => {
       if (past.length === 0) return past;
-      const previous = past[past.length - 1];
-      setHistoryFuture((f) => [projectRef.current, ...f.slice(0, 39)]);
+      const liveDonor = projectRef.current;
+      const previous = restoreHeavyDerivedFields(past[past.length - 1], liveDonor);
+      setHistoryFuture((f) => [stripHeavyDerivedFieldsForHistory(liveDonor), ...f.slice(0, 39)]);
+      projectRef.current = previous;
       setProject(previous);
       return past.slice(0, -1);
     });
@@ -750,11 +776,36 @@ export default function App() {
   const handleRedo = useCallback(() => {
     setHistoryFuture((future) => {
       if (future.length === 0) return future;
-      const next = future[0];
-      setHistoryPast((p) => [...p.slice(-39), projectRef.current]);
+      const liveDonor = projectRef.current;
+      const next = restoreHeavyDerivedFields(future[0], liveDonor);
+      setHistoryPast((p) => [...p.slice(-39), stripHeavyDerivedFieldsForHistory(liveDonor)]);
+      projectRef.current = next;
       setProject(next);
       return future.slice(1);
     });
+  }, []);
+
+  const handleRestoreAiCheckpoint = useCallback(
+    (checkpoint: ProjectState) => {
+      commitProject((liveDonor) => restoreHeavyDerivedFields(checkpoint, liveDonor), true);
+      showToast(lang === 'tr' ? 'AI adımı tek tıkla geri alındı.' : 'AI edit rolled back.');
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleEmergencyBackupJson = useCallback(() => {
+    try {
+      const snap = stripHeavyDerivedFieldsForHistory(projectRef.current);
+      const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(snap.name || 'clipcut_backup').replace(/\s+/g, '_')}_backup.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch {
+      // ignore backup download errors
+    }
   }, []);
 
   const totalDuration = useMemo(() => {
@@ -889,16 +940,23 @@ export default function App() {
     };
   }, [overlayDrag, commitProject]);
 
-  // Autosave Timer (configured in Settings -> Performance & Disk)
+  // Autosave Timer (configured in Settings -> Performance & Disk) + Crash-Recovery Snapshot
   useEffect(() => {
-    if (!settings.autosaveSeconds || settings.autosaveSeconds <= 0) return;
+    const intervalSec = Math.max(20, settings.autosaveSeconds || 30);
     const id = setInterval(() => {
-      saveLocalProject(projectRef.current)
-        .then(() => listLocalProjects().then(setSavedProjects))
-        .catch(() => {});
-    }, settings.autosaveSeconds * 1000);
+      const proj = projectRef.current;
+      const hasContent = proj.clips.length > 0 || proj.captions.length > 0;
+      if (hasContent) {
+        void saveAutosaveSnapshot(proj, assets);
+      }
+      if (settings.autosaveSeconds && settings.autosaveSeconds > 0 && hasContent) {
+        saveLocalProject(proj)
+          .then(() => listLocalProjects().then(setSavedProjects))
+          .catch(() => {});
+      }
+    }, intervalSec * 1000);
     return () => clearInterval(id);
-  }, [settings.autosaveSeconds]);
+  }, [assets, settings.autosaveSeconds]);
 
   // Close & Clear Active Project (Returns to a clean empty Harfiyen studio)
   const handleCloseAndClearProject = useCallback(
@@ -938,8 +996,10 @@ export default function App() {
       setHistoryFuture([]);
       setProject(createEmptyProject(lang));
       currentTimeRef.current = 0;
+      playheadStore.reset();
       setCurrentTime(0);
       setForceRenderTick((v) => v + 1);
+      void clearAutosaveSnapshot();
       showToast(
         customToast ??
           (lang === 'tr'
@@ -950,12 +1010,243 @@ export default function App() {
     [assets, lang, showToast]
   );
 
-  // Clean Boot (ZERO mock data — only load saved local projects list)
+  // Clean Boot (ZERO mock data — load saved local projects list & check crash-recovery snapshot)
   useEffect(() => {
     listLocalProjects()
       .then((rows) => setSavedProjects(rows.map((r) => normalizeLoadedProject(r, 'tr'))))
       .catch(() => {});
+    loadAutosaveSnapshot()
+      .then((snap) => {
+        if (snap && (snap.project.clips.length > 0 || snap.project.captions.length > 0)) {
+          setRecoverySnapshot(snap);
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  // Rebind a File to an existing assetId (used by both persistent mediaVault hydration & manual relink)
+  const bindFileToExistingAssetId = useCallback(
+    async (assetId: string, file: File, fallbackMeta?: Partial<MediaAsset>): Promise<MediaAsset | null> => {
+      const url = URL.createObjectURL(file);
+      const isVideo =
+        fallbackMeta?.type === 'video' ||
+        file.type.startsWith('video/') ||
+        /\.(mp4|mov|webm|mkv|mxf)$/i.test(file.name);
+      const isAudio =
+        fallbackMeta?.type === 'audio' ||
+        file.type.startsWith('audio/') ||
+        /\.(mp3|wav|m4a|ogg|flac)$/i.test(file.name);
+
+      if (isVideo) {
+        const video = document.createElement('video');
+        video.src = url;
+        video.preload = 'auto';
+        video.muted = false;
+        video.playsInline = true;
+        await new Promise<void>((resolve) => {
+          video.onloadedmetadata = () => resolve();
+          video.onerror = () => resolve();
+        });
+        mediaElementsRef.current.set(assetId, video);
+        const { peaks, audioBuffer } = await extractWaveformPeaks(file, 64);
+        if (audioBuffer) {
+          (await loadLocalModelEngine()).cacheDecodedAudioBuffer16k(assetId, audioBuffer, url);
+        }
+        if (peaks.some((p) => p > 0.004)) {
+          const linkedAudio = new Audio(url);
+          linkedAudio.preload = 'auto';
+          audioElementsRef.current.set(assetId, linkedAudio);
+        }
+        return {
+          id: assetId,
+          name: file.name,
+          type: 'video',
+          origin: 'uploaded',
+          url,
+          duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : fallbackMeta?.duration || 8,
+          width: video.videoWidth || fallbackMeta?.width || 1920,
+          height: video.videoHeight || fallbackMeta?.height || 1080,
+          sizeBytes: file.size,
+          waveform: peaks.length ? peaks : fallbackMeta?.waveform || [],
+          thumbnailUrl: fallbackMeta?.thumbnailUrl,
+          file,
+        };
+      }
+
+      if (isAudio) {
+        const audio = new Audio(url);
+        audio.preload = 'auto';
+        audioElementsRef.current.set(assetId, audio);
+        const { peaks, duration, audioBuffer } = await extractWaveformPeaks(file, 96);
+        if (audioBuffer) {
+          (await loadLocalModelEngine()).cacheDecodedAudioBuffer16k(assetId, audioBuffer, url);
+        }
+        return {
+          id: assetId,
+          name: file.name,
+          type: 'audio',
+          origin: 'uploaded',
+          url,
+          duration: duration > 0 ? duration : fallbackMeta?.duration || 10,
+          width: 0,
+          height: 0,
+          sizeBytes: file.size,
+          waveform: peaks.length ? peaks : fallbackMeta?.waveform || [],
+          file,
+        };
+      }
+
+      if (file.type.startsWith('image/') || fallbackMeta?.type === 'image') {
+        const img = new Image();
+        img.src = url;
+        await new Promise<void>((resolve) => {
+          img.onload = () => resolve();
+          img.onerror = () => resolve();
+        });
+        mediaElementsRef.current.set(assetId, img);
+        return {
+          id: assetId,
+          name: file.name,
+          type: 'image',
+          origin: 'uploaded',
+          url,
+          duration: fallbackMeta?.duration || 5,
+          width: img.naturalWidth || fallbackMeta?.width || 1920,
+          height: img.naturalHeight || fallbackMeta?.height || 1080,
+          sizeBytes: file.size,
+          waveform: [],
+          thumbnailUrl: url,
+          file,
+        };
+      }
+
+      URL.revokeObjectURL(url);
+      return null;
+    },
+    []
+  );
+
+  // Hydrate missing timeline media from OPFS/IndexedDB media vault automatically when a project is loaded
+  const hydrateProjectMediaFromVault = useCallback(
+    async (targetProject: ProjectState, manifest?: AutosaveRecord['assetManifest']) => {
+      const neededIds = Array.from(
+        new Set(
+          targetProject.clips
+            .filter((c) => c.type === 'video' || c.type === 'audio' || c.type === 'image')
+            .map((c) => c.assetId)
+            .filter((id) => !mediaElementsRef.current.has(id) && !audioElementsRef.current.has(id))
+        )
+      );
+      if (neededIds.length === 0) return 0;
+
+      const manifestById = new Map((manifest ?? []).map((m) => [m.id, m]));
+      const hydrated: MediaAsset[] = [];
+      for (const id of neededIds) {
+        const file = await loadMediaFromVault(id);
+        if (!file) continue;
+        const meta = manifestById.get(id);
+        const bound = await bindFileToExistingAssetId(id, file, meta);
+        if (bound) hydrated.push(bound);
+      }
+
+      if (hydrated.length > 0) {
+        setAssets((prev) => {
+          const byId = new Map(prev.map((a) => [a.id, a]));
+          for (const h of hydrated) byId.set(h.id, h);
+          return Array.from(byId.values());
+        });
+        setForceRenderTick((v) => v + 1);
+      }
+      return hydrated.length;
+    },
+    [bindFileToExistingAssetId]
+  );
+
+  // Automatically hydrate media vault assets whenever a saved/imported project is opened
+  useEffect(() => {
+    if (project.clips.length > 0) {
+      void hydrateProjectMediaFromVault(projectRef.current);
+    }
+  }, [project.id, hydrateProjectMediaFromVault]);
+
+  // Detect any media clips on the timeline whose backing media file is offline
+  const missingMediaAssets = useMemo(() => {
+    const missingMap = new Map<string, { id: string; name: string; sizeBytes?: number; type: MediaAsset['type'] }>();
+    for (const clip of project.clips) {
+      if (clip.type !== 'video' && clip.type !== 'audio' && clip.type !== 'image') continue;
+      const hasEl =
+        mediaElementsRef.current.has(clip.assetId) || audioElementsRef.current.has(clip.assetId);
+      if (hasEl) continue;
+      if (!missingMap.has(clip.assetId)) {
+        const existing = assetsMap.get(clip.assetId);
+        missingMap.set(clip.assetId, {
+          id: clip.assetId,
+          name: existing?.name || clip.name,
+          sizeBytes: existing?.sizeBytes,
+          type: clip.type,
+        });
+      }
+    }
+    return Array.from(missingMap.values());
+  }, [assetsMap, project.clips, forceRenderTick]);
+
+  // Manual Relink handler for offline media clips
+  const handleRelinkFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0 || missingMediaAssets.length === 0) return;
+
+      const matches = matchFilesToMissingAssets(missingMediaAssets, files);
+      const relinked: MediaAsset[] = [];
+
+      for (const [assetId, file] of matches.entries()) {
+        const meta = missingMediaAssets.find((m) => m.id === assetId);
+        const bound = await bindFileToExistingAssetId(assetId, file, meta);
+        if (bound) {
+          relinked.push(bound);
+          void saveMediaToVault(assetId, file, { name: file.name, mimeType: file.type });
+        }
+      }
+
+      if (relinked.length > 0) {
+        setAssets((prev) => {
+          const byId = new Map(prev.map((a) => [a.id, a]));
+          for (const item of relinked) byId.set(item.id, item);
+          return Array.from(byId.values());
+        });
+        setForceRenderTick((v) => v + 1);
+        showToast(
+          lang === 'tr'
+            ? `${relinked.length} kayıp medya yeniden bağlandı ve kasaya kaydedildi.`
+            : `Relinked ${relinked.length} missing media file(s) and saved to vault.`
+        );
+      } else {
+        showToast(
+          lang === 'tr'
+            ? 'Seçilen dosyalar kayıp medya adlarıyla eşleşmedi.'
+            : 'Selected files did not match the missing media filenames.'
+        );
+      }
+    },
+    [bindFileToExistingAssetId, lang, missingMediaAssets, showToast]
+  );
+
+  const handleRestoreRecoverySnapshot = useCallback(async () => {
+    if (!recoverySnapshot) return;
+    const normalized = normalizeLoadedProject(recoverySnapshot.project, lang);
+    commitProject(() => normalized, false);
+    setRecoverySnapshot(null);
+    const hydratedCount = await hydrateProjectMediaFromVault(normalized, recoverySnapshot.assetManifest);
+    showToast(
+      lang === 'tr'
+        ? hydratedCount > 0
+          ? `Proje ve ${hydratedCount} medya dosyası kurtarıldı.`
+          : 'Kurtarma kaydı yüklendi. Eksik medya varsa üstten bağlayabilirsiniz.'
+        : hydratedCount > 0
+          ? `Recovered project and ${hydratedCount} media file(s).`
+          : 'Recovered project snapshot. Relink any offline media from the banner.'
+    );
+  }, [commitProject, hydrateProjectMediaFromVault, lang, recoverySnapshot, showToast]);
 
   // Import Local Files (Video, Audio, Image)
   const handleImportFiles = useCallback(
@@ -1113,6 +1404,12 @@ export default function App() {
 
       if (added.length > 0) {
         setAssets((prev) => [...added, ...prev]);
+        // Persist uploaded media into OPFS/IndexedDB vault in background for reload recovery
+        for (const a of added) {
+          if (a.file && a.type !== 'subtitle') {
+            void saveMediaToVault(a.id, a.file, { name: a.name, mimeType: a.file.type });
+          }
+        }
 
         // Extract multi-frame timeline filmstrip thumbnails in background (isolated video probe)
         for (const a of added) {
@@ -1782,6 +2079,7 @@ export default function App() {
       mediaElementsRef.current.delete(assetId);
       audioElementsRef.current.delete(assetId);
       clearDynamicFilmstripCache(assetId);
+      void deleteMediaFromVault(assetId);
       if (target?.url && target.url.startsWith('blob:')) {
         try {
           URL.revokeObjectURL(target.url);
@@ -2753,6 +3051,7 @@ export default function App() {
           reachedBoundary = true;
         }
         currentTimeRef.current = nextTime;
+        playheadStore.setTime(nextTime);
 
         // Throttle heavy root React re-renders to ~11 Hz (canvas still renders smoothly at 60 FPS!)
         if (reachedBoundary) {
@@ -2933,6 +3232,7 @@ export default function App() {
         }
       });
 
+      playheadStore.setAudioPeak(activePeak);
       if (shouldSyncUi) {
         setAudioLevel(activePeak);
       }
@@ -4807,7 +5107,7 @@ export default function App() {
           smoothingParams: projectRef.current.cropFrame.smoothingParams,
           aspectRatio: projectRef.current.aspectRatio,
           preferGpu: settingsRef.current.computeDevice !== 'wasm',
-          autoSplitWideDuo: projectRef.current.cropFrame.autoSplitWideDuo !== false,
+          autoSplitWideDuo: Boolean(projectRef.current.cropFrame.autoSplitWideDuo),
           lang,
           onProgress: (pct, stage) => {
             setFaceTrackProgress(pct);
@@ -4826,6 +5126,10 @@ export default function App() {
           cropFrame: {
             ...prev.cropFrame,
             fitMode: 'fill',
+            focalX: 0,
+            focalY: 0,
+            zoom: 1,
+            verticalLayout: 'auto_speaker',
             trackingMode: mode,
             showTrackingOverlay: openCropOverlay,
             focalTrack: result.keyframes,
@@ -7704,7 +8008,12 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     [totalDuration]
   );
 
-  // Real Video Export: WebCodecs H.264/AAC MP4 (Default, Full 9:16 Vertical 1080×1920) OR Canvas MediaRecorder WebM
+  // Cancel in-flight video export
+  const handleCancelExport = useCallback(() => {
+    exportAbortRef.current?.abort();
+  }, []);
+
+  // Real Video Export: WebCodecs H.264/AAC MP4 (with optional streaming-to-disk & AbortSignal) OR WebM fallback
   const handleExportVideo = useCallback(
     async (format: ExportFormat, resolution: ExportResolution, useInOut: boolean) => {
       setIsPlaying(false);
@@ -7712,11 +8021,43 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       setRenderProgress(0.02);
       setRenderStage(lang === 'tr' ? 'Dışa aktarım başlatılıyor...' : 'Starting export...');
 
+      const controller = new AbortController();
+      exportAbortRef.current = controller;
+
       const { startSec, endSec } = getExportRange(useInOut);
       const safeName = project.name.replace(/\s+/g, '_');
+      const filename = `${safeName}_${project.aspectRatio.replace(':', 'x')}_${resolution}.mp4`;
 
       try {
         if (format === 'mp4' && capabilities.hasWebCodecs) {
+          let writableStream: FileSystemWritableFileStream | null = null;
+          const pickerWindow = window as unknown as {
+            showSaveFilePicker?: (opts?: {
+              suggestedName?: string;
+              types?: Array<{ description: string; accept: Record<string, string[]> }>;
+            }) => Promise<{ createWritable: () => Promise<FileSystemWritableFileStream> }>;
+          };
+          // Stream directly to disk on Chromium/Desktop for 4K or long timelines (>45s) to prevent RAM spikes
+          if (
+            typeof pickerWindow.showSaveFilePicker === 'function' &&
+            (resolution === '4k' || endSec - startSec > 45)
+          ) {
+            try {
+              const handle = await pickerWindow.showSaveFilePicker({
+                suggestedName: filename,
+                types: [{ description: 'MP4 Video', accept: { 'video/mp4': ['.mp4'] } }],
+              });
+              writableStream = await handle.createWritable();
+            } catch (pickerErr) {
+              if ((pickerErr as { name?: string })?.name === 'AbortError') {
+                showToast(lang === 'tr' ? 'Dışa aktarım iptal edildi.' : 'Export cancelled.');
+                return;
+              }
+              // Fall back to in-memory Blob download when File Picker is blocked in iframe
+              writableStream = null;
+            }
+          }
+
           const mp4Blob = await exportVideoWithWebCodecsMp4({
             project: projectRef.current,
             assets: assetsMap,
@@ -7724,12 +8065,16 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             startSec,
             endSec,
             resolution,
+            signal: controller.signal,
+            writableStream,
             onProgress: (pct, stage) => {
               setRenderProgress(pct);
               setRenderStage(stage);
             },
           });
-          await saveBlobToDisk(mp4Blob, `${safeName}_${project.aspectRatio.replace(':', 'x')}_${resolution}.mp4`, 'video/mp4');
+          if (mp4Blob) {
+            await saveBlobToDisk(mp4Blob, filename, 'video/mp4');
+          }
           showToast(
             lang === 'tr'
               ? `MP4 video (${resolution}) başarıyla kaydedildi.`
@@ -7851,14 +8196,19 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         await saveBlobToDisk(webmBlob, `${safeName}_${project.aspectRatio.replace(':', 'x')}_${resolution}.webm`, 'video/webm');
         showToast(lang === 'tr' ? 'WebM video kaydedildi.' : 'WebM video exported.');
       } catch (err: unknown) {
-        showToast(
-          err instanceof Error
-            ? err.message
-            : lang === 'tr'
-              ? 'Dışa aktarım sırasında hata oluştu.'
-              : 'Video export failed.'
-        );
+        if ((err as { name?: string })?.name === 'AbortError') {
+          showToast(lang === 'tr' ? 'Dışa aktarım iptal edildi.' : 'Video export cancelled.');
+        } else {
+          showToast(
+            err instanceof Error
+              ? err.message
+              : lang === 'tr'
+                ? 'Dışa aktarım sırasında hata oluştu.'
+                : 'Video export failed.'
+          );
+        }
       } finally {
+        exportAbortRef.current = null;
         setIsRendering(false);
         setRenderProgress(0);
         setRenderStage('');
@@ -8072,6 +8422,16 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
   // Dynamic Pro NLE Keyboard Shortcuts (reads directly from Settings -> Shortcuts!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      const lower = e.key.toLowerCase();
+
+      // Cmd/Ctrl+K opens the Command Palette globally (even when typing)
+      if (mod && lower === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -8081,8 +8441,6 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       }
 
       // Built-in Undo / Redo & J/K/L Shuttle
-      const mod = e.metaKey || e.ctrlKey;
-      const lower = e.key.toLowerCase();
       if (mod && lower === 'z' && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
@@ -8263,9 +8621,241 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
   );
 
 
+  // Workspace Presets: switch panel layout in 1 click without losing project state
+  const applyWorkspacePreset = useCallback(
+    (preset: 'edit' | 'captions' | 'framing' | 'ai') => {
+      setActiveWorkspace(preset);
+      if (preset === 'edit') {
+        setLeftRailTab('media');
+        setLeftDrawerOpen(true);
+        setRightDrawerOpen(false);
+        setCropOverlayOpen(false);
+      } else if (preset === 'captions') {
+        setLeftRailTab('captions');
+        setLeftDrawerOpen(true);
+        setInspectorTab('text');
+        setRightDrawerOpen(true);
+        setCropOverlayOpen(false);
+      } else if (preset === 'framing') {
+        setLeftRailTab('effects');
+        setLeftDrawerOpen(false);
+        setInspectorTab('appearance');
+        setRightDrawerOpen(true);
+        setCropOverlayOpen(true);
+      } else if (preset === 'ai') {
+        setLeftRailTab('chat');
+        setLeftDrawerOpen(true);
+        setRightDrawerOpen(false);
+        setCropOverlayOpen(false);
+      }
+    },
+    []
+  );
+
+  // Command Palette actions (Cmd/Ctrl+K)
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const tr = lang === 'tr';
+    return [
+      {
+        id: 'split_playhead',
+        title: tr ? 'Oynatma Kafasında Kes (Split)' : 'Split Clip at Playhead',
+        subtitle: tr ? 'Aktif klibi mevcut zaman noktasından böl' : 'Cut clip at current time',
+        category: 'editing',
+        shortcut: 'C',
+        keywords: ['split', 'kes', 'böl', 'jilet', 'blade'],
+        onSelect: () => handleSplitAtPlayhead(),
+      },
+      {
+        id: 'close_gaps',
+        title: tr ? 'Boşlukları Kapat (Ripple Close Gaps)' : 'Close Timeline Gaps',
+        subtitle: tr ? 'Klipler arasındaki tüm boşlukları sıkıştır' : 'Tighten gaps between clips',
+        category: 'editing',
+        keywords: ['gap', 'boşluk', 'ripple', 'kapat'],
+        onSelect: () => handleCloseGaps(),
+      },
+      {
+        id: 'jump_cut_silences',
+        title: tr ? 'Sessizlikleri Otomatik Kes (Jump Cut)' : 'Jump Cut Silences',
+        subtitle: tr ? 'Konuşma boşluklarını tek tıkla temizle' : 'Automatically cut silent pauses',
+        category: 'editing',
+        keywords: ['silence', 'sessizlik', 'jump', 'nefes'],
+        onSelect: () => handleJumpCutSilences(),
+      },
+      {
+        id: 'cut_to_beat',
+        title: tr ? 'Ritme Göre Kes (Cut to Beat)' : 'Cut to Beat',
+        subtitle: tr ? 'Müzik vuruşlarını algılayıp kesim noktası oluştur' : 'Detect beats and align cuts',
+        category: 'editing',
+        keywords: ['beat', 'ritim', 'müzik', 'tempo'],
+        onSelect: () => void handleCutToBeat(),
+      },
+      {
+        id: 'auto_balance_audio',
+        title: tr ? 'Sesleri Otomatik Dengele (LUFS)' : 'Auto-Balance Audio (LUFS)',
+        subtitle: tr ? 'Tüm ses kanallarını hedef LUFS seviyesine normalize et' : 'Normalize tracks to target LUFS',
+        category: 'editing',
+        keywords: ['audio', 'ses', 'lufs', 'dengele', 'normalize'],
+        onSelect: () => void handleAutoBalanceAudio(),
+      },
+      {
+        id: 'undo',
+        title: tr ? 'Geri Al (Undo)' : 'Undo',
+        category: 'editing',
+        shortcut: '⌘Z',
+        disabled: historyPast.length === 0,
+        keywords: ['undo', 'geri'],
+        onSelect: () => handleUndo(),
+      },
+      {
+        id: 'redo',
+        title: tr ? 'Yinele (Redo)' : 'Redo',
+        category: 'editing',
+        shortcut: '⌘⇧Z',
+        disabled: historyFuture.length === 0,
+        keywords: ['redo', 'ileri', 'yinele'],
+        onSelect: () => handleRedo(),
+      },
+      {
+        id: 'ai_transcribe_local',
+        title: tr ? 'Yerel Model ile Transkript Oluştur' : 'Transcribe Locally (On-Device)',
+        subtitle: tr ? 'Konuşmaları kelime bazlı zaman kodlarıyla yazıya dök' : 'Generate word-level captions locally',
+        category: 'ai',
+        keywords: ['transkript', 'altyazı', 'whisper', 'konuşma', 'seda'],
+        onSelect: () => void handleRunLocalModelTranscribe(),
+      },
+      {
+        id: 'ai_chat',
+        title: tr ? 'AI Kurgu Sohbetini Aç' : 'Open AI Edit Chat',
+        category: 'ai',
+        keywords: ['ai', 'sohbet', 'chat', 'komut', 'sihirli'],
+        onSelect: () => applyWorkspacePreset('ai'),
+      },
+      {
+        id: 'trailer_studio',
+        title: tr ? 'Yönetmen & Fragman Stüdyosu' : 'Director & Trailer Studio',
+        category: 'ai',
+        keywords: ['trailer', 'fragman', 'viral', 'yönetmen', 'shorts'],
+        onSelect: () => setTrailerOpen(true),
+      },
+      {
+        id: 'ratio_9_16',
+        title: tr ? 'Tuval Oranı: 9:16 Dikey (Shorts / Reels)' : 'Canvas Ratio: 9:16 Vertical',
+        category: 'workspace',
+        keywords: ['9:16', 'dikey', 'vertical', 'shorts', 'reels', 'tiktok'],
+        onSelect: () => commitProject((prev) => ({ ...prev, aspectRatio: '9:16' })),
+      },
+      {
+        id: 'ratio_16_9',
+        title: tr ? 'Tuval Oranı: 16:9 Yatay (YouTube)' : 'Canvas Ratio: 16:9 Landscape',
+        category: 'workspace',
+        keywords: ['16:9', 'yatay', 'youtube', 'landscape'],
+        onSelect: () => commitProject((prev) => ({ ...prev, aspectRatio: '16:9' })),
+      },
+      {
+        id: 'ws_edit',
+        title: tr ? 'Çalışma Alanı: Kurgu (Medya + Zaman Çizelgesi)' : 'Workspace: Edit',
+        category: 'workspace',
+        keywords: ['workspace', 'çalışma', 'kurgu', 'edit'],
+        onSelect: () => applyWorkspacePreset('edit'),
+      },
+      {
+        id: 'ws_captions',
+        title: tr ? 'Çalışma Alanı: Altyazı & Ses' : 'Workspace: Captions & Audio',
+        category: 'workspace',
+        keywords: ['workspace', 'altyazı', 'captions', 'dublaj'],
+        onSelect: () => applyWorkspacePreset('captions'),
+      },
+      {
+        id: 'ws_framing',
+        title: tr ? 'Çalışma Alanı: Kadraj & Renk' : 'Workspace: Framing & Color',
+        category: 'workspace',
+        keywords: ['workspace', 'kadraj', 'yüz', 'renk', 'lut', 'crop'],
+        onSelect: () => applyWorkspacePreset('framing'),
+      },
+      {
+        id: 'toggle_split_compare',
+        title: tr ? 'Öncesi / Sonrası Renk Karşılaştırma' : 'Toggle Before / After Color Compare',
+        category: 'workspace',
+        keywords: ['compare', 'karşılaştır', 'renk', 'grade'],
+        onSelect: () => setSplitCompare((v) => !v),
+      },
+      {
+        id: 'import_media',
+        title: tr ? 'Medya Dosyası Ekle (Video / Ses / Görsel)' : 'Import Media Files',
+        category: 'project',
+        keywords: ['import', 'ekle', 'dosya', 'video', 'yükle'],
+        onSelect: () => headerFileInputRef.current?.click(),
+      },
+      ...(missingMediaAssets.length > 0
+        ? [
+            {
+              id: 'relink_missing',
+              title: tr
+                ? `Kayıp Medyaları Bağla (${missingMediaAssets.length})`
+                : `Relink Missing Media (${missingMediaAssets.length})`,
+              category: 'project' as const,
+              keywords: ['relink', 'kayıp', 'offline', 'bağla'],
+              onSelect: () => relinkInputRef.current?.click(),
+            },
+          ]
+        : []),
+      {
+        id: 'save_project',
+        title: tr ? 'Projeyi Yerel Depolamaya Kaydet' : 'Save Project Locally',
+        category: 'project',
+        shortcut: '⌘S',
+        keywords: ['save', 'kaydet', 'proje'],
+        onSelect: () => void handleSaveProjectLocal(),
+      },
+      {
+        id: 'open_export',
+        title: tr ? 'Videoyu Dışa Aktar (MP4 / WebM / SRT)' : 'Export Video (MP4 / WebM / SRT)',
+        category: 'project',
+        keywords: ['export', 'dışa aktar', 'mp4', 'render', 'srt'],
+        onSelect: () => setExportOpen(true),
+      },
+      {
+        id: 'open_settings',
+        title: tr ? 'Stüdyo Ayarları & Kısayollar' : 'Studio Settings & Shortcuts',
+        category: 'project',
+        keywords: ['settings', 'ayarlar', 'ollama', 'model', 'kısayol'],
+        onSelect: () => setSettingsOpen(true),
+      },
+    ];
+  }, [
+    applyWorkspacePreset,
+    commitProject,
+    handleAutoBalanceAudio,
+    handleCloseGaps,
+    handleCutToBeat,
+    handleJumpCutSilences,
+    handleRedo,
+    handleRunLocalModelTranscribe,
+    handleSaveProjectLocal,
+    handleSplitAtPlayhead,
+    handleUndo,
+    historyFuture.length,
+    historyPast.length,
+    lang,
+    missingMediaAssets.length,
+  ]);
+
   return (
     <div className="h-screen w-screen bg-cc-canvas text-cc-text flex flex-col overflow-hidden">
       {/* Hidden Global File Inputs */}
+      <input
+        ref={relinkInputRef}
+        type="file"
+        multiple
+        accept="video/*,audio/*,image/*"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void handleRelinkFiles(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
       <input
         ref={headerFileInputRef}
         type="file"
@@ -8432,6 +9022,44 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             className="p-1.5 rounded-md text-cc-secondary hover:text-cc-text hover:bg-cc-subtle disabled:opacity-35 transition-colors"
           >
             <Redo2 className="w-3.5 h-3.5" />
+          </button>
+
+          <div className="h-4 w-px bg-cc-border mx-0.5 hidden xl:block" />
+
+          {/* Pro Workspace Presets */}
+          <div className="hidden xl:flex items-center gap-0.5 p-0.5 rounded-lg bg-cc-subtle border border-cc-border">
+            {(
+              [
+                { id: 'edit', tr: 'Kurgu', en: 'Edit' },
+                { id: 'captions', tr: 'Altyazı', en: 'Captions' },
+                { id: 'framing', tr: 'Kadraj', en: 'Framing' },
+                { id: 'ai', tr: 'AI', en: 'AI' },
+              ] as const
+            ).map((ws) => (
+              <button
+                key={ws.id}
+                type="button"
+                onClick={() => applyWorkspacePreset(ws.id)}
+                className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  activeWorkspace === ws.id
+                    ? 'bg-cc-surface text-cc-text shadow-xs'
+                    : 'text-cc-muted hover:text-cc-text'
+                }`}
+              >
+                {lang === 'tr' ? ws.tr : ws.en}
+              </button>
+            ))}
+          </div>
+
+          {/* Cmd/Ctrl+K Command Palette Trigger */}
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title={lang === 'tr' ? 'Komut Paleti (Ctrl+K / ⌘K)' : 'Command Palette (Ctrl+K / ⌘K)'}
+            className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded-md border border-cc-border bg-cc-subtle hover:bg-cc-hover text-[11px] font-mono tabular-nums text-cc-muted hover:text-cc-text transition-colors whitespace-nowrap shrink-0"
+          >
+            <Command className="w-3 h-3" />
+            <span>K</span>
           </button>
         </div>
 
@@ -8621,8 +9249,67 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         </div>
       </header>
 
+      {/* Non-blocking Crash-Recovery or Offline-Media Relink Strip */}
+      {recoverySnapshot && !hasWorkspaceContent && (
+        <div className="px-3.5 py-1.5 bg-cc-subtle border-b border-cc-border flex items-center justify-between gap-3 text-xs shrink-0">
+          <div className="flex items-center gap-2 min-w-0 text-cc-secondary">
+            <RotateCcw className="w-3.5 h-3.5 text-cc-accent-ink shrink-0" />
+            <span className="truncate">
+              {lang === 'tr'
+                ? `Otomatik kurtarma kaydı bulundu: "${recoverySnapshot.project.name}" (${new Date(recoverySnapshot.savedAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })})`
+                : `Autosave recovery snapshot found: "${recoverySnapshot.project.name}"`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleRestoreRecoverySnapshot()}
+              className="px-2.5 py-1 text-[11px] font-semibold bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text rounded-md transition-colors whitespace-nowrap"
+            >
+              {lang === 'tr' ? 'Geri Yükle' : 'Recover'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRecoverySnapshot(null);
+                void clearAutosaveSnapshot();
+              }}
+              className="px-2 py-1 text-[11px] text-cc-muted hover:text-cc-text rounded-md transition-colors whitespace-nowrap"
+            >
+              {lang === 'tr' ? 'Yoksay' : 'Dismiss'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {missingMediaAssets.length > 0 && (
+        <div className="px-3.5 py-1.5 bg-amber-500/10 border-b border-amber-500/30 flex items-center justify-between gap-3 text-xs shrink-0">
+          <div className="flex items-center gap-2 min-w-0 text-cc-text">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+            <span className="truncate">
+              {lang === 'tr'
+                ? `${missingMediaAssets.length} medya dosyası çevrimdışı (${missingMediaAssets.slice(0, 2).map((m) => m.name).join(', ')}${missingMediaAssets.length > 2 ? '…' : ''})`
+                : `${missingMediaAssets.length} offline media file(s) (${missingMediaAssets.slice(0, 2).map((m) => m.name).join(', ')}${missingMediaAssets.length > 2 ? '…' : ''})`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => relinkInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold bg-amber-500 hover:bg-amber-600 text-zinc-950 rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <Link2 className="w-3 h-3" />
+            {lang === 'tr' ? 'Kayıp Medyaları Bağla' : 'Relink Media'}
+          </button>
+        </div>
+      )}
+
       {/* Main 3-Pane CapCut Studio Workspace (Left Icon Rail + Drawer | Center Stage | Collapsible Inspector + Right Icon Rail) */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
+        <StudioErrorBoundary
+          zoneLabel={lang === 'tr' ? 'Sol Medya ve AI Paneli' : 'Left Workspace'}
+          compact
+          onExportEmergencyBackup={handleEmergencyBackupJson}
+        >
         <CapCutLeftWorkspace
           lang={lang}
           activeTab={leftRailTab}
@@ -8674,6 +9361,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               onOpenTrailerStudio={() => setTrailerOpen(true)}
               onOpenMcpBridge={() => setMagicOpen(true)}
               onUndo={handleUndo}
+              onRestoreCheckpoint={handleRestoreAiCheckpoint}
               onOpenAiSettings={() => {
                 setSettingsInitialTab('local_ai');
                 setSettingsOpen(true);
@@ -8888,6 +9576,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             />
           }
         />
+        </StudioErrorBoundary>
 
         {/* Center: Clean CapCut Canvas Video Stage + Floating Oran & AI Action Bar */}
         <section className="flex-1 min-w-0 bg-cc-canvas flex flex-col overflow-hidden">
@@ -9535,6 +10224,11 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         </section>
 
         {/* Right: CapCut Collapsible Inspector Drawer + Persistent Right Icon Rail */}
+        <StudioErrorBoundary
+          zoneLabel={lang === 'tr' ? 'Sağ Özellik Denetçisi' : 'Inspector Panel'}
+          compact
+          onExportEmergencyBackup={handleEmergencyBackupJson}
+        >
         <InspectorPanel
           lang={lang}
           activeTab={inspectorTab}
@@ -9773,9 +10467,15 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onCutToBeat={handleCutToBeat}
           onAutoBalanceAudio={handleAutoBalanceAudio}
         />
+        </StudioErrorBoundary>
       </main>
 
       {/* Bottom: ClipCut AI Multi-Track NLE Timeline */}
+      <StudioErrorBoundary
+        zoneLabel={lang === 'tr' ? 'Zaman Çizelgesi' : 'Timeline'}
+        compact
+        onExportEmergencyBackup={handleEmergencyBackupJson}
+      >
       <TimelinePanel
         lang={lang}
         zoomCommand={timelineZoomCmd}
@@ -10050,6 +10750,14 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           showToast(lang === 'tr' ? 'Kadraj keyframe silindi.' : 'Framing keyframe deleted.');
         }}
       />
+      </StudioErrorBoundary>
+
+      <CommandPaletteModal
+        isOpen={commandPaletteOpen}
+        lang={lang}
+        commands={paletteCommands}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
 
       {/* Studio Modals */}
       {magicOpenMounted && (
@@ -10147,6 +10855,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           sourceLangCode={settings.transcriptionLang}
           translationLangCode={settings.targetTranslationLang}
           onExportVideo={handleExportVideo}
+          onCancelExport={handleCancelExport}
           onExportAudioWav={handleExportAudioWav}
           onExportFramePng={handleExportFramePng}
           onExportSrt={async (channel) => {
@@ -10317,7 +11026,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onRefreshOllamaModels={handleManualRefreshOllama}
           savedProjects={savedProjects}
           onLoadProject={(proj) => {
-            commitProject(() => normalizeLoadedProject(proj, lang));
+            const normalized = normalizeLoadedProject(proj, lang);
+            commitProject(() => normalized);
+            void hydrateProjectMediaFromVault(normalized);
             showToast(lang === 'tr' ? `Proje açıldı: ${proj.name}` : `Loaded: ${proj.name}`);
           }}
           onDeleteSavedProject={async (id) => {

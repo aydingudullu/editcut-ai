@@ -3,18 +3,25 @@ import {
   anticipateSpeakerTransitions,
   classifySpeakerTransition,
   computeHeadNoddingDamping,
+  evaluateCropFocalAtTime,
   evaluateSpeakerSwitchCandidate,
   quinticEaseInOut,
   resmoothFocalTrack,
   suppressFlipFlopSpeakerIslands,
+  thinFocalTrackToEditableKeyframes,
 } from '../faceTrackingEngine';
+import { buildFaceIndex, buildTrackToPersonIdMap } from '../faceIdentity';
 import { normalizeOllamaBaseUrl } from '../ollamaClient';
 import {
   groupCaptionWordsForDubbing,
   resolveDubSegmentConfig,
 } from '../dubbingCatalog';
-import { computeSmartSubtitleFrame, wrapSubtitleWidthsBalanced } from '../compositor';
-import { DEFAULT_CAPTION_STYLE } from '../../types/studio';
+import {
+  computeCropMediaPan,
+  computeSmartSubtitleFrame,
+  wrapSubtitleWidthsBalanced,
+} from '../compositor';
+import { DEFAULT_CAPTION_STYLE, DEFAULT_CROP_FRAME } from '../../types/studio';
 import type { CameraTrackKeyframe, CaptionWord, SpeakerProfile } from '../../types/studio';
 
 describe('faceTrackingEngine: pan-vs-cut & anti-flip-flop', () => {
@@ -172,6 +179,94 @@ describe('faceTrackingEngine: pan-vs-cut & anti-flip-flop', () => {
     });
     expect(switchToNewDiarized.allowChallenge).toBe(true);
     expect(switchToNewDiarized.speedMultiplier).toBeGreaterThan(1);
+  });
+
+  it('keeps stationary plateau rock-solid before a pan and smoothly moves after scene cuts without jumping', () => {
+    // 0..1.75s stationary at x=0.30, 2.0..2.75s smooth pan to x=0.52, 3.0s scene cut to x=0.75, 3.25..4.0s smooth drift to x=0.80
+    const dense: CameraTrackKeyframe[] = [
+      { time: 0.0, focalX: 0.4, focalY: 0, targetNormX: 0.3, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 1, faces: [], isSceneCut: false, transitionType: 'smooth' },
+      { time: 0.5, focalX: 0.4, focalY: 0, targetNormX: 0.3, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 1, faces: [], isSceneCut: false, transitionType: 'smooth' },
+      { time: 1.0, focalX: 0.4, focalY: 0, targetNormX: 0.3, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 1, faces: [], isSceneCut: false, transitionType: 'smooth' },
+      { time: 1.5, focalX: 0.4, focalY: 0, targetNormX: 0.3, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 1, faces: [], isSceneCut: false, transitionType: 'smooth' },
+      { time: 2.0, focalX: 0.3, focalY: 0, targetNormX: 0.35, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 2, faces: [], isSceneCut: false, transitionType: 'smooth' },
+      { time: 2.5, focalX: 0.1, focalY: 0, targetNormX: 0.45, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 2, faces: [], isSceneCut: false, transitionType: 'smooth' },
+      { time: 2.75, focalX: -0.04, focalY: 0, targetNormX: 0.52, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 2, faces: [], isSceneCut: false, transitionType: 'smooth' },
+      { time: 3.0, focalX: -0.5, focalY: 0, targetNormX: 0.75, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 3, faces: [], isSceneCut: true, transitionType: 'smooth' },
+      { time: 3.5, focalX: -0.56, focalY: 0, targetNormX: 0.78, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 3, faces: [], isSceneCut: false, transitionType: 'smooth' },
+      { time: 4.0, focalX: -0.6, focalY: 0, targetNormX: 0.8, targetNormY: 0.35, zoom: 1.0, activeSpeakerId: 3, faces: [], isSceneCut: false, transitionType: 'smooth' },
+    ];
+
+    const thinned = thinFocalTrackToEditableKeyframes(dense);
+    const crop = { ...DEFAULT_CROP_FRAME, trackingMode: 'active_speaker' as const, focalTrack: thinned };
+
+    // Before t=1.5s plateau MUST stay locked at 0.30 (no premature pre-pan drift!)
+    expect(evaluateCropFocalAtTime(crop, 0.75).targetNormX).toBeCloseTo(0.3, 3);
+    expect(evaluateCropFocalAtTime(crop, 1.45).targetNormX).toBeCloseTo(0.3, 3);
+
+    // Right before cut (t=2.95s) holds previous speaker cleanly; AT cut (t=3.0s) snaps cleanly to 0.75
+    expect(evaluateCropFocalAtTime(crop, 2.95).targetNormX).toBeCloseTo(0.52, 2);
+    expect(evaluateCropFocalAtTime(crop, 3.0).targetNormX).toBeCloseTo(0.75, 2);
+
+    // Immediately AFTER cut (t=3.25s) MUST interpolate smoothly between 0.75 and 0.78 (no freeze-then-teleport!)
+    const afterCutMid = evaluateCropFocalAtTime(crop, 3.25).targetNormX ?? 0;
+    expect(afterCutMid).toBeGreaterThan(0.755);
+    expect(afterCutMid).toBeLessThan(0.775);
+  });
+
+  it('centers tracked faces pixel-accurately in compositor across zooms and aspect ratios', () => {
+    // 16:9 source (1920x1080) inside 9:16 canvas (1080x1920) at effZoom = 1.2
+    const width = 1080;
+    const height = 1920;
+    const mediaW = 1920;
+    const mediaH = 1080;
+    const scaleFactor = Math.max(width / mediaW, height / mediaH);
+    const drawW = mediaW * scaleFactor;
+    const drawH = mediaH * scaleFactor;
+    const effZoom = 1.2;
+    const targetNormX = 0.28;
+    const targetNormY = 0.42;
+    const targetAnchorY = 0.35;
+
+    const { mediaPanX, mediaPanY } = computeCropMediaPan({
+      width,
+      height,
+      drawW,
+      drawH,
+      effZoom,
+      targetNormX,
+      targetNormY,
+      effFocalX: 0,
+      effFocalY: 0,
+      targetAnchorY,
+      useOverflowPan: true,
+    });
+
+    const drawX = (width - drawW) / 2 + mediaPanX;
+    const drawY = (height - drawH) / 2 + mediaPanY;
+    const screenX = width / 2 + (drawX + targetNormX * drawW - width / 2) * effZoom;
+    const screenY = height / 2 + (drawY + targetNormY * drawH - height / 2) * effZoom;
+
+    expect(screenX).toBeCloseTo(width * 0.5, 1);
+    expect(screenY).toBeCloseTo(height * targetAnchorY, 1);
+  });
+
+  it('maps raw track IDs to the exact screen-time-sorted faceIndex person IDs for voice fusion', () => {
+    // Track 1 (cluster 0) appears 3 times; Track 2 (cluster 1) appears 6 times -> Track 2 MUST be face_1!
+    const samples = [
+      ...Array.from({ length: 3 }, (_, i) => ({ t: i * 0.3, trackId: 1, x: 0.15, y: 0.2, w: 0.15, h: 0.2, mouth: 0.1 })),
+      ...Array.from({ length: 6 }, (_, i) => ({ t: i * 0.3, trackId: 2, x: 0.65, y: 0.2, w: 0.15, h: 0.2, mouth: 0.5 })),
+    ];
+    const trackPerson = new Map<number, number>([
+      [1, 0],
+      [2, 1],
+    ]);
+    const idx = buildFaceIndex(samples, trackPerson, 0.3, 'geometry', 'tr');
+    const trackToPerson = buildTrackToPersonIdMap(samples, trackPerson, 0.3);
+
+    expect(idx.people[0].id).toBe('face_1');
+    expect(idx.people[0].position).toBe('right');
+    expect(trackToPerson.get(2)).toBe('face_1');
+    expect(trackToPerson.get(1)).toBe('face_2');
   });
 });
 
