@@ -4,7 +4,6 @@ const COMMANDS: &[&str] = &[
     "save_project_json",
     "load_project_json",
     "get_system_info",
-    "run_ffmpeg_export",
 ];
 
 fn main() {

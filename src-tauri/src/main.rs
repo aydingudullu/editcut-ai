@@ -5,7 +5,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
@@ -454,20 +453,6 @@ fn get_system_info() -> Result<SystemInfo, String> {
     })
 }
 
-#[tauri::command]
-fn run_ffmpeg_export(args: Vec<String>) -> Result<String, String> {
-    let output = Command::new("ffmpeg")
-        .args(&args)
-        .output()
-        .map_err(|e| format!("FFmpeg execution failed: {}", e))?;
-
-    if output.status.success() {
-        Ok("Export completed successfully".to_string())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
-    }
-}
-
 /// Handle to the Express sidecar so it can be stopped when the app exits.
 #[derive(Default)]
 struct ApiServer(Mutex<Option<std::process::Child>>);
@@ -496,7 +481,7 @@ fn start_api_server(app: &tauri::App) -> Result<String, Box<dyn std::error::Erro
     let work_dir = app.path().app_config_dir()?;
     fs::create_dir_all(&work_dir)?;
 
-    let mut cmd = Command::new(&node);
+    let mut cmd = std::process::Command::new(&node);
     cmd.arg(&script)
         .current_dir(&work_dir)
         .env("PORT", port.to_string())
@@ -592,8 +577,7 @@ fn main() {
             get_ollama_health_status,
             save_project_json,
             load_project_json,
-            get_system_info,
-            run_ffmpeg_export
+            get_system_info
         ])
         .build(tauri::generate_context!())
         .expect("error while building Editroom PC Tauri application")

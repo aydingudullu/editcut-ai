@@ -10,8 +10,12 @@ import { registerChatEditRoute } from './server/chatEdit';
 import { registerChatAgentRoute } from './server/chatAgent';
 import { generateGeminiWithFallback } from './server/geminiRetry';
 import {
+  createCrossSiteGuard,
+  createHostHeaderGuard,
   createMcpAuthMiddleware,
   createRateLimiter,
+  isLoopbackHost,
+  isSafeOutboundHostResolved,
   isSafeOutboundOllamaHost,
   securityHeadersMiddleware,
 } from './server/securityMiddleware';
@@ -20,8 +24,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-// The desktop (Tauri) sidecar sets HOST=127.0.0.1 so the API is not exposed on the LAN.
-const HOST = process.env.HOST || '0.0.0.0';
+// Listen on loopback unless HOST is set explicitly. Docker / Coolify / VPS deployments must set
+// HOST=0.0.0.0 (and MCP_AUTH_TOKEN). Cloud Run (AI Studio deploys) is detected via K_SERVICE.
+// The desktop (Tauri) sidecar sets HOST=127.0.0.1 itself.
+const HOST = process.env.HOST?.trim() || (process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1');
+const HOST_IS_LOOPBACK = isLoopbackHost(HOST);
 const isProd = process.env.NODE_ENV === 'production';
 
 type AiProviderId = 'gemini' | 'openai' | 'claude' | 'ollama';
@@ -398,7 +405,7 @@ function sanitizeOllamaBaseUrl(raw?: string): string {
     candidate = `http://${candidate}`;
   }
   const allowPrivateLan =
-    process.env.ALLOW_PRIVATE_OLLAMA_PROXY === 'true' || !isProd || HOST === '127.0.0.1';
+    process.env.ALLOW_PRIVATE_OLLAMA_PROXY === 'true' || !isProd || HOST_IS_LOOPBACK;
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback;
@@ -414,6 +421,22 @@ function sanitizeOllamaBaseUrl(raw?: string): string {
   } catch {
     return fallback;
   }
+}
+
+/**
+ * sanitizeOllamaBaseUrl + DNS check: a user-supplied host name must not resolve to the cloud
+ * metadata service or (on a network-facing server) to a private LAN address.
+ * The env-configured OLLAMA_BASE_URL is trusted and not re-checked.
+ */
+async function resolveOllamaBaseUrl(raw?: string): Promise<string> {
+  const fallback = sanitizeOllamaBaseUrl(undefined);
+  const baseUrl = sanitizeOllamaBaseUrl(raw);
+  if (baseUrl === fallback) return baseUrl;
+  const allowPrivateLan =
+    process.env.ALLOW_PRIVATE_OLLAMA_PROXY === 'true' || !isProd || HOST_IS_LOOPBACK;
+  const hostname = new URL(baseUrl).hostname;
+  const safe = await isSafeOutboundHostResolved(hostname, { allowLoopback: true, allowPrivateLan });
+  return safe ? baseUrl : fallback;
 }
 
 function probeTcpPort(host: string, port: number, timeoutMs = 2200): Promise<{ open: boolean; latencyMs: number; error?: string }> {
@@ -591,7 +614,7 @@ async function runMultiProviderJson(
   }
 
   if (provider === 'ollama') {
-    const baseUrl = sanitizeOllamaBaseUrl(ollamaBaseUrl);
+    const baseUrl = await resolveOllamaBaseUrl(ollamaBaseUrl);
     const model = (ollamaModel || process.env.OLLAMA_MODEL || 'llama3.2-vision').trim();
     const supportsVision = isVisionOllamaModelName(model);
 
@@ -601,6 +624,7 @@ async function runMultiProviderJson(
     const probeTimer = setTimeout(() => probeController.abort(), 1800);
     try {
       const probe = await fetch(`${baseUrl}/api/version`, {
+        redirect: 'error',
         headers: { 'ngrok-skip-browser-warning': 'true' },
         signal: probeController.signal,
       });
@@ -627,6 +651,7 @@ async function runMultiProviderJson(
       const msg: Record<string, unknown> = { role: 'user', content: usrText };
       if (imgs.length > 0) msg.images = imgs;
       return fetch(`${baseUrl}/api/chat`, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1326,7 +1351,11 @@ Return strictly valid JSON:
 
 async function startServer() {
   const app = express();
+  // Reject requests whose Host header is not a loopback name while bound to loopback (DNS rebinding).
+  app.use(createHostHeaderGuard(HOST));
   app.use(securityHeadersMiddleware);
+  // Browsers mark requests from other sites (or other localhost ports); refuse them on the API.
+  app.use('/api', createCrossSiteGuard());
 
   // Scoped payload limits: large JSON payloads are accepted only on media/frame endpoints;
   // all other API routes enforce a tight 2 MB cap.
@@ -1353,7 +1382,7 @@ async function startServer() {
   // Sliding-window rate limits for AI & automation endpoints
   const aiRateLimit = createRateLimiter({ windowMs: 60_000, max: 60, keyPrefix: 'ai' });
   const mcpRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, keyPrefix: 'mcp' });
-  const mcpAuth = createMcpAuthMiddleware();
+  const mcpAuth = createMcpAuthMiddleware(undefined, { requireToken: !HOST_IS_LOOPBACK });
 
   app.use(
     [
@@ -1398,7 +1427,7 @@ async function startServer() {
   // Live Local Ollama Model Discovery (queries ${OLLAMA_BASE_URL}/api/tags + curated vision presets)
   app.get('/api/ollama/models', async (req, res) => {
     const queryBaseUrl = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : undefined;
-    const baseUrl = sanitizeOllamaBaseUrl(queryBaseUrl);
+    const baseUrl = await resolveOllamaBaseUrl(queryBaseUrl);
     const recommendedPresets = [
       { name: 'llama3.2-vision', sizeLabel: '7.9 GB', supportsVision: true, installed: false, family: 'llama' },
       { name: 'qwen2.5vl:7b', sizeLabel: '6.0 GB', supportsVision: true, installed: false, family: 'qwen2.5vl' },
@@ -1423,6 +1452,7 @@ async function startServer() {
 
     try {
       const resp = await fetch(`${baseUrl}/api/tags`, {
+        redirect: 'error',
         headers: { 'ngrok-skip-browser-warning': 'true' },
         signal: controller.signal,
       });
@@ -1482,7 +1512,7 @@ async function startServer() {
   // Live Ollama Health & OLLAMA_ORIGINS="*" Verifier (server-side mirror of Tauri Rust probe)
   app.get('/api/ollama/health', async (req, res) => {
     const queryBaseUrl = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : undefined;
-    const baseUrl = sanitizeOllamaBaseUrl(queryBaseUrl);
+    const baseUrl = await resolveOllamaBaseUrl(queryBaseUrl);
     const started = Date.now();
     const probeOrigin = 'https://probe.editroom.local';
     const envOllamaOrigins = process.env.OLLAMA_ORIGINS ?? null;
@@ -1495,6 +1525,7 @@ async function startServer() {
 
     try {
       const resp = await fetch(`${baseUrl}/api/tags`, {
+        redirect: 'error',
         headers: { 'ngrok-skip-browser-warning': 'true' },
         signal: ctrl1.signal,
       });
@@ -1532,6 +1563,7 @@ async function startServer() {
     const timer2 = setTimeout(() => ctrl2.abort(), 2200);
     try {
       let corsResp = await fetch(`${baseUrl}/api/tags`, {
+        redirect: 'error',
         method: 'OPTIONS',
         headers: {
           Origin: probeOrigin,
@@ -1546,6 +1578,7 @@ async function startServer() {
         !corsResp.headers.get('access-control-allow-origin')
       ) {
         corsResp = await fetch(`${baseUrl}/api/tags`, {
+          redirect: 'error',
           method: 'GET',
           headers: {
             Origin: probeOrigin,
@@ -1594,7 +1627,7 @@ async function startServer() {
   // Active TCP Port + Ollama API Probe for local & remote server IPs (e.g. 192.168.1.50:11434 or VPS IP)
   app.get('/api/ollama/probe', async (req, res) => {
     const queryBaseUrl = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : undefined;
-    const baseUrl = sanitizeOllamaBaseUrl(queryBaseUrl);
+    const baseUrl = await resolveOllamaBaseUrl(queryBaseUrl);
     const parsed = new URL(baseUrl);
     const host = parsed.hostname.replace(/^\[|\]$/g, '');
     const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
@@ -1732,7 +1765,7 @@ async function startServer() {
         imagesBase64?: string[];
       };
 
-      const baseUrl = sanitizeOllamaBaseUrl(rawBaseUrl);
+      const baseUrl = await resolveOllamaBaseUrl(rawBaseUrl);
       const model = (rawModel || 'llama3.2-vision').trim();
       if (!userPrompt || typeof userPrompt !== 'string') {
         res.status(400).json({ error: 'userPrompt zorunludur.' });
@@ -2468,7 +2501,7 @@ For EACH candidate id, return strictly valid JSON:
   });
 
   // Helper: Safe remote URL check for user-supplied VoxCPM2 tunnel URLs (blocks metadata & private SSRF targets)
-  function validatePublicHttpUrl(rawUrl: string): URL {
+  async function validatePublicHttpUrl(rawUrl: string): Promise<URL> {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl.trim());
@@ -2494,6 +2527,17 @@ For EACH candidate id, return strictly valid JSON:
     ) {
       throw new Error(
         'Yerel (localhost/127.0.0.1) VoxCPM2 sunucusu doğrudan tarayıcıdan bağlanır; sunucu proxy yalnızca genel HTTPS tünel (trycloudflare.com vb.) adreslerine izin verir.'
+      );
+    }
+    // The string checks above miss names that *resolve* to internal addresses
+    // (e.g. a DNS record pointing at 127.0.0.1 or 169.254.169.254), so check the resolved IPs too.
+    const resolvedSafe = await isSafeOutboundHostResolved(parsed.hostname, {
+      allowLoopback: false,
+      allowPrivateLan: false,
+    });
+    if (!resolvedSafe) {
+      throw new Error(
+        'Bu adres yerel ağa veya iç bir adrese çözülüyor ya da çözülemiyor; sunucu proxy yalnızca genel adreslere izin verir.'
       );
     }
     return parsed;
@@ -2875,7 +2919,7 @@ For EACH candidate id, return strictly valid JSON:
         const envBase = (process.env.VOXCPM2_BASE_URL || '').trim();
         let targetBase: string;
         if (voxcpm2BaseUrl && voxcpm2BaseUrl.trim()) {
-          const parsed = validatePublicHttpUrl(voxcpm2BaseUrl);
+          const parsed = await validatePublicHttpUrl(voxcpm2BaseUrl);
           targetBase = parsed.toString().replace(/\/+$/, '');
         } else if (envBase) {
           targetBase = envBase.replace(/\/+$/, '');
@@ -2907,6 +2951,7 @@ For EACH candidate id, return strictly valid JSON:
         }
 
         const voxResp = await fetch(`${targetBase}/v1/audio/speech`, {
+          redirect: 'error',
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(voxPayload),
@@ -4584,7 +4629,17 @@ Return strictly valid JSON:
   }
 
   app.listen(PORT, HOST, () => {
-    console.log(`ClipCut studio server listening on http://localhost:${PORT}`);
+    const shownHost = HOST_IS_LOOPBACK ? 'localhost' : HOST;
+    console.log(`ClipCut studio server listening on http://${shownHost}:${PORT}`);
+    if (!HOST_IS_LOOPBACK) {
+      console.warn(
+        `[security] Server is reachable from the network (HOST=${HOST}). The studio API has no user login yet: ` +
+          'put it behind an authenticating proxy or VPN.' +
+          (process.env.MCP_AUTH_TOKEN?.trim()
+            ? ''
+            : ' MCP command endpoints stay disabled until MCP_AUTH_TOKEN is set.')
+      );
+    }
   });
 }
 
