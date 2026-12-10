@@ -1,0 +1,18 @@
+# Local or VPS deployment. Copy .env.example to .env and fill in the keys first.
+#   docker compose up -d --build
+services:
+  editcut:
+    build: .
+    ports:
+      # Only reachable from this machine. Put a reverse proxy with TLS in front
+      # before exposing it publicly, and change this to "3000:3000".
+      - "127.0.0.1:3000:3000"
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+      # Required when the server is reachable over the network: without it the
+      # MCP command endpoints answer 503. Generate one with: openssl rand -hex 32
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN in .env}
+    restart: unless-stopped

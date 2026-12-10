@@ -138,6 +138,7 @@ import {
   exportVideoWithWebCodecsMp4,
   getExportPixelDimensions,
 } from './engine/mp4ExportEngine';
+import { collectProjectFontFamilies, ensureFontsReady } from './engine/fontLoader';
 import {
   buildLocalSceneAnalyses,
   extractKeyframesForAssets,
@@ -8098,6 +8099,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         exportCanvas.width = dims.width;
         exportCanvas.height = dims.height;
         const eCtx = exportCanvas.getContext('2d')!;
+
+        await ensureFontsReady(collectProjectFontFamilies(project));
 
         setRenderStage(lang === 'tr' ? 'Ses ve bip kanalları hazırlanıyor...' : 'Mixing audio & bleeps...');
         const { left, right, sampleRate } = await mixTimelineAudioToStereoPcm({
