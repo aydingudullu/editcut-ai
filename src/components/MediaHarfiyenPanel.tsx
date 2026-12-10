@@ -7,18 +7,21 @@ import {
   FileUp,
   FolderOpen,
   Languages,
+  Loader2,
   Plus,
   RefreshCw,
   Scissors,
   Search,
   Trash2,
   User,
+  Users,
   Wand2,
   X,
 } from 'lucide-react';
 import {
   AccuracyMode,
   CaptionWord,
+  FaceIndex,
   Language,
   LocalModelId,
   SpeakerProfile,
@@ -73,6 +76,10 @@ interface MediaHarfiyenPanelProps {
   onOpenTextTools: () => void;
   onOpenTranscriptDubbing?: () => void;
   isDubbingTranscript?: boolean;
+  isDiarizing?: boolean;
+  onRunDiarization?: (speakerCount: number) => void;
+  onRenameSpeaker?: (speakerId: string, name: string) => void;
+  faceIndex?: FaceIndex;
   embedded?: boolean;
 }
 
@@ -134,6 +141,10 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   onOpenTextTools,
   onOpenTranscriptDubbing,
   isDubbingTranscript = false,
+  isDiarizing = false,
+  onRunDiarization,
+  onRenameSpeaker,
+  faceIndex,
   embedded = false,
 }) => {
   const srtInputRef = useRef<HTMLInputElement>(null);
@@ -148,6 +159,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   const [editingTrGroupId, setEditingTrGroupId] = useState<string | null>(null);
   const [editingTrGroupDraft, setEditingTrGroupDraft] = useState('');
   const [retranslatingGroupId, setRetranslatingGroupId] = useState<string | null>(null);
+  const [diarizeCount, setDiarizeCount] = useState<number>(0);
+  const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
 
   const sourceBadge =
     transcriptionLang === 'auto' ? (lang === 'tr' ? 'OTO' : 'AUTO') : transcriptionLang.toUpperCase();
@@ -159,6 +172,16 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
     () => new Map(speakers.map((s) => [s.id, s])),
     [speakers]
   );
+
+  const speakerWordCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const w of captions) {
+      if (!w.cut && w.speakerId) {
+        counts.set(w.speakerId, (counts.get(w.speakerId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [captions]);
 
   const normQuery = searchQuery.trim().toLocaleLowerCase('tr-TR');
 
@@ -523,27 +546,34 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
           </div>
 
           {/* Primary ClipCut Action Button ("Yazıya dök") */}
-          <div className="space-y-2 pt-0.5">
+          <div className="space-y-2 pt-0.5 min-w-0 max-w-full">
             <button
               type="button"
               disabled={isTranscribing || !hasMedia}
               onClick={handlePrimaryTranscribe}
-              className="harfiyen-primary-btn inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors whitespace-nowrap shadow-sm"
+              title={
+                isTranscribing
+                  ? `${Math.min(100, Math.max(0, Math.round(transcribeProgress)))}% · ${transcribeStage}`
+                  : undefined
+              }
+              className="harfiyen-primary-btn w-full max-w-full overflow-hidden flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors shadow-sm"
             >
               {selectedModel === 'gemini' ? (
                 <Wand2 className="w-3.5 h-3.5 shrink-0" />
               ) : (
                 <Cpu className="w-3.5 h-3.5 shrink-0" />
               )}
-              {isTranscribing
-                ? `${transcribeProgress}% · ${transcribeStage || (lang === 'tr' ? 'İşleniyor...' : 'Processing...')}`
-                : lang === 'tr'
-                  ? 'Yazıya dök'
-                  : 'Transcribe'}
+              <span className="truncate min-w-0">
+                {isTranscribing
+                  ? `${Math.min(100, Math.max(0, Math.round(transcribeProgress)))}% · ${transcribeStage || (lang === 'tr' ? 'İşleniyor...' : 'Processing...')}`
+                  : lang === 'tr'
+                    ? 'Yazıya dök'
+                    : 'Transcribe'}
+              </span>
             </button>
 
-            <div className="flex items-center justify-between text-[10px] text-cc-muted">
-              <span className="font-mono truncate">
+            <div className="flex items-center justify-between text-[10px] text-cc-muted min-w-0">
+              <span className="font-mono truncate min-w-0">
                 {activeModelSpec?.name ?? selectedModel} · {accuracyMode}
               </span>
               {selectedModel !== 'gemini' && hasMedia && (
@@ -560,14 +590,16 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
           </div>
 
           {isTranscribing && (
-            <div className="space-y-1.5">
-              <div className="h-1.5 bg-cc-subtle rounded-full overflow-hidden">
+            <div className="space-y-1.5 min-w-0 max-w-full overflow-hidden">
+              <div className="w-full h-1.5 bg-cc-subtle rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#3B82F6] transition-all duration-150"
-                  style={{ width: `${Math.max(6, transcribeProgress)}%` }}
+                  style={{ width: `${Math.min(100, Math.max(4, transcribeProgress))}%` }}
                 />
               </div>
-              <p className="text-[11px] text-cc-muted leading-snug">{transcribeStage}</p>
+              <p className="text-[11px] text-cc-muted leading-snug break-words line-clamp-2">
+                {transcribeStage}
+              </p>
             </div>
           )}
 
@@ -609,6 +641,123 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
             </button>
           </div>
 
+          {/* Visible Speaker Diarization & Speaker Count Bar */}
+          {onRunDiarization && (
+            <div className="px-3 py-2 border-b border-cc-border bg-cc-canvas/40 space-y-1.5 shrink-0">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Users className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span className="text-[11px] font-medium text-cc-secondary truncate">
+                    {speakers.length > 0
+                      ? lang === 'tr'
+                        ? `${speakers.length} konuşmacı tespit edildi`
+                        : `${speakers.length} speaker${speakers.length > 1 ? 's' : ''} detected`
+                      : lang === 'tr'
+                        ? 'Konuşmacı ayrımı'
+                        : 'Speaker separation'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <select
+                    value={diarizeCount}
+                    onChange={(e) => setDiarizeCount(parseInt(e.target.value, 10))}
+                    title={lang === 'tr' ? 'Konuşmacı sayısı' : 'Number of speakers'}
+                    className="bg-cc-surface border border-cc-strong rounded px-1.5 py-0.5 text-[10px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
+                  >
+                    <option value={0}>{lang === 'tr' ? 'Oto' : 'Auto'}</option>
+                    <option value={1}>1</option>
+                    <option value={2}>2</option>
+                    <option value={3}>3</option>
+                    <option value={4}>4</option>
+                    <option value={5}>5</option>
+                    <option value={6}>6</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={isDiarizing}
+                    onClick={() => onRunDiarization(diarizeCount)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-600 dark:text-amber-400 rounded transition-colors disabled:opacity-45 whitespace-nowrap"
+                  >
+                    {isDiarizing && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                    {isDiarizing
+                      ? lang === 'tr'
+                        ? 'Ayrılıyor...'
+                        : 'Separating...'
+                      : lang === 'tr'
+                        ? 'Konuşmacıları Ayır'
+                        : 'Separate'}
+                  </button>
+                </div>
+              </div>
+
+              {speakers.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {speakers.map((spk) => {
+                    const wc = speakerWordCounts.get(spk.id) ?? 0;
+                    const activeTotal = Math.max(1, captions.length - cutCount);
+                    const pct = Math.round((wc / activeTotal) * 100);
+                    const person = spk.faceId
+                      ? faceIndex?.people.find((p) => p.id === spk.faceId)
+                      : undefined;
+                    const isEditingName = editingSpeakerId === spk.id && Boolean(onRenameSpeaker);
+                    return (
+                      <div
+                        key={spk.id}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cc-surface border border-cc-border text-[10px] max-w-full"
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: spk.color }}
+                        />
+                        {isEditingName ? (
+                          <input
+                            autoFocus
+                            value={spk.name}
+                            onChange={(e) => onRenameSpeaker?.(spk.id, e.target.value)}
+                            onBlur={() => setEditingSpeakerId(null)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === 'Escape') {
+                                setEditingSpeakerId(null);
+                              }
+                            }}
+                            className="w-20 bg-cc-canvas border border-[#E5A93C] rounded px-1 text-[10px] text-cc-text focus:outline-none"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onRenameSpeaker && setEditingSpeakerId(spk.id)}
+                            title={
+                              lang === 'tr'
+                                ? 'Yeniden adlandırmak için tıklayın'
+                                : 'Click to rename speaker'
+                            }
+                            className="font-medium text-cc-text truncate hover:underline"
+                          >
+                            {spk.name}
+                          </button>
+                        )}
+                        <span className="font-mono text-[9px] text-cc-muted shrink-0">
+                          {pct}%
+                        </span>
+                        {person && (
+                          <span className="inline-flex items-center gap-0.5 text-[9px] text-emerald-600 dark:text-emerald-400 shrink-0">
+                            {person.thumbnail && (
+                              <img
+                                src={person.thumbnail}
+                                alt=""
+                                className="w-3 h-3 rounded-sm object-cover"
+                              />
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {textEditMode && (
             <div className="px-3.5 py-1.5 bg-amber-50 dark:bg-amber-950/50 border-b border-[#8A6724]/50 text-[10px] text-amber-700 dark:text-amber-300 flex items-center justify-between shrink-0">
               <span>
@@ -627,11 +776,11 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
           )}
 
           {isTranscribing && (
-            <div className="px-3.5 py-2 border-b border-cc-border space-y-1 shrink-0">
-              <div className="h-1.5 bg-cc-subtle rounded-full overflow-hidden">
+            <div className="px-3.5 py-2 border-b border-cc-border space-y-1 shrink-0 min-w-0 max-w-full overflow-hidden">
+              <div className="w-full h-1.5 bg-cc-subtle rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#3B82F6] transition-all duration-150"
-                  style={{ width: `${Math.max(6, transcribeProgress)}%` }}
+                  style={{ width: `${Math.min(100, Math.max(4, transcribeProgress))}%` }}
                 />
               </div>
               <p className="text-[10px] text-cc-muted truncate">{transcribeStage}</p>

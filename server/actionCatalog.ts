@@ -7,7 +7,7 @@ export const MAGIC_ACTION_CATALOG = `- "assemble_match_highlights": { targetDura
 - "clear_effect": { clipId?: string }
 - "set_speed": { clipId?: string, speed?: number (0.25..4.0), speedRamp?: "constant" | "ease_in_out" | "bullet_dip" | "flash_fast" }
 - "split_clip": { clipId?: string, timeSec: number }
-- "trim_clip": { clipId?: string, trimStartSec?: number, trimEndSec?: number }
+- "trim_clip": { clipId?: string, durationSec?: number, trimStartSec?: number, trimEndSec?: number } — Use durationSec to set the exact final duration of the clip/video (e.g. "videoyu 59 saniye yap" -> {"type":"trim_clip","durationSec":59}), OR use trimStartSec/trimEndSec to cut N seconds off the start/end.
 - "move_clip": { clipId?: string, startTime: number, trackId?: string }
 - "delete_clip": { clipId?: string }
 - "duplicate_clip": { clipId?: string }
@@ -19,7 +19,7 @@ export const MAGIC_ACTION_CATALOG = `- "assemble_match_highlights": { targetDura
 - "transcribe_media": { transcriptionLang?: "auto" | "tr" | "en" | "de" | "fr" | "es" | "ar" | "ru" | "ja" | "ko" | "zh" | "pt" | "it", showCaptions?: boolean } — USE THIS whenever the user asks to transcribe video/audio, create a transcript, or generate subtitles/captions from the loaded video (e.g. "transkript oluştur", "tr altyazı oluştur", "altyazı çıkar", "yazıya dök", "transcribe"). Runs the studio's built-in speech-to-text engine on the loaded media automatically; NEVER ask the user to paste a transcript!
 - "translate_captions": { targetLang?: "tr" | "en" | "de" | "fr" | "es" | "ar" | "ru" | "ja" | "ko" | "zh" | "pt" | "it", displayMode?: "original" | "translation" | "dual" } — USE THIS to translate subtitles into another language on Track T2 (e.g. "İngilizceye çevir", "Türkçe çeviri altyazı oluştur", "translate captions"). If captionsCount is 0, call "transcribe_media" first and then "translate_captions" in the same actions array.
 - "toggle_captions": { showCaptions?: boolean, displayMode?: "original" | "translation" | "dual", showSpeakerNames?: boolean } — Show/hide subtitles on video preview or switch between original, translation, or dual subtitle lanes.
-- "detect_speakers": {} — Run acoustic speaker diarization on the transcript to detect and label different speakers.
+- "detect_speakers": { speakerCount?: number (0 = detect automatically, else 2..6) } — Run speaker diarization on the transcript to detect and label different speakers. Omit speakerCount unless the user states how many people speak.
 - "scan_viral_clips": {} — Analyze the loaded video and transcript to find high-engagement viral 9:16 short clips.
 - "set_caption_style": { preset?: "karaoke" | "box" | "underline" | "typewriter" | "pop" | "fade", fontFamily?: string, fontWeight?: number (400..900), activeColor?: string (hex), censorMode?: "stars" | "blur" | "bar" | "hidden" | "open", positionY?: number (10..90) }
 - "bleep_words": { targetWords?: string[], censorMode?: "stars" | "blur" | "bar" | "hidden" | "open" }
@@ -42,4 +42,22 @@ export const MAGIC_ACTION_CATALOG = `- "assemble_match_highlights": { targetDura
 - "zoom_timeline": { zoomMode: "fit" | "in" | "out", pxPerSec?: number }
 - "undo": {}
 - "redo": {}
+- "cut_range": { startTime: number, endTime: number, ripple?: boolean } — Cut out [startTime, endTime] across all tracks and close the gap when ripple is true (default true). Use for "00:15 ile 00:40 arasını kes / çıkar".
+- "keep_range": { startTime: number, endTime: number } — Keep ONLY [startTime, endTime], delete everything outside, and shift to 0s. Use for "sadece 01:10 ile 02:00 arasını bırak".
+- "remove_filler_words": { words?: string[], ripple?: boolean } — Automatically detect and cut verbal filler words ("ııı", "eee", "şey", "yani", "hani", "um", "uh") from transcript and timeline.
+- "cut_by_transcript": { query: string, keep?: boolean, paddingSec?: number } — Find sentences in the transcript matching query and cut them out (or keep ONLY matching sentences if keep=true).
+- "run_face_tracking": { trackingMode?: "active_speaker" | "single_person" | "group_center", smoothingPreset?: "cinematic" | "balanced" | "snappy", speakerDecisionMode?: "hybrid" | "diarization_priority" | "visual_lips" } — Run built-in active-speaker AI face tracking & smart reframing on V1.
+- "set_transform": { clipId?: string, scale?: number (0.2..3.0 or 20..300%), x?: number, y?: number, rotation?: number (-180..180), opacity?: number (0..1), flipH?: boolean, flipV?: boolean, reset?: boolean } — Zoom, pan, rotate, mirror/flip, or reset clip transform.
+- "add_zoom_punch": { startTime?: number, endTime?: number, durationSec?: number, targetScale?: number (1.05..2.4), zoomStyle?: "punch_in" | "ken_burns_in" | "ken_burns_out" | "pulse" } — Add smooth keyframed camera zoom punch-in or Ken Burns motion over a time range.
+- "auto_duck_music": { duckLevel?: number (0.05..0.85, default 0.22), trackId?: string } — Automatically lower background music volume whenever dialogue is active and raise it during pauses.
+- "set_audio_fade": { clipId?: string, fadeInSec?: number, fadeOutSec?: number } — Set smooth audio fade-in / fade-out durations on clip and linked audio.
+- "enhance_speech": { clipId?: string, enabled?: boolean, enhancePreset?: "studio" | "podcast" | "broadcast" | "off" } — Studio Sound vocal clarity & broadcast loudness (-14/-16/-23 LUFS) preset.
+- "add_media_to_timeline": { assetId?: string, assetName?: string, trackId?: string, startTime?: number, durationSec?: number, asBroll?: boolean } — Place an asset from the Media library onto the timeline (V2 B-roll, A2 music, or V1).
+- "apply_transition_all": { transition?: "cross_dissolve" | "dip_black" | "dip_white" | "slide_left" | "slide_right" | "wipe" | "zoom_in" | "whip_pan" | "blur_dissolve" | "glitch_cut", durationSec?: number, trackId?: string } — Apply a uniform transition to every cut on V1 (or trackId).
+- "split_by_interval": { intervalSec?: number, byScenes?: boolean } — Split V1 clips every N seconds (e.g. 15s) or automatically at detected scene changes (byScenes=true).
+- "reorder_clip": { clipId?: string, fromIndex?: number (1-based), toIndex: number (1-based), trackId?: string } — Move a clip to another sequence position (e.g. "2. klibi başa al" -> fromIndex:2, toIndex:1) and reflow start times.
+- "generate_chapters": { maxChapters?: number (2..12) } — Create YouTube-style topic chapter markers across the timeline from transcript/scenes.
+- "add_lower_third": { name: string, role?: string, timeSec?: number, durationSec?: number, accentColor?: string, position?: "bottom_left" | "bottom_right" | "bottom_center" } — Add a styled broadcast speaker lower-third graphic on V2.
+- "convert_to_shorts": { includeCaptions?: boolean, startFaceTracking?: boolean } — One-click macro: switch to 9:16 Fill, enable kinetic captions (or transcribe), and start active-speaker face tracking.
+- "open_export": { resolution?: "720p" | "1080p" | "4k", format?: "mp4" | "webm" } — Open the Export / Render dialog ready to render the project.
 `;

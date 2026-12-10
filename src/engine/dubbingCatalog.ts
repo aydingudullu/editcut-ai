@@ -280,6 +280,14 @@ export interface DubbingSegment {
   speakerId?: string;
 }
 
+export interface DubSegmentOverride {
+  provider?: DubProviderId;
+  voiceId?: string;
+  emotion?: DubEmotionId;
+  tone?: DubTonePreset;
+  customStyle?: string;
+}
+
 export interface DubbingProgress {
   completed: number;
   total: number;
@@ -291,6 +299,7 @@ export interface DubFullTranscriptParams extends DubSynthesisOptions {
   words: CaptionWord[];
   speakers: SpeakerProfile[];
   autoMultiSpeaker: boolean;
+  segmentOverrides?: Record<number, DubSegmentOverride>;
   lang: Language;
   signal?: AbortSignal;
   onProgress?: (progress: DubbingProgress) => void;
@@ -304,3 +313,179 @@ export interface DubFullTranscriptResult {
   modelUsed: string;
   voiceSummary: string;
 }
+
+/**
+ * Group word-level captions into natural spoken sentence/phrase chunks for
+ * time-aligned full-transcript TTS dubbing (skipping cut words).
+ * Kept in dubbingCatalog.ts so Inspector UI can preview/assign per-segment
+ * voice & tone without eagerly loading the full synthesis engine.
+ */
+export function groupCaptionWordsForDubbing(words: CaptionWord[]): DubbingSegment[] {
+  const active = [...words]
+    .filter((w) => !w.cut && w.text.trim().length > 0)
+    .sort((a, b) => a.startTime - b.startTime);
+
+  if (active.length === 0) return [];
+
+  const segments: DubbingSegment[] = [];
+  let bucket: CaptionWord[] = [];
+  let charCount = 0;
+
+  const flush = () => {
+    if (bucket.length === 0) return;
+    const text = bucket
+      .map((w) => w.text.trim())
+      .join(' ')
+      .replace(/\s+([.,!?;:])/g, '$1')
+      .trim();
+    if (text) {
+      segments.push({
+        index: segments.length,
+        startTime: Math.max(0, bucket[0].startTime),
+        endTime: Math.max(bucket[0].startTime + 0.25, bucket[bucket.length - 1].endTime),
+        text,
+        speakerId: bucket[0].speakerId,
+      });
+    }
+    bucket = [];
+    charCount = 0;
+  };
+
+  for (let i = 0; i < active.length; i++) {
+    const w = active[i];
+    const prev = bucket[bucket.length - 1];
+    if (prev) {
+      const gap = w.startTime - prev.endTime;
+      const speakerChanged =
+        Boolean(w.speakerId && prev.speakerId && w.speakerId !== prev.speakerId);
+      const sentenceEnded = /[.!?…]$/.test(prev.text.trim());
+      const tooLong = bucket.length >= 22 || charCount + w.text.length > 220;
+
+      if (
+        speakerChanged ||
+        gap > 0.78 ||
+        (sentenceEnded && (bucket.length >= 4 || gap > 0.25)) ||
+        tooLong
+      ) {
+        flush();
+      }
+    }
+    bucket.push(w);
+    charCount += w.text.length + 1;
+  }
+  flush();
+
+  return segments;
+}
+
+const GEMINI_VOICE_POOL: TtsVoiceName[] = ['Kore', 'Charon', 'Puck', 'Fenrir', 'Zephyr'];
+
+export interface ResolvedSegmentDubConfig {
+  provider: DubProviderId;
+  model: string;
+  emotion: DubEmotionId;
+  tone: DubTonePreset;
+  customStyle?: string;
+  voiceName: TtsVoiceName;
+  edgeVoiceId: string;
+  openaiVoiceId: string;
+  elevenVoiceId?: string;
+  fishReferenceId?: string;
+  refAudioBase64?: string;
+}
+
+/**
+ * Pure precedence resolver for a single dubbing segment:
+ *   Per-segment override > Speaker profile assignment > Auto multi-speaker pool > Global defaults.
+ */
+export function resolveDubSegmentConfig(args: {
+  segment: DubbingSegment;
+  segmentOverride?: DubSegmentOverride;
+  speaker?: SpeakerProfile;
+  autoMultiSpeaker: boolean;
+  defaults: DubSynthesisOptions;
+  pools: {
+    gemini: Map<string, TtsVoiceName>;
+    edge: Map<string, string>;
+    openai: Map<string, string>;
+    eleven: Map<string, string>;
+  };
+}): ResolvedSegmentDubConfig {
+  const { segment, segmentOverride, speaker, autoMultiSpeaker, defaults, pools } = args;
+
+  const provider: DubProviderId =
+    segmentOverride?.provider ?? speaker?.dubProvider ?? defaults.provider;
+
+  const model =
+    provider !== defaults.provider
+      ? DUB_PROVIDER_MODELS[provider]?.[0]?.id || defaults.model
+      : defaults.model;
+
+  const emotion: DubEmotionId =
+    segmentOverride?.emotion ??
+    (speaker?.dubEmotion as DubEmotionId | undefined) ??
+    defaults.emotion;
+
+  const tone: DubTonePreset =
+    segmentOverride?.tone ?? speaker?.dubTone ?? defaults.tone;
+
+  const customStyle =
+    segmentOverride?.customStyle?.trim() || defaults.customStyle;
+
+  const refAudioBase64 = speaker?.cloneRefAudioBase64 || defaults.refAudioBase64;
+
+  let voiceName: TtsVoiceName =
+    autoMultiSpeaker && segment.speakerId && pools.gemini.has(segment.speakerId)
+      ? pools.gemini.get(segment.speakerId)!
+      : defaults.voiceName;
+  let elevenVoiceId =
+    autoMultiSpeaker && segment.speakerId && pools.eleven.has(segment.speakerId)
+      ? pools.eleven.get(segment.speakerId)!
+      : defaults.elevenVoiceId;
+  let edgeVoiceId =
+    autoMultiSpeaker && segment.speakerId && pools.edge.has(segment.speakerId)
+      ? pools.edge.get(segment.speakerId)!
+      : defaults.edgeVoiceId || defaults.model;
+  let openaiVoiceId =
+    autoMultiSpeaker && segment.speakerId && pools.openai.has(segment.speakerId)
+      ? pools.openai.get(segment.speakerId)!
+      : defaults.openaiVoiceId || 'coral';
+  let fishReferenceId = defaults.fishReferenceId;
+
+  const applyVoiceId = (vid?: string) => {
+    if (!vid) return;
+    if (provider === 'gemini' && GEMINI_VOICE_POOL.includes(vid as TtsVoiceName)) {
+      voiceName = vid as TtsVoiceName;
+    } else if (provider === 'edge') {
+      edgeVoiceId = vid;
+    } else if (provider === 'openai') {
+      openaiVoiceId = vid;
+    } else if (provider === 'elevenlabs') {
+      elevenVoiceId = vid;
+    } else if (provider === 'fishaudio') {
+      fishReferenceId = vid;
+    }
+  };
+
+  if (speaker?.dubVoiceId && (!segmentOverride?.provider || segmentOverride.provider === speaker.dubProvider)) {
+    applyVoiceId(speaker.dubVoiceId);
+  }
+  if (segmentOverride?.voiceId) {
+    applyVoiceId(segmentOverride.voiceId);
+  }
+
+  return {
+    provider,
+    model,
+    emotion,
+    tone,
+    customStyle,
+    voiceName,
+    edgeVoiceId,
+    openaiVoiceId,
+    elevenVoiceId,
+    fishReferenceId,
+    refAudioBase64,
+  };
+}
+

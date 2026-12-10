@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AudioLines,
@@ -69,7 +69,9 @@ import {
   SceneBgMode,
   SceneTextMode,
   SMOOTHING_PRESET_PARAMS,
+  SpeakerDecisionMode,
   SpeakerProfile,
+  FaceIndex,
   SpeedRampPreset,
   TargetLangCode,
   TimelineClip,
@@ -94,10 +96,12 @@ import {
   DubEmotionId,
   DubProviderId,
   DubProviderStatusInfo,
+  DubSegmentOverride,
   DubSynthesisOptions,
   DubTonePreset,
   EDGE_VOICE_PRESETS,
   ELEVENLABS_VOICE_PRESETS,
+  groupCaptionWordsForDubbing,
   OPENAI_VOICE_PRESETS,
   OriginalAudioHandling,
   TtsVoiceName,
@@ -170,6 +174,8 @@ interface InspectorPanelProps {
   onClearCaptions: () => void;
   // Harfiyen Speakers, Number Rules, Retake Cleaner, SRT/VTT, Logo Overlay
   speakers: SpeakerProfile[];
+  /** People found by the face scan, to show which face a voice belongs to. */
+  faceIndex?: FaceIndex;
   isDiarizing: boolean;
   onRunDiarization: (speakerCount: number) => void;
   onRenameSpeaker: (speakerId: string, name: string) => void;
@@ -214,6 +220,7 @@ interface InspectorPanelProps {
       source: 'original' | 'translation';
       autoMultiSpeaker: boolean;
       originalAudioHandling: OriginalAudioHandling;
+      segmentOverrides?: Record<number, DubSegmentOverride>;
     }
   ) => void;
   onCancelFullTranscriptDub?: () => void;
@@ -521,6 +528,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onAddWord,
   onClearCaptions,
   speakers,
+  faceIndex,
   isDiarizing,
   onRunDiarization,
   onRenameSpeaker,
@@ -647,6 +655,53 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [dubSource, setDubSource] = useState<'original' | 'translation'>('original');
   const [dubOriginalAudio, setDubOriginalAudio] = useState<OriginalAudioHandling>('mute');
   const [dubAutoMultiSpeaker, setDubAutoMultiSpeaker] = useState(true);
+  const [dubSegmentOverrides, setDubSegmentOverrides] = useState<Record<number, DubSegmentOverride>>({});
+  const [dubSegmentsExpanded, setDubSegmentsExpanded] = useState(false);
+
+  const dubSegments = useMemo(
+    () =>
+      groupCaptionWordsForDubbing(
+        dubSource === 'translation' ? (translatedCaptions ?? []) : (captions ?? [])
+      ),
+    [dubSource, captions, translatedCaptions]
+  );
+
+  const dubOverrideCount = useMemo(
+    () =>
+      Object.values(dubSegmentOverrides).filter(
+        (o) => Boolean(o.provider || o.voiceId || o.emotion || o.tone || o.customStyle)
+      ).length,
+    [dubSegmentOverrides]
+  );
+
+  const patchDubSegmentOverride = (segIndex: number, patch: Partial<DubSegmentOverride>) => {
+    setDubSegmentOverrides((prev) => {
+      const merged: DubSegmentOverride = { ...(prev[segIndex] ?? {}), ...patch };
+      if (!merged.provider && !merged.voiceId && !merged.emotion && !merged.tone && !merged.customStyle) {
+        const next = { ...prev };
+        delete next[segIndex];
+        return next;
+      }
+      return { ...prev, [segIndex]: merged };
+    });
+  };
+
+  const getSegmentVoiceKey = (ov?: DubSegmentOverride): string => {
+    if (!ov?.provider && !ov?.voiceId) return 'default';
+    return `${ov.provider ?? dubProvider}:${ov.voiceId ?? ''}`;
+  };
+
+  const handleAssignSegmentVoice = (segIndex: number, compositeVal: string) => {
+    if (compositeVal === 'default') {
+      patchDubSegmentOverride(segIndex, { provider: undefined, voiceId: undefined });
+      return;
+    }
+    const idx = compositeVal.indexOf(':');
+    if (idx < 0) return;
+    const prov = compositeVal.slice(0, idx) as DubProviderId;
+    const vid = compositeVal.slice(idx + 1);
+    patchDubSegmentOverride(segIndex, { provider: prov, voiceId: vid || undefined });
+  };
 
   useEffect(() => {
     return () => {
@@ -708,6 +763,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   const getSpeakerVoiceKey = (spk: SpeakerProfile): string => {
     if (spk.dubProvider === 'voxcpm2' && spk.cloneRefAudioBase64) return 'voxcpm2:clone';
+    if (!spk.dubProvider && !spk.dubVoiceId) return 'auto';
     const prov = spk.dubProvider || 'edge';
     const vid = spk.dubVoiceId || 'tr-TR-AhmetNeural';
     return `${prov}:${vid}`;
@@ -762,6 +818,28 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onChange={(e) => onRenameSpeaker(spk.id, e.target.value)}
             className="flex-1 min-w-0 bg-cc-canvas border border-cc-strong rounded px-1.5 py-0.5 text-[11px] font-medium text-cc-text focus:outline-none focus:border-[#E5A93C]"
           />
+          {(() => {
+            const person = spk.faceId ? faceIndex?.people.find((p) => p.id === spk.faceId) : undefined;
+            if (!person) return null;
+            const where =
+              lang === 'tr'
+                ? person.position === 'left' ? 'solda' : person.position === 'right' ? 'sağda' : 'ortada'
+                : person.position;
+            return (
+              <span
+                data-testid="speaker-face-link"
+                title={
+                  lang === 'tr'
+                    ? `Dudak hareketiyle eşleşti (güven %${Math.round((spk.faceMatchConfidence ?? 0) * 100)})`
+                    : `Matched by lip movement (confidence ${Math.round((spk.faceMatchConfidence ?? 0) * 100)}%)`
+                }
+                className="flex items-center gap-1 text-[9px] px-1 py-0.5 rounded border border-cc-border text-cc-secondary shrink-0"
+              >
+                {person.thumbnail && <img src={person.thumbnail} alt="" className="w-4 h-4 rounded-sm object-cover" />}
+                {person.label} · {where}
+              </span>
+            );
+          })()}
           {spk.cloneRefAudioBase64 && (
             <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-[#2FB37E]/50 text-emerald-700 dark:text-emerald-300 shrink-0">
               {lang === 'tr' ? 'Klon' : 'Clone'}
@@ -770,56 +848,96 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
 
         {onUpdateSpeaker && (
-          <select
-            value={getSpeakerVoiceKey(spk)}
-            onChange={(e) => handleAssignSpeakerVoice(spk.id, e.target.value)}
-            className="w-full bg-cc-canvas border border-[#282830] rounded px-1.5 py-1 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
-          >
-            <option value="auto">
-              {lang === 'tr' ? 'Otomatik (Seçili Dublaj Motoru)' : 'Auto (Selected Dubbing Engine)'}
-            </option>
-            {spk.cloneRefAudioBase64 && (
-              <option value="voxcpm2:clone">
-                ★ VoxCPM2 · {spk.cloneRefAudioName || (lang === 'tr' ? 'Klonlanmış Ses' : 'Cloned Voice')}
+          <div className="space-y-1">
+            <select
+              value={getSpeakerVoiceKey(spk)}
+              onChange={(e) => handleAssignSpeakerVoice(spk.id, e.target.value)}
+              className="w-full bg-cc-canvas border border-[#282830] rounded px-1.5 py-1 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+            >
+              <option value="auto">
+                {lang === 'tr' ? 'Ses: Otomatik (Seçili Motor)' : 'Voice: Auto (Selected Engine)'}
               </option>
-            )}
-            <optgroup label={lang === 'tr' ? 'Edge TR / Neural (Ücretsiz)' : 'Edge Neural (Free)'}>
-              {EDGE_VOICE_PRESETS.map((v) => (
-                <option key={`edge:${v.id}`} value={`edge:${v.id}`}>
-                  Edge · {lang === 'tr' ? v.tr : v.en}
+              {spk.cloneRefAudioBase64 && (
+                <option value="voxcpm2:clone">
+                  ★ VoxCPM2 · {spk.cloneRefAudioName || (lang === 'tr' ? 'Klonlanmış Ses' : 'Cloned Voice')}
                 </option>
-              ))}
-            </optgroup>
-            <optgroup label={lang === 'tr' ? 'Türkçe Yerel ONNX (Tarayıcı)' : 'Turkish Local ONNX'}>
-              <option value="harfiyen_local:ema-lightning-tr">
-                {lang === 'tr' ? 'EMA Lightning 48kHz · Türkçe Yerel' : 'EMA Lightning 48kHz · TR Local'}
-              </option>
-              <option value="harfiyen_local:supertonic-onnx">
-                Supertonic ONNX · Multilingual
-              </option>
-            </optgroup>
-            <optgroup label="Gemini TTS">
-              {VOICES.map((v) => (
-                <option key={`gemini:${v.id}`} value={`gemini:${v.id}`}>
-                  Gemini · {lang === 'tr' ? v.tr : v.en}
+              )}
+              <optgroup label={lang === 'tr' ? 'Edge TR / Neural (Ücretsiz)' : 'Edge Neural (Free)'}>
+                {EDGE_VOICE_PRESETS.map((v) => (
+                  <option key={`edge:${v.id}`} value={`edge:${v.id}`}>
+                    Edge · {lang === 'tr' ? v.tr : v.en}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label={lang === 'tr' ? 'Türkçe Yerel ONNX (Tarayıcı)' : 'Turkish Local ONNX'}>
+                <option value="harfiyen_local:ema-lightning-tr">
+                  {lang === 'tr' ? 'EMA Lightning 48kHz · Türkçe Yerel' : 'EMA Lightning 48kHz · TR Local'}
                 </option>
-              ))}
-            </optgroup>
-            <optgroup label="OpenAI TTS">
-              {OPENAI_VOICE_PRESETS.slice(0, 6).map((v) => (
-                <option key={`openai:${v.id}`} value={`openai:${v.id}`}>
-                  OpenAI · {lang === 'tr' ? v.tr : v.en}
+                <option value="harfiyen_local:supertonic-onnx">
+                  Supertonic ONNX · Multilingual
                 </option>
-              ))}
-            </optgroup>
-            <optgroup label="ElevenLabs">
-              {ELEVENLABS_VOICE_PRESETS.map((v) => (
-                <option key={`elevenlabs:${v.id}`} value={`elevenlabs:${v.id}`}>
-                  ElevenLabs · {lang === 'tr' ? v.tr : v.en}
+              </optgroup>
+              <optgroup label="Gemini TTS">
+                {VOICES.map((v) => (
+                  <option key={`gemini:${v.id}`} value={`gemini:${v.id}`}>
+                    Gemini · {lang === 'tr' ? v.tr : v.en}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="OpenAI TTS">
+                {OPENAI_VOICE_PRESETS.slice(0, 6).map((v) => (
+                  <option key={`openai:${v.id}`} value={`openai:${v.id}`}>
+                    OpenAI · {lang === 'tr' ? v.tr : v.en}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="ElevenLabs">
+                {ELEVENLABS_VOICE_PRESETS.map((v) => (
+                  <option key={`elevenlabs:${v.id}`} value={`elevenlabs:${v.id}`}>
+                    ElevenLabs · {lang === 'tr' ? v.tr : v.en}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+            <div className="grid grid-cols-2 gap-1">
+              <select
+                value={spk.dubEmotion ?? ''}
+                onChange={(e) =>
+                  onUpdateSpeaker(spk.id, {
+                    dubEmotion: (e.target.value || undefined) as SpeakerProfile['dubEmotion'],
+                  })
+                }
+                title={lang === 'tr' ? 'Konuşmacı varsayılan duygu/tonu' : 'Default speaker emotion/tone'}
+                className="w-full bg-cc-canvas border border-[#282830] rounded px-1.5 py-0.5 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+              >
+                <option value="">
+                  {lang === 'tr' ? 'Ton: Genel' : 'Tone: Global'}
                 </option>
-              ))}
-            </optgroup>
-          </select>
+                {DUB_EMOTIONS.map((em) => (
+                  <option key={em.id} value={em.id}>
+                    {lang === 'tr' ? em.tr : em.en}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={spk.dubTone ?? ''}
+                onChange={(e) =>
+                  onUpdateSpeaker(spk.id, {
+                    dubTone: (e.target.value || undefined) as SpeakerProfile['dubTone'],
+                  })
+                }
+                title={lang === 'tr' ? 'Konuşmacı ses perdesi' : 'Default speaker pitch'}
+                className="w-full bg-cc-canvas border border-[#282830] rounded px-1.5 py-0.5 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+              >
+                <option value="">
+                  {lang === 'tr' ? 'Perde: Genel' : 'Pitch: Global'}
+                </option>
+                <option value="deep">{lang === 'tr' ? 'Pes (Derin)' : 'Deep'}</option>
+                <option value="normal">{lang === 'tr' ? 'Normal' : 'Normal'}</option>
+                <option value="bright">{lang === 'tr' ? 'Parlak (Tiz)' : 'Bright'}</option>
+              </select>
+            </div>
+          </div>
         )}
 
         <div className="flex items-center gap-1">
@@ -1287,15 +1405,134 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         display={`${sp.maxPanSpeed.toFixed(2)}×`}
                         onChange={(v) => patchSmoothing({ maxPanSpeed: v })}
                       />
+                      {/* Speaker Transition Decision Controls */}
+                      <div className="pt-1.5 mt-1.5 border-t border-cc-border/70 space-y-1.5">
+                        <div className="flex items-center justify-between gap-1 text-[10px] text-cc-muted">
+                          <span className="font-semibold text-cc-text">
+                            {lang === 'tr' ? 'Geçiş Karar Noktası' : 'Speaker Switch Trigger'}
+                          </span>
+                          <span className="text-[9px] font-mono text-emerald-600 dark:text-emerald-400">
+                            {speakers.length > 0
+                              ? lang === 'tr'
+                                ? `${speakers.length} konuşmacı`
+                                : `${speakers.length} speakers`
+                              : lang === 'tr'
+                                ? 'Transkript yok'
+                                : 'No diarization'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(
+                            [
+                              {
+                                id: 'hybrid' as SpeakerDecisionMode,
+                                tr: 'Ses + Dudak',
+                                en: 'Voice + Lips',
+                              },
+                              {
+                                id: 'diarization_priority' as SpeakerDecisionMode,
+                                tr: 'Konuşan Ayrımı',
+                                en: 'Diarization',
+                              },
+                              {
+                                id: 'visual_lips' as SpeakerDecisionMode,
+                                tr: 'Sadece Dudak',
+                                en: 'Lips Only',
+                              },
+                            ] as const
+                          ).map((m) => {
+                            const activeMode =
+                              sp.speakerDecisionMode ?? basePreset.speakerDecisionMode ?? 'hybrid';
+                            const active = activeMode === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => patchSmoothing({ speakerDecisionMode: m.id })}
+                                className={`px-1.5 py-1 text-[9.5px] font-medium rounded border transition-colors truncate ${
+                                  active
+                                    ? 'bg-emerald-500/15 border-[#2FB37E] text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-cc-subtle border-cc-border text-cc-muted hover:text-cc-text'
+                                }`}
+                              >
+                                {lang === 'tr' ? m.tr : m.en}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {(sp.speakerDecisionMode ?? 'hybrid') === 'diarization_priority' &&
+                          speakers.length === 0 && (
+                            <p className="text-[9.5px] text-amber-600 dark:text-amber-400 leading-tight">
+                              {lang === 'tr'
+                                ? 'Konuşan ayrımı için önce Transkript oluşturun; yoksa dudak analizine düşer.'
+                                : 'Generate a Transcript with speaker diarization first; falls back to lips otherwise.'}
+                            </p>
+                          )}
+
+                        <SliderRow
+                          label={
+                            lang === 'tr'
+                              ? 'Konuşmacıda Kalma Süresi'
+                              : 'Minimum Speaker Hold'
+                          }
+                          value={sp.speakerHoldSec}
+                          min={0.5}
+                          max={5.0}
+                          step={0.1}
+                          display={`${sp.speakerHoldSec.toFixed(1)}s`}
+                          onChange={(v) => patchSmoothing({ speakerHoldSec: v })}
+                        />
+                        <SliderRow
+                          label={
+                            lang === 'tr'
+                              ? 'Yeni Konuşmacıya Geçiş Bekleme'
+                              : 'New Speaker Confirm Wait'
+                          }
+                          value={sp.switchConfirmSec ?? basePreset.switchConfirmSec ?? 0.85}
+                          min={0.25}
+                          max={2.5}
+                          step={0.05}
+                          display={`${(sp.switchConfirmSec ?? basePreset.switchConfirmSec ?? 0.85).toFixed(2)}s`}
+                          onChange={(v) => patchSmoothing({ switchConfirmSec: v })}
+                        />
+                        <label className="flex items-start gap-2 pt-0.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={sp.ignoreHeadNodding ?? basePreset.ignoreHeadNodding ?? true}
+                            onChange={(e) =>
+                              patchSmoothing({ ignoreHeadNodding: e.target.checked })
+                            }
+                            className="mt-0.5 accent-[#2FB37E] rounded"
+                          />
+                          <span className="text-[10px] text-cc-secondary leading-snug">
+                            <span className="font-medium text-cc-text block">
+                              {lang === 'tr'
+                                ? 'Kafa Sallama / Mimik Yoksay'
+                                : 'Ignore Head Nodding & Reactions'}
+                            </span>
+                            <span className="text-[9.5px] text-cc-muted">
+                              {lang === 'tr'
+                                ? 'Mevcut konuşmacı devam ederken kafa sallayan veya başını oynatan dinleyiciye kamera dönmez.'
+                                : 'Keeps camera locked while active speaker continues; ignores nodding or head-moving listeners.'}
+                            </span>
+                          </span>
+                        </label>
+                      </div>
+
                       <SliderRow
-                        label={lang === 'tr' ? 'Anti-Flip-Flop Bekleme' : 'Anti-Flip-Flop Hold'}
-                        value={sp.speakerHoldSec}
-                        min={0.5}
-                        max={4.0}
-                        step={0.1}
-                        display={`${sp.speakerHoldSec.toFixed(1)}s`}
-                        onChange={(v) => patchSmoothing({ speakerHoldSec: v })}
+                        label={lang === 'tr' ? 'Yakınsa Pan / Uzaksa Cut' : 'Close Pan / Far Cut'}
+                        value={sp.cutDistanceThreshold ?? basePreset.cutDistanceThreshold ?? 0.22}
+                        min={0.08}
+                        max={0.45}
+                        step={0.02}
+                        display={`${Math.round((sp.cutDistanceThreshold ?? basePreset.cutDistanceThreshold ?? 0.22) * 100)}%`}
+                        onChange={(v) => patchSmoothing({ cutDistanceThreshold: v })}
                       />
+                      <p className="text-[9.5px] text-cc-muted leading-tight">
+                        {lang === 'tr'
+                          ? 'Yüz geçişi bu mesafenin altındaysa akıcı Pan, üstündeyse keskin Cut yapılır. Karar ayarları sonrası yeniden tarama uygulayın.'
+                          : 'Close shifts smoothly Pan; far shifts snap with a Cut. Re-run scan after changing speaker decision rules.'}
+                      </p>
                       <SliderRow
                         label={lang === 'tr' ? '9:16 Göz Hizası' : '9:16 Headroom'}
                         value={sp.verticalHeadroom}
@@ -1791,30 +2028,56 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onChange={(v) => onUpdateCaptionStyle({ wordsPerLine: v })}
               />
 
-              <div className="grid grid-cols-3 gap-1">
-                {(
-                  [
-                    { id: 'karaoke', label: 'Karaoke' },
-                    { id: 'box', label: 'Box' },
-                    { id: 'pop', label: 'Pop' },
-                    { id: 'underline', label: 'Line' },
-                    { id: 'typewriter', label: 'Type' },
-                    { id: 'fade', label: 'Fade' },
-                  ] as Array<{ id: CaptionAnimation; label: string }>
-                ).map((anim) => (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-cc-secondary">
+                    {lang === 'tr' ? 'Kinetik Altyazı Animasyonu' : 'Kinetic Caption Animation'}
+                  </span>
                   <button
-                    key={anim.id}
                     type="button"
-                    onClick={() => onUpdateCaptionStyle({ animation: anim.id })}
-                    className={`py-1.5 text-[10px] font-medium rounded border transition-colors ${
-                      captionStyle.animation === anim.id
-                        ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
-                        : 'bg-cc-surface border-cc-border text-cc-muted'
-                    }`}
+                    onClick={() =>
+                      onUpdateCaptionStyle({
+                        showCaptions: true,
+                        animation: 'pop',
+                        fontWeight: 900,
+                        wordsPerLine: 3,
+                        textColor: '#FFFFFF',
+                        activeColor: '#FACC15',
+                        strokeColor: '#000000',
+                        strokeWidth: 4,
+                        bgEnabled: false,
+                      })
+                    }
+                    className="px-2 py-0.5 text-[10px] font-semibold rounded border border-cc-accent-border bg-cc-accent-soft text-cc-accent-ink hover:opacity-90 transition-opacity"
                   >
-                    {anim.label}
+                    {lang === 'tr' ? 'CapCut Dinamik' : 'CapCut Dynamic'}
                   </button>
-                ))}
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'karaoke', label: 'Karaoke' },
+                      { id: 'box', label: 'Box' },
+                      { id: 'pop', label: 'Pop' },
+                      { id: 'underline', label: 'Line' },
+                      { id: 'typewriter', label: 'Type' },
+                      { id: 'fade', label: 'Fade' },
+                    ] as Array<{ id: CaptionAnimation; label: string }>
+                  ).map((anim) => (
+                    <button
+                      key={anim.id}
+                      type="button"
+                      onClick={() => onUpdateCaptionStyle({ animation: anim.id })}
+                      className={`py-1.5 text-[10px] font-medium rounded border transition-colors ${
+                        captionStyle.animation === anim.id
+                          ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                          : 'bg-cc-surface border-cc-border text-cc-muted'
+                      }`}
+                    >
+                      {anim.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="grid grid-cols-3 gap-2">
@@ -1845,6 +2108,35 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     className="w-full h-7 rounded bg-cc-surface border border-cc-border cursor-pointer"
                   />
                 </label>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-cc-muted">
+                  {lang === 'tr' ? 'Hızlı Aktif Vurgu' : 'Quick Active Highlight'}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {[
+                    { hex: '#FACC15', label: 'Neon Sarı' },
+                    { hex: '#00E5D4', label: 'Turkuaz' },
+                    { hex: '#4ADE80', label: 'Elektrik Yeşil' },
+                    { hex: '#F43F5E', label: 'Canlı Pembe' },
+                    { hex: '#FB923C', label: 'Turuncu' },
+                    { hex: '#FFFFFF', label: 'Beyaz' },
+                  ].map((sw) => (
+                    <button
+                      key={sw.hex}
+                      type="button"
+                      title={sw.label}
+                      onClick={() => onUpdateCaptionStyle({ activeColor: sw.hex })}
+                      style={{ backgroundColor: sw.hex }}
+                      className={`w-4 h-4 rounded-full border transition-transform hover:scale-110 ${
+                        captionStyle.activeColor.toLowerCase() === sw.hex.toLowerCase()
+                          ? 'border-cc-text ring-1 ring-cc-accent scale-110'
+                          : 'border-cc-border'
+                      }`}
+                    />
+                  ))}
+                </div>
               </div>
 
               <SliderRow
@@ -2517,20 +2809,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
             {/* Harfiyen Speaker Diarization */}
             <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-1.5">
                 <span className="text-[11px] font-semibold text-cc-text flex items-center gap-1.5">
                   <Users className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                  {lang === 'tr' ? 'Konuşmacıları Ayır' : 'Speaker Diarization'}
+                  {lang === 'tr'
+                    ? `Konuşmacıları Ayır${speakers.length > 0 ? ` (${speakers.length})` : ''}`
+                    : `Speaker Diarization${speakers.length > 0 ? ` (${speakers.length})` : ''}`}
                 </span>
                 <select
                   value={diarizeCount}
                   onChange={(e) => setDiarizeCount(parseInt(e.target.value, 10))}
+                  title={lang === 'tr' ? 'Konuşmacı sayısı' : 'Speaker count'}
                   className="bg-cc-surface border border-cc-strong rounded px-1.5 py-0.5 text-[10px] text-cc-text"
                 >
                   <option value={0}>{lang === 'tr' ? 'Otomatik' : 'Auto'}</option>
-                  <option value={2}>2</option>
-                  <option value={3}>3</option>
-                  <option value={4}>4</option>
+                  <option value={1}>{lang === 'tr' ? '1 kişi' : '1 speaker'}</option>
+                  <option value={2}>{lang === 'tr' ? '2 kişi' : '2 speakers'}</option>
+                  <option value={3}>{lang === 'tr' ? '3 kişi' : '3 speakers'}</option>
+                  <option value={4}>{lang === 'tr' ? '4 kişi' : '4 speakers'}</option>
+                  <option value={5}>{lang === 'tr' ? '5 kişi' : '5 speakers'}</option>
+                  <option value={6}>{lang === 'tr' ? '6 kişi' : '6 speakers'}</option>
                 </select>
               </div>
               <button
@@ -3224,30 +3522,53 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                 </div>
 
-                {/* Per-speaker voice assignment & video voice cloning directly inside Dubbing tab */}
+                {/* Per-speaker voice assignment, tone & video voice cloning directly inside Dubbing tab */}
                 <div className="space-y-1.5 pt-1 border-t border-cc-border">
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="text-[10px] font-semibold text-cc-secondary flex items-center gap-1">
                       <Users className="w-3 h-3 text-amber-600 dark:text-amber-400" />
                       {lang === 'tr'
-                        ? `Konuşmacı Ses Ataması & Klon (${speakers.length})`
-                        : `Speaker Voices & Cloning (${speakers.length})`}
+                        ? `Konuşmacı Ses & Ton (${speakers.length})`
+                        : `Speaker Voices & Tone (${speakers.length})`}
                     </span>
-                    <button
-                      type="button"
-                      disabled={isDiarizing || captionsCount === 0}
-                      onClick={() => onRunDiarization(0)}
-                      className="text-[10px] text-amber-600 dark:text-amber-400 hover:underline disabled:opacity-40"
-                    >
-                      {isDiarizing
-                        ? lang === 'tr'
-                          ? 'Ayrıştırılıyor...'
-                          : 'Detecting...'
-                        : lang === 'tr'
-                          ? 'Konuşmacıları Tespit Et'
-                          : 'Detect Speakers'}
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <select
+                        value={diarizeCount}
+                        onChange={(e) => setDiarizeCount(parseInt(e.target.value, 10))}
+                        title={lang === 'tr' ? 'Konuşmacı sayısı' : 'Speaker count'}
+                        className="bg-cc-canvas border border-cc-strong rounded px-1 py-0.5 text-[9.5px] text-cc-text"
+                      >
+                        <option value={0}>{lang === 'tr' ? 'Oto' : 'Auto'}</option>
+                        <option value={1}>1</option>
+                        <option value={2}>2</option>
+                        <option value={3}>3</option>
+                        <option value={4}>4</option>
+                        <option value={5}>5</option>
+                        <option value={6}>6</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isDiarizing || captionsCount === 0}
+                        onClick={() => onRunDiarization(diarizeCount)}
+                        className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25 disabled:opacity-40"
+                      >
+                        {isDiarizing
+                          ? lang === 'tr'
+                            ? 'Ayrılıyor...'
+                            : 'Detecting...'
+                          : lang === 'tr'
+                            ? 'Ayır'
+                            : 'Detect'}
+                      </button>
+                    </div>
                   </div>
+                  {speakers.length === 0 && (
+                    <p className="text-[10px] text-cc-muted leading-snug">
+                      {lang === 'tr'
+                        ? 'Sesleri konuşmacılara ayırmak için kişi sayısını seçip "Ayır" butonuna basın; ardından her konuşmacıya ayrı ses ve ton atayabilirsiniz.'
+                        : 'Choose speaker count and click Detect to separate voices and assign a custom voice & tone per speaker.'}
+                    </p>
+                  )}
                   {speakers.length > 0 && (
                     <div className="space-y-1.5">
                       {speakers.map((spk) => renderSpeakerVoiceCard(spk))}
@@ -3268,6 +3589,169 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   )}
                 </div>
 
+                {/* Per-Segment Voice & Tone Assignment */}
+                {dubSegments.length > 0 && (
+                  <div className="space-y-1.5 pt-1 border-t border-cc-border">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setDubSegmentsExpanded((v) => !v)}
+                        className="flex items-center gap-1 text-[10px] font-semibold text-cc-secondary hover:text-cc-text transition-colors"
+                      >
+                        <ChevronRight
+                          className={`w-3 h-3 text-cc-muted transition-transform ${
+                            dubSegmentsExpanded ? 'rotate-90' : ''
+                          }`}
+                        />
+                        {lang === 'tr'
+                          ? `Segment Bazlı Ses & Ton (${dubSegments.length})`
+                          : `Per-Segment Voice & Tone (${dubSegments.length})`}
+                        {dubOverrideCount > 0 && (
+                          <span className="ml-1 px-1 py-0.2 rounded bg-amber-500/20 text-amber-600 dark:text-amber-400 font-mono text-[9px]">
+                            {dubOverrideCount}
+                          </span>
+                        )}
+                      </button>
+                      {dubOverrideCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setDubSegmentOverrides({})}
+                          className="text-[9.5px] text-cc-muted hover:text-rose-500"
+                        >
+                          {lang === 'tr' ? 'Sıfırla' : 'Reset'}
+                        </button>
+                      )}
+                    </div>
+
+                    {dubSegmentsExpanded && (
+                      <div className="max-h-64 overflow-y-auto space-y-1.5 pr-0.5">
+                        {dubSegments.map((seg) => {
+                          const ov = dubSegmentOverrides[seg.index];
+                          const spk = seg.speakerId
+                            ? speakers.find((s) => s.id === seg.speakerId)
+                            : undefined;
+                          const hasCustom = Boolean(
+                            ov?.provider || ov?.voiceId || ov?.emotion || ov?.tone
+                          );
+                          return (
+                            <div
+                              key={seg.index}
+                              className={`rounded border p-1.5 space-y-1 ${
+                                hasCustom
+                                  ? 'bg-amber-50/40 dark:bg-amber-950/20 border-[#E5A93C]/50'
+                                  : 'bg-cc-canvas border-cc-border'
+                              }`}
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <button
+                                  type="button"
+                                  onClick={() => onSeek?.(seg.startTime)}
+                                  className="text-[9.5px] font-mono tabular-nums text-cc-muted hover:text-cc-accent-ink shrink-0"
+                                >
+                                  #{seg.index + 1} · {formatTimecode(seg.startTime, 30)}
+                                </button>
+                                {spk && (
+                                  <span
+                                    className="inline-flex items-center gap-1 text-[9.5px] font-medium truncate shrink-0"
+                                    style={{ color: spk.color }}
+                                  >
+                                    <span
+                                      className="w-1.5 h-1.5 rounded-full"
+                                      style={{ backgroundColor: spk.color }}
+                                    />
+                                    {spk.name}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[10.5px] text-cc-text leading-snug line-clamp-2">
+                                {seg.text}
+                              </p>
+                              <div className="grid grid-cols-3 gap-1">
+                                <select
+                                  value={getSegmentVoiceKey(ov)}
+                                  onChange={(e) => handleAssignSegmentVoice(seg.index, e.target.value)}
+                                  title={lang === 'tr' ? 'Bu segment için özel ses' : 'Custom voice for segment'}
+                                  className="w-full bg-cc-surface border border-cc-strong rounded px-1 py-0.5 text-[9.5px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+                                >
+                                  <option value="default">
+                                    {lang === 'tr' ? 'Ses: Vars.' : 'Voice: Def.'}
+                                  </option>
+                                  <optgroup label="Edge TR">
+                                    {EDGE_VOICE_PRESETS.slice(0, 4).map((v) => (
+                                      <option key={`edge:${v.id}`} value={`edge:${v.id}`}>
+                                        {v.tr.split(' · ')[0]}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <optgroup label="Gemini">
+                                    {VOICES.map((v) => (
+                                      <option key={`gemini:${v.id}`} value={`gemini:${v.id}`}>
+                                        {v.id}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <optgroup label="OpenAI">
+                                    {OPENAI_VOICE_PRESETS.slice(0, 5).map((v) => (
+                                      <option key={`openai:${v.id}`} value={`openai:${v.id}`}>
+                                        {v.id}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <optgroup label="ElevenLabs">
+                                    {ELEVENLABS_VOICE_PRESETS.slice(0, 5).map((v) => (
+                                      <option key={`elevenlabs:${v.id}`} value={`elevenlabs:${v.id}`}>
+                                        {v.tr.split(' · ')[0]}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                </select>
+
+                                <select
+                                  value={ov?.emotion ?? ''}
+                                  onChange={(e) =>
+                                    patchDubSegmentOverride(seg.index, {
+                                      emotion: (e.target.value || undefined) as DubEmotionId | undefined,
+                                    })
+                                  }
+                                  title={lang === 'tr' ? 'Bu segment için duygu/ton' : 'Segment emotion/tone'}
+                                  className="w-full bg-cc-surface border border-cc-strong rounded px-1 py-0.5 text-[9.5px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+                                >
+                                  <option value="">
+                                    {lang === 'tr' ? 'Ton: Vars.' : 'Tone: Def.'}
+                                  </option>
+                                  {DUB_EMOTIONS.map((em) => (
+                                    <option key={em.id} value={em.id}>
+                                      {lang === 'tr' ? em.tr : em.en}
+                                    </option>
+                                  ))}
+                                </select>
+
+                                <select
+                                  value={ov?.tone ?? ''}
+                                  onChange={(e) =>
+                                    patchDubSegmentOverride(seg.index, {
+                                      tone: (e.target.value || undefined) as DubTonePreset | undefined,
+                                    })
+                                  }
+                                  title={lang === 'tr' ? 'Bu segment için ses perdesi' : 'Segment pitch'}
+                                  className="w-full bg-cc-surface border border-cc-strong rounded px-1 py-0.5 text-[9.5px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+                                >
+                                  <option value="">
+                                    {lang === 'tr' ? 'Perde: Oto' : 'Pitch: Auto'}
+                                  </option>
+                                  <option value="deep">{lang === 'tr' ? 'Pes' : 'Deep'}</option>
+                                  <option value="normal">{lang === 'tr' ? 'Normal' : 'Normal'}</option>
+                                  <option value="bright">{lang === 'tr' ? 'Parlak' : 'Bright'}</option>
+                                </select>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -3281,6 +3765,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         source: dubSource,
                         autoMultiSpeaker: dubAutoMultiSpeaker,
                         originalAudioHandling: dubOriginalAudio,
+                        segmentOverrides: dubOverrideCount > 0 ? dubSegmentOverrides : undefined,
                       })
                     }
                     className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#E5A93C] hover:bg-[#F5C15C] disabled:opacity-40 text-[#09090B] rounded-md transition-colors"

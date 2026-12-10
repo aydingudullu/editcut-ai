@@ -515,8 +515,8 @@ function drawVisualLayersPass(
     );
     ctx.rotate(((clip.transform.rotation + transRotationDeg + fxRotDeg) * Math.PI) / 180);
     ctx.scale(
-      clip.transform.scale * outerZoom * transScale * fxScale,
-      clip.transform.scale * outerZoom * transScale * fxScale
+      clip.transform.scale * outerZoom * transScale * fxScale * (clip.transform.flipH ? -1 : 1),
+      clip.transform.scale * outerZoom * transScale * fxScale * (clip.transform.flipV ? -1 : 1)
     );
     ctx.translate(-width / 2, -height / 2);
 
@@ -1223,17 +1223,18 @@ export function renderStudioFrame(input: CompositorInput): void {
       );
     } else {
       // Dual mode (Harfiyen + Editroom simultaneous display!)
-      if (origVisible) {
-        renderHarfiyenCaptions(
-          ctx,
-          width,
-          height,
-          currentTime,
-          activeOriginalWords,
-          captionStyle,
-          speakers
-        );
-      }
+      const origBounds = origVisible
+        ? renderHarfiyenCaptions(
+            ctx,
+            width,
+            height,
+            currentTime,
+            activeOriginalWords,
+            captionStyle,
+            speakers,
+            transVisible
+          )
+        : null;
       if (transVisible) {
         renderTranslatedSubtitleLine(
           ctx,
@@ -1242,7 +1243,7 @@ export function renderStudioFrame(input: CompositorInput): void {
           currentTime,
           activeTranslatedWords,
           captionStyle,
-          origVisible
+          origBounds
         );
       }
     }
@@ -1835,7 +1836,14 @@ function renderFaceTrackingOverlay(
 
 function measureWithLetterSpacing(ctx: CanvasRenderingContext2D, text: string, spacingPx: number): number {
   if (spacingPx === 0 || text.length <= 1) return ctx.measureText(text).width;
-  return ctx.measureText(text).width + spacingPx * (text.length - 1);
+  // Sum per-character widths identically to drawTextWithLetterSpacing so centering is pixel-exact
+  let total = 0;
+  let count = 0;
+  for (const ch of text) {
+    total += ctx.measureText(ch).width;
+    count++;
+  }
+  return total + spacingPx * Math.max(0, count - 1);
 }
 
 function drawTextWithLetterSpacing(
@@ -1859,6 +1867,152 @@ function drawTextWithLetterSpacing(
   }
 }
 
+export interface SmartSubtitleFrame {
+  isPortrait: boolean;
+  isSquare: boolean;
+  safeMarginX: number;
+  maxTextWidth: number;
+  centerX: number;
+  safeTopY: number;
+  safeBottomY: number;
+  anchorY: number;
+  baseFontPx: number;
+  maxRows: number;
+  effectiveAlign: 'left' | 'center' | 'right';
+}
+
+/**
+ * Computes screen-dimension-aware subtitle safe zones, responsive font sizing,
+ * and vertical anchor so subtitles stay cleanly centered and legible across
+ * 9:16 portrait, 4:5 vertical, 1:1 square, and 16:9 landscape canvases.
+ */
+export function computeSmartSubtitleFrame(
+  width: number,
+  height: number,
+  style: CaptionStyle,
+  hasTranslationBelow = false
+): SmartSubtitleFrame {
+  const aspect = width / Math.max(1, height);
+  const isNarrowPortrait = aspect <= 0.68; // 9:16 (0.5625) and narrow vertical crops
+  const isPortrait = aspect <= 0.85; // 9:16, 4:5 (0.80)
+  const isSquare = !isPortrait && aspect < 1.15; // 1:1
+
+  // Symmetric horizontal safe area around width/2
+  const safeMarginRatio = isNarrowPortrait ? 0.085 : isPortrait ? 0.08 : isSquare ? 0.075 : 0.07;
+  const safeMarginX = Math.round(width * safeMarginRatio);
+  const maxTextWidth = Math.max(80, width - safeMarginX * 2);
+
+  // Responsive font scaling: prevents 16:9-calibrated fontSize from looking 2x oversized on 9:16
+  const aspectFontScale = isNarrowPortrait ? 0.78 : isPortrait ? 0.86 : isSquare ? 0.92 : 1.0;
+  const baseFontPx = Math.max(
+    16,
+    Math.round((style.fontSize / 1080) * Math.min(width, height) * 1.25 * aspectFontScale)
+  );
+
+  // Vertical safe bounds (protects TikTok/Reels/Shorts UI bars on vertical canvases)
+  const safeTopY = Math.round(height * (isNarrowPortrait ? 0.11 : isPortrait ? 0.085 : 0.07));
+  const safeBottomY = Math.round(height * (isNarrowPortrait ? 0.85 : isPortrait ? 0.88 : 0.92));
+
+  // Smart vertical anchor: gently lifts default landscape lower-third (78-86%) into the vertical sweet spot
+  let pctY = Math.max(10, Math.min(92, style.positionY ?? 80));
+  if (isNarrowPortrait && pctY > 74) {
+    pctY = 74 + (pctY - 74) * 0.48;
+  } else if (isPortrait && pctY > 78) {
+    pctY = 78 + (pctY - 78) * 0.65;
+  }
+  if (hasTranslationBelow) {
+    pctY = Math.min(pctY, isNarrowPortrait ? 75 : isPortrait ? 79 : 81);
+  }
+  const anchorY = Math.max(safeTopY, Math.min(safeBottomY, Math.round((pctY / 100) * height)));
+
+  return {
+    isPortrait,
+    isSquare,
+    safeMarginX,
+    maxTextWidth,
+    centerX: width / 2,
+    safeTopY,
+    safeBottomY,
+    anchorY,
+    baseFontPx,
+    maxRows: isPortrait ? 3 : 2,
+    effectiveAlign: style.textAlign || 'center',
+  };
+}
+
+/**
+ * Wraps word widths into balanced visual rows so vertical screens never suffer
+ * single-row edge clipping or lopsided 3+1 orphan lines.
+ */
+export function wrapSubtitleWidthsBalanced(
+  widths: number[],
+  spacingPx: number,
+  maxLineWidth: number
+): Array<{ indices: number[]; width: number }> {
+  const n = widths.length;
+  if (n === 0) return [];
+
+  const rangeWidth = (lo: number, hi: number): number => {
+    let w = 0;
+    for (let i = lo; i <= hi; i++) w += widths[i];
+    return w + spacingPx * Math.max(0, hi - lo);
+  };
+
+  // Single row fits cleanly
+  const fullW = rangeWidth(0, n - 1);
+  if (fullW <= maxLineWidth || n === 1) {
+    return [{ indices: Array.from({ length: n }, (_, i) => i), width: fullW }];
+  }
+
+  // Greedy first pass to determine the minimum row count needed
+  const greedyRows: Array<{ indices: number[]; width: number }> = [];
+  let curIndices: number[] = [0];
+  let curW = widths[0];
+  for (let i = 1; i < n; i++) {
+    const nextW = curW + spacingPx + widths[i];
+    if (nextW <= maxLineWidth) {
+      curIndices.push(i);
+      curW = nextW;
+    } else {
+      greedyRows.push({ indices: curIndices, width: curW });
+      curIndices = [i];
+      curW = widths[i];
+    }
+  }
+  greedyRows.push({ indices: curIndices, width: curW });
+
+  // For 2-row layouts, pick the most balanced split point (minimizing |w1 - w2|)
+  if (greedyRows.length === 2) {
+    let bestSplit = -1;
+    let bestDiff = Infinity;
+    for (let split = 0; split < n - 1; split++) {
+      const w1 = rangeWidth(0, split);
+      const w2 = rangeWidth(split + 1, n - 1);
+      if (w1 <= maxLineWidth && w2 <= maxLineWidth) {
+        const diff = Math.abs(w1 - w2);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestSplit = split;
+        }
+      }
+    }
+    if (bestSplit >= 0) {
+      return [
+        {
+          indices: Array.from({ length: bestSplit + 1 }, (_, i) => i),
+          width: rangeWidth(0, bestSplit),
+        },
+        {
+          indices: Array.from({ length: n - 1 - bestSplit }, (_, i) => bestSplit + 1 + i),
+          width: rangeWidth(bestSplit + 1, n - 1),
+        },
+      ];
+    }
+  }
+
+  return greedyRows;
+}
+
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '');
   const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
@@ -1870,6 +2024,12 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha)).toFixed(2)})`;
 }
 
+interface RenderedCaptionBounds {
+  topY: number;
+  bottomY: number;
+  fontSizePx: number;
+}
+
 function renderTranslatedSubtitleLine(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -1877,7 +2037,7 @@ function renderTranslatedSubtitleLine(
   currentTime: number,
   translatedCaptions: CaptionWord[],
   style: CaptionStyle,
-  hasOriginalAbove: boolean
+  originalBounds: RenderedCaptionBounds | null
 ) {
   const lines = groupWordsIntoLines(translatedCaptions, Math.max(4, style.wordsPerLine + 2));
   const activeLine = lines.find((line) => {
@@ -1887,29 +2047,81 @@ function renderTranslatedSubtitleLine(
   });
   if (!activeLine || activeLine.length === 0) return;
 
-  const text = activeLine.map((w) => w.text).join(' ').trim();
-  if (!text) return;
+  const words = activeLine.map((w) => w.text.trim()).filter(Boolean);
+  if (words.length === 0) return;
 
-  const origFontPx = Math.round((style.fontSize / 1080) * Math.min(width, height) * 1.25);
-  const subFontPx = Math.max(16, Math.round(origFontPx * 0.66));
-  const centerY = hasOriginalAbove
-    ? Math.min(height - subFontPx * 1.4, (style.positionY / 100) * height + origFontPx * 1.05)
-    : (style.positionY / 100) * height;
+  const frame = computeSmartSubtitleFrame(width, height, style, false);
+  const origFontPx = originalBounds?.fontSizePx ?? frame.baseFontPx;
+  let subFontPx = Math.max(15, Math.round(origFontPx * 0.66));
 
   ctx.save();
-  ctx.font = `600 ${subFontPx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
   ctx.textBaseline = 'middle';
-  ctx.textAlign = 'center';
 
-  const tw = Math.min(width * 0.88, ctx.measureText(text).width);
-  const padX = subFontPx * 0.45;
-  const padY = subFontPx * 0.28;
+  const measureRows = (fontPx: number) => {
+    ctx.font = `600 ${fontPx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+    const sp = Math.max(5, fontPx * 0.25);
+    const wordWidths = words.map((w) => ctx.measureText(w).width);
+    const rows = wrapSubtitleWidthsBalanced(wordWidths, sp, frame.maxTextWidth);
+    const maxW = rows.reduce((m, r) => Math.max(m, r.width), 0);
+    return { rows, maxW };
+  };
+
+  let layout = measureRows(subFontPx);
+  while (subFontPx > 14 && (layout.rows.length > 2 || layout.maxW > frame.maxTextWidth)) {
+    subFontPx = Math.max(14, Math.floor(subFontPx * 0.9));
+    layout = measureRows(subFontPx);
+  }
+
+  ctx.font = `600 ${subFontPx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+  const rowTexts = layout.rows.map((r) => r.indices.map((idx) => words[idx]).join(' '));
+  const lineH = Math.round(subFontPx * 1.28);
+  const padX = Math.round(subFontPx * 0.48);
+  const padY = Math.round(subFontPx * 0.28);
+  const blockH = rowTexts.length * lineH;
+  const boxH = blockH + padY * 2;
+  const boxW = Math.min(width - frame.safeMarginX, layout.maxW + padX * 2);
+
+  let centerY: number;
+  if (originalBounds) {
+    const gap = Math.max(8, Math.round(subFontPx * 0.42));
+    centerY = originalBounds.bottomY + gap + boxH / 2;
+    centerY = Math.min(height - boxH / 2 - Math.round(height * 0.04), centerY);
+  } else {
+    centerY = Math.max(
+      frame.safeTopY + boxH / 2,
+      Math.min(frame.safeBottomY - boxH / 2, frame.anchorY)
+    );
+  }
+
+  const boxX =
+    frame.effectiveAlign === 'left'
+      ? Math.max(frame.safeMarginX * 0.5, frame.safeMarginX - padX)
+      : frame.effectiveAlign === 'right'
+        ? Math.min(width - frame.safeMarginX * 0.5 - boxW, width - frame.safeMarginX - boxW + padX)
+        : (width - boxW) / 2;
+
   ctx.fillStyle = 'rgba(9, 9, 11, 0.78)';
-  roundRect(ctx, width / 2 - tw / 2 - padX, centerY - subFontPx / 2 - padY, tw + padX * 2, subFontPx + padY * 2, 8);
+  roundRect(ctx, boxX, centerY - boxH / 2, boxW, boxH, 8);
   ctx.fill();
 
   ctx.fillStyle = style.translationColor || '#93C5FD';
-  ctx.fillText(text, width / 2, centerY, width * 0.86);
+  ctx.textAlign =
+    frame.effectiveAlign === 'left'
+      ? 'left'
+      : frame.effectiveAlign === 'right'
+        ? 'right'
+        : 'center';
+  const textAnchorX =
+    frame.effectiveAlign === 'left'
+      ? boxX + padX
+      : frame.effectiveAlign === 'right'
+        ? boxX + boxW - padX
+        : width / 2;
+
+  const firstRowY = centerY - blockH / 2 + lineH / 2;
+  rowTexts.forEach((lineText, idx) => {
+    ctx.fillText(lineText, textAnchorX, firstRowY + idx * lineH, frame.maxTextWidth);
+  });
   ctx.restore();
 }
 
@@ -2237,8 +2449,9 @@ function renderHarfiyenCaptions(
   currentTime: number,
   captions: CaptionWord[],
   style: CaptionStyle,
-  speakers: SpeakerProfile[] = []
-) {
+  speakers: SpeakerProfile[] = [],
+  hasTranslationBelow = false
+): RenderedCaptionBounds | null {
   const lines = groupWordsIntoLines(captions, style.wordsPerLine);
   const activeLine = lines.find((line) => {
     const start = line[0].startTime - 0.08;
@@ -2246,22 +2459,221 @@ function renderHarfiyenCaptions(
     return currentTime >= start && currentTime <= end;
   });
 
-  if (!activeLine || activeLine.length === 0) return;
+  if (!activeLine || activeLine.length === 0) return null;
 
-  // Optional Harfiyen Speaker Name tag above caption line (only when >1 speaker exists)
+  const visibleWords =
+    style.animation === 'typewriter'
+      ? activeLine.filter((w) => currentTime >= w.startTime)
+      : activeLine;
+
+  if (visibleWords.length === 0) return null;
+
+  const renderedItems = visibleWords.flatMap((w) => {
+    let displayText = w.censored ? formatCensoredText(w.text, style.censorMode) : w.text;
+    if (style.textTransform === 'uppercase') {
+      displayText = displayText.toLocaleUpperCase('tr-TR');
+    } else if (style.textTransform === 'lowercase') {
+      displayText = displayText.toLocaleLowerCase('tr-TR');
+    }
+    return displayText
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((tok) => ({ word: w, displayText: tok }));
+  });
+
+  if (renderedItems.length === 0) return null;
+
+  const frame = computeSmartSubtitleFrame(width, height, style, hasTranslationBelow);
+  const fontStyle = style.italic ? 'italic' : 'normal';
+  let fontSizePx = frame.baseFontPx;
+
+  ctx.save();
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+
+  const measureLayout = (sizePx: number) => {
+    const letterSp = style.letterSpacing * (sizePx / 54);
+    const spacingPx = Math.max(8, sizePx * 0.28);
+    ctx.font = `${fontStyle} ${style.fontWeight} ${sizePx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+    const widths = renderedItems.map((item) =>
+      measureWithLetterSpacing(ctx, item.displayText, letterSp)
+    );
+    const rows = wrapSubtitleWidthsBalanced(widths, spacingPx, frame.maxTextWidth);
+    const maxRowWidth = rows.reduce((m, r) => Math.max(m, r.width), 0);
+    return { letterSp, spacingPx, widths, rows, maxRowWidth };
+  };
+
+  // Auto-fit font size when narrow vertical screens require wrapping or hold an extra-long word
+  let layout = measureLayout(fontSizePx);
+  while (
+    fontSizePx > 16 &&
+    (layout.rows.length > frame.maxRows || layout.maxRowWidth > frame.maxTextWidth)
+  ) {
+    fontSizePx = Math.max(16, Math.floor(fontSizePx * 0.91));
+    layout = measureLayout(fontSizePx);
+  }
+
+  const { letterSp, spacingPx, widths, rows, maxRowWidth } = layout;
+  const lineHeight = Math.round(fontSizePx * 1.24);
+  const padX = Math.round(fontSizePx * 0.44);
+  const padY = Math.round(fontSizePx * 0.28);
+  const textBlockH = (rows.length - 1) * lineHeight + fontSizePx;
+  const outerBlockH = textBlockH + (style.bgEnabled && style.bgOpacity > 0.01 ? padY * 2 : 0);
+
+  // Reserve space below when translation subtitle will stack underneath
+  const translationReserve = hasTranslationBelow ? Math.round(fontSizePx * 0.95) : 0;
+  const clampedCenterY = Math.max(
+    frame.safeTopY + outerBlockH / 2,
+    Math.min(frame.safeBottomY - translationReserve - outerBlockH / 2, frame.anchorY)
+  );
+  const blockTopY = clampedCenterY - outerBlockH / 2;
+  const blockBottomY = clampedCenterY + outerBlockH / 2;
+
+  if (style.animation === 'fade') {
+    const lineStart = activeLine[0].startTime;
+    const elapsed = Math.max(0, currentTime - lineStart);
+    ctx.globalAlpha = Math.max(0.15, Math.min(1, elapsed / 0.22));
+  }
+
+  // Unified centered (or safe-aligned) backdrop behind all wrapped rows
+  if (style.bgEnabled && style.bgOpacity > 0.01) {
+    const boxW = Math.min(width - frame.safeMarginX, maxRowWidth + padX * 2);
+    const boxX =
+      frame.effectiveAlign === 'left'
+        ? Math.max(frame.safeMarginX * 0.5, frame.safeMarginX - padX)
+        : frame.effectiveAlign === 'right'
+          ? Math.min(width - frame.safeMarginX * 0.5 - boxW, width - frame.safeMarginX - boxW + padX)
+          : (width - boxW) / 2;
+    ctx.fillStyle = hexToRgba(style.bgHex || '#09090B', style.bgOpacity);
+    roundRect(
+      ctx,
+      boxX,
+      blockTopY,
+      boxW,
+      outerBlockH,
+      Math.max(0, Math.min(28, style.bgRadius ?? 10))
+    );
+    ctx.fill();
+  }
+
+  const firstRowCenterY = clampedCenterY - textBlockH / 2 + fontSizePx / 2;
+
+  for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+    const row = rows[rIdx];
+    const rowY = firstRowCenterY + rIdx * lineHeight;
+    let cursorX =
+      frame.effectiveAlign === 'left'
+        ? frame.safeMarginX
+        : frame.effectiveAlign === 'right'
+          ? Math.max(frame.safeMarginX, width - frame.safeMarginX - row.width)
+          : (width - row.width) / 2;
+
+    for (const itemIdx of row.indices) {
+      const { word, displayText } = renderedItems[itemIdx];
+      const wordW = widths[itemIdx];
+      const isActive = currentTime >= word.startTime && currentTime <= word.endTime + 0.04;
+
+      ctx.save();
+
+      if (isActive && style.animation === 'box') {
+        ctx.fillStyle = style.activeColor;
+        roundRect(
+          ctx,
+          cursorX - 8,
+          rowY - fontSizePx * 0.56,
+          wordW + 16,
+          fontSizePx * 1.12,
+          Math.max(4, Math.min(16, style.bgRadius ?? 6))
+        );
+        ctx.fill();
+      }
+
+      if (isActive && (style.animation === 'karaoke' || style.animation === 'pop')) {
+        const midX = cursorX + wordW / 2;
+        const wordElapsed = Math.max(0, currentTime - word.startTime);
+        const scaleFactor =
+          style.animation === 'pop'
+            ? 1 + 0.16 * Math.exp(-wordElapsed * 10) + 0.05
+            : 1.07;
+        const liftY = style.animation === 'pop' ? -fontSizePx * 0.07 * Math.exp(-wordElapsed * 10) : 0;
+        ctx.translate(midX, rowY + liftY);
+        ctx.scale(scaleFactor, scaleFactor);
+        ctx.translate(-midX, -rowY);
+      }
+
+      if (word.censored && style.censorMode === 'blur') {
+        ctx.filter = 'blur(9px)';
+      }
+
+      if (style.shadowEnabled && style.shadowBlur > 0 && !(isActive && style.animation === 'box')) {
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+        ctx.shadowBlur = style.shadowBlur * (fontSizePx / 54);
+        ctx.shadowOffsetY = Math.max(1, fontSizePx * 0.04);
+      }
+
+      const fillColor =
+        isActive && style.animation === 'box'
+          ? '#09090B'
+          : isActive
+            ? style.activeColor
+            : style.textColor;
+
+      const useStroke = style.strokeWidth > 0 && !(isActive && style.animation === 'box');
+      if (useStroke) {
+        ctx.lineWidth = style.strokeWidth * 1.4;
+        ctx.strokeStyle = style.strokeColor;
+        ctx.lineJoin = 'round';
+      }
+
+      ctx.fillStyle = fillColor;
+      drawTextWithLetterSpacing(ctx, displayText, cursorX, rowY, letterSp, useStroke);
+      ctx.filter = 'none';
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+
+      if (word.censored && style.censorMode === 'bar') {
+        ctx.fillStyle = '#09090B';
+        ctx.fillRect(cursorX - 4, rowY - fontSizePx * 0.45, wordW + 8, fontSizePx * 0.9);
+        ctx.strokeStyle = '#E5484D';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(cursorX - 4, rowY - fontSizePx * 0.45, wordW + 8, fontSizePx * 0.9);
+        ctx.fillStyle = '#E5484D';
+        ctx.font = `700 ${Math.max(10, Math.round(fontSizePx * 0.34))}px "JetBrains Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.fillText('BIP', cursorX + wordW / 2, rowY);
+        ctx.font = `${fontStyle} ${style.fontWeight} ${fontSizePx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+        ctx.textAlign = 'left';
+      }
+
+      if (isActive && style.animation === 'underline') {
+        ctx.fillStyle = style.activeColor;
+        ctx.fillRect(cursorX, rowY + fontSizePx * 0.54, wordW, 4);
+      }
+
+      ctx.restore();
+      cursorX += wordW + spacingPx;
+    }
+  }
+
+  // Optional Harfiyen Speaker Name tag anchored cleanly above the actual multi-line top edge
   if (style.showSpeakerNames && speakers.length > 1) {
     const spkId = activeLine[0].speakerId;
     const spk = speakers.find((s) => s.id === spkId);
     if (spk) {
-      const origFontPx = Math.round((style.fontSize / 1080) * Math.min(width, height) * 1.25);
-      const tagPx = Math.max(13, Math.round(origFontPx * 0.42));
-      const tagY = Math.max(24, (style.positionY / 100) * height - origFontPx * 0.92);
+      const tagPx = Math.max(12, Math.round(fontSizePx * 0.42));
       ctx.save();
       ctx.font = `700 ${tagPx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
       const tw = ctx.measureText(spk.name).width;
-      const boxW = tw + tagPx * 1.8;
+      const boxW = Math.min(frame.maxTextWidth, tw + tagPx * 1.8);
       const boxH = tagPx * 1.65;
-      const bx = width / 2 - boxW / 2;
+      const tagY = Math.max(frame.safeTopY * 0.5 + boxH / 2, blockTopY - Math.max(8, tagPx * 0.55) - boxH / 2);
+      const bx =
+        frame.effectiveAlign === 'left'
+          ? frame.safeMarginX
+          : frame.effectiveAlign === 'right'
+            ? width - frame.safeMarginX - boxW
+            : width / 2 - boxW / 2;
       ctx.fillStyle = hexToRgba(style.bgHex || '#09090B', Math.max(0.65, style.bgOpacity));
       roundRect(ctx, bx, tagY - boxH / 2, boxW, boxH, 6);
       ctx.fill();
@@ -2272,171 +2684,13 @@ function renderHarfiyenCaptions(
       ctx.fillStyle = style.textColor;
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
-      ctx.fillText(spk.name, bx + tagPx * 1.15, tagY);
+      ctx.fillText(spk.name, bx + tagPx * 1.15, tagY, boxW - tagPx * 1.4);
       ctx.restore();
     }
   }
 
-  const fontSizePx = Math.round((style.fontSize / 1080) * Math.min(width, height) * 1.25);
-  const fontStyle = style.italic ? 'italic' : 'normal';
-  const letterSp = style.letterSpacing * (fontSizePx / 54);
-
-  ctx.save();
-  ctx.font = `${fontStyle} ${style.fontWeight} ${fontSizePx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = 'left';
-
-  const visibleWords =
-    style.animation === 'typewriter'
-      ? activeLine.filter((w) => currentTime >= w.startTime)
-      : activeLine;
-
-  if (visibleWords.length === 0) {
-    ctx.restore();
-    return;
-  }
-
-  const spacingPx = Math.max(8, fontSizePx * 0.28);
-  const renderedItems = visibleWords
-    .map((w) => {
-      let displayText = w.censored ? formatCensoredText(w.text, style.censorMode) : w.text;
-      if (style.textTransform === 'uppercase') {
-        displayText = displayText.toLocaleUpperCase('tr-TR');
-      } else if (style.textTransform === 'lowercase') {
-        displayText = displayText.toLocaleLowerCase('tr-TR');
-      }
-      return { word: w, displayText };
-    })
-    .filter((item) => item.displayText.length > 0);
-
-  if (renderedItems.length === 0) {
-    ctx.restore();
-    return;
-  }
-
-  const widths = renderedItems.map((item) =>
-    measureWithLetterSpacing(ctx, item.displayText, letterSp)
-  );
-  const totalWidth =
-    widths.reduce((acc, cw) => acc + cw, 0) + spacingPx * Math.max(0, renderedItems.length - 1);
-
-  const centerY = (style.positionY / 100) * height;
-  const marginX = width * 0.08;
-  let cursorX =
-    style.textAlign === 'left'
-      ? marginX
-      : style.textAlign === 'right'
-        ? Math.max(marginX, width - marginX - totalWidth)
-        : (width - totalWidth) / 2;
-
-  if (style.animation === 'fade') {
-    const lineStart = activeLine[0].startTime;
-    const elapsed = Math.max(0, currentTime - lineStart);
-    ctx.globalAlpha = Math.max(0.15, Math.min(1, elapsed / 0.22));
-  }
-
-  if (style.bgEnabled && style.bgOpacity > 0.01) {
-    const padX = fontSizePx * 0.42;
-    const padY = fontSizePx * 0.28;
-    ctx.fillStyle = hexToRgba(style.bgHex || '#09090B', style.bgOpacity);
-    roundRect(
-      ctx,
-      cursorX - padX,
-      centerY - fontSizePx / 2 - padY,
-      totalWidth + padX * 2,
-      fontSizePx + padY * 2,
-      Math.max(0, Math.min(28, style.bgRadius ?? 10))
-    );
-    ctx.fill();
-  }
-
-  for (let i = 0; i < renderedItems.length; i++) {
-    const { word, displayText } = renderedItems[i];
-    const wordW = widths[i];
-    const isActive = currentTime >= word.startTime && currentTime <= word.endTime + 0.04;
-
-    ctx.save();
-
-    if (isActive && style.animation === 'box') {
-      ctx.fillStyle = style.activeColor;
-      roundRect(
-        ctx,
-        cursorX - 8,
-        centerY - fontSizePx * 0.56,
-        wordW + 16,
-        fontSizePx * 1.12,
-        Math.max(4, Math.min(16, style.bgRadius ?? 6))
-      );
-      ctx.fill();
-    }
-
-    if (isActive && (style.animation === 'karaoke' || style.animation === 'pop')) {
-      const midX = cursorX + wordW / 2;
-      const wordElapsed = Math.max(0, currentTime - word.startTime);
-      const scaleFactor =
-        style.animation === 'pop'
-          ? 1 + 0.18 * Math.exp(-wordElapsed * 10) + 0.06
-          : 1.08;
-      const liftY = style.animation === 'pop' ? -fontSizePx * 0.08 * Math.exp(-wordElapsed * 10) : 0;
-      ctx.translate(midX, centerY + liftY);
-      ctx.scale(scaleFactor, scaleFactor);
-      ctx.translate(-midX, -centerY);
-    }
-
-    if (word.censored && style.censorMode === 'blur') {
-      ctx.filter = 'blur(9px)';
-    }
-
-    if (style.shadowEnabled && style.shadowBlur > 0 && !(isActive && style.animation === 'box')) {
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-      ctx.shadowBlur = style.shadowBlur * (fontSizePx / 54);
-      ctx.shadowOffsetY = Math.max(1, fontSizePx * 0.04);
-    }
-
-    const fillColor =
-      isActive && style.animation === 'box'
-        ? '#09090B'
-        : isActive
-          ? style.activeColor
-          : style.textColor;
-
-    const useStroke = style.strokeWidth > 0 && !(isActive && style.animation === 'box');
-    if (useStroke) {
-      ctx.lineWidth = style.strokeWidth * 1.4;
-      ctx.strokeStyle = style.strokeColor;
-      ctx.lineJoin = 'round';
-    }
-
-    ctx.fillStyle = fillColor;
-    drawTextWithLetterSpacing(ctx, displayText, cursorX, centerY, letterSp, useStroke);
-    ctx.filter = 'none';
-    ctx.shadowBlur = 0;
-    ctx.shadowOffsetY = 0;
-
-    if (word.censored && style.censorMode === 'bar') {
-      ctx.fillStyle = '#09090B';
-      ctx.fillRect(cursorX - 4, centerY - fontSizePx * 0.45, wordW + 8, fontSizePx * 0.9);
-      ctx.strokeStyle = '#E5484D';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(cursorX - 4, centerY - fontSizePx * 0.45, wordW + 8, fontSizePx * 0.9);
-      ctx.fillStyle = '#E5484D';
-      ctx.font = `700 ${Math.max(10, Math.round(fontSizePx * 0.34))}px "JetBrains Mono", monospace`;
-      ctx.textAlign = 'center';
-      ctx.fillText('BIP', cursorX + wordW / 2, centerY);
-      ctx.font = `${fontStyle} ${style.fontWeight} ${fontSizePx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
-      ctx.textAlign = 'left';
-    }
-
-    if (isActive && style.animation === 'underline') {
-      ctx.fillStyle = style.activeColor;
-      ctx.fillRect(cursorX, centerY + fontSizePx * 0.54, wordW, 4);
-    }
-
-    ctx.restore();
-    cursorX += wordW + spacingPx;
-  }
-
   ctx.restore();
+  return { topY: blockTopY, bottomY: blockBottomY, fontSizePx };
 }
 
 function roundRect(

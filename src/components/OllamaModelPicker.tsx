@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
 import { Eye, RefreshCw } from 'lucide-react';
 import { Language, OllamaModelInfo } from '../types/studio';
+import {
+  normalizeOllamaBaseUrl,
+  OllamaPortProbeResult,
+  probeOllamaServerPort,
+} from '../engine/ollamaClient';
 
 interface OllamaModelPickerProps {
   lang: Language;
@@ -30,6 +35,25 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
   compact = false,
 }) => {
   const [visionOnly, setVisionOnly] = useState(false);
+  const [isProbing, setIsProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<OllamaPortProbeResult | null>(null);
+
+  const handleProbe = async () => {
+    const normalized = normalizeOllamaBaseUrl(ollamaBaseUrl);
+    if (normalized !== ollamaBaseUrl) {
+      onChangeBaseUrl(normalized);
+    }
+    setIsProbing(true);
+    try {
+      const res = await probeOllamaServerPort(normalized);
+      setProbeResult(res);
+      if (res.ollamaRunning) {
+        onRefresh();
+      }
+    } finally {
+      setIsProbing(false);
+    }
+  };
 
   const filteredModels = visionOnly ? models.filter((m) => m.supportsVision) : models;
   const installedModels = filteredModels.filter((m) => m.installed);
@@ -179,24 +203,72 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
 
       <div className="space-y-1">
         <label className="text-[10px] text-cc-muted block">
-          {lang === 'tr' ? 'Ollama Sunucu Adresi (Yerel veya Tünel URL)' : 'Ollama Endpoint URL (Local or Tunnel)'}
+          {lang === 'tr'
+            ? 'Ollama Sunucu Adresi (Yerel PC, IP:Port örn. 192.168.1.50:11434 veya Tünel)'
+            : 'Ollama Endpoint (Local PC, IP:Port e.g. 192.168.1.50:11434, or Tunnel)'}
         </label>
         <div className="flex items-center gap-1.5">
           <input
             type="text"
             value={ollamaBaseUrl}
-            onChange={(e) => onChangeBaseUrl(e.target.value)}
-            placeholder="http://127.0.0.1:11434"
-            className="flex-1 bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded px-2 py-1 text-[11px] font-mono text-cc-secondary focus:outline-none"
+            onChange={(e) => {
+              setProbeResult(null);
+              onChangeBaseUrl(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleProbe();
+              }
+            }}
+            placeholder="http://127.0.0.1:11434 veya 192.168.1.50:11434"
+            className="flex-1 min-w-0 bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded px-2 py-1 text-[11px] font-mono text-cc-secondary focus:outline-none"
           />
           <button
             type="button"
+            disabled={isProbing}
+            onClick={() => void handleProbe()}
+            className="px-2.5 py-1 text-[10px] font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded whitespace-nowrap transition-colors"
+          >
+            {isProbing
+              ? lang === 'tr'
+                ? 'Yoklanıyor...'
+                : 'Probing...'
+              : lang === 'tr'
+                ? 'Portu Yokla'
+                : 'Probe Port'}
+          </button>
+          <button
+            type="button"
             onClick={onRefresh}
-            className="px-2.5 py-1 text-[10px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-secondary rounded whitespace-nowrap"
+            className="px-2 py-1 text-[10px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-secondary rounded whitespace-nowrap"
           >
             {lang === 'tr' ? 'Bağlan' : 'Connect'}
           </button>
         </div>
+        {probeResult && (
+          <div
+            className={`text-[10px] px-2 py-1 rounded border flex items-center justify-between gap-2 ${
+              probeResult.ollamaRunning
+                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                : probeResult.tcpOpen
+                  ? 'bg-amber-500/10 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                  : 'bg-rose-500/10 border-rose-500/40 text-rose-700 dark:text-rose-300'
+            }`}
+          >
+            <span className="truncate">
+              {probeResult.ollamaRunning
+                ? lang === 'tr'
+                  ? `Bağlı: ${probeResult.host}:${probeResult.port} (${probeResult.installedCount} model)`
+                  : `Connected: ${probeResult.host}:${probeResult.port} (${probeResult.installedCount} models)`
+                : probeResult.error ||
+                  (lang === 'tr'
+                    ? `${probeResult.host}:${probeResult.port} erişilemedi`
+                    : `${probeResult.host}:${probeResult.port} unreachable`)}
+            </span>
+            <span className="font-mono shrink-0">{probeResult.latencyMs}ms</span>
+          </div>
+        )}
       </div>
 
       {!reachable && (

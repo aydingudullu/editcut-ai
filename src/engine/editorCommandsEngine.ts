@@ -1,0 +1,1506 @@
+import {
+  CameraTrackKeyframe,
+  DEFAULT_COLOR_GRADE,
+  DEFAULT_TRANSFORM,
+  Language,
+  MediaAsset,
+  ProjectState,
+  TimelineClip,
+  TimelineMarker,
+  TransitionType,
+  VideoSceneAnalysis,
+} from '../types/studio';
+
+const r3 = (n: number): number => Number(n.toFixed(3));
+const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
+
+const uid = (prefix: string): string =>
+  `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+function normalizeText(s: string): string {
+  return s
+    .toLocaleLowerCase('tr-TR')
+    .replace(/\u0307/g, '')
+    .replace(/[ıİ]/g, 'i')
+    .replace(/[şŞ]/g, 's')
+    .replace(/[ğĞ]/g, 'g')
+    .replace(/[üÜ]/g, 'u')
+    .replace(/[öÖ]/g, 'o')
+    .replace(/[çÇ]/g, 'c')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const prev = new Array<number>(b.length + 1);
+  const curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= b.length; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+/**
+ * Typo- and Turkish-suffix-tolerant token matcher.
+ * Examples: "familla" matches "familia" (edit distance 1), "fiyat" matches "fiyati".
+ */
+export function fuzzyTokenMatches(queryToken: string, wordToken: string): boolean {
+  const q = normalizeText(queryToken);
+  const w = normalizeText(wordToken);
+  if (!q || !w) return false;
+  if (w === q) return true;
+  if (q.length >= 3 && (w.startsWith(q) || (w.length >= 4 && q.startsWith(w)))) return true;
+  const qStem = q.length >= 5 ? q.slice(0, -1) : q;
+  if (qStem.length >= 4 && w.startsWith(qStem)) return true;
+  // Compare against word prefix of similar length (handles Turkish suffixes like "familiada" / "sagradayi")
+  const wSlice = w.length > q.length + 2 ? w.slice(0, q.length + 1) : w;
+  const maxDist = q.length >= 8 ? 2 : q.length >= 5 ? 1 : 0;
+  if (maxDist > 0 && Math.abs(wSlice.length - q.length) <= maxDist) {
+    if (levenshteinDistance(q, wSlice) <= maxDist) return true;
+    if (w.length !== wSlice.length && Math.abs(w.length - q.length) <= maxDist) {
+      if (levenshteinDistance(q, w) <= maxDist) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects topic-focused short video / summary prompts in Turkish and English, e.g.:
+ * "sagrada familla ile ilgili kısa video istiyorum" -> { topic: "sagrada familla" }
+ * "make a 30s short video about Sagrada Familia" -> { topic: "Sagrada Familia", targetDurationSec: 30 }
+ */
+export function extractTopicFromShortVideoPrompt(
+  prompt: string
+): { topic: string; targetDurationSec?: number } | null {
+  const raw = prompt.trim();
+  if (raw.length < 6) return null;
+  const lower = raw.toLocaleLowerCase('tr-TR').replace(/\u0307/g, '');
+
+  const minMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(?:dk|dakika|min|minute)/);
+  const secMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(?:sn|saniye|sec|second|s\b)/);
+  const targetDurationSec = minMatch
+    ? Math.round(parseFloat(minMatch[1].replace(',', '.')) * 60)
+    : secMatch
+      ? Math.round(parseFloat(secMatch[1].replace(',', '.')))
+      : undefined;
+
+  const isVideoBuildIntent =
+    /(k[ıi]sa\s*video|video\s*(?:istiyorum|yap|haz[ıi]rla|olu[şs]tur|[çc][ıi]kar|kes|kurgula)|[öo]zet\s*(?:video|klip|yap|haz[ıi]rla|[çc][ıi]kar|istiyorum)|reels|shorts|klip\s*(?:yap|haz[ıi]rla|[çc][ıi]kar|istiyorum|kes)|short\s*video|clip\s*about|video\s*about|summary\s*about|highlights?\s*(?:of|about))/.test(
+      lower
+    );
+  if (!isVideoBuildIntent) return null;
+
+  // Turkish patterns: "<topic> ile ilgili ...", "<topic> hakkında ...", "<topic> konusundaki ...", "<topic> üzerine ..."
+  const trPatterns = [
+    /^(.+?)\s+(?:ile\s+ilgili|hakk[ıi]nda|hakk[ıi]ndaki|konusunda|konusundaki|konulu|[üu]zerine|dair)\b/i,
+    /(?:sadece|yaln[ıi]zca)\s+(.+?)\s+(?:b[öo]l[üu]m|k[ıi]sm|yerler|anlat|bahset)/i,
+  ];
+  for (const rx of trPatterns) {
+    const m = raw.match(rx);
+    if (m && m[1]) {
+      const cleaned = m[1]
+        .replace(/^(?:bana|l[üu]tfen|bu\s+videoda|videodan|videodaki|sadece|yaln[ıi]zca)\s+/gi, '')
+        .replace(/["'“”‘’]/g, '')
+        .trim();
+      const norm = normalizeText(cleaned);
+      if (norm.length >= 2 && !/^(bu|su|o|video|klip|kisa|ozet|mac|futbol)$/.test(norm)) {
+        return { topic: cleaned, targetDurationSec };
+      }
+    }
+  }
+
+  // English patterns: "short video about <topic>", "clip on <topic>", "highlights about <topic>"
+  const enPatterns = [
+    /\b(?:about|regarding|on|featuring|covering)\s+(.+?)(?:\s+(?:please|only|for\s+\d+)|$)/i,
+  ];
+  for (const rx of enPatterns) {
+    const m = raw.match(rx);
+    if (m && m[1]) {
+      const cleaned = m[1]
+        .replace(/\b(?:short\s+video|video|clip|reel|shorts|summary|please)\b/gi, '')
+        .replace(/["'“”‘’?!.]/g, '')
+        .trim();
+      const norm = normalizeText(cleaned);
+      if (norm.length >= 2) {
+        return { topic: cleaned, targetDurationSec };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Snap a source time range [rawStart, rawEnd] to clean spoken-word / sentence boundaries
+ * using timed captions so cuts NEVER slice right through the middle of a spoken word.
+ */
+export function snapRangeToSentenceBoundaries(
+  rawStart: number,
+  rawEnd: number,
+  captions: ProjectState['captions'],
+  maxSnapSec = 2.2
+): { start: number; end: number } {
+  const words = captions
+    .filter((w) => !w.cut && w.text.trim().length > 0)
+    .slice()
+    .sort((a, b) => a.startTime - b.startTime);
+  if (words.length === 0 || rawEnd <= rawStart) {
+    return { start: rawStart, end: rawEnd };
+  }
+
+  // Build sentence start & end timestamps
+  const sentStarts: number[] = [];
+  const sentEnds: number[] = [];
+  let curStart = words[0].startTime;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const next = words[i + 1];
+    const endsPunct = /[.!?…]$/.test(w.text.trim());
+    const pauseAfter = next ? next.startTime - w.endTime : 99;
+    if (!next || endsPunct || pauseAfter > 0.55) {
+      sentStarts.push(curStart);
+      sentEnds.push(w.endTime);
+      if (next) curStart = next.startTime;
+    }
+  }
+
+  let start = rawStart;
+  let end = rawEnd;
+
+  // 1. Prefer nearest sentence boundary within maxSnapSec
+  let bestStart = start;
+  let bestStartDist = maxSnapSec + 1;
+  for (const s of sentStarts) {
+    const d = Math.abs(s - rawStart);
+    if (d <= maxSnapSec && d < bestStartDist) {
+      bestStartDist = d;
+      bestStart = s;
+    }
+  }
+  if (bestStartDist <= maxSnapSec) {
+    start = bestStart;
+  } else {
+    // 2. Otherwise never start inside a word — snap to the start of the word containing rawStart (or next word)
+    const inside = words.find((w) => rawStart > w.startTime + 0.03 && rawStart < w.endTime - 0.03);
+    if (inside) start = inside.startTime;
+  }
+
+  let bestEnd = end;
+  let bestEndDist = maxSnapSec + 1;
+  for (const e of sentEnds) {
+    const d = Math.abs(e - rawEnd);
+    if (d <= maxSnapSec && d < bestEndDist && e > start + 0.6) {
+      bestEndDist = d;
+      bestEnd = e;
+    }
+  }
+  if (bestEndDist <= maxSnapSec) {
+    end = bestEnd;
+  } else {
+    // Otherwise never end mid-word — finish the word containing rawEnd
+    const inside = words.find((w) => rawEnd > w.startTime + 0.03 && rawEnd < w.endTime - 0.03);
+    if (inside) end = inside.endTime;
+  }
+
+  // Add subtle natural breath margin strictly inside surrounding silence gaps
+  const firstIdx = words.findIndex((w) => w.startTime >= start - 0.02);
+  if (firstIdx > 0) {
+    const prevWord = words[firstIdx - 1];
+    const gapBefore = words[firstIdx].startTime - prevWord.endTime;
+    if (gapBefore > 0.04) {
+      start = Math.max(prevWord.endTime + 0.02, words[firstIdx].startTime - Math.min(0.12, gapBefore * 0.45));
+    }
+  } else if (firstIdx === 0) {
+    start = Math.max(0, words[0].startTime - 0.12);
+  }
+
+  let lastIdx = -1;
+  for (let i = words.length - 1; i >= 0; i--) {
+    if (words[i].endTime <= end + 0.04) {
+      lastIdx = i;
+      break;
+    }
+  }
+  if (lastIdx >= 0 && lastIdx < words.length - 1) {
+    const nextWord = words[lastIdx + 1];
+    const gapAfter = nextWord.startTime - words[lastIdx].endTime;
+    if (gapAfter > 0.04) {
+      end = Math.min(nextWord.startTime - 0.02, words[lastIdx].endTime + Math.min(0.14, gapAfter * 0.45));
+    }
+  } else if (lastIdx === words.length - 1) {
+    end = words[lastIdx].endTime + 0.14;
+  }
+
+  if (end <= start + 0.25) {
+    return { start: r3(Math.max(0, rawStart)), end: r3(Math.max(rawStart + 0.5, rawEnd)) };
+  }
+  return { start: r3(Math.max(0, start)), end: r3(end) };
+}
+
+export const DEFAULT_FILLER_WORDS: string[] = [
+  // Turkish verbal fillers
+  'ii',
+  'iii',
+  'iiii',
+  'ee',
+  'eee',
+  'eeee',
+  'aa',
+  'aaa',
+  'mm',
+  'mmm',
+  'hmm',
+  'hmmm',
+  'sey',
+  'yani',
+  'hani',
+  'iste',
+  'falan',
+  'filan',
+  // English verbal fillers
+  'um',
+  'umm',
+  'uh',
+  'uhh',
+  'uhhh',
+  'er',
+  'erm',
+  'ah',
+  'ahh',
+  'basically',
+  'literally',
+];
+
+function mergeRanges(
+  ranges: Array<{ start: number; end: number }>,
+  gapMergeSec = 0.08
+): Array<{ start: number; end: number }> {
+  const valid = ranges
+    .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start + 0.02)
+    .sort((a, b) => a.start - b.start);
+  if (valid.length === 0) return [];
+  const merged: Array<{ start: number; end: number }> = [{ ...valid[0] }];
+  for (let i = 1; i < valid.length; i++) {
+    const prev = merged[merged.length - 1];
+    if (valid[i].start <= prev.end + gapMergeSec) {
+      prev.end = Math.max(prev.end, valid[i].end);
+    } else {
+      merged.push({ ...valid[i] });
+    }
+  }
+  return merged;
+}
+
+/**
+ * Cut [startTime, endTime] out of the timeline across all tracks, splitting clips that span
+ * the range and shifting trailing clips, captions, markers, and camera keyframes left when ripple=true.
+ */
+export function applyCutRange(
+  project: ProjectState,
+  params: { startTime: number; endTime: number; ripple?: boolean }
+): ProjectState {
+  const start = Math.max(0, Number(params.startTime) || 0);
+  const end = Math.max(start, Number(params.endTime) || 0);
+  const cutLen = end - start;
+  if (cutLen < 0.04) return project;
+  const ripple = params.ripple !== false;
+
+  const nextClips: TimelineClip[] = [];
+  for (const c of project.clips) {
+    const cStart = c.startTime;
+    const cEnd = c.startTime + c.duration;
+
+    // Completely before cut
+    if (cEnd <= start + 0.01) {
+      nextClips.push(c);
+      continue;
+    }
+    // Completely inside cut -> remove
+    if (cStart >= start - 0.01 && cEnd <= end + 0.01) {
+      continue;
+    }
+    // Completely after cut
+    if (cStart >= end - 0.01) {
+      nextClips.push(
+        ripple ? { ...c, startTime: r3(Math.max(0, cStart - cutLen)) } : c
+      );
+      continue;
+    }
+    // Spans across BOTH start and end -> split into left + right pieces
+    if (cStart < start - 0.02 && cEnd > end + 0.02) {
+      const leftDur = r3(start - cStart);
+      const rightDur = r3(cEnd - end);
+      const rightOffset = r3(c.sourceOffset + (end - cStart) * c.speed);
+      const leftId = c.id;
+      const rightId = uid('clip_cut');
+      if (leftDur >= 0.08) {
+        nextClips.push({ ...c, id: leftId, duration: leftDur });
+      }
+      if (rightDur >= 0.08) {
+        nextClips.push({
+          ...c,
+          id: rightId,
+          startTime: ripple ? r3(start) : r3(end),
+          duration: rightDur,
+          sourceOffset: rightOffset,
+          linkGroupId: c.linkGroupId ? `${c.linkGroupId}_r` : undefined,
+        });
+      }
+      continue;
+    }
+    // Overlaps start only (clip ends inside cut) -> trim tail to start
+    if (cStart < start && cEnd > start && cEnd <= end + 0.02) {
+      const newDur = r3(start - cStart);
+      if (newDur >= 0.08) {
+        nextClips.push({ ...c, duration: newDur });
+      }
+      continue;
+    }
+    // Overlaps end only (clip starts inside cut) -> trim head to end
+    if (cStart >= start - 0.02 && cStart < end && cEnd > end) {
+      const headCut = end - cStart;
+      const newDur = r3(cEnd - end);
+      if (newDur >= 0.08) {
+        nextClips.push({
+          ...c,
+          startTime: ripple ? r3(start) : r3(end),
+          duration: newDur,
+          sourceOffset: r3(c.sourceOffset + headCut * c.speed),
+        });
+      }
+    }
+  }
+
+  const shiftWords = (words: ProjectState['captions']) =>
+    words
+      .filter((w) => w.endTime <= start + 0.02 || w.startTime >= end - 0.02)
+      .map((w) => {
+        if (ripple && w.startTime >= end - 0.02) {
+          return {
+            ...w,
+            startTime: r3(Math.max(0, w.startTime - cutLen)),
+            endTime: r3(Math.max(0.05, w.endTime - cutLen)),
+          };
+        }
+        return w;
+      });
+
+  const nextMarkers = project.markers
+    .filter((m) => m.time < start || m.time >= end)
+    .map((m) =>
+      ripple && m.time >= end
+        ? {
+            ...m,
+            time: r3(Math.max(0, m.time - cutLen)),
+            endTime: m.endTime != null ? r3(Math.max(0, m.endTime - cutLen)) : undefined,
+          }
+        : m
+    );
+
+  const nextFocalTrack = project.cropFrame.focalTrack
+    .filter((kf) => kf.time < start || kf.time >= end)
+    .map((kf) =>
+      ripple && kf.time >= end ? { ...kf, time: r3(Math.max(0, kf.time - cutLen)) } : kf
+    );
+
+  return {
+    ...project,
+    clips: nextClips,
+    captions: shiftWords(project.captions),
+    translatedCaptions: shiftWords(project.translatedCaptions),
+    markers: nextMarkers,
+    cropFrame: {
+      ...project.cropFrame,
+      focalTrack: nextFocalTrack,
+    },
+  };
+}
+
+/**
+ * Keep ONLY [startTime, endTime] across all tracks and shift the kept window to start at 0s.
+ */
+export function applyKeepRange(
+  project: ProjectState,
+  params: { startTime: number; endTime: number }
+): ProjectState {
+  const start = Math.max(0, Number(params.startTime) || 0);
+  const end = Math.max(start, Number(params.endTime) || 0);
+  if (end - start < 0.1) return project;
+
+  const nextClips: TimelineClip[] = [];
+  for (const c of project.clips) {
+    const cStart = c.startTime;
+    const cEnd = c.startTime + c.duration;
+    const interStart = Math.max(cStart, start);
+    const interEnd = Math.min(cEnd, end);
+    if (interEnd - interStart < 0.05) continue;
+    const headTrim = interStart - cStart;
+    nextClips.push({
+      ...c,
+      startTime: r3(interStart - start),
+      duration: r3(interEnd - interStart),
+      sourceOffset: r3(c.sourceOffset + headTrim * c.speed),
+    });
+  }
+
+  const clipWords = (words: ProjectState['captions']) =>
+    words
+      .filter((w) => w.endTime > start && w.startTime < end)
+      .map((w) => ({
+        ...w,
+        startTime: r3(Math.max(0, w.startTime - start)),
+        endTime: r3(Math.min(end - start, Math.max(0.05, w.endTime - start))),
+      }));
+
+  const nextMarkers = project.markers
+    .filter((m) => m.time >= start && m.time <= end)
+    .map((m) => ({
+      ...m,
+      time: r3(m.time - start),
+      endTime: m.endTime != null ? r3(Math.min(end - start, m.endTime - start)) : undefined,
+    }));
+
+  const nextFocalTrack = project.cropFrame.focalTrack
+    .filter((kf) => kf.time >= start && kf.time <= end)
+    .map((kf) => ({ ...kf, time: r3(kf.time - start) }));
+
+  return {
+    ...project,
+    clips: nextClips,
+    captions: clipWords(project.captions),
+    translatedCaptions: clipWords(project.translatedCaptions),
+    markers: nextMarkers,
+    cropFrame: {
+      ...project.cropFrame,
+      focalTrack: nextFocalTrack,
+    },
+    inOut: {
+      inPoint: null,
+      outPoint: null,
+    },
+  };
+}
+
+/**
+ * Detect and remove filler words ("ııı", "eee", "şey", "yani", "um", "uh", etc.) from captions
+ * and ripple-cut their exact intervals from video/audio tracks.
+ */
+export function applyRemoveFillerWords(
+  project: ProjectState,
+  params?: { words?: string[]; ripple?: boolean }
+): { project: ProjectState; removedCount: number; savedSec: number } {
+  const fillerSet = new Set(
+    (params?.words && params.words.length > 0 ? params.words : DEFAULT_FILLER_WORDS).map(
+      normalizeText
+    )
+  );
+  const hits = project.captions.filter((w) => {
+    if (w.cut) return false;
+    const norm = normalizeText(w.text);
+    if (!norm) return false;
+    if (fillerSet.has(norm)) return true;
+    // Catch elongated Turkish/English hesitations like "ııııı", "eeeee", "uuuuu", "mmmm"
+    if (/^(i{2,}|e{2,}|a{2,}|u{2,}|m{2,}|h+m+)$/.test(norm)) return true;
+    return false;
+  });
+
+  if (hits.length === 0) {
+    return { project, removedCount: 0, savedSec: 0 };
+  }
+
+  const merged = mergeRanges(
+    hits.map((w) => ({
+      start: Math.max(0, w.startTime - 0.02),
+      end: w.endTime + 0.02,
+    })),
+    0.06
+  );
+
+  let next = project;
+  let savedSec = 0;
+  // Cut back-to-front so earlier timestamps remain accurate
+  for (let i = merged.length - 1; i >= 0; i--) {
+    const r = merged[i];
+    savedSec += r.end - r.start;
+    next = applyCutRange(next, {
+      startTime: r.start,
+      endTime: r.end,
+      ripple: params?.ripple !== false,
+    });
+  }
+
+  return {
+    project: next,
+    removedCount: hits.length,
+    savedSec: r3(savedSec),
+  };
+}
+
+/**
+ * Search timed transcript sentences/phrases for `query` (typo- and suffix-tolerant) and
+ * either cut them out (default) or keep only those matching complete sentences (`keep: true`).
+ * All cut edges are clamped strictly to silence gaps between words so cuts NEVER slice mid-word.
+ */
+export function applyCutByTranscript(
+  project: ProjectState,
+  params: {
+    query: string;
+    keep?: boolean;
+    paddingSec?: number;
+    /** Optional pre-located semantic time ranges to keep/cut (still snapped to full sentences). */
+    extraRanges?: Array<{ start: number; end: number }>;
+  }
+): { project: ProjectState; matchCount: number; matchedRanges: Array<{ start: number; end: number }> } {
+  const qNorm = normalizeText(params.query || '');
+  const sortedWords = project.captions
+    .filter((w) => !w.cut && w.text.trim().length > 0)
+    .slice()
+    .sort((a, b) => a.startTime - b.startTime);
+
+  if (sortedWords.length === 0 || (!qNorm && !params.extraRanges?.length)) {
+    return { project, matchCount: 0, matchedRanges: [] };
+  }
+  const qTokens = qNorm.split(' ').filter((t) => t.length >= 2);
+
+  // Group words into COMPLETE sentences (break on sentence punctuation or real pause > 0.65s).
+  // Never force-split mid-sentence unless abnormally long (> 34 words) AND at a micro-pause.
+  const sentences: Array<{
+    start: number;
+    end: number;
+    firstWordIdx: number;
+    lastWordIdx: number;
+    text: string;
+    norm: string;
+    words: string[];
+  }> = [];
+  let curStartIdx = 0;
+  let cur: typeof sortedWords = [];
+  const flush = (endIdx: number) => {
+    if (cur.length === 0) return;
+    const text = cur.map((w) => w.text.trim()).join(' ');
+    const norm = normalizeText(text);
+    sentences.push({
+      start: cur[0].startTime,
+      end: cur[cur.length - 1].endTime,
+      firstWordIdx: curStartIdx,
+      lastWordIdx: endIdx,
+      text,
+      norm,
+      words: norm.split(' ').filter(Boolean),
+    });
+    cur = [];
+  };
+  for (let i = 0; i < sortedWords.length; i++) {
+    const w = sortedWords[i];
+    const prev = cur[cur.length - 1];
+    if (prev) {
+      const pause = w.startTime - prev.endTime;
+      const prevSentenceEnd = /[.!?…]$/.test(prev.text.trim());
+      const tooLongAtPause = cur.length >= 34 && pause > 0.25;
+      if (prevSentenceEnd || pause > 0.65 || tooLongAtPause) {
+        flush(i - 1);
+        curStartIdx = i;
+      }
+    } else {
+      curStartIdx = i;
+    }
+    cur.push(w);
+  }
+  flush(sortedWords.length - 1);
+
+  const matchedIndices = new Set<number>();
+  if (qTokens.length > 0) {
+    sentences.forEach((seg, idx) => {
+      if (seg.norm.includes(qNorm)) {
+        matchedIndices.add(idx);
+        return;
+      }
+      // All query tokens match via typo-tolerant / stem-tolerant matching (e.g. "sagrada familla" -> "Sagrada Familia")
+      if (qTokens.every((qt) => seg.words.some((w) => fuzzyTokenMatches(qt, w)))) {
+        matchedIndices.add(idx);
+        return;
+      }
+      // For multi-word queries split across two adjacent sentences, only join when BOTH sentences contribute tokens
+      if (qTokens.length >= 2 && idx + 1 < sentences.length) {
+        const nextSeg = sentences[idx + 1];
+        if (nextSeg.start - seg.end < 1.2) {
+          const curHasAny = qTokens.some((qt) => seg.words.some((w) => fuzzyTokenMatches(qt, w)));
+          const nextHasAny = qTokens.some((qt) => nextSeg.words.some((w) => fuzzyTokenMatches(qt, w)));
+          const nextHasAll = qTokens.every((qt) => nextSeg.words.some((w) => fuzzyTokenMatches(qt, w)));
+          if (curHasAny && nextHasAny && !nextHasAll) {
+            const combinedWords = [...seg.words, ...nextSeg.words];
+            if (qTokens.every((qt) => combinedWords.some((w) => fuzzyTokenMatches(qt, w)))) {
+              matchedIndices.add(idx);
+              matchedIndices.add(idx + 1);
+            }
+          }
+        }
+      }
+    });
+  }
+
+  // Incorporate optional semantic hit windows by selecting every complete sentence overlapping them
+  if (params.extraRanges && params.extraRanges.length > 0) {
+    for (const r of params.extraRanges) {
+      sentences.forEach((seg, idx) => {
+        if (seg.end >= r.start && seg.start <= r.end) {
+          matchedIndices.add(idx);
+        }
+      });
+    }
+  }
+
+  if (matchedIndices.size === 0) {
+    return { project, matchCount: 0, matchedRanges: [] };
+  }
+
+  const orderedMatches = [...matchedIndices].sort((a, b) => a - b).map((idx) => sentences[idx]);
+  const pad = clamp(Number(params.paddingSec ?? 0.18) || 0.18, 0, 1.0);
+
+  // Clamp padding strictly within the silent gaps BEFORE firstWord and AFTER lastWord
+  // so we NEVER intrude into the neighboring spoken word (zero mid-word chops!).
+  const safeRanges = orderedMatches.map((m) => {
+    const prevWord = m.firstWordIdx > 0 ? sortedWords[m.firstWordIdx - 1] : null;
+    const nextWord = m.lastWordIdx + 1 < sortedWords.length ? sortedWords[m.lastWordIdx + 1] : null;
+    const minAllowedStart = prevWord ? prevWord.endTime + 0.02 : 0;
+    const maxAllowedEnd = nextWord ? nextWord.startTime - 0.02 : m.end + pad;
+
+    const paddedStart =
+      minAllowedStart < m.start
+        ? Math.max(minAllowedStart, m.start - Math.min(pad, (m.start - minAllowedStart) * 0.65))
+        : m.start;
+    const paddedEnd =
+      maxAllowedEnd > m.end
+        ? Math.min(maxAllowedEnd, m.end + Math.min(pad, (maxAllowedEnd - m.end) * 0.65))
+        : m.end;
+
+    return { start: r3(Math.max(0, paddedStart)), end: r3(Math.max(paddedStart + 0.1, paddedEnd)) };
+  });
+
+  const ranges = mergeRanges(safeRanges, 0.35);
+
+  if (params.keep) {
+    // Keep only matched complete-sentence ranges: cut everything OUTSIDE the matched ranges
+    const maxEnd = Math.max(
+      ...project.clips.map((c) => c.startTime + c.duration),
+      ...project.captions.map((w) => w.endTime),
+      0
+    );
+    const cuts: Array<{ start: number; end: number }> = [];
+    let cursor = 0;
+    for (const r of ranges) {
+      if (r.start > cursor + 0.05) cuts.push({ start: cursor, end: r.start });
+      cursor = r.end;
+    }
+    if (maxEnd > cursor + 0.05) cuts.push({ start: cursor, end: maxEnd });
+
+    let next = project;
+    for (let i = cuts.length - 1; i >= 0; i--) {
+      next = applyCutRange(next, { startTime: cuts[i].start, endTime: cuts[i].end, ripple: true });
+    }
+    return { project: next, matchCount: orderedMatches.length, matchedRanges: ranges };
+  }
+
+  let next = project;
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    next = applyCutRange(next, { startTime: ranges[i].start, endTime: ranges[i].end, ripple: true });
+  }
+  return { project: next, matchCount: orderedMatches.length, matchedRanges: ranges };
+}
+
+/**
+ * Update visual clip transform (scale, x, y, rotation, opacity, flipH, flipV, or reset).
+ * Supports percentage scales (e.g. 120 -> 1.2) as well as direct multipliers (1.2).
+ */
+export function applySetTransform(
+  project: ProjectState,
+  targetIds: Set<string>,
+  params: {
+    scale?: number;
+    x?: number;
+    y?: number;
+    rotation?: number;
+    opacity?: number;
+    flipH?: boolean;
+    flipV?: boolean;
+    reset?: boolean;
+  }
+): ProjectState {
+  const normalizeScale = (raw?: number): number | undefined => {
+    if (raw === undefined || !Number.isFinite(Number(raw))) return undefined;
+    const n = Number(raw);
+    const mult = n > 5 ? n / 100 : n;
+    return r3(clamp(mult, 0.2, 3.0));
+  };
+  const nextScale = normalizeScale(params.scale);
+
+  return {
+    ...project,
+    clips: project.clips.map((c) => {
+      if (!targetIds.has(c.id)) return c;
+      if (params.reset) {
+        return { ...c, transform: { ...DEFAULT_TRANSFORM, flipH: false, flipV: false } };
+      }
+      return {
+        ...c,
+        transform: {
+          ...c.transform,
+          scale: nextScale ?? c.transform.scale,
+          x: params.x !== undefined && Number.isFinite(Number(params.x)) ? clamp(Number(params.x), -500, 500) : c.transform.x,
+          y: params.y !== undefined && Number.isFinite(Number(params.y)) ? clamp(Number(params.y), -500, 500) : c.transform.y,
+          rotation:
+            params.rotation !== undefined && Number.isFinite(Number(params.rotation))
+              ? clamp(Number(params.rotation), -180, 180)
+              : c.transform.rotation,
+          opacity:
+            params.opacity !== undefined && Number.isFinite(Number(params.opacity))
+              ? clamp(Number(params.opacity) > 1 ? Number(params.opacity) / 100 : Number(params.opacity), 0, 1)
+              : c.transform.opacity,
+          flipH: typeof params.flipH === 'boolean' ? params.flipH : c.transform.flipH,
+          flipV: typeof params.flipV === 'boolean' ? params.flipV : c.transform.flipV,
+        },
+      };
+    }),
+  };
+}
+
+/**
+ * Add smooth camera zoom punch-in / Ken Burns keyframes into `project.cropFrame.focalTrack`.
+ */
+export function applyAddZoomPunch(
+  project: ProjectState,
+  params: {
+    startTime?: number;
+    endTime?: number;
+    durationSec?: number;
+    targetScale?: number;
+    zoomStyle?: 'punch_in' | 'ken_burns_in' | 'ken_burns_out' | 'pulse';
+    playheadSec?: number;
+  }
+): ProjectState {
+  const maxDur = Math.max(
+    1,
+    project.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0)
+  );
+  const start = clamp(Number(params.startTime ?? params.playheadSec ?? 0) || 0, 0, Math.max(0, maxDur - 0.5));
+  const rawEnd =
+    params.endTime !== undefined && Number.isFinite(Number(params.endTime))
+      ? Number(params.endTime)
+      : start + (Number(params.durationSec) > 0 ? Number(params.durationSec) : 4);
+  const end = clamp(Math.max(start + 0.6, rawEnd), start + 0.6, maxDur);
+  const rawScale = Number(params.targetScale ?? 1.18);
+  const peakZoom = clamp(rawScale > 5 ? rawScale / 100 : rawScale, 1.04, 2.4);
+  const baseZoom = clamp(project.cropFrame.zoom || 1, 0.7, 2.0);
+  const style = params.zoomStyle || 'punch_in';
+
+  const makeKf = (time: number, zoom: number, label: string): CameraTrackKeyframe => ({
+    id: uid('kf_zoom'),
+    time: r3(time),
+    focalX: project.cropFrame.focalX || 0,
+    focalY: project.cropFrame.focalY || 0,
+    zoom: r3(zoom),
+    activeSpeakerId: null,
+    faces: [],
+    transitionType: 'smooth',
+    isUserEdited: true,
+    label,
+  });
+
+  const added: CameraTrackKeyframe[] = [];
+  const span = end - start;
+  const ramp = Math.min(0.45, span * 0.25);
+
+  if (style === 'ken_burns_in') {
+    added.push(makeKf(start, baseZoom, 'Ken Burns In'));
+    added.push(makeKf(end, peakZoom, 'Ken Burns Peak'));
+  } else if (style === 'ken_burns_out') {
+    added.push(makeKf(start, peakZoom, 'Ken Burns Out'));
+    added.push(makeKf(end, baseZoom, 'Ken Burns End'));
+  } else if (style === 'pulse') {
+    const mid = start + span / 2;
+    added.push(makeKf(start, baseZoom, 'Pulse Start'));
+    added.push(makeKf(mid, peakZoom, 'Pulse Peak'));
+    added.push(makeKf(end, baseZoom, 'Pulse End'));
+  } else {
+    // punch_in: ramp in -> hold -> ramp out
+    added.push(makeKf(start, baseZoom, 'Punch In'));
+    added.push(makeKf(start + ramp, peakZoom, 'Punch Hold'));
+    if (end - ramp > start + ramp + 0.15) {
+      added.push(makeKf(end - ramp, peakZoom, 'Punch Hold End'));
+    }
+    added.push(makeKf(end, baseZoom, 'Punch Out'));
+  }
+
+  const kept = project.cropFrame.focalTrack.filter((kf) => kf.time < start - 0.05 || kf.time > end + 0.05);
+  const merged = [...kept, ...added].sort((a, b) => a.time - b.time);
+
+  return {
+    ...project,
+    cropFrame: {
+      ...project.cropFrame,
+      focalTrack: merged,
+    },
+  };
+}
+
+/**
+ * Auto-duck background music clips on A2/A3 (or specified audio track) whenever dialogue
+ * is active (from transcript captions or V1 video speech tracks), splitting music cleanly
+ * into ducked vs full-volume segments with smooth audio fades.
+ */
+export function applyAutoDuckMusic(
+  project: ProjectState,
+  params?: { duckLevel?: number; trackId?: string }
+): { project: ProjectState; duckedCount: number } {
+  const duckVol = clamp(
+    Number(params?.duckLevel ?? 0.22) > 2
+      ? Number(params?.duckLevel) / 100
+      : Number(params?.duckLevel ?? 0.22),
+    0.05,
+    0.85
+  );
+
+  // Target background audio clips: prefer specified trackId, else A2/A3, else unlinked audio clips
+  const musicClips = project.clips.filter((c) => {
+    if (c.type !== 'audio') return false;
+    if (params?.trackId) return c.trackId === params.trackId;
+    return c.trackId !== 'A1' || !c.linkGroupId;
+  });
+
+  if (musicClips.length === 0) {
+    return { project, duckedCount: 0 };
+  }
+
+  // Build speech windows from captions (primary), falling back to V1 video intervals
+  let speechWindows = mergeRanges(
+    project.captions
+      .filter((w) => !w.cut && w.text.trim())
+      .map((w) => ({ start: Math.max(0, w.startTime - 0.2), end: w.endTime + 0.35 })),
+    0.6
+  );
+
+  if (speechWindows.length === 0) {
+    speechWindows = mergeRanges(
+      project.clips
+        .filter((c) => c.type === 'video' && c.trackId === 'V1' && !c.audioMuted)
+        .map((c) => ({ start: c.startTime, end: c.startTime + c.duration })),
+      0.3
+    );
+  }
+
+  if (speechWindows.length === 0) {
+    return { project, duckedCount: 0 };
+  }
+
+  const musicIds = new Set(musicClips.map((c) => c.id));
+  const nextClips: TimelineClip[] = [];
+  let duckedCount = 0;
+
+  for (const c of project.clips) {
+    if (!musicIds.has(c.id)) {
+      nextClips.push(c);
+      continue;
+    }
+
+    const cStart = c.startTime;
+    const cEnd = c.startTime + c.duration;
+    const baseVol = c.volume > duckVol ? c.volume : 1;
+
+    // Intersect speechWindows with [cStart, cEnd]
+    const overlaps = speechWindows
+      .map((w) => ({ start: Math.max(cStart, w.start), end: Math.min(cEnd, w.end) }))
+      .filter((w) => w.end - w.start >= 0.25);
+
+    if (overlaps.length === 0) {
+      nextClips.push(c);
+      continue;
+    }
+
+    // Build contiguous pieces alternating normal and ducked
+    let cursor = cStart;
+    let partIdx = 0;
+    const pushPart = (pStart: number, pEnd: number, ducked: boolean) => {
+      const dur = r3(pEnd - pStart);
+      if (dur < 0.15) return;
+      nextClips.push({
+        ...c,
+        id: partIdx === 0 ? c.id : uid('clip_duck'),
+        startTime: r3(pStart),
+        duration: dur,
+        sourceOffset: r3(c.sourceOffset + (pStart - cStart) * c.speed),
+        volume: ducked ? r3(duckVol) : r3(baseVol),
+        audioFadeIn: partIdx === 0 ? c.audioFadeIn : Math.min(0.35, dur * 0.3),
+        audioFadeOut: Math.min(0.35, dur * 0.3),
+      });
+      partIdx++;
+      if (ducked) duckedCount++;
+    };
+
+    for (const ov of overlaps) {
+      if (ov.start > cursor + 0.2) {
+        pushPart(cursor, ov.start, false);
+      }
+      pushPart(ov.start, ov.end, true);
+      cursor = ov.end;
+    }
+    if (cEnd > cursor + 0.2) {
+      pushPart(cursor, cEnd, false);
+    }
+  }
+
+  return { project: { ...project, clips: nextClips }, duckedCount };
+}
+
+/**
+ * Set audio fade-in / fade-out durations on target clips and any linked audio companions.
+ */
+export function applySetAudioFade(
+  project: ProjectState,
+  targetIds: Set<string>,
+  params: { fadeInSec?: number; fadeOutSec?: number }
+): ProjectState {
+  const expanded = new Set<string>(targetIds);
+  for (const c of project.clips) {
+    if (targetIds.has(c.id) && c.linkGroupId) {
+      for (const peer of project.clips) {
+        if (peer.linkGroupId === c.linkGroupId) expanded.add(peer.id);
+      }
+    }
+  }
+
+  return {
+    ...project,
+    clips: project.clips.map((c) => {
+      if (!expanded.has(c.id)) return c;
+      const maxFade = Math.max(0.1, c.duration * 0.45);
+      return {
+        ...c,
+        audioFadeIn:
+          params.fadeInSec !== undefined && Number.isFinite(Number(params.fadeInSec))
+            ? r3(clamp(Number(params.fadeInSec), 0, maxFade))
+            : c.audioFadeIn,
+        audioFadeOut:
+          params.fadeOutSec !== undefined && Number.isFinite(Number(params.fadeOutSec))
+            ? r3(clamp(Number(params.fadeOutSec), 0, maxFade))
+            : c.audioFadeOut,
+      };
+    }),
+  };
+}
+
+/**
+ * Apply Studio Sound / Speech Enhancement preset (broadcast loudness + clean vocal gain + micro de-click).
+ */
+export function applyEnhanceSpeech(
+  project: ProjectState,
+  targetIds: Set<string>,
+  params?: { enabled?: boolean; preset?: 'studio' | 'podcast' | 'broadcast' | 'off' }
+): ProjectState {
+  const preset = params?.enabled === false ? 'off' : params?.preset ?? 'studio';
+  const expanded = new Set<string>(targetIds);
+  for (const c of project.clips) {
+    if (targetIds.has(c.id) && c.linkGroupId) {
+      for (const peer of project.clips) {
+        if (peer.linkGroupId === c.linkGroupId) expanded.add(peer.id);
+      }
+    }
+  }
+
+  const targetLufs = preset === 'broadcast' ? -23 : preset === 'podcast' ? -16 : -14;
+  const volBoost = preset === 'off' ? 1 : preset === 'podcast' ? 1.18 : 1.12;
+
+  return {
+    ...project,
+    targetLufs: preset === 'off' ? project.targetLufs : targetLufs,
+    clips: project.clips.map((c) => {
+      if (!expanded.has(c.id)) return c;
+      if (c.type !== 'video' && c.type !== 'audio') return c;
+      return {
+        ...c,
+        speechEnhance: preset,
+        volume: preset === 'off' ? 1 : r3(clamp(Math.max(c.volume, volBoost), 0.5, 1.8)),
+        audioFadeIn: preset === 'off' ? c.audioFadeIn : Math.max(c.audioFadeIn, 0.04),
+        audioFadeOut: preset === 'off' ? c.audioFadeOut : Math.max(c.audioFadeOut, 0.04),
+      };
+    }),
+  };
+}
+
+/**
+ * Add an existing MediaAsset from the library onto the timeline (V2 B-roll, A2 music, or V1).
+ */
+export function applyAddMediaToTimeline(
+  project: ProjectState,
+  assets: MediaAsset[],
+  params: {
+    assetId?: string;
+    assetName?: string;
+    trackId?: string;
+    startTime?: number;
+    durationSec?: number;
+    asBroll?: boolean;
+    playheadSec?: number;
+  }
+): { project: ProjectState; addedAssetName?: string } {
+  const mediaAssets = assets.filter((a) => a.type !== 'subtitle');
+  if (mediaAssets.length === 0) return { project };
+
+  let chosen: MediaAsset | undefined;
+  if (params.assetId) {
+    chosen = mediaAssets.find((a) => a.id === params.assetId);
+  }
+  if (!chosen && params.assetName) {
+    const q = normalizeText(params.assetName);
+    chosen =
+      mediaAssets.find((a) => normalizeText(a.name).includes(q)) ??
+      mediaAssets.find((a) => q.includes(normalizeText(a.name))) ??
+      (/(muzik|music|ses|audio|bgm|sarki)/.test(q)
+        ? mediaAssets.find((a) => a.type === 'audio')
+        : /(foto|gorsel|image|resim|logo)/.test(q)
+          ? mediaAssets.find((a) => a.type === 'image')
+          : mediaAssets.find((a) => a.type === 'video' || a.type === 'image'));
+  }
+  if (!chosen) {
+    // Prefer an asset not already on the timeline if inserting B-roll or audio
+    const usedIds = new Set(project.clips.map((c) => c.assetId));
+    if (params.asBroll) {
+      chosen =
+        mediaAssets.find((a) => (a.type === 'video' || a.type === 'image') && !usedIds.has(a.id)) ??
+        mediaAssets.find((a) => a.type === 'video' || a.type === 'image');
+    } else if (params.trackId?.startsWith('A')) {
+      chosen = mediaAssets.find((a) => a.type === 'audio') ?? mediaAssets[0];
+    } else {
+      chosen = mediaAssets.find((a) => !usedIds.has(a.id)) ?? mediaAssets[0];
+    }
+  }
+  if (!chosen) return { project };
+
+  const isAudio = chosen.type === 'audio';
+  let desiredTrackId =
+    params.trackId && project.tracks.some((t) => t.id === params.trackId)
+      ? params.trackId
+      : isAudio
+        ? 'A2'
+        : params.asBroll
+          ? 'V2'
+          : 'V1';
+
+  const tracks = [...project.tracks];
+  if (!tracks.some((t) => t.id === desiredTrackId)) {
+    tracks.push({
+      id: desiredTrackId,
+      name: isAudio ? 'Audio 2' : 'Overlay V2',
+      type: isAudio ? 'audio' : 'video',
+      muted: false,
+      solo: false,
+      locked: false,
+      volume: 1,
+      pan: 0,
+    });
+  }
+
+  const existingEndOnTrack = project.clips
+    .filter((c) => c.trackId === desiredTrackId)
+    .reduce((m, c) => Math.max(m, c.startTime + c.duration), 0);
+
+  const startTime =
+    params.startTime !== undefined && Number.isFinite(Number(params.startTime))
+      ? Math.max(0, Number(params.startTime))
+      : params.asBroll
+        ? Math.max(0, Number(params.playheadSec ?? 0))
+        : existingEndOnTrack;
+
+  const naturalDur = chosen.type === 'image' ? 5 : Math.max(1, chosen.duration || 8);
+  const duration =
+    params.durationSec !== undefined && Number(params.durationSec) > 0.2
+      ? Math.min(chosen.type === 'image' ? 60 : naturalDur, Number(params.durationSec))
+      : params.asBroll && chosen.type === 'video'
+        ? Math.min(naturalDur, 6)
+        : naturalDur;
+
+  const newClip: TimelineClip = {
+    id: uid('clip_add'),
+    assetId: chosen.id,
+    trackId: desiredTrackId,
+    name: chosen.name,
+    type: chosen.type === 'audio' ? 'audio' : chosen.type === 'image' ? 'image' : 'video',
+    startTime: r3(startTime),
+    duration: r3(duration),
+    sourceOffset: 0,
+    sourceDuration: naturalDur,
+    color: { ...DEFAULT_COLOR_GRADE },
+    speed: 1,
+    speedRamp: 'constant',
+    audioMuted: params.asBroll ? true : false,
+    transform: { ...DEFAULT_TRANSFORM },
+    transitionIn: params.asBroll ? 'cross_dissolve' : 'none',
+    transitionOut: params.asBroll ? 'cross_dissolve' : 'none',
+    transitionDuration: params.asBroll ? 0.35 : 0.55,
+    fadeIn: 0,
+    fadeOut: 0,
+    volume: isAudio ? 0.45 : 1,
+    audioFadeIn: isAudio ? 0.5 : 0,
+    audioFadeOut: isAudio ? 0.8 : 0,
+  };
+
+  return {
+    project: {
+      ...project,
+      tracks,
+      clips: [...project.clips, newClip],
+    },
+    addedAssetName: chosen.name,
+  };
+}
+
+/**
+ * Apply a transition uniformly to every clip boundary on a track (default V1).
+ */
+export function applyTransitionAll(
+  project: ProjectState,
+  params: { transition?: TransitionType; durationSec?: number; trackId?: string }
+): { project: ProjectState; updatedCount: number } {
+  const trackId = params.trackId || 'V1';
+  const transition: TransitionType = params.transition || 'cross_dissolve';
+  const dur = clamp(Number(params.durationSec ?? 0.4) || 0.4, 0.15, 2.5);
+
+  const trackClips = project.clips
+    .filter((c) => c.trackId === trackId)
+    .sort((a, b) => a.startTime - b.startTime);
+
+  if (trackClips.length === 0) return { project, updatedCount: 0 };
+
+  const orderMap = new Map<string, number>();
+  trackClips.forEach((c, idx) => orderMap.set(c.id, idx));
+
+  const clips = project.clips.map((c) => {
+    const idx = orderMap.get(c.id);
+    if (idx === undefined) return c;
+    const isFirst = idx === 0;
+    const isLast = idx === trackClips.length - 1;
+    return {
+      ...c,
+      transitionIn: isFirst && trackClips.length > 1 ? c.transitionIn : transition,
+      transitionOut: isLast && trackClips.length > 1 ? c.transitionOut : transition,
+      transitionDuration: r3(dur),
+    };
+  });
+
+  return { project: { ...project, clips }, updatedCount: trackClips.length };
+}
+
+/**
+ * Split V1 clips (and linked A1 clips) at regular intervals (e.g. every 15s) or at scene cut timestamps.
+ */
+export function applySplitByInterval(
+  project: ProjectState,
+  scenes: VideoSceneAnalysis[],
+  params: { intervalSec?: number; byScenes?: boolean }
+): { project: ProjectState; cutCount: number } {
+  const maxEnd = project.clips
+    .filter((c) => c.trackId === 'V1')
+    .reduce((m, c) => Math.max(m, c.startTime + c.duration), 0);
+  if (maxEnd < 1) return { project, cutCount: 0 };
+
+  let cutTimes: number[] = [];
+  if (params.byScenes) {
+    const fromMarkers = project.markers
+      .filter((m) => m.kind === 'scene_cut' || m.kind === 'highlight')
+      .map((m) => m.time);
+    const fromScenes = scenes
+      .map((s) => s.highlightTimeSec)
+      .filter((t) => Number.isFinite(t) && t > 0.5 && t < maxEnd - 0.5);
+    cutTimes = [...fromMarkers, ...fromScenes];
+    // Deduplicate within 0.5s
+    cutTimes = cutTimes
+      .sort((a, b) => a - b)
+      .filter((t, i, arr) => i === 0 || t - arr[i - 1] > 0.5);
+  }
+
+  if (cutTimes.length === 0) {
+    const step = clamp(Number(params.intervalSec ?? 15) || 15, 1, 300);
+    for (let t = step; t < maxEnd - 0.35; t += step) {
+      cutTimes.push(r3(t));
+    }
+  }
+
+  if (cutTimes.length === 0) return { project, cutCount: 0 };
+
+  let clips = [...project.clips];
+  let cutCount = 0;
+
+  for (const t of cutTimes) {
+    const nextList: TimelineClip[] = [];
+    for (const c of clips) {
+      const isMainOrLinked = c.trackId === 'V1' || (c.trackId === 'A1' && Boolean(c.linkGroupId));
+      if (isMainOrLinked && t > c.startTime + 0.25 && t < c.startTime + c.duration - 0.25) {
+        const leftDur = r3(t - c.startTime);
+        const rightDur = r3(c.duration - leftDur);
+        const suffix = `_${Math.round(t * 100)}`;
+        nextList.push({ ...c, duration: leftDur });
+        nextList.push({
+          ...c,
+          id: uid('clip_split'),
+          startTime: r3(t),
+          duration: rightDur,
+          sourceOffset: r3(c.sourceOffset + leftDur * c.speed),
+          linkGroupId: c.linkGroupId ? `${c.linkGroupId}${suffix}` : undefined,
+        });
+        if (c.trackId === 'V1') cutCount++;
+      } else {
+        nextList.push(c);
+      }
+    }
+    clips = nextList;
+  }
+
+  return { project: { ...project, clips }, cutCount };
+}
+
+/**
+ * Reorder clips on a track (e.g. move clip #2 to position #1) and reflow startTime sequentially.
+ * Keeps linked A1 clips aligned with their parent V1 clips.
+ */
+export function applyReorderClip(
+  project: ProjectState,
+  params: { clipId?: string; fromIndex?: number; toIndex: number; trackId?: string }
+): { project: ProjectState; moved: boolean } {
+  const trackId = params.trackId || 'V1';
+  const trackClips = project.clips
+    .filter((c) => c.trackId === trackId)
+    .sort((a, b) => a.startTime - b.startTime);
+
+  if (trackClips.length < 2) return { project, moved: false };
+
+  let srcIdx = -1;
+  if (params.clipId) {
+    srcIdx = trackClips.findIndex((c) => c.id === params.clipId);
+  }
+  if (srcIdx === -1 && params.fromIndex !== undefined && Number.isFinite(Number(params.fromIndex))) {
+    // Support 1-based user indexing ("2. klibi başa al" -> fromIndex=2, toIndex=1)
+    const rawFrom = Math.round(Number(params.fromIndex));
+    srcIdx = rawFrom >= 1 ? rawFrom - 1 : rawFrom;
+  }
+  if (srcIdx < 0 || srcIdx >= trackClips.length) return { project, moved: false };
+
+  const rawTo = Math.round(Number(params.toIndex));
+  const dstIdx = clamp(rawTo >= 1 ? rawTo - 1 : rawTo, 0, trackClips.length - 1);
+  if (srcIdx === dstIdx) return { project, moved: false };
+
+  const reordered = [...trackClips];
+  const [movedClip] = reordered.splice(srcIdx, 1);
+  reordered.splice(dstIdx, 0, movedClip);
+
+  let cursor = 0;
+  const newStarts = new Map<string, number>();
+  const linkGroupStarts = new Map<string, number>();
+  for (const c of reordered) {
+    newStarts.set(c.id, r3(cursor));
+    if (c.linkGroupId) linkGroupStarts.set(c.linkGroupId, r3(cursor));
+    cursor += c.duration;
+  }
+
+  const clips = project.clips.map((c) => {
+    if (newStarts.has(c.id)) {
+      return { ...c, startTime: newStarts.get(c.id)! };
+    }
+    if (c.linkGroupId && linkGroupStarts.has(c.linkGroupId)) {
+      return { ...c, startTime: linkGroupStarts.get(c.linkGroupId)! };
+    }
+    return c;
+  });
+
+  return { project: { ...project, clips }, moved: true };
+}
+
+/**
+ * Generate YouTube-style chapter markers across the timeline from transcript segments,
+ * scene analyses, or V1 clip boundaries.
+ */
+export function applyGenerateChapters(
+  project: ProjectState,
+  scenes: VideoSceneAnalysis[],
+  params: { maxChapters?: number; lang: Language }
+): { project: ProjectState; chapterCount: number } {
+  const maxChapters = clamp(Math.round(Number(params.maxChapters ?? 6) || 6), 2, 12);
+  const maxDur = Math.max(
+    project.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0),
+    project.captions.reduce((m, w) => Math.max(m, w.endTime), 0)
+  );
+  if (maxDur < 3) return { project, chapterCount: 0 };
+
+  const chapters: Array<{ time: number; label: string }> = [];
+  const activeWords = project.captions.filter((w) => !w.cut && w.text.trim());
+
+  if (activeWords.length >= 6) {
+    const segDur = maxDur / maxChapters;
+    for (let i = 0; i < maxChapters; i++) {
+      const targetT = i * segDur;
+      const winWords = activeWords.filter(
+        (w) => w.startTime >= targetT && w.startTime < (i + 1) * segDur
+      );
+      if (winWords.length === 0) continue;
+      const startTime = i === 0 ? 0 : r3(winWords[0].startTime);
+      const snippet = winWords
+        .slice(0, 5)
+        .map((w) => w.text.replace(/[.,!?;:]+$/g, ''))
+        .join(' ')
+        .trim();
+      const label =
+        i === 0
+          ? params.lang === 'tr'
+            ? `Giriş: ${snippet}`
+            : `Intro: ${snippet}`
+          : snippet.charAt(0).toUpperCase() + snippet.slice(1);
+      chapters.push({ time: startTime, label: label.slice(0, 42) });
+    }
+  } else if (scenes.length > 0) {
+    scenes.slice(0, maxChapters).forEach((s, idx) => {
+      chapters.push({
+        time: idx === 0 ? 0 : r3(s.highlightTimeSec),
+        label: (s.summary || s.tags?.[0] || `${params.lang === 'tr' ? 'Bölüm' : 'Chapter'} ${idx + 1}`).slice(0, 42),
+      });
+    });
+  } else {
+    const v1 = project.clips
+      .filter((c) => c.trackId === 'V1')
+      .sort((a, b) => a.startTime - b.startTime);
+    if (v1.length >= 2) {
+      v1.slice(0, maxChapters).forEach((c, idx) => {
+        chapters.push({
+          time: r3(c.startTime),
+          label: `${params.lang === 'tr' ? 'Bölüm' : 'Chapter'} ${idx + 1} · ${c.name.slice(0, 24)}`,
+        });
+      });
+    } else {
+      const count = Math.min(maxChapters, Math.max(2, Math.floor(maxDur / 15)));
+      for (let i = 0; i < count; i++) {
+        chapters.push({
+          time: r3((maxDur / count) * i),
+          label:
+            i === 0
+              ? params.lang === 'tr'
+                ? 'Giriş'
+                : 'Intro'
+              : `${params.lang === 'tr' ? 'Bölüm' : 'Chapter'} ${i + 1}`,
+        });
+      }
+    }
+  }
+
+  if (chapters.length === 0) return { project, chapterCount: 0 };
+
+  const existingNonChapters = project.markers.filter((m) => m.kind !== 'chapter');
+  const newMarkers: TimelineMarker[] = chapters.map((ch) => ({
+    id: uid('mk_chap'),
+    time: ch.time,
+    label: ch.label,
+    color: '#38BDF8',
+    kind: 'chapter',
+  }));
+
+  return {
+    project: {
+      ...project,
+      markers: [...existingNonChapters, ...newMarkers].sort((a, b) => a.time - b.time),
+    },
+    chapterCount: newMarkers.length,
+  };
+}
+
+/**
+ * Add a broadcast-styled Lower Third card (Speaker Name + Role/Title) on the overlay track.
+ */
+export function applyAddLowerThird(
+  project: ProjectState,
+  params: {
+    name?: string;
+    role?: string;
+    timeSec?: number;
+    durationSec?: number;
+    accentColor?: string;
+    position?: 'bottom_left' | 'bottom_right' | 'bottom_center';
+    playheadSec?: number;
+  }
+): ProjectState {
+  const headline = (params.name || 'Konuşmacı').trim();
+  const subtext = params.role?.trim() || undefined;
+  const startTime = Math.max(0, Number(params.timeSec ?? params.playheadSec ?? 0) || 0);
+  const duration = clamp(Number(params.durationSec ?? 5) || 5, 1, 30);
+  const pos = params.position || 'bottom_left';
+  const offsetX = pos === 'bottom_left' ? -240 : pos === 'bottom_right' ? 240 : 0;
+  const align: 'left' | 'center' | 'right' =
+    pos === 'bottom_left' ? 'left' : pos === 'bottom_right' ? 'right' : 'center';
+
+  const tracks = [...project.tracks];
+  let overlayTrack = tracks.find((t) => t.type === 'video' && t.id !== 'V1')?.id;
+  if (!overlayTrack) {
+    overlayTrack = 'V2';
+    tracks.push({
+      id: 'V2',
+      name: 'Overlay V2',
+      type: 'video',
+      muted: false,
+      solo: false,
+      locked: false,
+      volume: 1,
+      pan: 0,
+    });
+  }
+
+  const clip: TimelineClip = {
+    id: uid('clip_l3'),
+    assetId: '',
+    trackId: overlayTrack,
+    name: `Lower Third: ${headline.slice(0, 22)}`,
+    type: 'text',
+    startTime: r3(startTime),
+    duration: r3(duration),
+    sourceOffset: 0,
+    sourceDuration: duration,
+    color: { ...DEFAULT_COLOR_GRADE },
+    speed: 1,
+    speedRamp: 'constant',
+    transform: {
+      ...DEFAULT_TRANSFORM,
+      x: offsetX,
+      y: 260,
+      opacity: 1,
+    },
+    transitionIn: 'slide_right',
+    transitionOut: 'cross_dissolve',
+    transitionDuration: 0.35,
+    fadeIn: 0.25,
+    fadeOut: 0.35,
+    volume: 1,
+    audioFadeIn: 0,
+    audioFadeOut: 0,
+    textConfig: {
+      content: headline,
+      subtext,
+      fontFamily: 'Inter',
+      fontSize: 44,
+      fontWeight: 800,
+      color: '#FFFFFF',
+      bgColor: params.accentColor || 'rgba(15, 23, 42, 0.84)',
+      align,
+    },
+  };
+
+  return {
+    ...project,
+    tracks,
+    clips: [...project.clips, clip],
+  };
+}

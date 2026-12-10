@@ -44,8 +44,11 @@ import { OllamaModelPicker } from './OllamaModelPicker';
 import {
   checkOllamaHealth,
   diagnoseOllamaConnection,
+  normalizeOllamaBaseUrl,
   OllamaDiagnosticReport,
   OllamaHealthStatus,
+  OllamaPortProbeResult,
+  probeOllamaServerPort,
   subscribeTauriOllamaHealth,
 } from '../engine/ollamaClient';
 import {
@@ -319,6 +322,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [ollamaDiagReport, setOllamaDiagReport] = useState<OllamaDiagnosticReport | null>(null);
   const [ollamaHealth, setOllamaHealth] = useState<OllamaHealthStatus | null>(null);
   const [isCheckingOllamaHealth, setIsCheckingOllamaHealth] = useState(false);
+  const [isProbingOllamaPort, setIsProbingOllamaPort] = useState(false);
+  const [ollamaPortProbe, setOllamaPortProbe] = useState<OllamaPortProbeResult | null>(null);
 
   const handleCheckOllamaHealth = useCallback(async () => {
     setIsCheckingOllamaHealth(true);
@@ -329,6 +334,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setIsCheckingOllamaHealth(false);
     }
   }, [settings.ollamaBaseUrl]);
+
+  const handleProbeOllamaPort = useCallback(async (overrideUrl?: string) => {
+    const targetUrl = overrideUrl ?? settings.ollamaBaseUrl;
+    const normalized = normalizeOllamaBaseUrl(targetUrl);
+    if (normalized !== settings.ollamaBaseUrl) {
+      onUpdateSettings({ ollamaBaseUrl: normalized });
+    }
+    setIsProbingOllamaPort(true);
+    try {
+      const result = await probeOllamaServerPort(normalized);
+      setOllamaPortProbe(result);
+      if (result.ollamaRunning) {
+        onRefreshOllamaModels();
+      }
+    } finally {
+      setIsProbingOllamaPort(false);
+    }
+  }, [settings.ollamaBaseUrl, onUpdateSettings, onRefreshOllamaModels]);
 
   const handleRunOllamaDiagnostics = useCallback(async () => {
     setIsDiagnosingOllama(true);
@@ -1140,15 +1163,17 @@ curl -X POST http://localhost:3000/api/mcp/timeline/command \\
               </div>
 
               {downloadingId && (
-                <div className="bg-cc-subtle border border-[#E5A93C]/50 rounded-md p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-cc-text font-medium truncate">{downloadStatus}</span>
-                    <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">{downloadProgress}%</span>
+                <div className="bg-cc-subtle border border-[#E5A93C]/50 rounded-md p-3 space-y-1.5 w-full max-w-full overflow-hidden">
+                  <div className="flex items-center justify-between gap-2 text-xs min-w-0">
+                    <span className="text-cc-text font-medium truncate min-w-0 flex-1">{downloadStatus}</span>
+                    <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400 shrink-0">
+                      {Math.min(100, Math.max(0, Math.round(downloadProgress)))}%
+                    </span>
                   </div>
-                  <div className="h-1.5 bg-cc-canvas rounded-full overflow-hidden">
+                  <div className="h-1.5 w-full bg-cc-canvas rounded-full overflow-hidden">
                     <div
                       className="h-full bg-[#E5A93C] transition-all duration-150"
-                      style={{ width: `${downloadProgress}%` }}
+                      style={{ width: `${Math.min(100, Math.max(2, downloadProgress))}%` }}
                     />
                   </div>
                 </div>
@@ -2014,31 +2039,114 @@ curl -X POST http://localhost:3000/api/mcp/timeline/command \\
                     </div>
                   )}
 
-                  {/* Endpoint URL Input */}
-                  <div className="space-y-1">
+                  {/* Endpoint URL / Remote Server IP:Port Input + Port Prober */}
+                  <div className="space-y-1.5">
                     <label className="text-[11px] text-cc-muted block">
                       {lang === 'tr'
-                        ? 'Ollama Sunucu Adresi (Yerel PC veya Cloudflare/ngrok HTTPS Tünel URL)'
-                        : 'Ollama Endpoint URL (Local PC or Cloudflare/ngrok HTTPS Tunnel)'}
+                        ? 'Ollama Sunucu Adresi (Yerel PC, Sunucu IP:Port örn. 192.168.1.50:11434 veya HTTPS Tünel)'
+                        : 'Ollama Endpoint (Local PC, Server IP:Port e.g. 192.168.1.50:11434, or HTTPS Tunnel)'}
                     </label>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <input
                         type="text"
                         value={settings.ollamaBaseUrl}
-                        onChange={(e) => onUpdateSettings({ ollamaBaseUrl: e.target.value })}
-                        placeholder="http://127.0.0.1:11434"
-                        className="flex-1 bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded px-2.5 py-1.5 text-xs font-mono text-cc-text focus:outline-none"
+                        onChange={(e) => {
+                          setOllamaPortProbe(null);
+                          onUpdateSettings({ ollamaBaseUrl: e.target.value });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleProbeOllamaPort();
+                          }
+                        }}
+                        placeholder="http://127.0.0.1:11434 veya 192.168.1.50:11434"
+                        className="flex-1 min-w-[200px] bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded px-2.5 py-1.5 text-xs font-mono text-cc-text focus:outline-none"
                       />
                       <button
                         type="button"
-                        onClick={() =>
-                          onUpdateSettings({ ollamaBaseUrl: 'http://127.0.0.1:11434' })
-                        }
-                        className="px-2.5 py-1.5 text-[11px] bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-muted hover:text-cc-text rounded whitespace-nowrap"
+                        disabled={isProbingOllamaPort}
+                        onClick={() => void handleProbeOllamaPort()}
+                        className="px-2.5 py-1.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded whitespace-nowrap flex items-center gap-1.5 transition-colors"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isProbingOllamaPort ? 'animate-spin' : ''}`} />
+                        {isProbingOllamaPort
+                          ? lang === 'tr'
+                            ? 'Yoklanıyor...'
+                            : 'Probing...'
+                          : lang === 'tr'
+                            ? 'Portu Yokla'
+                            : 'Probe Port'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleProbeOllamaPort('http://127.0.0.1:11434')}
+                        className="px-2 py-1.5 text-[11px] bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-muted hover:text-cc-text rounded whitespace-nowrap"
                       >
                         127.0.0.1
                       </button>
+                      {typeof window !== 'undefined' &&
+                        window.location.hostname &&
+                        window.location.hostname !== 'localhost' &&
+                        window.location.hostname !== '127.0.0.1' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleProbeOllamaPort(`http://${window.location.hostname}:11434`)
+                            }
+                            title={`http://${window.location.hostname}:11434`}
+                            className="px-2 py-1.5 text-[11px] bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-cc-muted hover:text-cc-text rounded whitespace-nowrap"
+                          >
+                            {lang === 'tr' ? 'Bu Sunucu' : 'This Host'}
+                          </button>
+                        )}
                     </div>
+
+                    {ollamaPortProbe && (
+                      <div
+                        className={`rounded border px-2.5 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                          ollamaPortProbe.ollamaRunning
+                            ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                            : ollamaPortProbe.tcpOpen
+                              ? 'bg-amber-500/10 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                              : 'bg-rose-500/10 border-rose-500/40 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="font-semibold flex items-center gap-1.5">
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${
+                                ollamaPortProbe.ollamaRunning
+                                  ? 'bg-emerald-500'
+                                  : ollamaPortProbe.tcpOpen
+                                    ? 'bg-amber-500'
+                                    : 'bg-rose-500'
+                              }`}
+                            />
+                            <span className="truncate">
+                              {ollamaPortProbe.ollamaRunning
+                                ? lang === 'tr'
+                                  ? `Bağlandı: ${ollamaPortProbe.host}:${ollamaPortProbe.port} · ${ollamaPortProbe.installedCount} model bulundu`
+                                  : `Connected: ${ollamaPortProbe.host}:${ollamaPortProbe.port} · ${ollamaPortProbe.installedCount} models`
+                                : ollamaPortProbe.tcpOpen
+                                  ? lang === 'tr'
+                                    ? `TCP portu açık (${ollamaPortProbe.host}:${ollamaPortProbe.port}) ama Ollama API yanıt vermedi`
+                                    : `TCP port open (${ollamaPortProbe.host}:${ollamaPortProbe.port}) but Ollama API did not respond`
+                                  : lang === 'tr'
+                                    ? `Port erişilemiyor (${ollamaPortProbe.host}:${ollamaPortProbe.port})`
+                                    : `Port unreachable (${ollamaPortProbe.host}:${ollamaPortProbe.port})`}
+                            </span>
+                          </div>
+                          {ollamaPortProbe.error && (
+                            <p className="text-[10px] opacity-85 break-words">{ollamaPortProbe.error}</p>
+                          )}
+                        </div>
+                        <span className="font-mono text-[10px] shrink-0 opacity-85">
+                          {ollamaPortProbe.version ? `v${ollamaPortProbe.version} · ` : ''}
+                          {ollamaPortProbe.latencyMs}ms
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {/* Strict User-Controlled Active Provider Switch (Ollama <-> Gemini) */}

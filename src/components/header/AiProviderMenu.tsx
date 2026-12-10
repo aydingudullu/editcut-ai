@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
   Cloud,
@@ -8,6 +8,10 @@ import {
 } from 'lucide-react';
 import type { Language, OllamaModelInfo, StudioSettings } from '../../types/studio';
 import type { SettingsTab } from '../SettingsModal';
+import {
+  normalizeOllamaBaseUrl,
+  probeOllamaServerPort,
+} from '../../engine/ollamaClient';
 
 export interface AiProviderMenuProps {
   aiMenuVisionOnly: boolean;
@@ -42,8 +46,42 @@ export function AiProviderMenu({
   settings,
   showToast,
 }: AiProviderMenuProps) {
+  const [endpointDraft, setEndpointDraft] = useState(settings.ollamaBaseUrl);
+  const [isProbingEndpoint, setIsProbingEndpoint] = useState(false);
+
+  useEffect(() => {
+    setEndpointDraft(settings.ollamaBaseUrl);
+  }, [settings.ollamaBaseUrl]);
+
+  const handleQuickProbeEndpoint = async () => {
+    const normalized = normalizeOllamaBaseUrl(endpointDraft);
+    setEndpointDraft(normalized);
+    handleUpdateSettings({ ollamaBaseUrl: normalized });
+    setIsProbingEndpoint(true);
+    try {
+      const res = await probeOllamaServerPort(normalized);
+      if (res.ollamaRunning) {
+        await refreshOllamaModels(true);
+        showToast(
+          lang === 'tr'
+            ? `Ollama bağlı: ${res.host}:${res.port} (${res.installedCount} model · ${res.latencyMs}ms)`
+            : `Ollama connected: ${res.host}:${res.port} (${res.installedCount} models · ${res.latencyMs}ms)`
+        );
+      } else {
+        showToast(
+          res.error ||
+            (lang === 'tr'
+              ? `${res.host}:${res.port} portunda Ollama bulunamadı.`
+              : `No Ollama found at ${res.host}:${res.port}.`)
+        );
+      }
+    } finally {
+      setIsProbingEndpoint(false);
+    }
+  };
+
   return (
-    <div className="absolute right-0 top-full mt-1.5 w-80 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2.5 z-50 space-y-2.5">
+    <div className="absolute right-0 top-full mt-1.5 w-80 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2.5 z-[60] space-y-2.5">
       {/* Explicit Provider Quick Toggle: Gemini ↔ Ollama */}
       <div>
         <p className="px-1 text-[10px] font-semibold uppercase tracking-wider text-cc-muted mb-1.5">
@@ -232,21 +270,55 @@ export function AiProviderMenu({
         </div>
       </div>
 
-      <div className="border-t border-cc-border pt-2 flex items-center justify-between">
-        <span className="text-[10px] font-mono text-cc-muted truncate max-w-[160px]">
-          {settings.ollamaBaseUrl}
-        </span>
-        <button
-          type="button"
-          onClick={() => {
-            setAiMenuOpen(false);
-            setSettingsInitialTab('local_ai');
-            setSettingsOpen(true);
-          }}
-          className="text-[11px] font-medium text-[#2FB37E] hover:text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
-        >
-          {lang === 'tr' ? 'Yerel AI Ayarları →' : 'Local AI Settings →'}
-        </button>
+      <div className="border-t border-cc-border pt-2 space-y-1.5">
+        <div className="flex items-center gap-1">
+          <input
+            type="text"
+            value={endpointDraft}
+            onChange={(e) => setEndpointDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleQuickProbeEndpoint();
+              }
+            }}
+            placeholder="192.168.1.50:11434"
+            title={
+              lang === 'tr'
+                ? 'Yerel PC veya uzak sunucu IP:Port adresi'
+                : 'Local PC or remote server IP:Port'
+            }
+            className="flex-1 min-w-0 bg-cc-canvas border border-cc-border focus:border-[#2FB37E] rounded px-2 py-1 text-[10px] font-mono text-cc-text focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={isProbingEndpoint}
+            onClick={() => void handleQuickProbeEndpoint()}
+            className="px-2 py-1 text-[10px] font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded whitespace-nowrap transition-colors"
+          >
+            {isProbingEndpoint
+              ? '...'
+              : lang === 'tr'
+                ? 'Yokla'
+                : 'Probe'}
+          </button>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] text-cc-muted truncate max-w-[165px]">
+            {lang === 'tr' ? 'Sunucu IP:Port destekler' : 'Supports server IP:Port'}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setAiMenuOpen(false);
+              setSettingsInitialTab('local_ai');
+              setSettingsOpen(true);
+            }}
+            className="text-[11px] font-medium text-[#2FB37E] hover:text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
+          >
+            {lang === 'tr' ? 'Yerel AI Ayarları →' : 'Local AI Settings →'}
+          </button>
+        </div>
       </div>
     </div>
   );

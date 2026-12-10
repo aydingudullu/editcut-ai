@@ -13,10 +13,16 @@ export const RECOMMENDED_OLLAMA_MODELS: OllamaModelInfo[] = [
 
 export function normalizeOllamaBaseUrl(raw?: string): string {
   const cleaned = (raw || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
-  if (!/^https?:\/\//i.test(cleaned)) {
-    return `http://${cleaned}`;
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `http://${cleaned}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol === 'http:' && !parsed.port) {
+      parsed.port = '11434';
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return withScheme;
   }
-  return cleaned;
 }
 
 export function isLocalOllamaUrl(url: string): boolean {
@@ -32,6 +38,97 @@ export function isLocalOllamaUrl(url: string): boolean {
   } catch {
     return true;
   }
+}
+
+/** True when the target is an HTTP remote IP/host that an HTTPS browser would block via Mixed Content. */
+export function shouldPreferServerProxyForOllama(url: string): boolean {
+  if (typeof window === 'undefined') return true;
+  const normalized = normalizeOllamaBaseUrl(url);
+  if (isLocalOllamaUrl(normalized)) return false;
+  try {
+    const parsed = new URL(normalized);
+    return window.location.protocol === 'https:' && parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export interface OllamaPortProbeResult {
+  tcpOpen: boolean;
+  ollamaRunning: boolean;
+  host: string;
+  port: number;
+  checkedEndpoint: string;
+  latencyMs: number;
+  version: string | null;
+  installedCount: number;
+  models: OllamaModelInfo[];
+  error: string | null;
+}
+
+/**
+ * Probes an Ollama host/IP + port (e.g. "192.168.1.50:11434" or "45.80.12.34")
+ * via the backend TCP socket & Ollama API probe, with browser-direct fallback for HTTPS tunnels.
+ */
+export async function probeOllamaServerPort(rawBaseUrl?: string): Promise<OllamaPortProbeResult> {
+  const baseUrl = normalizeOllamaBaseUrl(rawBaseUrl);
+  let host = '127.0.0.1';
+  let port = 11434;
+  try {
+    const parsed = new URL(baseUrl);
+    host = parsed.hostname;
+    port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  } catch {
+    // keep defaults
+  }
+
+  try {
+    const resp = await fetch(`/api/ollama/probe?baseUrl=${encodeURIComponent(baseUrl)}`);
+    if (resp.ok) {
+      const data = (await resp.json()) as OllamaPortProbeResult;
+      if (data.ollamaRunning) {
+        return {
+          ...data,
+          models: mergeWithRecommended(Array.isArray(data.models) ? data.models : []),
+        };
+      }
+      // If server couldn't reach a local PC or external HTTPS tunnel, try browser-direct before returning offline
+      if (isLocalOllamaUrl(baseUrl) || baseUrl.startsWith('https://')) {
+        const direct = await discoverOllamaModels(baseUrl);
+        if (direct.reachable) {
+          return {
+            tcpOpen: true,
+            ollamaRunning: true,
+            host,
+            port,
+            checkedEndpoint: direct.baseUrl,
+            latencyMs: data.latencyMs || 0,
+            version: null,
+            installedCount: direct.installedCount,
+            models: direct.models,
+            error: null,
+          };
+        }
+      }
+      return data;
+    }
+  } catch {
+    // Fall through to browser-direct
+  }
+
+  const fallback = await discoverOllamaModels(baseUrl);
+  return {
+    tcpOpen: fallback.reachable,
+    ollamaRunning: fallback.reachable,
+    host,
+    port,
+    checkedEndpoint: fallback.baseUrl,
+    latencyMs: 0,
+    version: null,
+    installedCount: fallback.installedCount,
+    models: fallback.models,
+    error: fallback.reachable ? null : `${host}:${port} adresine ulaşılamadı.`,
+  };
 }
 
 export function isVisionOllamaModel(name: string, family = ''): boolean {
@@ -242,6 +339,21 @@ export async function checkOllamaHealth(rawBaseUrl?: string): Promise<OllamaHeal
     return { ...tauriRes, checkedAt: Date.now() };
   }
 
+  // 1.5 Remote HTTP server IP from an HTTPS browser -> probe via backend server proxy first
+  if (shouldPreferServerProxyForOllama(baseUrl)) {
+    try {
+      const resp = await fetch(`/api/ollama/health?baseUrl=${encodeURIComponent(baseUrl)}`);
+      if (resp.ok) {
+        const data = (await resp.json()) as OllamaHealthStatus;
+        if (data && typeof data.status === 'string') {
+          return { ...data, checkedAt: Date.now() };
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
   // 2. Browser-direct CORS + no-cors differential probe
   const candidates = local ? buildLocalCandidates(baseUrl) : [baseUrl];
   let browserCorsBlocked = false;
@@ -426,6 +538,34 @@ export async function discoverOllamaModels(rawBaseUrl?: string): Promise<OllamaD
           family,
         };
       });
+
+  // Path 0: When targeting a remote HTTP server IP from an HTTPS page, query the backend proxy first
+  if (shouldPreferServerProxyForOllama(baseUrl)) {
+    try {
+      const resp = await fetch(`/api/ollama/models?baseUrl=${encodeURIComponent(baseUrl)}`);
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          reachable?: boolean;
+          installedCount?: number;
+          models?: OllamaModelInfo[];
+        };
+        if (data.reachable) {
+          return {
+            reachable: true,
+            via: 'server',
+            baseUrl,
+            installedCount: data.installedCount || 0,
+            models:
+              Array.isArray(data.models) && data.models.length > 0
+                ? data.models
+                : RECOMMENDED_OLLAMA_MODELS,
+          };
+        }
+      }
+    } catch {
+      // Fall through to browser-direct
+    }
+  }
 
   // Path A: Browser-direct probe (reaches user's local PC Ollama OR their HTTPS tunnel directly)
   const candidates = local ? buildLocalCandidates(baseUrl) : [baseUrl];
@@ -817,33 +957,92 @@ export async function callOllamaDirectJson(
         .slice(0, 6)
     : [];
 
+  const callViaServerProxy = async (): Promise<{ modelUsed: string; json: Record<string, unknown> }> => {
+    const proxyResp = await fetch('/api/ollama/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl,
+        model,
+        systemPrompt: req.systemPrompt,
+        userPrompt: req.userPrompt,
+        imagesBase64: cleanImages,
+      }),
+    });
+    const proxyData = (await proxyResp.json().catch(() => ({}))) as {
+      modelUsed?: string;
+      content?: string;
+      error?: string;
+    };
+    if (!proxyResp.ok) {
+      throw new Error(proxyData.error || `Ollama sunucu proxy HTTP ${proxyResp.status}`);
+    }
+    const json = extractJsonObjectClient(proxyData.content ?? '{}');
+    return { modelUsed: proxyData.modelUsed || model, json };
+  };
+
+  // Remote HTTP server IP from HTTPS page: route directly through backend server proxy
+  if (shouldPreferServerProxyForOllama(baseUrl)) {
+    return await callViaServerProxy();
+  }
+
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 90000);
 
   try {
-    const userMsg: Record<string, unknown> = {
-      role: 'user',
-      content: req.userPrompt,
-    };
-    if (cleanImages.length > 0) {
-      userMsg.images = cleanImages;
-    }
+    const estTokens =
+      Math.ceil((req.systemPrompt.length + req.userPrompt.length) / 3.2) +
+      cleanImages.length * 512 +
+      1200;
+    const desiredCtx = Math.min(16384, Math.max(4096, Math.ceil(estTokens / 1024) * 1024));
 
-    const resp = await fetch(`${baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model,
-        stream: false,
-        format: 'json',
-        options: { num_predict: 4096 },
-        messages: [
-          { role: 'system', content: req.systemPrompt },
-          userMsg,
-        ],
-      }),
+    const postDirect = (
+      sText: string,
+      uText: string,
+      imgs: string[],
+      options: Record<string, number>
+    ) => {
+      const msg: Record<string, unknown> = { role: 'user', content: uText };
+      if (imgs.length > 0) msg.images = imgs;
+      return fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model,
+          stream: false,
+          format: 'json',
+          options,
+          messages: [
+            { role: 'system', content: sText },
+            msg,
+          ],
+        }),
+      });
+    };
+
+    let resp = await postDirect(req.systemPrompt, req.userPrompt, cleanImages, {
+      num_predict: 2048,
+      num_ctx: desiredCtx,
     });
+
+    if (!resp.ok && resp.status === 400) {
+      const firstErr = await resp.text().catch(() => '');
+      if (/context length|prompt is longer|num_ctx/i.test(firstErr)) {
+        const compactSys =
+          req.systemPrompt.length > 3000
+            ? `${req.systemPrompt.slice(0, 2200)}\n...\n${req.systemPrompt.slice(-700)}`
+            : req.systemPrompt;
+        const compactUsr =
+          req.userPrompt.length > 2000 ? `...${req.userPrompt.slice(-2000)}` : req.userPrompt;
+        resp = await postDirect(compactSys, compactUsr, cleanImages.slice(0, 2), {
+          num_predict: 1024,
+        });
+      } else {
+        window.clearTimeout(timer);
+        throw new Error(`Ollama HTTP ${resp.status}: ${firstErr.slice(0, 140) || 'İstek reddedildi'}`);
+      }
+    }
     window.clearTimeout(timer);
 
     if (!resp.ok) {
@@ -864,6 +1063,11 @@ export async function callOllamaDirectJson(
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new Error(`Ollama (${model}) 90 saniye içinde yanıt vermedi.`);
     }
-    throw err;
+    // If browser fetch was blocked by CORS / Mixed Content on a remote server IP, fall back to server proxy
+    try {
+      return await callViaServerProxy();
+    } catch {
+      throw err;
+    }
   }
 }

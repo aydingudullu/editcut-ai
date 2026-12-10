@@ -1,11 +1,14 @@
 import 'dotenv/config';
 import express from 'express';
+import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
 import { registerChatEditRoute } from './server/chatEdit';
+import { registerChatAgentRoute } from './server/chatAgent';
+import { generateGeminiWithFallback } from './server/geminiRetry';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -379,21 +382,71 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
   throw new Error('Model response did not contain valid JSON.');
 }
 
+function isBlockedMetadataHost(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    h === '169.254.169.254' ||
+    h.startsWith('169.254.') ||
+    h === 'fd00:ec2::254' ||
+    h === 'metadata.google.internal' ||
+    h === 'metadata.goog' ||
+    h.endsWith('.internal')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function sanitizeOllamaBaseUrl(raw?: string): string {
   const fallback = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
   if (!raw || typeof raw !== 'string' || !raw.trim()) return fallback;
+  let candidate = raw.trim().replace(/\/+$/, '');
+  const hadExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate);
+  if (!hadExplicitScheme) {
+    // Support bare "192.168.1.50", "192.168.1.50:11434", "ollama.myhost.com:11434"
+    candidate = `http://${candidate}`;
+  }
   try {
-    const parsed = new URL(raw.trim());
+    const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback;
-    const host = parsed.hostname.toLowerCase();
-    // Block cloud instance metadata endpoints for SSRF safety
-    if (host === '169.254.169.254' || host === 'metadata.google.internal' || host.endsWith('.internal')) {
+    if (isBlockedMetadataHost(parsed.hostname)) {
       return fallback;
     }
-    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    // Default Ollama port 11434 when user enters a bare IP/host over HTTP without a port
+    if (parsed.protocol === 'http:' && !parsed.port) {
+      parsed.port = '11434';
+    }
+    // Strip credentials, query, hash, and path — only hit fixed Ollama API endpoints
+    return parsed.origin;
   } catch {
     return fallback;
   }
+}
+
+function probeTcpPort(host: string, port: number, timeoutMs = 2200): Promise<{ open: boolean; latencyMs: number; error?: string }> {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let settled = false;
+    const done = (open: boolean, error?: string) => {
+      if (settled) return;
+      settled = true;
+      resolve({ open, latencyMs: Date.now() - started, error });
+    };
+    const socket = net.createConnection({ host, port });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => {
+      socket.destroy();
+      done(true);
+    });
+    socket.once('timeout', () => {
+      socket.destroy();
+      done(false, `TCP port ${port} zaman aşımına uğradı (${timeoutMs}ms)`);
+    });
+    socket.once('error', (err: NodeJS.ErrnoException) => {
+      socket.destroy();
+      done(false, err.code || err.message || 'TCP bağlantı hatası');
+    });
+  });
 }
 
 function isVisionOllamaModelName(name: string, family = ''): boolean {
@@ -548,13 +601,6 @@ async function runMultiProviderJson(
     const baseUrl = sanitizeOllamaBaseUrl(ollamaBaseUrl);
     const model = (ollamaModel || process.env.OLLAMA_MODEL || 'llama3.2-vision').trim();
     const supportsVision = isVisionOllamaModelName(model);
-    const userMessage: Record<string, unknown> = {
-      role: 'user',
-      content: userPrompt,
-    };
-    if (supportsVision && imagesBase64.length > 0) {
-      userMessage.images = imagesBase64.slice(0, 6).map((img) => img.data);
-    }
 
     // Fast pre-flight reachability check (strictly user-controlled: NEVER silently spend Gemini quota!)
     let ollamaReachableFromServer = true;
@@ -578,27 +624,80 @@ async function runMultiProviderJson(
       );
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 150000);
-    try {
-      const resp = await fetch(`${baseUrl}/api/chat`, {
+    const sendOllamaChat = async (
+      sysText: string,
+      usrText: string,
+      imgs: string[],
+      options: Record<string, number>,
+      signal: AbortSignal
+    ) => {
+      const msg: Record<string, unknown> = { role: 'user', content: usrText };
+      if (imgs.length > 0) msg.images = imgs;
+      return fetch(`${baseUrl}/api/chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'ngrok-skip-browser-warning': 'true',
         },
-        signal: controller.signal,
+        signal,
         body: JSON.stringify({
           model,
           stream: false,
           format: 'json',
-          options: { num_predict: 4096 },
+          options,
           messages: [
-            { role: 'system', content: systemPrompt },
-            userMessage,
+            { role: 'system', content: sysText },
+            msg,
           ],
         }),
       });
+    };
+
+    const rawImages = supportsVision && imagesBase64.length > 0
+      ? imagesBase64.slice(0, 6).map((img) => img.data)
+      : [];
+    const estTokens =
+      Math.ceil((systemPrompt.length + userPrompt.length) / 3.2) + rawImages.length * 512 + 1200;
+    const desiredCtx = Math.min(16384, Math.max(4096, Math.ceil(estTokens / 1024) * 1024));
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 150000);
+    try {
+      let resp = await sendOllamaChat(
+        systemPrompt,
+        userPrompt,
+        rawImages,
+        { num_predict: 2048, num_ctx: desiredCtx },
+        controller.signal
+      );
+
+      if (!resp.ok && resp.status === 400) {
+        const firstErr = await resp.text().catch(() => '');
+        if (/context length|prompt is longer|num_ctx/i.test(firstErr)) {
+          // Server/model enforces a tighter context window: retry with compact trimmed prompt
+          const compactSys =
+            systemPrompt.length > 3000
+              ? `${systemPrompt.slice(0, 2200)}\n...\n${systemPrompt.slice(-700)}`
+              : systemPrompt;
+          const compactUsr =
+            userPrompt.length > 2000
+              ? `...${userPrompt.slice(-2000)}`
+              : userPrompt;
+          resp = await sendOllamaChat(
+            compactSys,
+            compactUsr,
+            rawImages.slice(0, 2),
+            { num_predict: 1024 },
+            controller.signal
+          );
+        } else {
+          clearTimeout(timer);
+          throw new Error(
+            `Ollama yanıt vermedi (${baseUrl}, HTTP ${resp.status}): ${firstErr.slice(0, 160)}`
+          );
+        }
+      }
+
       clearTimeout(timer);
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => '');
@@ -608,7 +707,7 @@ async function runMultiProviderJson(
           );
         }
         throw new Error(
-          `Ollama yanıt vermedi (${baseUrl}, HTTP ${resp.status}): ${errBody.slice(0, 120)}`
+          `Ollama yanıt vermedi (${baseUrl}, HTTP ${resp.status}): ${errBody.slice(0, 160)}`
         );
       }
       const data = (await resp.json()) as { message?: { content?: string } };
@@ -644,7 +743,7 @@ async function runMultiProviderJson(
   }
   parts.push({ text: `${systemPrompt}\n\n${userPrompt}` });
 
-  const response = await ai.models.generateContent({
+  const { response, modelUsed } = await generateGeminiWithFallback(ai, {
     model: 'gemini-4-hydrogen',
     contents: { parts: parts as never },
     config: {
@@ -655,7 +754,7 @@ async function runMultiProviderJson(
   const parsed = parseProviderContent(response.text, 'gemini');
   return {
     providerUsed: 'gemini',
-    modelUsed: 'gemini-4-hydrogen',
+    modelUsed,
     ...parsed,
   };
 }
@@ -722,6 +821,25 @@ const ALLOWED_MCP_ACTION_TYPES = new Set([
   'zoom_timeline',
   'undo',
   'redo',
+  // Pro editor commands (range cutting, filler words, transcript cutting, framing/motion, audio automation, batch/B-roll, packaging/export)
+  'cut_range',
+  'keep_range',
+  'remove_filler_words',
+  'cut_by_transcript',
+  'run_face_tracking',
+  'set_transform',
+  'add_zoom_punch',
+  'auto_duck_music',
+  'set_audio_fade',
+  'enhance_speech',
+  'add_media_to_timeline',
+  'apply_transition_all',
+  'split_by_interval',
+  'reorder_clip',
+  'generate_chapters',
+  'add_lower_third',
+  'convert_to_shorts',
+  'open_export',
 ]);
 
 const ALLOWED_THEME_TEMPLATE_IDS = new Set([
@@ -1403,16 +1521,16 @@ async function startServer() {
       clearTimeout(timer2);
     }
 
-    const status = !ollamaRunning
-      ? 'offline'
-      : originsWildcardActive
-        ? 'ready'
-        : 'cors_missing';
+    // When the backend server itself reaches Ollama (e.g. remote VPS/LAN IP or same-host server),
+    // all AI calls can route cleanly through the server proxy even without browser CORS headers.
+    const status = !ollamaRunning ? 'offline' : 'ready';
+    const parsedCheck = new URL(baseUrl);
+    const portLabel = parsedCheck.port || (parsedCheck.protocol === 'https:' ? '443' : '80');
     const message = !ollamaRunning
-      ? `Port 11434 açık ancak HTTP ${httpStatus ?? 0} döndürdü.`
+      ? `Port ${portLabel} açık ancak HTTP ${httpStatus ?? 0} döndürdü.`
       : originsWildcardActive
-        ? `Ollama 11434 portunda aktif · OLLAMA_ORIGINS="*" doğrulandı · ${installedModelsCount} model yüklü.`
-        : 'Ollama 11434 portunda çalışıyor ancak OLLAMA_ORIGINS="*" aktif değil (CORS engeli).';
+        ? `Ollama (${parsedCheck.hostname}:${portLabel}) aktif · CORS doğrulandı · ${installedModelsCount} model yüklü.`
+        : `Ollama (${parsedCheck.hostname}:${portLabel}) sunucu bağlantısıyla aktif · ${installedModelsCount} model yüklü.`;
 
     res.json({
       port11434Open: true,
@@ -1428,6 +1546,259 @@ async function startServer() {
       status,
       message,
     });
+  });
+
+  // Active TCP Port + Ollama API Probe for local & remote server IPs (e.g. 192.168.1.50:11434 or VPS IP)
+  app.get('/api/ollama/probe', async (req, res) => {
+    const queryBaseUrl = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : undefined;
+    const baseUrl = sanitizeOllamaBaseUrl(queryBaseUrl);
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+    const started = Date.now();
+
+    const tcp = await probeTcpPort(host, port, 2400);
+    if (!tcp.open) {
+      res.json({
+        tcpOpen: false,
+        ollamaRunning: false,
+        host,
+        port,
+        checkedEndpoint: baseUrl,
+        latencyMs: tcp.latencyMs,
+        version: null,
+        installedCount: 0,
+        models: [],
+        error: tcp.error || `${host}:${port} portu kapalı veya ulaşılamıyor.`,
+      });
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      const [tagsResp, verResp] = await Promise.all([
+        fetch(`${baseUrl}/api/tags`, {
+          redirect: 'error',
+          headers: { 'ngrok-skip-browser-warning': 'true' },
+          signal: ctrl.signal,
+        }),
+        fetch(`${baseUrl}/api/version`, {
+          redirect: 'error',
+          headers: { 'ngrok-skip-browser-warning': 'true' },
+          signal: ctrl.signal,
+        }).catch(() => null),
+      ]);
+      clearTimeout(timer);
+
+      let version: string | null = null;
+      if (verResp && verResp.ok) {
+        const vData = (await verResp.json().catch(() => ({}))) as { version?: string };
+        if (typeof vData.version === 'string') version = vData.version;
+      }
+
+      if (!tagsResp.ok) {
+        res.json({
+          tcpOpen: true,
+          ollamaRunning: false,
+          host,
+          port,
+          checkedEndpoint: baseUrl,
+          latencyMs: Date.now() - started,
+          version,
+          installedCount: 0,
+          models: [],
+          error: `Port ${port} açık ancak Ollama API HTTP ${tagsResp.status} döndürdü.`,
+        });
+        return;
+      }
+
+      const data = (await tagsResp.json().catch(() => ({}))) as {
+        models?: Array<{
+          name?: string;
+          size?: number;
+          details?: { parameter_size?: string; family?: string };
+        }>;
+      };
+      const installed = (Array.isArray(data.models) ? data.models : [])
+        .filter((m) => typeof m.name === 'string' && m.name.trim().length > 0)
+        .map((m) => {
+          const name = m.name!.trim();
+          const family = m.details?.family || '';
+          const sizeBytes = m.size;
+          const sizeLabel =
+            m.details?.parameter_size ||
+            (sizeBytes && Number.isFinite(sizeBytes)
+              ? sizeBytes >= 1024 * 1024 * 1024
+                ? `${(sizeBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
+                : `${Math.max(1, Math.round(sizeBytes / (1024 * 1024)))} MB`
+              : 'Local');
+          return {
+            name,
+            sizeLabel,
+            supportsVision: isVisionOllamaModelName(name, family),
+            installed: true,
+            family,
+          };
+        });
+
+      res.json({
+        tcpOpen: true,
+        ollamaRunning: true,
+        host,
+        port,
+        checkedEndpoint: baseUrl,
+        latencyMs: Date.now() - started,
+        version,
+        installedCount: installed.length,
+        models: installed,
+        error: null,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      const msg = err instanceof Error ? err.message : String(err);
+      res.json({
+        tcpOpen: true,
+        ollamaRunning: false,
+        host,
+        port,
+        checkedEndpoint: baseUrl,
+        latencyMs: Date.now() - started,
+        version: null,
+        installedCount: 0,
+        models: [],
+        error: `Port ${port} açık ancak Ollama yanıt vermedi (${msg}).`,
+      });
+    }
+  });
+
+  // Server-side Ollama JSON Chat Proxy (enables remote HTTP server IP:port Ollama from HTTPS browsers)
+  app.post('/api/ollama/chat', async (req, res) => {
+    try {
+      const {
+        baseUrl: rawBaseUrl,
+        model: rawModel,
+        systemPrompt = '',
+        userPrompt = '',
+        imagesBase64 = [],
+      } = req.body as {
+        baseUrl?: string;
+        model?: string;
+        systemPrompt?: string;
+        userPrompt?: string;
+        imagesBase64?: string[];
+      };
+
+      const baseUrl = sanitizeOllamaBaseUrl(rawBaseUrl);
+      const model = (rawModel || 'llama3.2-vision').trim();
+      if (!userPrompt || typeof userPrompt !== 'string') {
+        res.status(400).json({ error: 'userPrompt zorunludur.' });
+        return;
+      }
+
+      const canUseVision = isVisionOllamaModelName(model);
+      const cleanImages = canUseVision && Array.isArray(imagesBase64)
+        ? imagesBase64
+            .filter((img): img is string => typeof img === 'string')
+            .map((img) => img.replace(/^data:image\/\w+;base64,/, ''))
+            .filter((s) => s.length > 20)
+            .slice(0, 6)
+        : [];
+
+      const sysStr = String(systemPrompt || '');
+      const usrStr = String(userPrompt || '');
+      const estTokens =
+        Math.ceil((sysStr.length + usrStr.length) / 3.2) + cleanImages.length * 512 + 1200;
+      const desiredCtx = Math.min(16384, Math.max(4096, Math.ceil(estTokens / 1024) * 1024));
+
+      const postProxyChat = (
+        sText: string,
+        uText: string,
+        imgs: string[],
+        options: Record<string, number>,
+        signal: AbortSignal
+      ) => {
+        const msg: Record<string, unknown> = { role: 'user', content: uText };
+        if (imgs.length > 0) msg.images = imgs;
+        return fetch(`${baseUrl}/api/chat`, {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            'ngrok-skip-browser-warning': 'true',
+          },
+          signal,
+          body: JSON.stringify({
+            model,
+            stream: false,
+            format: 'json',
+            options,
+            messages: [
+              { role: 'system', content: sText },
+              msg,
+            ],
+          }),
+        });
+      };
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 90000);
+      try {
+        let resp = await postProxyChat(
+          sysStr,
+          usrStr,
+          cleanImages,
+          { num_predict: 2048, num_ctx: desiredCtx },
+          ctrl.signal
+        );
+
+        if (!resp.ok && resp.status === 400) {
+          const firstErr = await resp.text().catch(() => '');
+          if (/context length|prompt is longer|num_ctx/i.test(firstErr)) {
+            const compactSys =
+              sysStr.length > 3000 ? `${sysStr.slice(0, 2200)}\n...\n${sysStr.slice(-700)}` : sysStr;
+            const compactUsr = usrStr.length > 2000 ? `...${usrStr.slice(-2000)}` : usrStr;
+            resp = await postProxyChat(
+              compactSys,
+              compactUsr,
+              cleanImages.slice(0, 2),
+              { num_predict: 1024 },
+              ctrl.signal
+            );
+          } else {
+            clearTimeout(timer);
+            res.status(resp.status).json({
+              error: `Ollama HTTP ${resp.status}: ${firstErr.slice(0, 160)}`,
+            });
+            return;
+          }
+        }
+        clearTimeout(timer);
+
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          res.status(resp.status).json({
+            error:
+              resp.status === 404 || /not found/i.test(errText)
+                ? `Ollama'da "${model}" modeli yüklü değil (ollama pull ${model}).`
+                : `Ollama HTTP ${resp.status}: ${errText.slice(0, 160)}`,
+          });
+          return;
+        }
+
+        const data = (await resp.json()) as { message?: { content?: string } };
+        res.json({
+          modelUsed: model,
+          content: data.message?.content ?? '{}',
+          via: 'server',
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(502).json({ error: `Ollama sunucu proxy hatası: ${msg}` });
+    }
   });
 
   const SERVER_LANG_LABELS: Record<string, string> = {
@@ -1548,7 +1919,7 @@ async function startServer() {
             )}\nDistribute the spoken words across these exact measured intervals in chronological order, matching total speech duration proportionally.`
           : '';
 
-      const structureResp = await ai.models.generateContent({
+      const { response: structureResp } = await generateGeminiWithFallback(ai, {
         model: 'gemini-4-hydrogen',
         contents: `You are the ClipCut precision caption alignment engine.
 Input transcript: "${rawTranscript}"
@@ -2169,6 +2540,7 @@ For EACH candidate id, return strictly valid JSON:
         voiceName = 'Kore',
         secondVoiceName = 'Puck',
         style = 'Clear, natural studio dubbing narrator',
+        tone = 'normal',
         emotion = 'neutral',
         speakerOneName = 'Sunucu',
         speakerTwoName = 'Konuk',
@@ -2192,6 +2564,7 @@ For EACH candidate id, return strictly valid JSON:
         voiceName?: string;
         secondVoiceName?: string;
         style?: string;
+        tone?: 'deep' | 'normal' | 'bright';
         emotion?: string;
         speakerOneName?: string;
         speakerTwoName?: string;
@@ -2321,17 +2694,25 @@ For EACH candidate id, return strictly valid JSON:
               ? model
               : 'tr-TR-AhmetNeural';
 
-        const edgeProsodyMap: Record<string, { rate: string; pitch: string }> = {
-          neutral: { rate: '+0%', pitch: '+0Hz' },
-          excited: { rate: '+12%', pitch: '+10Hz' },
-          dramatic: { rate: '-8%', pitch: '-12Hz' },
-          serious: { rate: '-4%', pitch: '-6Hz' },
-          sad: { rate: '-12%', pitch: '-10Hz' },
-          angry: { rate: '+8%', pitch: '-4Hz' },
-          whisper: { rate: '-10%', pitch: '-8Hz' },
-          cheerful: { rate: '+6%', pitch: '+8Hz' },
+        const edgeProsodyMap: Record<string, { ratePct: number; pitchHz: number }> = {
+          neutral: { ratePct: 0, pitchHz: 0 },
+          excited: { ratePct: 12, pitchHz: 10 },
+          dramatic: { ratePct: -8, pitchHz: -12 },
+          serious: { ratePct: -4, pitchHz: -6 },
+          sad: { ratePct: -12, pitchHz: -10 },
+          angry: { ratePct: 8, pitchHz: -4 },
+          whisper: { ratePct: -10, pitchHz: -8 },
+          cheerful: { ratePct: 6, pitchHz: 8 },
         };
-        const prosody = edgeProsodyMap[emotion || 'neutral'] ?? edgeProsodyMap.neutral;
+        const baseProsody = edgeProsodyMap[emotion || 'neutral'] ?? edgeProsodyMap.neutral;
+        const toneRateDelta = tone === 'bright' ? 4 : tone === 'deep' ? -4 : 0;
+        const tonePitchDelta = tone === 'bright' ? 8 : tone === 'deep' ? -9 : 0;
+        const finalRate = Math.max(-25, Math.min(25, baseProsody.ratePct + toneRateDelta));
+        const finalPitch = Math.max(-24, Math.min(24, baseProsody.pitchHz + tonePitchDelta));
+        const prosody = {
+          rate: `${finalRate >= 0 ? '+' : ''}${finalRate}%`,
+          pitch: `${finalPitch >= 0 ? '+' : ''}${finalPitch}Hz`,
+        };
 
         const escapeXml = (str: string) =>
           str
@@ -2761,6 +3142,12 @@ For EACH candidate id, return strictly valid JSON:
     getGeminiClient,
     runMultiProviderJson,
   });
+  registerChatAgentRoute(app, {
+    allowedActionTypes: ALLOWED_MCP_ACTION_TYPES,
+    hasRealKey,
+    getGeminiClient,
+    runMultiProviderJson,
+  });
 
   app.post('/api/magic-edit', async (req, res) => {
     try {
@@ -2901,7 +3288,7 @@ Respond strictly with valid JSON matching the requested schema.`;
           parts.push({ inlineData: { mimeType: f.mimeType, data: f.data } });
         }
 
-        const response = await ai.models.generateContent({
+        const { response, modelUsed: ocrModelUsed } = await generateGeminiWithFallback(ai, {
           model: 'gemini-4-hydrogen',
           contents: { parts },
           config: {
@@ -2969,7 +3356,7 @@ Respond strictly with valid JSON matching the requested schema.`;
 
         res.json({
           engine: 'gemini',
-          modelUsed: 'gemini-4-hydrogen',
+          modelUsed: ocrModelUsed,
           readings: normalized,
         });
         return;
@@ -3283,7 +3670,7 @@ Return strictly valid JSON:
 
       if (safeProvider === 'gemini') {
         const ai = getGeminiClient();
-        const response = await ai.models.generateContent({
+        const { response, modelUsed: matchModelUsed } = await generateGeminiWithFallback(ai, {
           model: 'gemini-4-hydrogen',
           contents: userPrompt,
           config: {
@@ -3332,7 +3719,7 @@ Return strictly valid JSON:
           );
           res.json({
             engine: 'gemini',
-            modelUsed: 'gemini-4-hydrogen',
+            modelUsed: matchModelUsed,
             homeTeam: String(homeTeam ?? '').trim().slice(0, 14),
             awayTeam: String(awayTeam ?? '').trim().slice(0, 14),
             finalScore: '',
@@ -3344,7 +3731,7 @@ Return strictly valid JSON:
         const events = normalizeEvents(Array.isArray(parsed.events) ? parsed.events : []);
         res.json({
           engine: 'gemini',
-          modelUsed: 'gemini-4-hydrogen',
+          modelUsed: matchModelUsed,
           homeTeam: String(parsed.homeTeam ?? homeTeam ?? '').trim().slice(0, 14),
           awayTeam: String(parsed.awayTeam ?? awayTeam ?? '').trim().slice(0, 14),
           finalScore: String(parsed.finalScore ?? '').trim().slice(0, 12),

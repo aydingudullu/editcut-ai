@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   Bookmark,
   Check,
+  ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clapperboard,
   CopyPlus,
@@ -161,6 +163,9 @@ interface TimelinePanelProps {
   ocrEnabled: boolean;
   ocrScanning: boolean;
   onQuickScoreboardOcr: () => void;
+  onAddFocalKeyframeAtTime?: (timeSec: number) => void;
+  onMoveFocalKeyframe?: (index: number, nextTimeSec: number) => void;
+  onDeleteFocalKeyframe?: (index: number) => void;
 }
 
 interface LinkedDragMember {
@@ -463,10 +468,67 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   ocrEnabled,
   ocrScanning,
   onQuickScoreboardOcr,
+  onAddFocalKeyframeAtTime,
+  onMoveFocalKeyframe,
+  onDeleteFocalKeyframe,
 }) => {
   const [pxPerSec, setPxPerSec] = useState(64);
   const [timelineHeight, setTimelineHeight] = useState(276);
   const [trackHeights, setTrackHeights] = useState<Record<string, number>>({});
+  const [videoKeyframesOpen, setVideoKeyframesOpen] = useState<boolean>(false);
+  const prevFocalCountRef = useRef<number>(cropFrame.focalTrack.length);
+  useEffect(() => {
+    const prev = prevFocalCountRef.current;
+    const cur = cropFrame.focalTrack.length;
+    if (prev === 0 && cur > 0) {
+      setVideoKeyframesOpen(true);
+    }
+    prevFocalCountRef.current = cur;
+  }, [cropFrame.focalTrack.length]);
+  const [draggingFocalKf, setDraggingFocalKf] = useState<{
+    index: number;
+    startX: number;
+    initialTime: number;
+    previewTime: number;
+    moved: boolean;
+  } | null>(null);
+  const draggingFocalKfRef = useRef(draggingFocalKf);
+  draggingFocalKfRef.current = draggingFocalKf;
+
+  useEffect(() => {
+    if (!draggingFocalKf) return;
+    const handleMove = (e: MouseEvent) => {
+      const st = draggingFocalKfRef.current;
+      if (!st) return;
+      const dx = e.clientX - st.startX;
+      const moved = st.moved || Math.abs(dx) > 3;
+      const nextTime = Math.max(
+        0,
+        Math.min(
+          Math.max(1, totalDuration),
+          Number((st.initialTime + dx / Math.max(8, pxPerSecRef.current)).toFixed(2))
+        )
+      );
+      setDraggingFocalKf({ ...st, previewTime: nextTime, moved });
+    };
+    const handleUp = () => {
+      const st = draggingFocalKfRef.current;
+      if (st) {
+        if (st.moved && onMoveFocalKeyframe) {
+          onMoveFocalKeyframe(st.index, st.previewTime);
+        } else {
+          onSeek(st.initialTime);
+        }
+      }
+      setDraggingFocalKf(null);
+    };
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+    };
+  }, [draggingFocalKf !== null, totalDuration, onMoveFocalKeyframe, onSeek]);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [contextMenu, setContextMenu] = useState<TimelineContextMenu | null>(null);
   const [scrollLeftPx, setScrollLeftPx] = useState(0);
@@ -2521,9 +2583,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
             {visibleTracks.map((tr) => {
               const rowH = getTrackHeight(tr);
+              const isPrimaryVideo = tr.id === 'V1';
+              const showKfSubLane = isPrimaryVideo && videoKeyframesOpen;
               return (
+              <React.Fragment key={tr.id}>
               <div
-                key={tr.id}
                 style={{ height: `${rowH}px` }}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -2538,7 +2602,35 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 className="border-b border-cc-border px-2 flex flex-col justify-center gap-0.5 relative shrink-0"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <div className="flex items-center gap-1.5 min-w-0">
+                  <div className="flex items-center gap-1 min-w-0">
+                    {isPrimaryVideo && (
+                      <button
+                        type="button"
+                        onClick={() => setVideoKeyframesOpen((v) => !v)}
+                        title={
+                          videoKeyframesOpen
+                            ? lang === 'tr'
+                              ? 'Keyframe alt katmanını gizle'
+                              : 'Collapse keyframe sub-lane'
+                            : lang === 'tr'
+                              ? 'Video keyframe alt katmanını aç'
+                              : 'Expand video keyframe sub-lane'
+                        }
+                        className={`p-0.5 rounded transition-colors shrink-0 ${
+                          videoKeyframesOpen
+                            ? 'text-[#2FB37E] bg-emerald-500/10'
+                            : cropFrame.focalTrack.length > 0
+                              ? 'text-[#2FB37E]/80 hover:bg-cc-subtle'
+                              : 'text-cc-muted hover:text-cc-text hover:bg-cc-subtle'
+                        }`}
+                      >
+                        {videoKeyframesOpen ? (
+                          <ChevronDown className="w-3 h-3" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3" />
+                        )}
+                      </button>
+                    )}
                     <span
                       className={`text-[10px] font-mono font-semibold shrink-0 ${
                         tr.type === 'video'
@@ -2557,6 +2649,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         ? `${tr.name} (${translationLangBadge})`
                         : tr.name}
                     </span>
+                    {isPrimaryVideo && cropFrame.focalTrack.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setVideoKeyframesOpen((v) => !v)}
+                        title={
+                          lang === 'tr'
+                            ? `${cropFrame.focalTrack.length} kadraj keyframe (aç/kapat)`
+                            : `${cropFrame.focalTrack.length} framing keyframes (toggle)`
+                        }
+                        className="inline-flex items-center gap-0.5 px-1 py-0 text-[9px] font-mono rounded bg-emerald-500/15 text-[#2FB37E] border border-[#2FB37E]/30 hover:bg-emerald-500/25 shrink-0"
+                      >
+                        ◆{cropFrame.focalTrack.length}
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-0.5 shrink-0">
@@ -2715,6 +2821,46 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   className="absolute left-0 right-0 bottom-0 h-1.5 cursor-row-resize hover:bg-[#E5A93C]/60 active:bg-[#E5A93C] transition-colors z-20"
                 />
               </div>
+
+              {/* Collapsible Keyframe Sub-Header nested right under V1 Video Track */}
+              {showKfSubLane && (
+                <div className="h-[26px] border-b border-cc-border bg-cc-canvas/55 pl-5 pr-2 flex items-center justify-between gap-1 shrink-0">
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span className="text-[9px] text-[#2FB37E] shrink-0">◆</span>
+                    <span className="text-[10px] font-medium text-cc-secondary truncate">
+                      {lang === 'tr' ? 'Kadraj Keyframe' : 'Keyframes'}
+                    </span>
+                    <span className="text-[9px] font-mono text-cc-muted shrink-0">
+                      ({cropFrame.focalTrack.length})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    {onAddFocalKeyframeAtTime && (
+                      <button
+                        type="button"
+                        onClick={() => onAddFocalKeyframeAtTime(currentTime)}
+                        title={
+                          lang === 'tr'
+                            ? 'Oynatma kafasına kadraj keyframe ekle'
+                            : 'Add framing keyframe at playhead'
+                        }
+                        className="p-0.5 rounded text-[#2FB37E] hover:bg-emerald-500/15 transition-colors"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setVideoKeyframesOpen(false)}
+                      title={lang === 'tr' ? 'Keyframe katmanını kapat' : 'Hide keyframes'}
+                      className="p-0.5 rounded text-cc-muted hover:text-cc-text hover:bg-cc-subtle transition-colors"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+              </React.Fragment>
               );
             })}
           </div>
@@ -2874,58 +3020,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 );
               })}
 
-              {/* Face-Tracking & Manual Framing Keyframe Diamonds (◆) */}
-              {cropFrame.focalTrack.length > 0 &&
-                cropFrame.focalTrack.map((kf, kfIdx) => {
-                  const isNearPlayhead = Math.abs(kf.time - currentTime) <= 0.18;
-                  const isSplitOrSpecial =
-                    kf.verticalLayout && kf.verticalLayout !== 'auto_speaker';
-                  const kfColor = kf.isUserEdited
-                    ? 'bg-[#E5A93C] border-amber-200'
-                    : isSplitOrSpecial
-                      ? 'bg-[#38BDF8] border-sky-200'
-                      : 'bg-[#2FB37E] border-emerald-200';
-                  const layoutLabel =
-                    kf.verticalLayout === 'split_2up'
-                      ? lang === 'tr'
-                        ? 'İkili Split'
-                        : '2-Up Split'
-                      : kf.verticalLayout === 'blurred_fill'
-                        ? lang === 'tr'
-                          ? 'Bulanık Geniş'
-                          : 'Blurred Wide'
-                        : kf.verticalLayout === 'wide_zoom_out'
-                          ? lang === 'tr'
-                            ? 'Geniş Zoom-Out'
-                            : 'Wide Zoom-Out'
-                          : kf.verticalLayout === 'trio_grid'
-                            ? '1+2 Grid'
-                            : kf.verticalLayout === 'pip_circle'
-                              ? 'PiP'
-                              : lang === 'tr'
-                                ? 'Tekli Takip'
-                                : 'Single Track';
-                  return (
-                    <button
-                      key={kf.id || `kf_ruler_${kfIdx}_${kf.time}`}
-                      type="button"
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSeek(kf.time);
-                      }}
-                      style={{ left: `${kf.time * pxPerSec}px` }}
-                      title={
-                        lang === 'tr'
-                          ? `Kadraj Keyframe (${kf.time.toFixed(2)}s) · ${layoutLabel} · ${kf.zoom.toFixed(2)}× — Düzenlemek için tıklayın`
-                          : `Framing Keyframe (${kf.time.toFixed(2)}s) · ${layoutLabel} · ${kf.zoom.toFixed(2)}× — Click to edit`
-                      }
-                      className={`absolute bottom-0.5 -ml-[4px] w-2 h-2 rotate-45 border z-30 transition-transform hover:scale-150 ${kfColor} ${
-                        isNearPlayhead ? 'scale-125 ring-1 ring-white' : 'opacity-90'
-                      }`}
-                    />
-                  );
-                })}
+              {/* Keyframes are now rendered inside/under the collapsible V1 Video Keyframe sub-lane */}
             </div>
 
             {/* Track Lanes + Beat Grid + Highlight (-5s/+15s) Spans + Director Colored Vertical Scene Transition Lines */}
@@ -3135,9 +3230,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 const isTrDropTargetTrack =
                   tr.type === 'video' && transitionRowDrop?.targetAnchor.trackId === tr.id;
 
+                const isPrimaryVideo = tr.id === 'V1';
+                const showKfSubLane = isPrimaryVideo && videoKeyframesOpen;
+
                 return (
+                  <React.Fragment key={tr.id}>
                   <div
-                    key={tr.id}
                     style={{ height: `${rowH}px` }}
                     className={`group/lane border-b border-cc-border relative shrink-0 transition-colors ${
                       tr.locked || tr.hidden ? 'opacity-65' : ''
@@ -4100,7 +4198,160 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           )}
                       </>
                     )}
+
+                    {/* Subtle inline mini-keyframe dots along bottom of V1 when keyframe sub-lane is collapsed */}
+                    {isPrimaryVideo && !videoKeyframesOpen && cropFrame.focalTrack.length > 0 && (
+                      <div className="absolute left-0 right-0 bottom-0 h-2.5 pointer-events-none z-25">
+                        {cropFrame.focalTrack.map((kf, kfIdx) => (
+                          <button
+                            key={kf.id || `kf_mini_${kfIdx}_${kf.time}`}
+                            type="button"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setVideoKeyframesOpen(true);
+                              onSeek(kf.time);
+                            }}
+                            style={{ left: `${kf.time * pxPerSec}px` }}
+                            title={
+                              lang === 'tr'
+                                ? `Keyframe (${kf.time.toFixed(2)}s) — Keyframe katmanını açmak için tıklayın`
+                                : `Keyframe (${kf.time.toFixed(2)}s) — Click to expand keyframe lane`
+                            }
+                            className={`pointer-events-auto absolute bottom-0.5 -ml-[3px] w-1.5 h-1.5 rotate-45 border border-white/60 transition-transform hover:scale-150 ${
+                              kf.isUserEdited
+                                ? 'bg-[#E5A93C]'
+                                : kf.isSceneCut
+                                  ? 'bg-[#F97316]'
+                                  : 'bg-[#2FB37E]'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
+
+                  {/* Collapsible Video Keyframe Sub-Lane directly underneath V1 */}
+                  {showKfSubLane && (
+                    <div
+                      onDoubleClick={(e) => {
+                        if (!onAddFocalKeyframeAtTime) return;
+                        e.stopPropagation();
+                        onAddFocalKeyframeAtTime(clientXToTimeSec(e.clientX));
+                      }}
+                      title={
+                        lang === 'tr'
+                          ? 'Keyframe eklemek için çift tıklayın · Sürükleyerek zamanı değiştirin · Alt+Tıkla silin'
+                          : 'Double-click to add keyframe · Drag to retime · Alt+Click to delete'
+                      }
+                      className="h-[26px] border-b border-cc-border bg-cc-canvas/45 relative shrink-0 select-none"
+                    >
+                      {/* Center track rail */}
+                      <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-px bg-cc-border/80 pointer-events-none" />
+
+                      {/* Pan vs Cut connector segments between consecutive keyframes */}
+                      {cropFrame.focalTrack.length > 1 &&
+                        cropFrame.focalTrack.slice(0, -1).map((kf, idx) => {
+                          const next = cropFrame.focalTrack[idx + 1];
+                          const t1 =
+                            draggingFocalKf?.index === idx ? draggingFocalKf.previewTime : kf.time;
+                          const t2 =
+                            draggingFocalKf?.index === idx + 1
+                              ? draggingFocalKf.previewTime
+                              : next.time;
+                          const leftPx = Math.min(t1, t2) * pxPerSec;
+                          const widthPx = Math.max(1, Math.abs(t2 - t1) * pxPerSec);
+                          const isCutSeg = Boolean(next.isSceneCut);
+                          return (
+                            <div
+                              key={`kf_seg_${idx}`}
+                              style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
+                              className={`absolute top-1/2 -translate-y-1/2 pointer-events-none ${
+                                isCutSeg
+                                  ? 'h-0.5 border-t border-dashed border-[#F97316]/65'
+                                  : 'h-0.5 bg-[#2FB37E]/45'
+                              }`}
+                            />
+                          );
+                        })}
+
+                      {cropFrame.focalTrack.length === 0 ? (
+                        <div className="h-full px-3 flex items-center text-[9.5px] text-cc-muted pointer-events-none">
+                          {lang === 'tr'
+                            ? 'Henüz kadraj keyframe yok — Yüz Takibi çalıştırın veya eklemek için çift tıklayın'
+                            : 'No framing keyframes yet — run Face Tracking or double-click to add'}
+                        </div>
+                      ) : (
+                        cropFrame.focalTrack.map((kf, kfIdx) => {
+                          const displayTime =
+                            draggingFocalKf?.index === kfIdx
+                              ? draggingFocalKf.previewTime
+                              : kf.time;
+                          const isNearPlayhead = Math.abs(displayTime - currentTime) <= 0.18;
+                          const isSplitOrSpecial =
+                            kf.verticalLayout && kf.verticalLayout !== 'auto_speaker';
+                          const kfColor = kf.isUserEdited
+                            ? 'bg-[#E5A93C] border-amber-100'
+                            : kf.isSceneCut
+                              ? 'bg-[#F97316] border-orange-100'
+                              : isSplitOrSpecial
+                                ? 'bg-[#38BDF8] border-sky-100'
+                                : 'bg-[#2FB37E] border-emerald-100';
+                          const kindLabel = kf.isUserEdited
+                            ? lang === 'tr'
+                              ? 'Manuel'
+                              : 'Manual'
+                            : kf.isSceneCut
+                              ? lang === 'tr'
+                                ? 'Keskin Cut'
+                                : 'Editorial Cut'
+                              : lang === 'tr'
+                                ? 'Yumuşak Pan'
+                                : 'Smooth Pan';
+                          return (
+                            <button
+                              key={kf.id || `kf_lane_${kfIdx}_${kf.time}`}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.stopPropagation();
+                                if (e.button === 2) return;
+                                if (e.altKey && onDeleteFocalKeyframe) {
+                                  e.preventDefault();
+                                  onDeleteFocalKeyframe(kfIdx);
+                                  return;
+                                }
+                                setDraggingFocalKf({
+                                  index: kfIdx,
+                                  startX: e.clientX,
+                                  initialTime: kf.time,
+                                  previewTime: kf.time,
+                                  moved: false,
+                                });
+                              }}
+                              onContextMenu={(e) => {
+                                if (!onDeleteFocalKeyframe) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onDeleteFocalKeyframe(kfIdx);
+                              }}
+                              style={{ left: `${displayTime * pxPerSec}px` }}
+                              title={
+                                lang === 'tr'
+                                  ? `Keyframe (${displayTime.toFixed(2)}s) · ${kindLabel} · ${kf.zoom.toFixed(2)}× — Sürükle: zamanla · Alt+Tıkla/Sağ Tıkla: sil`
+                                  : `Keyframe (${displayTime.toFixed(2)}s) · ${kindLabel} · ${kf.zoom.toFixed(2)}× — Drag: retime · Alt+Click/Right-click: delete`
+                              }
+                              className={`absolute top-1/2 -translate-y-1/2 -ml-[5px] w-2.5 h-2.5 rotate-45 border z-25 cursor-ew-resize transition-transform hover:scale-125 ${kfColor} ${
+                                isNearPlayhead || draggingFocalKf?.index === kfIdx
+                                  ? 'scale-125 ring-2 ring-white/80'
+                                  : 'opacity-95'
+                              }`}
+                            />
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                  </React.Fragment>
                 );
               })}
             </div>

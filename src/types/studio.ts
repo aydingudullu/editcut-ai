@@ -41,8 +41,42 @@ export interface SpeakerProfile {
   dubProvider?: 'harfiyen_local' | 'edge' | 'gemini' | 'voxcpm2' | 'openai' | 'elevenlabs' | 'fishaudio';
   dubVoiceId?: string;
   dubEmotion?: string;
+  dubTone?: 'deep' | 'normal' | 'bright';
   cloneRefAudioBase64?: string;
   cloneRefAudioName?: string;
+  /** Person on screen matched to this voice by lip movement (FaceIndex person id). */
+  faceId?: string;
+  /** 0..1 confidence of the voice-to-face match. */
+  faceMatchConfidence?: number;
+}
+
+/** A recurring on-screen person found by the face scan, identified across shots. */
+export interface FacePerson {
+  id: string; // 'face_1', ...
+  label: string; // 'Kişi 1'
+  /** Typical horizontal place in frame. */
+  position: 'left' | 'center' | 'right';
+  /** Seconds visible on the timeline (sampled). */
+  screenTimeSec: number;
+  /** Small JPEG data URL of the clearest crop. */
+  thumbnail?: string;
+  /** Linked voice (SpeakerProfile id). */
+  speakerId?: string;
+}
+
+/** One sampled frame of the face scan: who is visible, where, and how much the mouth moves. */
+export interface FaceSample {
+  t: number; // timeline seconds
+  faces: Array<{ p: string; x: number; y: number; w: number; h: number; mouth: number }>;
+}
+
+export interface FaceIndex {
+  people: FacePerson[];
+  samples: FaceSample[];
+  stepSec: number;
+  scannedAt: number;
+  /** How identities were matched across shots. */
+  identityMethod: 'appearance+geometry' | 'geometry' | 'per-shot';
 }
 
 export type ClipKind = 'video' | 'audio' | 'image' | 'text' | 'solid';
@@ -344,12 +378,18 @@ export type CameraTrackMode = 'off' | 'face' | 'active_speaker';
 
 export type CameraTrackSmoothing = 'cinematic' | 'balanced' | 'snappy';
 
+export type SpeakerDecisionMode = 'hybrid' | 'diarization_priority' | 'visual_lips';
+
 export interface CameraSmoothingParams {
   alpha: number; // 0.06..0.75 (lower = silkier tripod/gimbal, higher = quicker follow)
   deadzone: number; // 0.005..0.12 (normalized hysteresis deadband + tripod-lock tolerance)
   maxPanSpeed: number; // 0.12..1.6 (max normalized pan speed per second)
-  speakerHoldSec: number; // 0.5..4.0 (minimum lock time before switching active speaker)
+  speakerHoldSec: number; // 0.5..5.0 (minimum lock time on current speaker before switching)
   verticalHeadroom: number; // 0.24..0.46 (9:16 portrait eye-line vertical anchor)
+  cutDistanceThreshold?: number; // 0.08..0.45 (close <= threshold => smooth pan, far > threshold => crisp cut)
+  switchConfirmSec?: number; // 0.25..2.5 (continuous talking required from new speaker before switching)
+  speakerDecisionMode?: SpeakerDecisionMode; // 'hybrid' | 'diarization_priority' | 'visual_lips'
+  ignoreHeadNodding?: boolean; // true = ignore nodding/head-moving listeners while active speaker keeps talking
 }
 
 export const SMOOTHING_PRESET_PARAMS: Record<CameraTrackSmoothing, CameraSmoothingParams> = {
@@ -359,20 +399,32 @@ export const SMOOTHING_PRESET_PARAMS: Record<CameraTrackSmoothing, CameraSmoothi
     maxPanSpeed: 0.28,
     speakerHoldSec: 2.4,
     verticalHeadroom: 0.35,
+    cutDistanceThreshold: 0.28,
+    switchConfirmSec: 1.0,
+    speakerDecisionMode: 'hybrid',
+    ignoreHeadNodding: true,
   },
   balanced: {
     alpha: 0.22,
     deadzone: 0.04,
     maxPanSpeed: 0.45,
-    speakerHoldSec: 1.8,
+    speakerHoldSec: 2.0,
     verticalHeadroom: 0.35,
+    cutDistanceThreshold: 0.22,
+    switchConfirmSec: 0.85,
+    speakerDecisionMode: 'hybrid',
+    ignoreHeadNodding: true,
   },
   snappy: {
     alpha: 0.38,
     deadzone: 0.022,
     maxPanSpeed: 0.85,
-    speakerHoldSec: 1.1,
+    speakerHoldSec: 1.3,
     verticalHeadroom: 0.35,
+    cutDistanceThreshold: 0.16,
+    switchConfirmSec: 0.5,
+    speakerDecisionMode: 'hybrid',
+    ignoreHeadNodding: true,
   },
 };
 
@@ -480,6 +532,8 @@ export interface TransformSettings {
   y: number; // -500 to 500
   rotation: number; // -180 to 180
   opacity: number; // 0 to 1
+  flipH?: boolean;
+  flipV?: boolean;
 }
 
 export interface TextLayerConfig {
@@ -565,6 +619,7 @@ export interface TimelineClip {
   volume: number;
   audioFadeIn: number;
   audioFadeOut: number;
+  speechEnhance?: 'off' | 'studio' | 'podcast' | 'broadcast';
   textConfig?: TextLayerConfig;
   solidConfig?: SolidLayerConfig;
 }
@@ -576,7 +631,7 @@ export interface TimelineMarker {
   triggerTime?: number; // exact moment of goal / penalty / red card
   label: string;
   color: string;
-  kind?: 'manual' | 'highlight' | 'scene_cut';
+  kind?: 'manual' | 'highlight' | 'scene_cut' | 'chapter';
   eventType?: MatchEventType;
   scoreSnapshot?: string;
   sourceBadge?: string; // e.g. 'OCR + Harfiyen', 'OCR', 'Harfiyen'
@@ -720,6 +775,8 @@ export interface ProjectState {
   captions: CaptionWord[];
   translatedCaptions: CaptionWord[];
   speakers?: SpeakerProfile[];
+  /** People found by the face scan (identity across shots, voice links). */
+  faceIndex?: FaceIndex;
   logoOverlay?: LogoOverlayConfig;
   captionStyle: CaptionStyle;
   customFonts: string[];
@@ -761,6 +818,7 @@ export interface MagicAction {
   targetWords?: string[];
   thresholdDb?: number;
   textContent?: string;
+  speakerCount?: number;
   subtext?: string;
   fontSize?: number;
   textColor?: string;
@@ -799,6 +857,44 @@ export interface MagicAction {
   showCaptions?: boolean;
   displayMode?: CaptionDisplayMode;
   showSpeakerNames?: boolean;
+  // Pro editor commands (range cutting, filler words, transcript cutting, transform, zoom punch, audio ducking/enhance, B-roll, batch ops, chapters, lower thirds, shorts macro, export)
+  endTime?: number;
+  ripple?: boolean;
+  words?: string[];
+  query?: string;
+  keep?: boolean;
+  paddingSec?: number;
+  trackingMode?: CameraTrackMode;
+  smoothingPreset?: CameraTrackSmoothing;
+  speakerDecisionMode?: SpeakerDecisionMode;
+  scale?: number;
+  x?: number;
+  y?: number;
+  rotation?: number;
+  flipH?: boolean;
+  flipV?: boolean;
+  reset?: boolean;
+  targetScale?: number;
+  zoomStyle?: 'punch_in' | 'ken_burns_in' | 'ken_burns_out' | 'pulse';
+  duckLevel?: number;
+  enabled?: boolean;
+  enhancePreset?: 'studio' | 'podcast' | 'broadcast' | 'off';
+  assetName?: string;
+  assetId?: string;
+  asBroll?: boolean;
+  transition?: TransitionType;
+  intervalSec?: number;
+  byScenes?: boolean;
+  fromIndex?: number;
+  toIndex?: number;
+  maxChapters?: number;
+  name?: string;
+  role?: string;
+  accentColor?: string;
+  includeCaptions?: boolean;
+  startFaceTracking?: boolean;
+  resolution?: '720p' | '1080p' | '4k';
+  format?: 'mp4' | 'webm';
 }
 
 export interface RuntimeCapabilities {

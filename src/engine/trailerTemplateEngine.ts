@@ -17,6 +17,7 @@ import {
   TimelineMarker,
   TrailerTemplateId,
 } from '../types/studio';
+import { snapRangeToSentenceBoundaries } from './editorCommandsEngine';
 
 /* ==================== HARFIYEN 8 OFFICIAL CAPTION STYLE THEMES ==================== */
 export interface HarfiyenCaptionTheme {
@@ -1110,6 +1111,8 @@ export function applyAutoEditPlanToProject(
       });
     }
 
+    let shotDur = dur;
+
     if (shot.titleCard?.fullScreenBlack) {
       nextClips.push({
         id: `clip_auto_blk_${Date.now()}_${idx}`,
@@ -1118,9 +1121,9 @@ export function applyAutoEditPlanToProject(
         name: shot.actLabel || 'Black Card',
         type: 'solid',
         startTime: Number(cursor.toFixed(3)),
-        duration: dur,
+        duration: shotDur,
         sourceOffset: 0,
-        sourceDuration: dur,
+        sourceDuration: shotDur,
         color: { ...DEFAULT_COLOR_GRADE },
         speed: 1,
         speedRamp: 'constant',
@@ -1136,10 +1139,20 @@ export function applyAutoEditPlanToProject(
       });
     } else if (asset && asset.type !== 'subtitle') {
       const safeSrcDur = Math.max(1, asset.duration || 5);
-      const srcOff = Number(
+      const clipSpeed = Math.max(0.25, Math.min(4, Number(shot.speed) || 1));
+      let srcOff = Number(
         Math.min(Math.max(0, safeSrcDur - 0.8), Math.max(0, shot.sourceOffsetRatio) * safeSrcDur).toFixed(2)
       );
-      const clipSpeed = Math.max(0.25, Math.min(4, Number(shot.speed) || 1));
+      // Snap video cut boundaries to clean spoken sentence/word gaps when transcript exists so cuts NEVER chop mid-word
+      if (asset.type === 'video' && !isMatchHighlights && prev.captions.length > 0) {
+        const rawEnd = Math.min(safeSrcDur, srcOff + shotDur * clipSpeed);
+        const snapped = snapRangeToSentenceBoundaries(srcOff, rawEnd, prev.captions, 2.0);
+        const snappedSrcLen = Math.max(0.6, Math.min(safeSrcDur - snapped.start, snapped.end - snapped.start));
+        srcOff = Number(Math.max(0, Math.min(safeSrcDur - 0.6, snapped.start)).toFixed(2));
+        shotDur = Number(Math.max(0.6, snappedSrcLen / clipSpeed).toFixed(2));
+        const lastMarker = nextMarkers[nextMarkers.length - 1];
+        if (lastMarker) lastMarker.endTime = Number((cursor + shotDur).toFixed(2));
+      }
       const shouldSpawnLinkedAudio =
         asset.type === 'video' &&
         (linkedAudioAssetIds.has(asset.id) || (asset.waveform && asset.waveform.some((p) => p > 0.004)));
@@ -1150,7 +1163,7 @@ export function applyAutoEditPlanToProject(
         cutRanges.push({
           assetId: asset.id,
           srcStart: srcOff,
-          srcEnd: srcOff + dur * clipSpeed,
+          srcEnd: srcOff + shotDur * clipSpeed,
           destStart: cursor,
           speed: clipSpeed,
         });
@@ -1164,7 +1177,7 @@ export function applyAutoEditPlanToProject(
         name: `${shot.actLabel} · ${asset.name}`,
         type: asset.type,
         startTime: Number(cursor.toFixed(3)),
-        duration: dur,
+        duration: shotDur,
         sourceOffset: srcOff,
         sourceDuration: safeSrcDur,
         audioMuted: shouldSpawnLinkedAudio,
@@ -1195,7 +1208,7 @@ export function applyAutoEditPlanToProject(
           name: `${shot.actLabel} (${lang === 'tr' ? 'Ses' : 'Audio'})`,
           type: 'audio',
           startTime: Number(cursor.toFixed(3)),
-          duration: dur,
+          duration: shotDur,
           sourceOffset: srcOff,
           sourceDuration: safeSrcDur,
           audioMuted: false,
@@ -1288,9 +1301,9 @@ export function applyAutoEditPlanToProject(
         name: shot.titleCard.headline,
         type: 'text',
         startTime: Number(cursor.toFixed(3)),
-        duration: dur,
+        duration: shotDur,
         sourceOffset: 0,
-        sourceDuration: dur,
+        sourceDuration: shotDur,
         color: { ...DEFAULT_COLOR_GRADE },
         speed: 1,
         speedRamp: 'constant',
@@ -1315,7 +1328,7 @@ export function applyAutoEditPlanToProject(
       });
     }
 
-    cursor += dur;
+    cursor += shotDur;
   });
 
   // Preserve ONLY independent background music / voiceover audio clips (NOT uncut linked audio of the cut video!)
@@ -1335,7 +1348,7 @@ export function applyAutoEditPlanToProject(
 
   // Remap existing transcript captions into the new cut timeline positions so subtitles stay 100% in sync!
   let nextCaptions = prev.captions;
-  if (isMatchHighlights && prev.captions.length > 0 && cutRanges.length > 0) {
+  if (prev.captions.length > 0 && cutRanges.length > 0) {
     const remapped: typeof prev.captions = [];
     for (const r of cutRanges) {
       for (const w of prev.captions) {

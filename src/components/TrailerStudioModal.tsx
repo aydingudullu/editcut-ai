@@ -315,8 +315,11 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
           { id: 'ollama', short: 'Ollama', ready: ollamaReachable },
         ];
 
-  const totalPlanDuration = generatedPlan
-    ? generatedPlan.shots.reduce((sum, s) => sum + s.durationSec, 0)
+  const totalPlanDuration = generatedPlan && Array.isArray(generatedPlan.shots)
+    ? generatedPlan.shots.reduce(
+        (sum, s) => sum + (Number.isFinite(Number(s?.durationSec)) ? Number(s.durationSec) : 0),
+        0
+      )
     : 0;
 
   const durationChoices = isMatchMode
@@ -939,11 +942,11 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                             )}
                           </div>
                           <div className="flex items-center gap-2 text-[10px] font-mono tabular-nums text-cc-muted shrink-0">
-                            <span>{shot.durationSec.toFixed(1)}s</span>
+                            <span>{(Number.isFinite(Number(shot?.durationSec)) ? Number(shot.durationSec) : 0).toFixed(1)}s</span>
                             <span>·</span>
-                            <span>{shot.speed.toFixed(2)}×</span>
+                            <span>{(Number.isFinite(Number(shot?.speed)) ? Number(shot.speed) : 1).toFixed(2)}×</span>
                             <span>·</span>
-                            <span>{shot.lut}</span>
+                            <span>{shot?.lut || 'none'}</span>
                           </div>
                         </div>
                       );
@@ -1346,8 +1349,8 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                                   #{idx + 1} · {clip.title}
                                 </span>
                                 <span className="text-[10px] font-mono tabular-nums text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50 px-1.5 py-0.5 rounded">
-                                  {formatMmSs(clip.startTime)} – {formatMmSs(clip.endTime)} (
-                                  {clip.durationSec.toFixed(0)}s)
+                                  {formatMmSs(Number(clip?.startTime) || 0)} – {formatMmSs(Number(clip?.endTime) || 0)} (
+                                  {(Number.isFinite(Number(clip?.durationSec)) ? Number(clip.durationSec) : 0).toFixed(0)}s)
                                 </span>
                                 <span className="text-[10px] font-mono text-cc-muted bg-cc-surface border border-cc-border px-1.5 py-0.5 rounded">
                                   {clip.scoredBy}
@@ -1391,7 +1394,9 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                           <div className="space-y-1">
                             <div className="flex justify-between text-[10px] font-mono text-cc-muted">
                               <span>{lang === 'tr' ? 'Ses Patlaması' : 'Loudness Peak'}</span>
-                              <span className="text-[#F97316]">+{clip.peakDbDelta.toFixed(1)} dB</span>
+                              <span className="text-[#F97316]">
+                                +{(Number.isFinite(Number(clip?.peakDbDelta)) ? Number(clip.peakDbDelta) : 0).toFixed(1)} dB
+                              </span>
                             </div>
                             <div className="h-1 bg-cc-subtle rounded overflow-hidden">
                               <div

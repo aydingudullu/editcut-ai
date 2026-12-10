@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   ArrowUp,
   BookOpen,
+  Brain,
+  Check,
+  Square,
   Clapperboard,
   Play,
   Terminal,
@@ -17,6 +20,20 @@ import {
 } from 'lucide-react';
 import { AiProviderId, Language, MagicAction } from '../types/studio';
 import { PROMPT_RECIPES, PROMPT_RECIPE_CATEGORIES } from '../engine/promptRecipes';
+import {
+  AgentContext,
+  buildTimelineBrief,
+  describeToolCall,
+  diffTimeline,
+  mergeSearchResults,
+  toolFindMoments,
+  toolGetMedia,
+  toolGetTimeline,
+  toolGetTranscript,
+  toolSearchTranscript,
+  validateActions,
+} from '../app/chatAgentTools';
+import { getSemanticIndex, SemanticState } from '../engine/semanticIndexClient';
 
 // ChatGPT/Claude-style conversational editor: the conversation is kept per
 // project in localStorage, every turn is sent with its history, and the model's
@@ -31,6 +48,65 @@ export interface ChatEditMessage {
   error?: string;
   provider?: string;
   createdAt: number;
+  /** Agent steps shown live under the reply. */
+  steps?: ChatStep[];
+  /** How many edit_timeline calls changed the timeline (Undo reverts them all). */
+  editCount?: number;
+  pending?: boolean;
+}
+
+export interface ChatStep {
+  label: string;
+  status: 'running' | 'done' | 'warn';
+  detail?: string;
+}
+
+interface AgentWireToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+type AgentWireMessage =
+  | { role: 'user'; content: string }
+  | { role: 'assistant'; content: string; toolCalls?: AgentWireToolCall[]; providerRaw?: unknown }
+  | { role: 'tool'; toolCallId: string; name: string; content: string };
+
+const MAX_AGENT_STEPS = 8;
+
+function semanticLabel(s: SemanticState, tr: boolean): string {
+  if (!s.enabled || s.status === 'off') return tr ? 'Kapalı' : 'Off';
+  if (s.status === 'error') return tr ? 'Hata' : 'Error';
+  if (s.total === 0) return tr ? 'Transkript yok' : 'No transcript';
+  switch (s.status) {
+    case 'downloading':
+      return tr ? `Model %${s.progress}` : `Model ${s.progress}%`;
+    case 'indexing':
+      return `${s.indexed}/${s.total}`;
+    case 'ready':
+      return tr ? `Hazır (${s.total})` : `Ready (${s.total})`;
+    default:
+      return tr ? 'Başlıyor…' : 'Starting…';
+  }
+}
+
+function summarizeResult(name: string, r: Record<string, unknown>, tr: boolean): string {
+  if (typeof r.error === 'string') return r.error.slice(0, 140);
+  if (name === 'search_transcript') return tr ? `${r.matchCount ?? 0} eşleşme` : `${r.matchCount ?? 0} matches`;
+  if (name === 'find_moments') return `${r.count ?? 0}${typeof r.totalSec === 'number' ? ` · ${r.totalSec}s` : ''}`;
+  if (name === 'get_transcript') return tr ? `${r.totalLines ?? 0} satır` : `${r.totalLines ?? 0} lines`;
+  if (name === 'edit_timeline') {
+    const ch = r.changes as { added?: unknown[]; removed?: unknown[]; changed?: unknown[] } | undefined;
+    const errs = (r.errors as string[] | undefined)?.length ?? 0;
+    const parts = [
+      ch?.added?.length ? `+${ch.added.length}` : '',
+      ch?.removed?.length ? `-${ch.removed.length}` : '',
+      ch?.changed?.length ? `~${ch.changed.length}` : '',
+      errs ? (tr ? `${errs} hata` : `${errs} error`) : '',
+    ].filter(Boolean);
+    return parts.join(' ') || (tr ? 'uygulandı' : 'applied');
+  }
+  return '';
 }
 
 interface ChatEditPanelProps {
@@ -41,7 +117,7 @@ interface ChatEditPanelProps {
   ollamaBaseUrl: string;
   /** 'local' = rule-based engine only, 'hybrid' = AI with local fallback, 'gemini' = AI only */
   engineMode: 'hybrid' | 'local' | 'gemini';
-  getTimelineSummary: () => Record<string, unknown>;
+  getAgentContext: () => AgentContext;
   onApplyActions: (actions: MagicAction[]) => Promise<string | null>;
   onRunLocal: (text: string) => Promise<{ summary: string; actions: MagicAction[] }>;
   /** A prompt typed somewhere else in the studio, to be sent as the next chat turn */
@@ -112,7 +188,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   ollamaModel,
   ollamaBaseUrl,
   engineMode,
-  getTimelineSummary,
+  getAgentContext,
   onApplyActions,
   onRunLocal,
   inbox,
@@ -127,6 +203,21 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [showRecipes, setShowRecipes] = useState(false);
+  const [showSemanticMenu, setShowSemanticMenu] = useState(false);
+  const [transcribingFromMenu, setTranscribingFromMenu] = useState(false);
+  const semanticMenuRef = useRef<HTMLDivElement>(null);
+  const [semantic, setSemantic] = useState<SemanticState>(() => getSemanticIndex().state);
+  useEffect(() => getSemanticIndex().subscribe(setSemantic), []);
+  useEffect(() => {
+    if (!showSemanticMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (semanticMenuRef.current && !semanticMenuRef.current.contains(e.target as Node)) {
+        setShowSemanticMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [showSemanticMenu]);
   const [recipeCategory, setRecipeCategory] = useState<(typeof PROMPT_RECIPE_CATEGORIES)[number]['id']>('all');
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -163,6 +254,62 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [input]);
 
+  // Runs one tool call from the model: read tools locally, edit_timeline on the live timeline.
+  const executeTool = useCallback(
+    async (call: AgentWireToolCall): Promise<Record<string, unknown>> => {
+      const ctx = getAgentContext();
+      const args = call.args ?? {};
+      try {
+        switch (call.name) {
+          case 'get_timeline':
+            return toolGetTimeline(ctx);
+          case 'get_media':
+            return toolGetMedia(ctx);
+          case 'get_transcript':
+            return toolGetTranscript(ctx, args);
+          case 'search_transcript': {
+            const mode = args.mode === 'keyword' || args.mode === 'meaning' ? args.mode : 'auto';
+            const keyword = mode === 'meaning' ? null : toolSearchTranscript(ctx, args);
+            if (mode === 'keyword') return keyword!;
+            const query = String(args.query ?? '');
+            const meaning = await getSemanticIndex().search(query);
+            return mergeSearchResults(keyword, meaning, query);
+          }
+          case 'find_moments':
+            return toolFindMoments(ctx, args);
+          case 'edit_timeline': {
+            const actions = Array.isArray(args.actions) ? (args.actions as MagicAction[]) : [];
+            if (actions.length === 0) return { error: 'actions array is empty or invalid.' };
+            const { valid, errors } = validateActions(actions, ctx.project);
+            if (valid.length === 0) return { appliedCount: 0, errors };
+            const before = ctx.project;
+            let summary: string | null = null;
+            try {
+              summary = await onApplyActions(valid);
+            } catch (e) {
+              return { appliedCount: 0, errors: [...errors, e instanceof Error ? e.message : String(e)] };
+            }
+            // Let React commit the new project before reading it back.
+            await new Promise((r) => setTimeout(r, 60));
+            const after = getAgentContext().project;
+            return {
+              appliedCount: valid.length,
+              appliedActions: valid,
+              summary,
+              ...(errors.length ? { errors } : {}),
+              changes: diffTimeline(before, after),
+            };
+          }
+          default:
+            return { error: `Unknown tool ${call.name}.` };
+        }
+      } catch (e) {
+        return { error: e instanceof Error ? e.message : String(e) };
+      }
+    },
+    [getAgentContext, onApplyActions]
+  );
+
   const send = useCallback(
     async (text: string, baseHistory?: ChatEditMessage[], forceLocal = false) => {
       const content = text.trim();
@@ -179,18 +326,19 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
       const runLocal = async (note?: string) => {
         const res = await onRunLocal(content);
         const understood = res.actions.length > 0;
+        const customSummary = (res.summary || '').trim();
+        const body = understood
+          ? customSummary
+          : customSummary ||
+            (tr
+              ? 'Yerel motor bu komutu anlayamadı. AI sağlayıcısını açarsan daha serbest komutlar verebilirsin.'
+              : 'The local engine did not understand this. Turn on an AI provider for free-form commands.');
         setMessages((prev) => [
           ...prev,
           {
             id: newId(),
             role: 'assistant',
-            content:
-              (note ? `${note}\n\n` : '') +
-              (understood
-                ? res.summary
-                : tr
-                  ? 'Yerel motor bu komutu anlayamadı. AI sağlayıcısını açarsan daha serbest komutlar verebilirsin.'
-                  : 'The local engine did not understand this. Turn on an AI provider for free-form commands.'),
+            content: (note ? `${note}\n\n` : '') + body,
             actions: understood ? res.actions : undefined,
             provider: localLabel,
             createdAt: Date.now(),
@@ -209,66 +357,127 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
 
       const controller = new AbortController();
       abortRef.current = controller;
+      const assistantId = newId();
+      const patch = (fields: Partial<ChatEditMessage>) =>
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, ...fields } : m)));
+      setMessages((prev) => [
+        ...prev,
+        { id: assistantId, role: 'assistant', content: '', pending: true, steps: [], provider: PROVIDER_LABEL[provider], createdAt: Date.now() },
+      ]);
+
+      // Earlier turns go as plain text (with an "[applied actions]" note); this turn's
+      // tool calls and results are sent in full on every step of the loop.
+      const agentMessages: AgentWireMessage[] = history
+        .filter((m) => !m.error && !m.pending)
+        .slice(-MAX_SENT_TURNS)
+        .map((m) =>
+          m.role === 'user'
+            ? { role: 'user' as const, content: m.content }
+            : {
+                role: 'assistant' as const,
+                content:
+                  (m.content || '') +
+                  (m.actions?.length ? `\n[applied actions] ${JSON.stringify(m.actions).slice(0, 1500)}` : ''),
+              }
+        );
+      agentMessages.push({ role: 'user', content });
+
+      const steps: ChatStep[] = [];
+      const appliedActions: MagicAction[] = [];
+      let editCount = 0;
+      let finalReply = '';
       try {
-        const resp = await fetch('/api/chat-edit', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            provider,
-            language: lang,
-            ollamaModel,
-            ollamaBaseUrl,
-            timelineSummary: getTimelineSummary(),
-            messages: convo
-              .filter((m) => !m.error)
-              .slice(-MAX_SENT_TURNS)
-              .map((m) => ({ role: m.role, content: m.content, actions: m.actions })),
-          }),
+        for (let stepNo = 0; stepNo < MAX_AGENT_STEPS; stepNo++) {
+          const ctx = getAgentContext();
+          const resp = await fetch('/api/chat-agent', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              provider,
+              language: lang,
+              ollamaModel,
+              ollamaBaseUrl,
+              timelineBrief: buildTimelineBrief(ctx),
+              messages: agentMessages,
+            }),
+          });
+          const data = (await resp.json()) as {
+            reply?: string;
+            toolCalls?: AgentWireToolCall[];
+            providerRaw?: unknown;
+            final?: boolean;
+            error?: string;
+          };
+          if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+          const calls = Array.isArray(data.toolCalls) ? data.toolCalls : [];
+          const reply = (data.reply || '').trim();
+          agentMessages.push({ role: 'assistant', content: reply, toolCalls: calls.length ? calls : undefined, providerRaw: data.providerRaw });
+          if (calls.length === 0) {
+            finalReply = reply;
+            break;
+          }
+          if (reply) finalReply = reply;
+
+          for (const call of calls) {
+            if (controller.signal.aborted) throw new DOMException('aborted', 'AbortError');
+            const label = describeToolCall(call.name, call.args, tr);
+            steps.push({ label, status: 'running' });
+            patch({ steps: [...steps] });
+            const result = await executeTool(call);
+            if (call.name === 'edit_timeline' && result.appliedCount) {
+              editCount += 1;
+              appliedActions.push(...(result.appliedActions as MagicAction[]));
+            }
+            steps[steps.length - 1] = {
+              label,
+              status: result.error || (result.errors as string[] | undefined)?.length ? 'warn' : 'done',
+              detail: summarizeResult(call.name, result, tr),
+            };
+            patch({ steps: [...steps], actions: appliedActions.length ? [...appliedActions] : undefined, editCount });
+            const { appliedActions: _omit, ...forModel } = result;
+            agentMessages.push({
+              role: 'tool',
+              toolCallId: call.id,
+              name: call.name,
+              content: JSON.stringify(forModel).slice(0, 14000),
+            });
+          }
+          if (data.final) break;
+          if (stepNo === MAX_AGENT_STEPS - 1 && !finalReply) {
+            finalReply = tr
+              ? 'Adım sınırına ulaştım. Yaptıklarım yukarıda, devam etmemi istersen söyle.'
+              : 'I hit the step limit. What I did is listed above; tell me to continue if needed.';
+          }
+        }
+        patch({
+          pending: false,
+          content:
+            finalReply ||
+            (editCount ? (tr ? 'Değişiklikleri uyguladım.' : 'Applied the changes.') : tr ? 'Tamam.' : 'Done.'),
         });
-        const data = (await resp.json()) as { reply?: string; actions?: MagicAction[]; error?: string };
-        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-        const actions = Array.isArray(data.actions) ? data.actions : [];
-        let appliedSummary: string | null = null;
-        if (actions.length > 0) appliedSummary = await onApplyActions(actions);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: newId(),
-            role: 'assistant',
-            content: data.reply || '',
-            actions: actions.length ? actions : undefined,
-            appliedSummary,
-            provider: PROVIDER_LABEL[provider],
-            createdAt: Date.now(),
-          },
-        ]);
       } catch (err: unknown) {
-        if ((err as { name?: string })?.name === 'AbortError') return;
+        if ((err as { name?: string })?.name === 'AbortError') {
+          patch({ pending: false, content: finalReply || (tr ? 'Durduruldu.' : 'Stopped.') });
+          return;
+        }
         const errText = err instanceof Error ? err.message : String(err);
-        if (engineMode === 'hybrid') {
+        if (engineMode === 'hybrid' && steps.length === 0) {
+          setMessages((prev) => prev.filter((m) => m.id !== assistantId));
           await runLocal(
-            tr ? `AI'a ulaşılamadı (${errText}), yerel motorla yaptım.` : `AI unavailable (${errText}); used the local engine.`
+            tr
+              ? `AI servisine şu an ulaşılamadı (${errText}). Yerel motorla devam ediyorum:`
+              : `AI service unavailable (${errText}). Continuing with local engine:`
           );
           return;
         }
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: newId(),
-            role: 'assistant',
-            content: '',
-            error: errText,
-            provider: PROVIDER_LABEL[provider],
-            createdAt: Date.now(),
-          },
-        ]);
+        patch({ pending: false, error: errText });
       } finally {
         setBusy(false);
         abortRef.current = null;
       }
     },
-    [busy, engineMode, getTimelineSummary, lang, ollamaBaseUrl, ollamaModel, onApplyActions, onRunLocal, provider, tr]
+    [busy, engineMode, executeTool, getAgentContext, lang, ollamaBaseUrl, ollamaModel, onRunLocal, provider, tr]
   );
 
   useEffect(() => {
@@ -280,6 +489,19 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   const recipes = useMemo(
     () => (recipeCategory === 'all' ? PROMPT_RECIPES : PROMPT_RECIPES.filter((r) => r.category === recipeCategory)),
     [recipeCategory]
+  );
+
+  // One chat turn can commit several edits: undo all of them.
+  const undoTurn = useCallback(
+    async (m: ChatEditMessage) => {
+      const n = Math.max(1, m.editCount ?? 1);
+      for (let i = 0; i < n; i++) {
+        onUndo();
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      setMessages((prev) => prev.map((x) => (x.id === m.id ? { ...x, actions: undefined, editCount: 0 } : x)));
+    },
+    [onUndo]
   );
 
   const retryLast = useCallback(() => {
@@ -362,6 +584,189 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           </button>
         </div>
         <div className="flex items-center gap-2">
+        <div className="relative group" ref={semanticMenuRef}>
+          <button
+            type="button"
+            data-testid="semantic-status"
+            onClick={() => setShowSemanticMenu((v) => !v)}
+            aria-label={semanticLabel(semantic, tr)}
+            className={`relative flex items-center justify-center gap-1 h-6 ${
+              semantic.status === 'downloading' || semantic.status === 'indexing' ? 'px-1.5' : 'w-6'
+            } rounded-md border transition-colors ${
+              semantic.status === 'ready'
+                ? 'text-cc-success border-cc-success/45 bg-cc-success/10 hover:bg-cc-success/20'
+                : semantic.status === 'downloading' || semantic.status === 'indexing'
+                  ? 'text-cc-accent-ink border-cc-accent/45 bg-cc-accent/10'
+                  : 'text-cc-danger border-cc-danger/45 bg-cc-danger/10 hover:bg-cc-danger/20'
+            }`}
+            title={
+              semantic.total === 0 && semantic.enabled
+                ? tr
+                  ? 'Transkript yok'
+                  : 'No transcript'
+                : semanticLabel(semantic, tr)
+            }
+          >
+            {semantic.status === 'downloading' || semantic.status === 'indexing' ? (
+              <>
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                <span className="text-[9.5px] font-mono leading-none">
+                  {semantic.status === 'downloading' ? `${semantic.progress}%` : `${semantic.indexed}/${semantic.total}`}
+                </span>
+              </>
+            ) : (
+              <Brain className="w-3.5 h-3.5 shrink-0" />
+            )}
+          </button>
+          {!showSemanticMenu && (
+            <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-1 px-2 py-1 rounded-md border border-cc-border bg-cc-surface shadow-lg text-[10.5px] font-medium whitespace-nowrap text-cc-text z-50">
+              {semantic.total === 0 && semantic.enabled
+                ? tr
+                  ? 'Transkript yok'
+                  : 'No transcript'
+                : semantic.status === 'ready'
+                  ? tr
+                    ? `Anlam indeksi hazır (${semantic.total})`
+                    : `Meaning index ready (${semantic.total})`
+                  : semanticLabel(semantic, tr)}
+            </div>
+          )}
+          {showSemanticMenu && (
+            <div className="absolute right-0 top-full mt-1.5 w-72 rounded-xl border border-cc-border bg-cc-surface shadow-xl p-3 z-50 space-y-2.5 text-[11.5px]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-cc-text">
+                  <Brain className="w-3.5 h-3.5 text-cc-accent-ink" />
+                  <span>{tr ? 'Anlam İndeksi' : 'Meaning Index'}</span>
+                </div>
+                <span
+                  className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${
+                    semantic.status === 'ready'
+                      ? 'text-cc-success border-cc-success/40 bg-cc-success/10'
+                      : semantic.status === 'error'
+                        ? 'text-cc-danger border-cc-danger/40 bg-cc-danger/10'
+                        : 'text-cc-muted border-cc-border bg-cc-subtle'
+                  }`}
+                >
+                  {semanticLabel(semantic, tr)}
+                </span>
+              </div>
+
+              <p className="text-[11px] text-cc-muted leading-relaxed">
+                {tr
+                  ? 'Videonun transkriptini ve sahnelerini cihazında indeksler; "Sagrada Familia ile ilgili yerlerden kısa video yap" gibi konuya dayalı kesimleri mümkün kılar.'
+                  : 'Indexes your transcript and scenes on-device so you can cut clips by topic or meaning (e.g. "make a short video about Sagrada Familia").'}
+              </p>
+
+              {(semantic.status === 'downloading' || semantic.status === 'indexing') && (
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[10.5px] text-cc-muted">
+                    <span>
+                      {semantic.status === 'downloading'
+                        ? tr
+                          ? 'Model indiriliyor (~120 MB, tek sefer)'
+                          : 'Downloading model (~120 MB, once)'
+                        : tr
+                          ? 'Transkript indeksleniyor…'
+                          : 'Indexing transcript…'}
+                    </span>
+                    <span className="font-mono">
+                      {semantic.status === 'downloading'
+                        ? `${semantic.progress}%`
+                        : `${semantic.indexed}/${semantic.total}`}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-cc-subtle overflow-hidden">
+                    <div
+                      className="h-full bg-cc-accent transition-all duration-300"
+                      style={{
+                        width: `${
+                          semantic.status === 'downloading'
+                            ? Math.max(4, Math.min(100, semantic.progress))
+                            : semantic.total > 0
+                              ? Math.max(6, Math.round((semantic.indexed / semantic.total) * 100))
+                              : 10
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {semantic.total === 0 && semantic.enabled && (
+                <div className="rounded-lg border border-cc-border bg-cc-subtle/70 p-2 text-[11px] text-cc-muted">
+                  {tr
+                    ? 'İndeksleme otomatik başlar ama önce videonun konuşmaları yazıya dökülmeli (Transkript).'
+                    : 'Indexing starts automatically once your video has a transcript.'}
+                </div>
+              )}
+
+              {semantic.error && (
+                <div className="rounded-lg border border-cc-danger/40 bg-cc-danger/10 p-2 text-[10.5px] text-cc-danger break-words">
+                  {semantic.error}
+                </div>
+              )}
+
+              <div className="flex flex-col gap-1.5 pt-0.5">
+                {semantic.total === 0 ? (
+                  <button
+                    type="button"
+                    disabled={transcribingFromMenu || busy}
+                    onClick={async () => {
+                      const ctx = getAgentContext();
+                      const hasMedia =
+                        ctx.assets.some((a) => a.type === 'video' || a.type === 'audio') ||
+                        ctx.project.clips.some((c) => c.type === 'video' || c.type === 'audio');
+                      if (!hasMedia) return;
+                      setTranscribingFromMenu(true);
+                      setShowSemanticMenu(false);
+                      try {
+                        await onApplyActions([
+                          { type: 'transcribe_media', transcriptionLang: 'auto', showCaptions: true },
+                        ]);
+                        setTimeout(() => getSemanticIndex().reindexNow(), 300);
+                      } finally {
+                        setTranscribingFromMenu(false);
+                      }
+                    }}
+                    className="w-full py-1.5 px-2.5 rounded-lg bg-cc-accent text-cc-accent-fg font-medium text-[11px] hover:opacity-90 disabled:opacity-40"
+                  >
+                    {tr ? '1. Transkript Oluştur & İndeksle' : '1. Transcribe & Index Video'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      getSemanticIndex().reindexNow(semantic.status === 'error');
+                    }}
+                    className="w-full py-1.5 px-2.5 rounded-lg bg-cc-accent text-cc-accent-fg font-medium text-[11px] hover:opacity-90"
+                  >
+                    {semantic.status === 'ready'
+                      ? tr
+                        ? 'Yeniden İndeksle'
+                        : 'Re-index Now'
+                      : tr
+                        ? 'Şimdi İndeksle'
+                        : 'Index Now'}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => getSemanticIndex().setEnabled(!semantic.enabled)}
+                  className="w-full py-1.5 px-2.5 rounded-lg border border-cc-border text-cc-muted hover:text-cc-text hover:bg-cc-hover text-[11px]"
+                >
+                  {semantic.enabled
+                    ? tr
+                      ? 'Anlam İndeksini Kapat'
+                      : 'Turn Off Meaning Index'
+                    : tr
+                      ? 'Anlam İndeksini Aç'
+                      : 'Turn On Meaning Index'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
         <button
           type="button"
           onClick={onOpenTrailerStudio}
@@ -438,14 +843,46 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             </div>
           ) : (
             <div key={m.id} className="flex flex-col items-start gap-1">
+              {m.steps && m.steps.length > 0 && (
+                <ol className="w-full max-w-[92%] space-y-0.5 border-l-2 border-cc-border pl-2" data-testid="agent-steps">
+                  {m.steps.map((st, i) => (
+                    <li key={`${m.id}_s${i}`} className="flex items-center gap-1.5 text-[10.5px] text-cc-muted">
+                      {st.status === 'running' ? (
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      ) : st.status === 'warn' ? (
+                        <AlertTriangle className="w-3 h-3 text-cc-warning shrink-0" />
+                      ) : (
+                        <Check className="w-3 h-3 text-cc-success shrink-0" />
+                      )}
+                      <span className="truncate">{st.label}</span>
+                      {st.detail && <span className="text-cc-muted/80 truncate">· {st.detail}</span>}
+                    </li>
+                  ))}
+                </ol>
+              )}
               {m.error ? (
                 <div className="max-w-[92%] flex items-start gap-1.5 text-[11.5px] text-cc-danger bg-cc-danger-soft rounded-xl px-3 py-2">
                   <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                   <span className="break-words">{m.error}</span>
                 </div>
-              ) : (
-                <div className="max-w-[92%] text-[12px] text-cc-text leading-relaxed whitespace-pre-wrap break-words">
-                  {m.content}
+              ) : m.content || m.appliedSummary ? (
+                <div className="max-w-[92%] space-y-1">
+                  {m.content && (
+                    <div className="text-[12px] text-cc-text leading-relaxed whitespace-pre-wrap break-words">
+                      {m.content}
+                    </div>
+                  )}
+                  {m.appliedSummary && m.appliedSummary.trim() !== (m.content || '').trim() && (
+                    <div className="text-[11px] text-cc-muted leading-snug bg-cc-subtle border border-cc-border rounded-lg px-2.5 py-1.5 whitespace-pre-wrap break-words">
+                      {m.appliedSummary}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+              {m.pending && (
+                <div className="flex items-center gap-1.5 text-[11px] text-cc-muted">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  {tr ? 'Düşünüyor…' : 'Thinking…'}
                 </div>
               )}
               {m.actions && m.actions.length > 0 && (
@@ -465,8 +902,8 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               )}
               <div className="flex items-center gap-2 text-[10px] text-cc-muted">
                 {m.provider && <span>{m.provider}</span>}
-                {m.actions && m.actions.length > 0 && m.id === messages[messages.length - 1]?.id && (
-                  <button type="button" onClick={onUndo} className="flex items-center gap-0.5 hover:text-cc-text">
+                {m.actions && m.actions.length > 0 && !m.pending && m.id === messages[messages.length - 1]?.id && (
+                  <button type="button" onClick={() => void undoTurn(m)} className="flex items-center gap-0.5 hover:text-cc-text">
                     <Undo2 className="w-3 h-3" />
                     {tr ? 'Geri al' : 'Undo'}
                   </button>
@@ -482,7 +919,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           )
         )}
 
-        {busy && (
+        {busy && !messages[messages.length - 1]?.pending && (
           <div className="flex items-center gap-1.5 text-[11px] text-cc-muted">
             <Loader2 className="w-3.5 h-3.5 animate-spin" />
             {tr ? 'Düşünüyor ve kurguluyor…' : 'Thinking and editing…'}
@@ -587,14 +1024,25 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
             </button>
           )}
-          <button
-            type="submit"
-            disabled={!input.trim() || busy}
-            className="p-1.5 rounded-lg bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text disabled:opacity-40"
-            title={tr ? 'Gönder' : 'Send'}
-          >
-            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUp className="w-4 h-4" />}
-          </button>
+          {busy ? (
+            <button
+              type="button"
+              onClick={() => abortRef.current?.abort()}
+              className="p-1.5 rounded-lg bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text"
+              title={tr ? 'Durdur' : 'Stop'}
+            >
+              <Square className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim()}
+              className="p-1.5 rounded-lg bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text disabled:opacity-40"
+              title={tr ? 'Gönder' : 'Send'}
+            >
+              <ArrowUp className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </form>
     </div>

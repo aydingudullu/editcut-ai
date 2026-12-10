@@ -170,6 +170,72 @@ export const PROMPT_RECIPES: PromptRecipe[] = [
     metaTr: 'Teal-Orange · 16:9',
     metaEn: 'Teal-Orange · 16:9',
   },
+  {
+    id: 'filler_word_cleanup',
+    category: 'caption_audio',
+    titleTr: 'Dolgu Kelimesi Temizliği (Iıı / Eee / Şey)',
+    titleEn: 'Remove Filler Words (Um / Uh / Like)',
+    promptTr:
+      'Transkriptteki ııı, eee, şey, yani gibi dolgu kelimelerini temizle ve boşlukları kapat',
+    promptEn: 'Remove all filler words (um, uh, erm, like) and ripple-close the gaps',
+    metaTr: 'Descript Tarzı · Ripple Kesim',
+    metaEn: 'Descript-Style · Ripple Cut',
+  },
+  {
+    id: 'one_click_shorts_face',
+    category: 'social',
+    titleTr: 'Tek Tık 9:16 Shorts + Yüz Takibi',
+    titleEn: '1-Click 9:16 Shorts + Face Tracking',
+    promptTr:
+      'Videoyu 9:16 Shorts formatına dönüştür, aktif konuşmacı yüz takibini başlat ve kinetik altyazıyı aç',
+    promptEn: 'Convert to 9:16 Shorts with active-speaker face tracking and kinetic captions',
+    metaTr: '9:16 · Yüz Takibi · Altyazı',
+    metaEn: '9:16 · Face Track · Captions',
+  },
+  {
+    id: 'auto_duck_studio_sound',
+    category: 'caption_audio',
+    titleTr: 'Konuşma Varken Müziği Kıs + Ses Netleştir',
+    titleEn: 'Auto-Duck Music + Studio Speech',
+    promptTr:
+      'Konuşma varken arka plan müziğini otomatik kıs (auto-ducking) ve konuşmacı sesini stüdyo netliğinde güçlendir',
+    promptEn: 'Auto-duck background music during speech and enhance speaker vocal clarity',
+    metaTr: 'Auto-Duck · Studio Sound',
+    metaEn: 'Auto-Duck · Studio Sound',
+  },
+  {
+    id: 'zoom_punch_motion',
+    category: 'edit',
+    titleTr: 'Dinamik Punch-In Zoom Hareketi',
+    titleEn: 'Dynamic Punch-In Zoom Motion',
+    promptTr:
+      '5. ile 11. saniye arası yumuşak %118 punch-in yakınlaştırma keyframe hareketi ekle',
+    promptEn: 'Add a smooth 118% punch-in zoom keyframe from 5s to 11s',
+    metaTr: 'Keyframe · Punch-In',
+    metaEn: 'Keyframe · Punch-In',
+  },
+  {
+    id: 'youtube_chapters',
+    category: 'social',
+    titleTr: 'Otomatik YouTube Bölümleri (Chapters)',
+    titleEn: 'Auto YouTube Chapter Markers',
+    promptTr:
+      'Transkript ve sahnelere göre otomatik YouTube bölüm (chapter) işaretçileri oluştur',
+    promptEn: 'Generate automatic YouTube chapter markers from the transcript and scenes',
+    metaTr: 'Chapter · Zaman İşaretçi',
+    metaEn: 'Chapters · Timeline Markers',
+  },
+  {
+    id: 'broadcast_lower_third',
+    category: 'edit',
+    titleTr: 'Yayın Alt Bandı (Lower Third)',
+    titleEn: 'Broadcast Speaker Lower Third',
+    promptTr:
+      'Sol alta 5 saniyelik "Konuşmacı Adı — Kurucu & Yönetmen" yayın alt bandı (lower third) ekle',
+    promptEn: 'Add a 5-second bottom-left speaker lower third card at the playhead',
+    metaTr: 'V2 Alt Bant · Animasyonlu',
+    metaEn: 'V2 Lower Third · Animated',
+  },
 ];
 
 export const PROMPT_RECIPE_CATEGORIES = [

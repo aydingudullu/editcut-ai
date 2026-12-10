@@ -1,21 +1,20 @@
-import { CaptionWord, SpeakerProfile } from '../types/studio';
+import { SpeakerProfile } from '../types/studio';
 import {
   LocalTurkishTtsModelId,
   synthesizeLocalTurkishTts,
 } from './localTurkishTtsEngine';
 import {
   DUB_EMOTIONS,
-  DUB_PROVIDER_MODELS,
   DubbingSegment,
-  DubEmotionId,
   DubFullTranscriptParams,
   DubFullTranscriptResult,
-  DubProviderId,
   DubSynthesisOptions,
   DubTonePreset,
   EDGE_VOICE_PRESETS,
   ELEVENLABS_VOICE_PRESETS,
+  groupCaptionWordsForDubbing,
   OPENAI_VOICE_PRESETS,
+  resolveDubSegmentConfig,
   TtsVoiceName,
 } from './dubbingCatalog';
 
@@ -46,67 +45,7 @@ export function buildStyleFromTone(tone: DubTonePreset, customStyle?: string): s
   return 'Natural, balanced, clear studio dubbing narrator';
 }
 
-/**
- * Group word-level captions into natural spoken sentence/phrase chunks for
- * time-aligned full-transcript TTS dubbing (skipping cut words).
- */
-export function groupCaptionWordsForDubbing(words: CaptionWord[]): DubbingSegment[] {
-  const active = [...words]
-    .filter((w) => !w.cut && w.text.trim().length > 0)
-    .sort((a, b) => a.startTime - b.startTime);
-
-  if (active.length === 0) return [];
-
-  const segments: DubbingSegment[] = [];
-  let bucket: CaptionWord[] = [];
-  let charCount = 0;
-
-  const flush = () => {
-    if (bucket.length === 0) return;
-    const text = bucket
-      .map((w) => w.text.trim())
-      .join(' ')
-      .replace(/\s+([.,!?;:])/g, '$1')
-      .trim();
-    if (text) {
-      segments.push({
-        index: segments.length,
-        startTime: Math.max(0, bucket[0].startTime),
-        endTime: Math.max(bucket[0].startTime + 0.25, bucket[bucket.length - 1].endTime),
-        text,
-        speakerId: bucket[0].speakerId,
-      });
-    }
-    bucket = [];
-    charCount = 0;
-  };
-
-  for (let i = 0; i < active.length; i++) {
-    const w = active[i];
-    const prev = bucket[bucket.length - 1];
-    if (prev) {
-      const gap = w.startTime - prev.endTime;
-      const speakerChanged =
-        Boolean(w.speakerId && prev.speakerId && w.speakerId !== prev.speakerId);
-      const sentenceEnded = /[.!?…]$/.test(prev.text.trim());
-      const tooLong = bucket.length >= 22 || charCount + w.text.length > 220;
-
-      if (
-        speakerChanged ||
-        gap > 0.78 ||
-        (sentenceEnded && (bucket.length >= 4 || gap > 0.25)) ||
-        tooLong
-      ) {
-        flush();
-      }
-    }
-    bucket.push(w);
-    charCount += w.text.length + 1;
-  }
-  flush();
-
-  return segments;
-}
+// groupCaptionWordsForDubbing is implemented in and re-exported from ./dubbingCatalog.ts
 
 function base64ToArrayBuffer(b64: string): ArrayBuffer {
   const bin = atob(b64);
@@ -317,6 +256,7 @@ export async function synthesizeDubSegment(params: {
           voiceName: resolvedVoiceName,
           secondVoiceName: options.secondVoiceName || 'Puck',
           style: styleStr,
+          tone: options.tone,
           emotion: options.emotion,
           speakerOneName,
           speakerTwoName,
@@ -467,47 +407,35 @@ export async function synthesizeTimeAlignedTranscriptDub(
       const seg = segments[i];
       const spProfile = seg.speakerId ? speakerById.get(seg.speakerId) : undefined;
       const spIdx = seg.speakerId ? (speakerIndexMap.get(seg.speakerId) ?? 0) : 0;
+      const segOverride = params.segmentOverrides?.[seg.index];
 
-      // Respect explicit per-speaker provider / voice / cloned reference audio overrides!
-      const segProvider: DubProviderId = spProfile?.dubProvider ?? params.provider;
-      const segModel =
-        spProfile?.dubProvider && spProfile.dubProvider !== params.provider
-          ? DUB_PROVIDER_MODELS[spProfile.dubProvider]?.[0]?.id || params.model
-          : params.model;
-      const segEmotion = (spProfile?.dubEmotion as DubEmotionId | undefined) ?? params.emotion;
-      const segRefAudio = spProfile?.cloneRefAudioBase64 || params.refAudioBase64;
+      const resolved = resolveDubSegmentConfig({
+        segment: seg,
+        segmentOverride: segOverride,
+        speaker: spProfile,
+        autoMultiSpeaker,
+        defaults: params,
+        pools: {
+          gemini: speakerVoiceMap,
+          edge: speakerEdgeMap,
+          openai: speakerOpenAiMap,
+          eleven: speakerElevenMap,
+        },
+      });
 
-      let segVoice: TtsVoiceName =
-        autoMultiSpeaker && seg.speakerId && speakerVoiceMap.has(seg.speakerId)
-          ? speakerVoiceMap.get(seg.speakerId)!
-          : voiceName;
-      let segElevenVoice =
-        autoMultiSpeaker && seg.speakerId && speakerElevenMap.has(seg.speakerId)
-          ? speakerElevenMap.get(seg.speakerId)!
-          : params.elevenVoiceId;
-      let segEdgeVoice =
-        autoMultiSpeaker && seg.speakerId && speakerEdgeMap.has(seg.speakerId)
-          ? speakerEdgeMap.get(seg.speakerId)!
-          : params.edgeVoiceId || params.model;
-      let segOpenAiVoice =
-        autoMultiSpeaker && seg.speakerId && speakerOpenAiMap.has(seg.speakerId)
-          ? speakerOpenAiMap.get(seg.speakerId)!
-          : params.openaiVoiceId || 'coral';
-      let segFishRef = params.fishReferenceId;
-
-      if (spProfile?.dubVoiceId) {
-        if (segProvider === 'gemini' && VOICE_POOL.includes(spProfile.dubVoiceId as TtsVoiceName)) {
-          segVoice = spProfile.dubVoiceId as TtsVoiceName;
-        } else if (segProvider === 'edge') {
-          segEdgeVoice = spProfile.dubVoiceId;
-        } else if (segProvider === 'openai') {
-          segOpenAiVoice = spProfile.dubVoiceId;
-        } else if (segProvider === 'elevenlabs') {
-          segElevenVoice = spProfile.dubVoiceId;
-        } else if (segProvider === 'fishaudio') {
-          segFishRef = spProfile.dubVoiceId;
-        }
-      }
+      const {
+        provider: segProvider,
+        model: segModel,
+        emotion: segEmotion,
+        tone: segTone,
+        customStyle: segCustomStyle,
+        voiceName: segVoice,
+        edgeVoiceId: segEdgeVoice,
+        openaiVoiceId: segOpenAiVoice,
+        elevenVoiceId: segElevenVoice,
+        fishReferenceId: segFishRef,
+        refAudioBase64: segRefAudio,
+      } = resolved;
 
       const labelVoice =
         spProfile?.name
@@ -530,6 +458,9 @@ export async function synthesizeTimeAlignedTranscriptDub(
                       : 'Fish Audio';
       usedVoices.add(labelVoice);
 
+      const toneSpeedOffset = segTone === 'bright' ? 0.05 : segTone === 'deep' ? -0.05 : 0;
+      const baseLocalSpeed = spIdx % 2 === 1 ? 1.03 : 0.98;
+
       onProgress?.({
         completed: i,
         total: segments.length,
@@ -548,6 +479,8 @@ export async function synthesizeTimeAlignedTranscriptDub(
           provider: segProvider,
           model: segModel,
           emotion: segEmotion,
+          tone: segTone,
+          customStyle: segCustomStyle,
           voiceName: segVoice,
           edgeVoiceId: segEdgeVoice,
           openaiVoiceId: segOpenAiVoice,
@@ -555,7 +488,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
           fishReferenceId: segFishRef,
           refAudioBase64: segRefAudio,
           localSeed: 42 + spIdx * 97,
-          localSpeed: spIdx % 2 === 1 ? 1.03 : 0.98,
+          localSpeed: Math.max(0.82, Math.min(1.22, baseLocalSpeed + toneSpeedOffset)),
         },
         signal,
         onLocalStatus: (lbl) =>
