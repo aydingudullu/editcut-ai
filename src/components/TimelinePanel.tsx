@@ -73,6 +73,8 @@ import {
 } from '../engine/filmstripEngine';
 import { t } from '../i18n/translations';
 import { AudioPeaksLayer } from './AudioPeaksLayer';
+import { PlayheadTimecode } from './PlayheadTimecode';
+import { playheadStore, usePlayheadEffect } from '../app/playheadStore';
 
 interface TimelinePanelProps {
   lang: Language;
@@ -935,6 +937,35 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   );
 
   const timelineSeconds = Math.max(24, Math.ceil(totalDuration + Math.min(16, Math.max(6, totalDuration * 0.03))));
+
+  // The needles follow playheadStore directly, so they move every frame while
+  // playing without re-rendering the timeline.
+  const needleRef = useRef<HTMLDivElement | null>(null);
+  const miniNeedleRef = useRef<HTMLDivElement | null>(null);
+  const placeNeedles = useCallback(
+    (time: number) => {
+      if (needleRef.current) needleRef.current.style.transform = `translateX(${time * pxPerSec}px)`;
+      if (miniNeedleRef.current) {
+        miniNeedleRef.current.style.left = `${Math.min(100, (time / Math.max(1, timelineSeconds)) * 100)}%`;
+      }
+    },
+    [pxPerSec, timelineSeconds]
+  );
+  usePlayheadEffect(placeNeedles, [placeNeedles]);
+  const setNeedleEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      needleRef.current = el;
+      if (el) placeNeedles(playheadStore.getTime());
+    },
+    [placeNeedles]
+  );
+  const setMiniNeedleEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      miniNeedleRef.current = el;
+      if (el) placeNeedles(playheadStore.getTime());
+    },
+    [placeNeedles]
+  );
   const safeViewportW = Math.max(320, viewportWidthPx);
   const fitPxPerSec = Math.max(0.03, Math.min(120, (safeViewportW - 12) / timelineSeconds));
   const minPxPerSec = Math.min(fitPxPerSec, 12);
@@ -2462,7 +2493,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </div>
 
           <span className="text-[11px] font-mono tabular-nums text-cc-muted">
-            {formatTimecode(currentTime, 30)} / {formatTimecode(totalDuration, 30)}
+            <PlayheadTimecode fps={30} /> / {formatTimecode(totalDuration, 30)}
           </span>
           <div className="flex items-center gap-1">
             <button
@@ -4358,7 +4389,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
             {/* Playhead Needle */}
             <div
-              style={{ transform: `translateX(${currentTime * pxPerSec}px)` }}
+              ref={setNeedleEl}
               className="absolute top-0 bottom-0 left-0 w-px bg-[#E5A93C] pointer-events-none z-30 will-change-transform"
             >
               <div className="w-2.5 h-3 -ml-[5px] bg-[#E5A93C] rounded-b-sm" />
@@ -4462,7 +4493,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 })}
                 {/* Playhead position indicator on minimap */}
                 <div
-                  style={{ left: `${Math.min(100, (currentTime / Math.max(1, timelineSeconds)) * 100)}%` }}
+                  ref={setMiniNeedleEl}
                   className="absolute top-0 bottom-0 w-[1.5px] bg-[#E5A93C] z-10"
                 />
               </div>

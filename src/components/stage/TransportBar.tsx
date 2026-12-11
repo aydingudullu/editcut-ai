@@ -1,5 +1,5 @@
 import React from 'react';
-import { formatTimecode } from '../../engine/harfiyenEngine';
+import { PlayheadTimecode } from '../PlayheadTimecode';
 import {
   Camera,
   Check,
@@ -83,7 +83,7 @@ export function TransportBar({
         {/* Left: Timecode + Hover-Upward FPS Selector + Master Volume */}
         <div className="flex items-center gap-2 shrink-0">
           <span className="font-mono text-xs font-medium tabular-nums text-cc-text">
-            {formatTimecode(currentTime, project.fps)}
+            <PlayheadTimecode fps={project.fps} />
           </span>
 
           {/* FPS Hover-Upward Popover */}

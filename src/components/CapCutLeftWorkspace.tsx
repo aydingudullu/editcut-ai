@@ -904,7 +904,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                       className="flex items-center gap-2 px-2.5 py-2 rounded-lg border border-cc-border bg-cc-surface hover:bg-cc-subtle text-xs text-cc-text transition-colors"
                     >
                       <Scissors className="w-3.5 h-3.5 text-cc-accent-ink" />
-                      {lang === 'tr' ? 'Sessizlikleri At (Jump Cut)' : 'Jump Cut Silences'}
+                      {lang === 'tr' ? 'Sessizlikleri Kes (Jump Cut)' : 'Cut Silences (Jump Cut)'}
                     </button>
                     <button
                       type="button"
