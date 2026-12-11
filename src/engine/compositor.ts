@@ -28,6 +28,7 @@ import { detectCaptionLocale, toCaptionCase, type CaptionCaseLocale } from './ca
 import {
   defaultCharsPerLine,
   emojiForWord,
+  pickActiveCaptionCard,
   pickEmphasisWords,
   semanticLineBreak,
 } from './captionLayout';
@@ -2114,11 +2115,7 @@ function renderTranslatedSubtitleLine(
   originalBounds: RenderedCaptionBounds | null
 ) {
   const lines = groupWordsIntoLines(translatedCaptions, Math.max(4, style.wordsPerLine + 2));
-  const activeLine = lines.find((line) => {
-    const start = line[0].startTime - 0.08;
-    const end = line[line.length - 1].endTime + 0.18;
-    return currentTime >= start && currentTime <= end;
-  });
+  const activeLine = pickActiveCaptionCard(lines, currentTime);
   if (!activeLine || activeLine.length === 0) return;
 
   const words = activeLine.map((w) => w.text.trim()).filter(Boolean);
@@ -2394,11 +2391,7 @@ function renderKineticTypography(
   ctx.fillRect(0, 0, width, height);
 
   const lines = groupWordsIntoLines(words, Math.max(2, Math.min(5, style.wordsPerLine)));
-  const activeLine = lines.find((line) => {
-    const start = line[0].startTime - 0.08;
-    const end = line[line.length - 1].endTime + 0.25;
-    return currentTime >= start && currentTime <= end;
-  });
+  const activeLine = pickActiveCaptionCard(lines, currentTime, 0.08, 0.25);
   if (!activeLine || activeLine.length === 0) {
     ctx.restore();
     return;
@@ -2532,11 +2525,7 @@ function renderHarfiyenCaptions(
   const fx = style.effects;
   const captionLocale = detectCaptionLocale(captions);
   const { cards: lines, emphasis } = captionCardsFor(captions, style, width, height, captionLocale);
-  const activeLine = lines.find((line) => {
-    const start = line[0].startTime - 0.08;
-    const end = line[line.length - 1].endTime + 0.18;
-    return currentTime >= start && currentTime <= end;
-  });
+  const activeLine = pickActiveCaptionCard(lines, currentTime);
 
   if (!activeLine || activeLine.length === 0) return null;
 

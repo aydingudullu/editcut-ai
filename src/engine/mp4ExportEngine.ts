@@ -8,6 +8,7 @@ import {
 import { computeSpeedRampTime, renderStudioFrame } from './compositor';
 import { mixTimelineAudioToStereoPcm } from './audioAnalysisEngine';
 import { collectProjectFontFamilies, ensureFontsReady } from './fontLoader';
+import { seekVideoAndWait, videoClipsByAssetAt, videoFrameReady } from './playbackSync';
 
 export function getExportPixelDimensions(
   aspectRatio: AspectRatio,
@@ -244,11 +245,12 @@ export async function exportVideoWithWebCodecsMp4(params: {
 
       const tSec = startSec + f / fps;
 
-      // Seek real <video> elements precisely for this frame
-      for (const clip of project.clips) {
-        if (clip.type !== 'video') continue;
-        if (tSec < clip.startTime || tSec > clip.startTime + clip.duration) continue;
-        const vid = mediaElements.get(clip.assetId);
+      // Seek real <video> elements precisely for this frame. One clip drives
+      // each asset's element (silence-cut pieces share it), and every seek is
+      // awaited until its frame is decoded, so cut seams never draw a stale
+      // or empty frame.
+      for (const [assetId, clip] of videoClipsByAssetAt(project.clips, tSec)) {
+        const vid = mediaElements.get(assetId);
         if (vid instanceof HTMLVideoElement) {
           const local = tSec - clip.startTime;
           const targetSrc =
@@ -257,16 +259,8 @@ export async function exportVideoWithWebCodecsMp4(params: {
               : clip.reversed
                 ? Math.max(0, clip.sourceOffset + (clip.duration - local) * clip.speed)
                 : clip.sourceOffset + computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp);
-          if (Math.abs(vid.currentTime - targetSrc) > 0.025) {
-            vid.currentTime = Math.min(vid.duration || targetSrc, Math.max(0, targetSrc));
-            await new Promise<void>((res) => {
-              const onSeeked = () => {
-                vid.removeEventListener('seeked', onSeeked);
-                res();
-              };
-              vid.addEventListener('seeked', onSeeked, { once: true });
-              setTimeout(res, 60);
-            });
+          if (vid.seeking || Math.abs(vid.currentTime - targetSrc) > 0.4 / fps || !videoFrameReady(vid)) {
+            await seekVideoAndWait(vid, targetSrc);
           }
         }
       }
