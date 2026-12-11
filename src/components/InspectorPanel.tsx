@@ -83,6 +83,12 @@ import {
 import { t } from '../i18n/translations';
 import { HARFIYEN_CAPTION_THEMES } from '../engine/trailerTemplateEngine';
 import {
+  parseCaptionStyle,
+  sanitizeCaptionEffects,
+  serializeCaptionStyle,
+} from '../engine/captionStyleV2';
+import { saveBlobToDisk } from '../engine/storageBridge';
+import {
   groupCaptionWordsIntoPhrases,
   HARFIYEN_TRANSLATION_MODELS,
   SUPPORTED_LANGUAGES,
@@ -590,6 +596,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onAutoBalanceAudio,
 }) => {
   const fontInputRef = useRef<HTMLInputElement>(null);
+  const styleFileInputRef = useRef<HTMLInputElement>(null);
+  const [styleFileError, setStyleFileError] = useState<string | null>(null);
   const lutInputRef = useRef<HTMLInputElement>(null);
   const mediaInputRef = useRef<HTMLInputElement>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
@@ -1906,6 +1914,130 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Caption style v2: layout, emphasis, style files */}
+              <div className="space-y-1.5 pt-1">
+                {(
+                  [
+                    {
+                      id: 'semantic',
+                      on: captionStyle.effects?.layout?.lineBreak === 'semantic',
+                      tr: 'Cümleye göre satır böl',
+                      en: 'Break lines by phrase',
+                      toggle: (on: boolean) =>
+                        onUpdateCaptionStyle({
+                          effects: sanitizeCaptionEffects({
+                            ...captionStyle.effects,
+                            layout: on ? { lineBreak: 'semantic', maxLines: 2 } : undefined,
+                          }),
+                        }),
+                    },
+                    {
+                      id: 'emphasis',
+                      on: !!captionStyle.effects?.emphasis?.enabled,
+                      tr: 'Anahtar kelimeyi vurgula',
+                      en: 'Highlight keywords',
+                      toggle: (on: boolean) =>
+                        onUpdateCaptionStyle({
+                          effects: sanitizeCaptionEffects({
+                            ...captionStyle.effects,
+                            emphasis: on
+                              ? { enabled: true, scale: 1.1, emoji: false, maxPerLine: 1 }
+                              : undefined,
+                          }),
+                        }),
+                    },
+                    {
+                      id: 'emoji',
+                      on: !!captionStyle.effects?.emphasis?.emoji,
+                      tr: 'Vurguya emoji ekle',
+                      en: 'Add emoji to keywords',
+                      toggle: (on: boolean) =>
+                        onUpdateCaptionStyle({
+                          effects: sanitizeCaptionEffects({
+                            ...captionStyle.effects,
+                            emphasis: {
+                              ...(captionStyle.effects?.emphasis ?? { scale: 1.1, maxPerLine: 1 }),
+                              enabled: on || !!captionStyle.effects?.emphasis?.enabled,
+                              emoji: on,
+                            },
+                          }),
+                        }),
+                    },
+                  ] as const
+                ).map((opt) => (
+                  <label
+                    key={opt.id}
+                    className="flex items-center justify-between gap-2 text-[11px] text-cc-secondary cursor-pointer"
+                  >
+                    <span>{lang === 'tr' ? opt.tr : opt.en}</span>
+                    <input
+                      type="checkbox"
+                      checked={opt.on}
+                      onChange={(e) => opt.toggle(e.target.checked)}
+                      className="accent-[#E5A93C]"
+                    />
+                  </label>
+                ))}
+                <div className="grid grid-cols-2 gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const json = serializeCaptionStyle(captionStyle, captionStyle.presetId);
+                      void saveBlobToDisk(
+                        new Blob([json], { type: 'application/json' }),
+                        `${captionStyle.presetId || 'caption-style'}.clipcut-style.json`,
+                        'application/json'
+                      );
+                    }}
+                    className="flex items-center justify-center gap-1 px-2 py-1 rounded border border-cc-border bg-cc-surface text-[10px] text-cc-secondary hover:border-[#3A3A46]"
+                  >
+                    <Download className="w-3 h-3" />
+                    {lang === 'tr' ? 'Stili kaydet' : 'Save style'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => styleFileInputRef.current?.click()}
+                    className="flex items-center justify-center gap-1 px-2 py-1 rounded border border-cc-border bg-cc-surface text-[10px] text-cc-secondary hover:border-[#3A3A46]"
+                  >
+                    <Upload className="w-3 h-3" />
+                    {lang === 'tr' ? 'Stil yükle' : 'Load style'}
+                  </button>
+                  <input
+                    ref={styleFileInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!f) return;
+                      if (f.size > 256 * 1024) {
+                        setStyleFileError(lang === 'tr' ? 'Dosya çok büyük.' : 'File is too large.');
+                        return;
+                      }
+                      const res = parseCaptionStyle(await f.text());
+                      if (res.ok) {
+                        setStyleFileError(null);
+                        onUpdateCaptionStyle(res.patch);
+                      } else {
+                        setStyleFileError(
+                          res.error === 'newer_version'
+                            ? lang === 'tr'
+                              ? 'Bu stil daha yeni bir sürümle kaydedilmiş.'
+                              : 'This style was saved by a newer version.'
+                            : lang === 'tr'
+                              ? 'Bu dosya bir altyazı stili değil.'
+                              : 'This file is not a caption style.'
+                        );
+                      }
+                    }}
+                  />
+                </div>
+                {styleFileError && (
+                  <p className="text-[10px] text-red-500">{styleFileError}</p>
+                )}
               </div>
             </div>
 

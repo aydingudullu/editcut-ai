@@ -88,6 +88,7 @@ import {
   parseLocalMagicPrompt,
   parseSrtOrVttBuffer,
 } from './engine/harfiyenEngine';
+import { subtitleGroupingFor } from './engine/captionLayout';
 import {
   detectRepeatedTakesAndFillers,
   exportProjectToFcpxml,
@@ -1584,13 +1585,13 @@ export default function App() {
           subFormat === 'vtt'
             ? exportToVTT(
                 params.words,
-                capStyle.wordsPerLine || 4,
+                subtitleGroupingFor(capStyle),
                 capStyle.censorMode,
                 params.speakers ?? projectRef.current.speakers ?? []
               )
             : exportToSRT(
                 params.words,
-                capStyle.wordsPerLine || 4,
+                subtitleGroupingFor(capStyle),
                 capStyle.censorMode,
                 params.speakers ?? projectRef.current.speakers ?? []
               );
@@ -10876,7 +10877,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                   )
                 : exportToSRT(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
-                    project.captionStyle.wordsPerLine,
+                    subtitleGroupingFor(project.captionStyle),
                     project.captionStyle.censorMode,
                     project.speakers
                   );
@@ -10916,7 +10917,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                   )
                 : exportToVTT(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
-                    project.captionStyle.wordsPerLine,
+                    subtitleGroupingFor(project.captionStyle),
                     project.captionStyle.censorMode,
                     project.speakers
                   );
