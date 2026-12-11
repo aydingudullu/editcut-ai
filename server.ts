@@ -19,6 +19,7 @@ import {
 import { registerGpuRoutes } from './server/gpuJobs';
 import {
   createCrossSiteGuard,
+  createForbiddenLogger,
   createHostHeaderGuard,
   createMcpAuthMiddleware,
   hasValidMcpToken,
@@ -1372,6 +1373,7 @@ async function startServer() {
   // Browsers mark requests from other sites (or other localhost ports); refuse them on the API.
   const trustProxy = resolveTrustProxy(process.env);
   if (trustProxy !== undefined) app.set('trust proxy', trustProxy);
+  app.use('/api', createForbiddenLogger());
   app.use('/api', createCrossSiteGuard(process.env.ALLOWED_ORIGINS, { trustForwardedHost: trustProxy !== undefined }));
 
   // Scoped payload limits: large JSON payloads are accepted only on media/frame endpoints;
