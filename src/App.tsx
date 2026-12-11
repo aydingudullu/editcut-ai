@@ -5540,6 +5540,7 @@ export default function App() {
           preferGpu: settingsRef.current.computeDevice !== 'wasm',
           autoSplitWideDuo: Boolean(projectRef.current.cropFrame.autoSplitWideDuo),
           lang,
+          isPreviewPlaying: () => isPlayingRef.current,
           onProgress: (pct, stage) => {
             setFaceTrackProgress(pct);
             setFaceTrackStage(stage);
