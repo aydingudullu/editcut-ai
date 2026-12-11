@@ -1,4 +1,4 @@
-# EditCut AI
+# ClipCut
 
 ClipCut ve LingoSync'i tek stüdyoda birleştiren, yapay zekâ destekli video kurgu uygulaması: kelime bazlı transkript, kinetik altyazı, dikey kadrajlama, yüz takibi, dublaj ve MCP otomasyonu.
 
