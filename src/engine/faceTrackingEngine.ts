@@ -43,6 +43,8 @@ import {
 } from './faceIdentity';
 import { FaceTracker } from './tracking/faceTracker';
 import { solveL1CameraPathWithCuts } from './tracking/cameraPathL1';
+import { buildAudioEnvelope, envelopeAt, mouthOpenness, talkingFaceScores, type AudioEnvelope } from './tracking/talkingFace';
+import { SequentialFrameSource } from './scan/sequentialFrameClient';
 
 export interface EvaluatedCropFocal {
   focalX: number;
@@ -1396,11 +1398,16 @@ function computeFrameCutDelta(
   return count > 0 ? diff / (count * 3 * 255) : 0;
 }
 
-function getWaveformEnergyAtTime(asset: MediaAsset, localSec: number, durationSec: number): number {
+/**
+ * Coarse loudness from the asset's waveform peaks at a source time. The peaks
+ * cover the whole file, so the index comes from the source time over the
+ * file's duration (not the clip's).
+ */
+function getWaveformEnergyAtTime(asset: MediaAsset, srcSec: number): number {
   const wf = asset.waveform;
   if (!wf || wf.length === 0) return 0.5;
-  const safeDur = Math.max(0.05, durationSec);
-  const centerIdx = clamp(Math.floor((localSec / safeDur) * wf.length), 0, wf.length - 1);
+  const safeDur = Math.max(0.05, asset.duration || 0);
+  const centerIdx = clamp(Math.floor((srcSec / safeDur) * wf.length), 0, wf.length - 1);
   // Local ±0.12s RMS energy prevents single-sample waveform dips from killing speech gating
   const radius = Math.max(1, Math.round((0.12 / safeDur) * wf.length));
   const lo = Math.max(0, centerIdx - radius);
@@ -1527,6 +1534,8 @@ interface TrackletObservation {
   mouthMotion: number;
   fromLandmarker: boolean;
   rawSpeakSignal: number;
+  /** Talking-face score (lip modulation in step with the soundtrack); set when frames are dense enough. */
+  talkingScore?: number;
 }
 
 interface FrameObservation {
@@ -1535,7 +1544,30 @@ interface FrameObservation {
   isVisualCut: boolean;
   speechActive: boolean;
   audioEnergy: number;
+  /** Fine-grained soundtrack loudness at this frame (0..1), when the decoded audio is known. */
+  audioLevel: number | null;
   observations: TrackletObservation[];
+}
+
+/** Dense sampling rate when frames come from the sequential decoder. */
+export const DENSE_SCAN_FPS = 15;
+/** Most frames a dense scan looks at (10 minutes at 15 per second); longer timelines are sampled more thinly. */
+export const MAX_DENSE_SCAN_FRAMES = 9000;
+
+/** Gap between scanned frames: 1/15 s when frames are decoded in order, the old sparse spacing otherwise. */
+export function chooseScanStep(totalDurSec: number, dense: boolean): number {
+  if (dense) return Math.max(1 / DENSE_SCAN_FPS, totalDurSec / MAX_DENSE_SCAN_FRAMES);
+  return Math.max(0.2, Math.min(0.4, totalDurSec / 155));
+}
+
+/** Source time shown by a clip at timeline time tSec (speed, ramps, reverse and freeze applied). */
+export function clipSourceTime(clip: TimelineClip, tSec: number): number {
+  const local = tSec - clip.startTime;
+  return clip.frozenAt != null
+    ? clip.frozenAt
+    : clip.reversed
+      ? Math.max(0, clip.sourceOffset + (clip.duration - local) * clip.speed)
+      : clip.sourceOffset + computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp);
 }
 
 export interface FaceTrackingScanParams {
@@ -1552,6 +1584,13 @@ export interface FaceTrackingScanParams {
   autoSplitWideDuo?: boolean;
   onProgress?: (progress: number, statusLabel: string) => void;
   lang?: 'tr' | 'en';
+  /**
+   * Decoded 16 kHz mono audio of an asset, when the app has it. Gives the
+   * talking-face score a loudness curve fine enough to line lips up with sound.
+   */
+  audioForAsset?: (assetId: string) => { pcm16: Int16Array; sampleRate?: number } | null;
+  /** Decode frames in order with WebCodecs and scan 15 per second (default true). */
+  denseScan?: boolean;
 }
 
 export interface FaceTrackingScanResult {
@@ -1566,6 +1605,10 @@ export interface FaceTrackingScanResult {
   faceIndex: FaceIndex;
   /** True when the scan used a hidden copy of the media (the preview was left alone). */
   usedHiddenScanVideo: boolean;
+  /** Frames per second actually scanned. */
+  scanFps: number;
+  /** True when frames were decoded in order (WebCodecs) rather than by seeking. */
+  sequentialDecode: boolean;
 }
 
 export async function scanVideoForFaceAndSpeakerTracking(
@@ -1585,6 +1628,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
     autoSplitWideDuo = false,
     onProgress,
     lang = 'tr',
+    audioForAsset,
+    denseScan = true,
   } = params;
 
   const resolvedSmooth = resolveCameraSmoothingParams(smoothing, smoothingParams);
@@ -1604,11 +1649,51 @@ export async function scanVideoForFaceAndSpeakerTracking(
     v1Clips.reduce((acc, c) => Math.max(acc, c.startTime + c.duration), 0)
   );
 
-  // Sample densely (~0.20s–0.40s, up to 160 frames) for reliable lip-motion temporal smoothing
-  const stepSec = Math.max(0.2, Math.min(0.4, totalDur / 155));
+  // Decode frames in order in a worker where the browser can (WebCodecs), so
+  // the scan can look at 15 frames a second: enough to see lips form syllables.
+  // Otherwise seek a hidden <video> at the old sparse spacing.
+  const seqSources = new Map<string, SequentialFrameSource>();
+  if (denseScan) {
+    const videoAssetIds = Array.from(
+      new Set(v1Clips.filter((c) => c.type === 'video' && !c.reversed).map((c) => c.assetId))
+    );
+    for (const id of videoAssetIds) {
+      const a = assets.get(id);
+      if (!a || a.type !== 'video') continue;
+      const src: Blob | string | undefined = a.file ?? a.url;
+      if (!src) continue;
+      onProgress?.(0.02, lang === 'tr' ? 'Video kod çözücü hazırlanıyor…' : 'Preparing the video decoder…');
+      const source = await SequentialFrameSource.open(src).catch(() => null);
+      if (source) seqSources.set(id, source);
+    }
+  }
+  const usesSequential = (clip: TimelineClip) => clip.type === 'video' && !clip.reversed && seqSources.has(clip.assetId);
+  const dense =
+    seqSources.size > 0 && v1Clips.every((c) => c.type === 'image' || usesSequential(c));
+  if (seqSources.size > 0 && !dense) {
+    // Mixed timeline: keep one spacing for every clip.
+    seqSources.forEach((src) => src.close());
+    seqSources.clear();
+  }
+  const stepSec = chooseScanStep(totalDur, dense);
+  const scanFps = Number((1 / stepSec).toFixed(2));
+
+  // Fine loudness curves for the talking-face score.
+  const envelopes = new Map<string, AudioEnvelope>();
+  if (audioForAsset) {
+    for (const id of new Set(v1Clips.map((c) => c.assetId))) {
+      try {
+        const pcm = audioForAsset(id);
+        if (pcm && pcm.pcm16.length > 0) envelopes.set(id, buildAudioEnvelope(pcm.pcm16, pcm.sampleRate ?? 16000, 100));
+      } catch {
+        // no fine audio for this asset
+      }
+    }
+  }
+
   const sampleTimes: number[] = [];
-  for (let t = 0; t < totalDur; t += stepSec) {
-    sampleTimes.push(Number(t.toFixed(2)));
+  for (let k = 0; k * stepSec < totalDur; k++) {
+    sampleTimes.push(Number((k * stepSec).toFixed(3)));
   }
   if (sampleTimes[sampleTimes.length - 1] < totalDur - 0.12) {
     sampleTimes.push(Number((totalDur - 0.05).toFixed(2)));
@@ -1676,7 +1761,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
   const cropCtx = cropCanvas.getContext('2d');
   const trackInfo = new Map<
     number,
-    { frames: number[]; geoSum: number[] | null; geoN: number; app: number[][]; lastEmbedFrame: number; bestArea: number; thumb?: string }
+    { frames: number[]; geoSum: number[] | null; geoN: number; app: number[][]; lastEmbedTime: number; bestArea: number; thumb?: string }
   >();
   const rawTrackSamples: RawTrackSample[] = [];
 
@@ -1708,11 +1793,71 @@ export async function scanVideoForFaceAndSpeakerTracking(
   // lip and head-motion deltas; the tracker owns identity.
   const tracker = new FaceTracker({ highScore: 0, lowScore: 0, minHits: 1, maxLostSec: 0.95 });
 
+  // Scan canvas size for a medium: its own aspect ratio, never squashed.
+  const scanSizeFor = (asset: MediaAsset, mediaEl: HTMLVideoElement | HTMLImageElement) => {
+    const natW =
+      mediaEl instanceof HTMLVideoElement
+        ? mediaEl.videoWidth || asset.width || 1280
+        : mediaEl.naturalWidth || asset.width || 1280;
+    const natH =
+      mediaEl instanceof HTMLVideoElement
+        ? mediaEl.videoHeight || asset.height || 720
+        : mediaEl.naturalHeight || asset.height || 720;
+    const aspect = clamp(natW / Math.max(1, natH), 0.35, 3.0);
+    const w = aspect >= 1 ? 640 : Math.max(180, Math.round((640 * aspect) / 2) * 2);
+    const h = aspect >= 1 ? Math.max(180, Math.round((640 / aspect) / 2) * 2) : 640;
+    return { aspect, w, h };
+  };
+
+  // Plan every frame first, so the decoder worker gets its whole list in order.
+  interface ScanPlanEntry {
+    tSec: number;
+    clip: TimelineClip;
+    asset: MediaAsset;
+    mediaEl: HTMLVideoElement | HTMLImageElement;
+    srcTime: number;
+    size: { aspect: number; w: number; h: number };
+    sequential: boolean;
+  }
+  const plan: ScanPlanEntry[] = [];
+  for (const tSec of sampleTimes) {
+    const clip = v1Clips.find((c) => tSec >= c.startTime && tSec <= c.startTime + c.duration);
+    if (!clip) continue;
+    const asset = assets.get(clip.assetId);
+    if (!asset) continue;
+    const mediaEl = scanVideos.get(asset.id) ?? mediaElements.get(asset.id);
+    if (!mediaEl) continue;
+    const rawSrc = clipSourceTime(clip, tSec);
+    const srcTime =
+      mediaEl instanceof HTMLVideoElement
+        ? Math.min(Math.max(0, (mediaEl.duration || rawSrc) - 0.04), Math.max(0, rawSrc))
+        : 0;
+    plan.push({ tSec, clip, asset, mediaEl, srcTime, size: scanSizeFor(asset, mediaEl), sequential: usesSequential(clip) });
+  }
+  // One request per run of consecutive frames from the same file and size.
+  for (let i = 0; i < plan.length; ) {
+    const e = plan[i];
+    let j = i;
+    const times: number[] = [];
+    while (
+      j < plan.length &&
+      plan[j].sequential &&
+      plan[j].asset.id === e.asset.id &&
+      plan[j].size.w === e.size.w &&
+      plan[j].size.h === e.size.h
+    ) {
+      times.push(plan[j].srcTime);
+      j++;
+    }
+    if (times.length > 0) seqSources.get(e.asset.id)!.request(times, e.size.w, e.size.h);
+    i = Math.max(j, i + 1);
+  }
+  let sequentialFrames = 0;
+  let lastProgressAt = 0;
+
   try {
-    for (let i = 0; i < sampleTimes.length; i++) {
-      const tSec = sampleTimes[i];
-      const clip = v1Clips.find((c) => tSec >= c.startTime && tSec <= c.startTime + c.duration);
-      if (!clip) continue;
+    for (let i = 0; i < plan.length; i++) {
+      const { tSec, clip, asset, mediaEl, srcTime } = plan[i];
 
       const clipChanged = clip.id !== prevClipId;
       if (clipChanged) {
@@ -1722,30 +1867,10 @@ export async function scanVideoForFaceAndSpeakerTracking(
         tracker.reset();
       }
 
-      const asset = assets.get(clip.assetId);
-      if (!asset) continue;
-      const mediaEl = scanVideos.get(asset.id) ?? mediaElements.get(asset.id);
-      if (!mediaEl) continue;
-
       // Match offCanvas dimensions to the actual clip's natural aspect ratio (never stretch non-16:9 media)
-      const natW =
-        mediaEl instanceof HTMLVideoElement
-          ? mediaEl.videoWidth || asset.width || 1280
-          : mediaEl.naturalWidth || asset.width || 1280;
-      const natH =
-        mediaEl instanceof HTMLVideoElement
-          ? mediaEl.videoHeight || asset.height || 720
-          : mediaEl.naturalHeight || asset.height || 720;
-      const clipAspect = clamp(natW / Math.max(1, natH), 0.35, 3.0);
-      dominantSrcAspect = clipAspect;
-      const nextScanW =
-        clipAspect >= 1
-          ? 640
-          : Math.max(180, Math.round((640 * clipAspect) / 2) * 2);
-      const nextScanH =
-        clipAspect >= 1
-          ? Math.max(180, Math.round((640 / clipAspect) / 2) * 2)
-          : 640;
+      dominantSrcAspect = plan[i].size.aspect;
+      const nextScanW = plan[i].size.w;
+      const nextScanH = plan[i].size.h;
       if (nextScanW !== scanW || nextScanH !== scanH) {
         scanW = nextScanW;
         scanH = nextScanH;
@@ -1754,22 +1879,26 @@ export async function scanVideoForFaceAndSpeakerTracking(
         prevRgba = null;
       }
 
-      if (mediaEl instanceof HTMLVideoElement) {
-        const local = tSec - clip.startTime;
-        const targetSrc =
-          clip.frozenAt != null
-            ? clip.frozenAt
-            : clip.reversed
-              ? Math.max(0, clip.sourceOffset + (clip.duration - local) * clip.speed)
-              : clip.sourceOffset +
-                computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp);
-        const clampedSrc = Math.min(
-          Math.max(0, (mediaEl.duration || targetSrc) - 0.04),
-          Math.max(0, targetSrc)
-        );
-
+      let drewSequential = false;
+      if (plan[i].sequential) {
+        const fr = await seqSources.get(asset.id)!.take();
+        if (fr.bitmap) {
+          ctx.clearRect(0, 0, scanW, scanH);
+          try {
+            ctx.drawImage(fr.bitmap, 0, 0, scanW, scanH);
+            drewSequential = true;
+            sequentialFrames++;
+          } catch {
+            // fall back to seeking below
+          }
+          fr.bitmap.close();
+        }
+      }
+      if (drewSequential) {
+        // frame already on the scan canvas
+      } else if (mediaEl instanceof HTMLVideoElement) {
         // A hidden copy can wait for the real frame; the live element keeps the old short wait.
-        await seekVideo(mediaEl, clampedSrc, savedVideoTimes.has(mediaEl) ? 160 : 1500);
+        await seekVideo(mediaEl, srcTime, savedVideoTimes.has(mediaEl) ? 160 : 1500);
 
         ctx.clearRect(0, 0, scanW, scanH);
         try {
@@ -1990,7 +2119,9 @@ export async function scanVideoForFaceAndSpeakerTracking(
       }
 
       const speechActive = isSpeechActiveAtTime(tSec, captions);
-      const audioEnergy = getWaveformEnergyAtTime(asset, tSec - clip.startTime, clip.duration);
+      const fineEnvelope = envelopes.get(asset.id);
+      const audioLevel = fineEnvelope ? envelopeAt(fineEnvelope, srcTime, Math.max(0.03, stepSec / 2)) : null;
+      const audioEnergy = audioLevel ?? getWaveformEnergyAtTime(asset, srcTime);
 
       // Prune stale tracklets (> 0.95s unseen)
       activeTracklets = activeTracklets.filter((tr) => tSec - tr.lastSeenTime <= 0.95);
@@ -2096,7 +2227,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
         // Identity data for this track: frames seen, mouth movement, shape and appearance.
         const info =
           trackInfo.get(tracklet.trackId) ??
-          { frames: [], geoSum: null, geoN: 0, app: [], lastEmbedFrame: -99, bestArea: 0 };
+          { frames: [], geoSum: null, geoN: 0, app: [], lastEmbedTime: -Infinity, bestArea: 0 };
         trackInfo.set(tracklet.trackId, info);
         info.frames.push(frames.length);
         if (f.geometry) {
@@ -2106,18 +2237,18 @@ export async function scanVideoForFaceAndSpeakerTracking(
         }
         const area = f.w * f.h;
         const faceUsable = f.w * scanW >= 28 && f.h * scanH >= 28;
-        if (cropCtx && faceUsable && (area > info.bestArea * 1.15 || (info.app.length < 3 && frames.length - info.lastEmbedFrame >= 3))) {
+        if (cropCtx && faceUsable && (area > info.bestArea * 1.15 || (info.app.length < 3 && tSec - info.lastEmbedTime >= 0.6))) {
           // Square crop around the face with a little margin.
           const side = Math.max(f.w * scanW, f.h * scanH) * 1.25;
           const sx = clamp((f.x + f.w / 2) * scanW - side / 2, 0, scanW - side);
           const sy = clamp((f.y + f.h / 2) * scanH - side / 2, 0, scanH - side);
           cropCtx.drawImage(offCanvas, sx, sy, side, side, 0, 0, 112, 112);
-          if (imageEmbedder && info.app.length < 3 && frames.length - info.lastEmbedFrame >= 3) {
+          if (imageEmbedder && info.app.length < 3 && tSec - info.lastEmbedTime >= 0.6) {
             try {
               const emb = withSuppressedTfliteInfoLogsSync(() => imageEmbedder.embed(cropCanvas)).embeddings[0]?.floatEmbedding;
               if (emb?.length) {
                 info.app.push(emb);
-                info.lastEmbedFrame = frames.length;
+                info.lastEmbedTime = tSec;
               }
             } catch {
               // skip this crop
@@ -2173,18 +2304,22 @@ export async function scanVideoForFaceAndSpeakerTracking(
         isVisualCut,
         speechActive,
         audioEnergy,
+        audioLevel,
         observations,
       });
 
       prevRgba = new Uint8ClampedArray(curRgba);
 
-      if (onProgress && (i % 3 === 0 || i === sampleTimes.length - 1)) {
-        const pct = 0.08 + ((i + 1) / sampleTimes.length) * 0.86;
-        onProgress(pct, `${engineLabel} · ${i + 1}/${sampleTimes.length} kare analiz edildi`);
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (onProgress && (now - lastProgressAt > 120 || i === plan.length - 1)) {
+        lastProgressAt = now;
+        const pct = 0.08 + ((i + 1) / plan.length) * 0.86;
+        onProgress(pct, `${engineLabel} · ${i + 1}/${plan.length} kare analiz edildi`);
         await new Promise((r) => window.setTimeout(r, 0));
       }
     }
   } finally {
+    seqSources.forEach((src) => src.close());
     savedVideoTimes.forEach((origTime, vid) => {
       try {
         vid.currentTime = origTime;
@@ -2193,6 +2328,40 @@ export async function scanVideoForFaceAndSpeakerTracking(
       }
     });
     ownedScanVideos.forEach(closeScanVideo);
+  }
+
+  // Talking-face score per track, per shot: lips moving in step with the sound.
+  // Needs dense frames (the dense scan); sparse scans leave it unset.
+  {
+    let shotStart = 0;
+    const scoreShot = (from: number, to: number) => {
+      const series = new Map<number, Array<{ frame: number; obs: TrackletObservation }>>();
+      for (let i = from; i <= to; i++) {
+        for (const obs of frames[i].observations) {
+          const list = series.get(obs.trackId) ?? [];
+          list.push({ frame: i, obs });
+          series.set(obs.trackId, list);
+        }
+      }
+      series.forEach((list) => {
+        const scores = talkingFaceScores(
+          list.map(({ frame, obs }) => ({
+            t: frames[frame].time,
+            openness: obs.fromLandmarker ? mouthOpenness(obs.mar, obs.jaw) : null,
+            audio: frames[frame].audioLevel,
+          }))
+        );
+        scores.forEach((sc, k) => {
+          if (sc != null) list[k].obs.talkingScore = sc;
+        });
+      });
+    };
+    for (let i = 1; i <= frames.length; i++) {
+      if (i === frames.length || frames[i].isVisualCut) {
+        if (frames.length > 0) scoreShot(shotStart, i - 1);
+        shotStart = i;
+      }
+    }
   }
 
   // Identity across shots: group tracks into people.
@@ -2354,6 +2523,11 @@ export async function scanVideoForFaceAndSpeakerTracking(
           trackingMode === 'active_speaker'
             ? clamp((baseSmooth * 0.58 + lipOscillation * 0.42) * audioGate, 0.02, 1)
             : baseSmooth;
+        // With dense frames, the talking-face score (lips in step with the sound)
+        // carries half the decision.
+        if (trackingMode === 'active_speaker' && obs.talkingScore != null) {
+          finalScore = clamp(finalScore * 0.5 + obs.talkingScore * 0.5, 0.02, 1);
+        }
 
         // Fuse diarized voice identity when available and not in visual-only mode!
         if (
@@ -2823,11 +2997,13 @@ export async function scanVideoForFaceAndSpeakerTracking(
     keyframes: editableKeyframes,
     rawKeyframes,
     detectedFaceFrames,
-    totalSampledFrames: sampleTimes.length,
+    totalSampledFrames: plan.length,
     maxSimultaneousFaces,
     autoSplitFrames,
     engineLabel,
     faceIndex,
     usedHiddenScanVideo,
+    scanFps: plan.length > 0 ? scanFps : 0,
+    sequentialDecode: sequentialFrames > 0,
   };
 }

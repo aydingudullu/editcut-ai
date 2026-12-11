@@ -515,6 +515,12 @@ function getCachedAudio16k(keys: Array<string | undefined>): CachedAudio16kEntry
   return null;
 }
 
+/** Decoded 16 kHz mono audio already in memory for an asset (by id or URL), without decoding anything. */
+export function peekCachedAudio16k(keys: Array<string | undefined>): { pcm16: Int16Array; sampleRate: number } | null {
+  const hit = getCachedAudio16k(keys);
+  return hit ? { pcm16: hit.pcm16, sampleRate: 16000 } : null;
+}
+
 function float32ToInt16(input: Float32Array): Int16Array {
   const out = new Int16Array(input.length);
   for (let i = 0; i < input.length; i++) {
