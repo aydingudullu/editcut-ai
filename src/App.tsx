@@ -5098,7 +5098,12 @@ export default function App() {
       );
 
       try {
+        // Decoded audio already in memory gives the talking-face score a fine loudness curve.
+        const lme = await loadLocalModelEngine().catch(() => null);
         const result = await scanVideoForFaceAndSpeakerTracking({
+          audioForAsset: lme
+            ? (id) => lme.peekCachedAudio16k([id, assetsMap.get(id)?.url])
+            : undefined,
           clips: projectRef.current.clips,
           assets: assetsMap,
           mediaElements: mediaElementsRef.current,
@@ -5149,10 +5154,12 @@ export default function App() {
           result.autoSplitFrames > 0 ? ` · ${result.autoSplitFrames} auto 2-Up Split keyframes` : '';
         const peopleTr = ` · ${result.faceIndex.people.length} kişi${linkedCount ? `, ${linkedCount} ses eşleşti` : ''}`;
         const peopleEn = ` · ${result.faceIndex.people.length} people${linkedCount ? `, ${linkedCount} voices matched` : ''}`;
+        const fpsTr = result.scanFps ? ` · saniyede ${Math.round(result.scanFps)} kare${result.sequentialDecode ? '' : ' (yavaş yol)'}` : '';
+        const fpsEn = result.scanFps ? ` · ${Math.round(result.scanFps)} frames/s${result.sequentialDecode ? '' : ' (slow path)'}` : '';
         showToast(
           lang === 'tr'
-            ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}).`
-            : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}${peopleEn}).`
+            ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}${fpsTr}).`
+            : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}${peopleEn}${fpsEn}).`
         );
       } catch (err: unknown) {
         showToast(
