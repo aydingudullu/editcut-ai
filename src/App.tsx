@@ -262,6 +262,15 @@ import { formatKeyEventCombo } from './app/keyboard';
 import { playheadStore } from './app/playheadStore';
 import { applyJumpCut } from './engine/jumpCut';
 import {
+  DUB_CLIP_NAME_PREFIX,
+  applyExportAudioVersion,
+  applyOriginalAudioHandling,
+  exportAudioVersionSuffix,
+  isDubClip,
+  restorePreDubAudio,
+  type ExportAudioVersion,
+} from './engine/dubMix';
+import {
   fetchGpuStatus,
   gpuCan,
   gpuTranscriptToCaptions,
@@ -6418,23 +6427,14 @@ export default function App() {
 
       const clipId = `clip_tts_${Date.now()}`;
       commitProject((prev) => {
+        // A replaced dub first gives the original audio back its earlier level,
+        // so the new handling starts from the real mix and nothing is lost.
         let baseClips = payload.replacePreviousDub
-          ? prev.clips.filter((c) => !c.name.startsWith('ClipCut_Dublaj_'))
+          ? restorePreDubAudio(prev.clips.filter((c) => !isDubClip(c)))
           : prev.clips;
-
-        if (payload.originalAudioHandling === 'mute') {
-          baseClips = baseClips.map((c) =>
-            c.type === 'video' || c.type === 'audio'
-              ? { ...c, audioMuted: true, volume: 0 }
-              : c
-          );
-        } else if (payload.originalAudioHandling === 'duck') {
-          baseClips = baseClips.map((c) =>
-            c.type === 'video' || c.type === 'audio'
-              ? { ...c, volume: Math.min(c.volume, 0.15) }
-              : c
-          );
-        }
+        baseClips = applyOriginalAudioHandling(baseClips, payload.originalAudioHandling);
+        const isDub =
+          payload.originalAudioHandling !== undefined || payload.title.startsWith(DUB_CLIP_NAME_PREFIX);
 
         const nextClip: TimelineClip = {
           id: clipId,
@@ -6457,6 +6457,7 @@ export default function App() {
           volume: 1,
           audioFadeIn: 0.05,
           audioFadeOut: 0.1,
+          ...(isDub ? { dubRole: 'dub' as const } : {}),
         };
 
         const nextCaptions =
@@ -8518,7 +8519,12 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
   // Real Video Export: WebCodecs H.264/AAC MP4 (with optional streaming-to-disk & AbortSignal) OR WebM fallback
   const handleExportVideo = useCallback(
-    async (format: ExportFormat, resolution: ExportResolution, useInOut: boolean) => {
+    async (
+      format: ExportFormat,
+      resolution: ExportResolution,
+      useInOut: boolean,
+      audioVersion: ExportAudioVersion = 'timeline'
+    ) => {
       setIsPlaying(false);
       setIsRendering(true);
       setRenderProgress(0.02);
@@ -8528,8 +8534,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       exportAbortRef.current = controller;
 
       const { startSec, endSec } = getExportRange(useInOut);
-      const safeName = project.name.replace(/\s+/g, '_');
+      const safeName = `${project.name.replace(/\s+/g, '_')}${exportAudioVersionSuffix(audioVersion)}`;
       const filename = `${safeName}_${project.aspectRatio.replace(':', 'x')}_${resolution}.mp4`;
+      // Original or dub-only versions change the audio mix, never the picture.
+      const exportProject = applyExportAudioVersion(projectRef.current, audioVersion);
 
       try {
         if (format === 'mp4' && capabilities.hasWebCodecs) {
@@ -8562,7 +8570,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           }
 
           const mp4Blob = await exportVideoWithWebCodecsMp4({
-            project: projectRef.current,
+            project: exportProject,
             assets: assetsMap,
             mediaElements: mediaElementsRef.current,
             startSec,
@@ -8609,8 +8617,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           startSec,
           endSec,
           sampleRate: 48000,
-          tracks: project.tracks,
-          clips: project.clips,
+          tracks: exportProject.tracks,
+          clips: exportProject.clips,
           assets: assetsMap,
           captions: project.captions,
           captionStyle: project.captionStyle,
@@ -8740,18 +8748,19 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
   // Audio-Only Stereo WAV Export (includes LUFS leveling + Harfiyen Bleeps)
   const handleExportAudioWav = useCallback(
-    async (useInOut: boolean) => {
+    async (useInOut: boolean, audioVersion: ExportAudioVersion = 'timeline') => {
       setIsRendering(true);
       setRenderProgress(0.35);
       setRenderStage(lang === 'tr' ? 'Stereo WAV miksleniyor...' : 'Mixing stereo WAV...');
       try {
         const { startSec, endSec } = getExportRange(useInOut);
+        const exportProject = applyExportAudioVersion(projectRef.current, audioVersion);
         const { left, right, sampleRate } = await mixTimelineAudioToStereoPcm({
           startSec,
           endSec,
           sampleRate: 48000,
-          tracks: project.tracks,
-          clips: project.clips,
+          tracks: exportProject.tracks,
+          clips: exportProject.clips,
           assets: assetsMap,
           captions: project.captions,
           captionStyle: project.captionStyle,
@@ -8761,7 +8770,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         const wavBlob = encodeStereoPcmToWavBlob(left, right, sampleRate);
         await saveBlobToDisk(
           wavBlob,
-          `${project.name.replace(/\s+/g, '_')}_audio.wav`,
+          `${project.name.replace(/\s+/g, '_')}${exportAudioVersionSuffix(audioVersion)}_audio.wav`,
           'audio/wav'
         );
         showToast(lang === 'tr' ? 'Stereo WAV ses dışa aktarıldı.' : 'Stereo WAV audio exported.');

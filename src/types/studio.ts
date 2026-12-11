@@ -650,6 +650,12 @@ export interface TimelineClip {
   audioFadeIn: number;
   audioFadeOut: number;
   speechEnhance?: 'off' | 'studio' | 'podcast' | 'broadcast';
+  /** 'dub' marks generated dubbing audio, so export can leave it out or keep only it. */
+  dubRole?: 'dub';
+  /** Volume before a dub ducked or muted this clip; lets export restore the original mix. */
+  preDubVolume?: number;
+  /** Mute state before a dub muted this clip. */
+  preDubMuted?: boolean;
   textConfig?: TextLayerConfig;
   solidConfig?: SolidLayerConfig;
 }

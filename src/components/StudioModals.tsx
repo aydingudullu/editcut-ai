@@ -1,4 +1,5 @@
 import { PublishPackPanel } from './PublishPackPanel';
+import { hasDubClips, type ExportAudioVersion } from '../engine/dubMix';
 import React, { useState } from 'react';
 import {
   Camera,
@@ -268,9 +269,14 @@ interface ExportModalProps {
   renderStage: string;
   sourceLangCode?: string;
   translationLangCode?: string;
-  onExportVideo: (format: ExportFormat, resolution: ExportResolution, useInOut: boolean) => void;
+  onExportVideo: (
+    format: ExportFormat,
+    resolution: ExportResolution,
+    useInOut: boolean,
+    audioVersion: ExportAudioVersion
+  ) => void;
   onCancelExport?: () => void;
-  onExportAudioWav: (useInOut: boolean) => void;
+  onExportAudioWav: (useInOut: boolean, audioVersion: ExportAudioVersion) => void;
   onExportFramePng: () => void;
   onExportSrt: (channel: SubtitleExportChannel) => void;
   onExportVtt: (channel: SubtitleExportChannel) => void;
@@ -312,8 +318,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [subtitleChannel, setSubtitleChannel] = useState<SubtitleExportChannel>('original');
   const [subtitleFormat, setSubtitleFormat] = useState<SubtitleExportFormat>('srt');
   const [copiedFfmpeg, setCopiedFfmpeg] = useState(false);
+  const [audioVersionChoice, setAudioVersionChoice] = useState<ExportAudioVersion>('timeline');
 
   if (!isOpen) return null;
+
+  const projectHasDub = hasDubClips(project.clips);
+  const audioVersion: ExportAudioVersion = projectHasDub ? audioVersionChoice : 'timeline';
 
   const dims = getExportPixelDimensions(project.aspectRatio, resolution, project.cropFrame);
   const hasInOut = project.inOut.inPoint != null || project.inOut.outPoint != null;
@@ -448,6 +458,63 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </div>
             </div>
 
+            {projectHasDub && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-cc-secondary">
+                  {lang === 'tr' ? 'Ses sürümü' : 'Audio version'}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      {
+                        id: 'dub',
+                        tr: 'Dublajlı',
+                        en: 'Dubbed',
+                        hintTr: 'Dublaj, müzik ve efektler; orijinal konuşma kapalı',
+                        hintEn: 'Dub, music and effects; original speech off',
+                      },
+                      {
+                        id: 'original',
+                        tr: 'Orijinal',
+                        en: 'Original',
+                        hintTr: 'Dublaj yok; orijinal ses eski seviyesinde',
+                        hintEn: 'No dub; original audio at its earlier level',
+                      },
+                      {
+                        id: 'timeline',
+                        tr: 'Timeline\'daki gibi',
+                        en: 'As on timeline',
+                        hintTr: 'Zaman çizelgesindeki miks olduğu gibi',
+                        hintEn: 'The timeline mix as it is',
+                      },
+                    ] as Array<{ id: ExportAudioVersion; tr: string; en: string; hintTr: string; hintEn: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setAudioVersionChoice(opt.id)}
+                      title={lang === 'tr' ? opt.hintTr : opt.hintEn}
+                      className={`px-2.5 py-2 rounded border text-left transition-colors ${
+                        audioVersion === opt.id
+                          ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                          : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                      }`}
+                    >
+                      <span className="block text-xs font-medium">{lang === 'tr' ? opt.tr : opt.en}</span>
+                      <span className="block text-[10px] leading-snug text-cc-muted">
+                        {lang === 'tr' ? opt.hintTr : opt.hintEn}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[10px] text-cc-muted">
+                  {lang === 'tr'
+                    ? 'Seçim videoya ve WAV sese uygulanır; dosya adına _orijinal ya da _dublaj eklenir.'
+                    : 'Applies to the video and the WAV export; the file name gets _orijinal or _dublaj.'}
+                </p>
+              </div>
+            )}
+
             {hasInOut && (
               <label className="flex items-center gap-2 text-xs text-cc-secondary cursor-pointer">
                 <input
@@ -481,7 +548,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <button
                   type="button"
                   disabled={isRendering}
-                  onClick={() => onExportVideo(format, resolution, useInOut && hasInOut)}
+                  onClick={() => onExportVideo(format, resolution, useInOut && hasInOut, audioVersion)}
                   className="px-4 py-2 text-xs font-semibold bg-[#F4F4F5] hover:bg-white disabled:opacity-50 text-[#09090B] rounded-md transition-colors whitespace-nowrap shrink-0"
                 >
                   {isRendering ? t(lang, 'rendering') : `${t(lang, 'startRender')} (.${format})`}
@@ -678,7 +745,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
-              onClick={() => onExportAudioWav(useInOut && hasInOut)}
+              onClick={() => onExportAudioWav(useInOut && hasInOut, audioVersion)}
               className="flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded-md text-cc-secondary transition-colors whitespace-nowrap"
             >
               <FileAudio className="w-3.5 h-3.5 text-[#2FB37E]" />
