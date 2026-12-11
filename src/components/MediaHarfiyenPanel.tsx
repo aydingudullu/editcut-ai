@@ -59,6 +59,11 @@ interface MediaHarfiyenPanelProps {
   onAlignPastedText: (rawText: string) => void;
   onRunLocalModelTranscribe: () => void;
   onRunGeminiTranscribe: () => void;
+  /** A GPU worker that can transcribe is online. */
+  gpuTranscribeAvailable?: boolean;
+  /** That worker can also tell speakers apart. */
+  gpuDiarizeAvailable?: boolean;
+  onRunGpuTranscribe?: () => void;
   onSeek: (time: number) => void;
   onUpdateWord: (id: string, patch: Partial<CaptionWord>) => void;
   onTogglePhraseCut: (wordIds: string[], cut: boolean) => void;
@@ -129,6 +134,9 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   onAlignPastedText,
   onRunLocalModelTranscribe,
   onRunGeminiTranscribe,
+  gpuTranscribeAvailable = false,
+  gpuDiarizeAvailable = false,
+  onRunGpuTranscribe,
   onSeek,
   onUpdateWord,
   onTogglePhraseCut,
@@ -587,6 +595,23 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                 </button>
               )}
             </div>
+            {gpuTranscribeAvailable && hasMedia && onRunGpuTranscribe && (
+              <button
+                type="button"
+                disabled={isTranscribing}
+                onClick={onRunGpuTranscribe}
+                title={
+                  lang === 'tr'
+                    ? 'Sesi GPU sunucusuna gönderir: WhisperX kelime zamanları' + (gpuDiarizeAvailable ? ' ve konuşmacı ayrımı' : '')
+                    : 'Sends the audio to the GPU server: WhisperX word timings' + (gpuDiarizeAvailable ? ' and speakers' : '')
+                }
+                className="w-full text-[11px] text-cc-accent-ink hover:underline text-left disabled:opacity-50"
+              >
+                {lang === 'tr'
+                  ? `GPU sunucusunda deşifre et${gpuDiarizeAvailable ? ' (+ konuşmacılar)' : ''}`
+                  : `Transcribe on the GPU server${gpuDiarizeAvailable ? ' (+ speakers)' : ''}`}
+              </button>
+            )}
           </div>
 
           {isTranscribing && (

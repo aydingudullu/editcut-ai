@@ -25,7 +25,7 @@ COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/server.js ./server.js
 COPY package.json ./
-# User accounts live here; mount a volume so they survive rebuilds.
+# Writable folder for accounts, the GPU queue and its media (mount a volume here).
 RUN mkdir -p /app/data && chown node:node /app/data
 VOLUME ["/app/data"]
 USER node

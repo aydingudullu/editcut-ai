@@ -16,6 +16,7 @@ import {
   sanitizeEvaluationCandidates,
   sanitizeSentences,
 } from './src/engine/viralTranscript';
+import { registerGpuRoutes } from './server/gpuJobs';
 import {
   createCrossSiteGuard,
   createHostHeaderGuard,
@@ -1380,6 +1381,11 @@ async function startServer() {
     '/api/ai/scoreboard-ocr',
   ]);
   app.use((req, res, next) => {
+    // The GPU queue streams media and parses its own (larger) JSON bodies.
+    if (req.path.startsWith('/gpu-worker/') || req.path.startsWith('/api/gpu/')) {
+      next();
+      return;
+    }
     if (largeMediaPaths.has(req.path)) {
       largeMediaJson(req, res, next);
       return;
@@ -1452,6 +1458,25 @@ async function startServer() {
     mcpAuth
   );
   app.post('/api/mcp', mcpAuth);
+
+  // GPU worker queue (Faz 2): clients use /api/gpu, Python workers pull from /gpu-worker.
+  app.use('/api/gpu', createRateLimiter({ windowMs: 60_000, max: 300, keyPrefix: 'gpu' }));
+  try {
+    registerGpuRoutes(app, {
+      dataDir: process.env.DATA_DIR?.trim() || path.join(process.cwd(), 'data'),
+      workerToken: process.env.GPU_WORKER_TOKEN,
+      maxMediaBytes: (Number(process.env.GPU_MEDIA_MAX_MB) || 4096) * 1024 * 1024,
+    });
+    if (!process.env.GPU_WORKER_TOKEN?.trim()) {
+      console.log('[gpu] GPU_WORKER_TOKEN is not set; the GPU worker queue stays closed to workers.');
+    }
+  } catch (err) {
+    // A read-only data folder must not stop the studio itself.
+    console.warn(`[gpu] GPU queue is off: ${err instanceof Error ? err.message : String(err)}`);
+    app.get('/api/gpu/status', (_req, res) => {
+      res.json({ configured: false, online: false, capabilities: [], workers: [] });
+    });
+  }
 
   // Health & Multi-Provider Status Endpoint
   app.get('/api/health', (_req, res) => {
