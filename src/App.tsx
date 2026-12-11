@@ -5220,6 +5220,7 @@ export default function App() {
 
         const newWords: CaptionWord[] = [];
         let prevEnd = timelineStart;
+        let estimatedChunks = 0;
 
         if (resolved.file) {
           const { pcm: pcm16k } = await (await loadLocalModelEngine()).resampleTo16kMonoFloat32(resolved.file, {
@@ -5243,12 +5244,6 @@ export default function App() {
 
               const chunkOffsetSec = startSample / SR;
               const encoded = encodePcm16kToWavBase64(slicePcm, CHUNK_SEC + 5);
-              const speechSegments = (await loadLocalModelEngine()).detectSpeechSegmentsFromPcm(
-                slicePcm,
-                SR,
-                22
-              ).map((s) => ({ startSec: s.startSec, endSec: s.endSec }));
-
               const pctBase = 15 + Math.round((cIdx / totalChunks) * 78);
               setTranscribeProgress(pctBase);
               setTranscribeStage(
@@ -5268,7 +5263,6 @@ export default function App() {
                   audioBase64: encoded.base64,
                   mimeType: 'audio/wav',
                   durationSec: encoded.encodedDurationSec,
-                  speechSegments,
                   language: settings.transcriptionLang,
                   autoPunctuate: project.captionStyle.autoPunctuate,
                   detectProfanity: true,
@@ -5284,31 +5278,44 @@ export default function App() {
                 throw new Error(data.error || 'Transcription failed');
               }
 
-              const rawWords =
-                (data.words as Array<{
-                  text: string;
-                  startTime: number;
-                  endTime: number;
-                  censored: boolean;
-                }>) || [];
+              const rawWords = ((data.words as Array<{ text: string; censored?: boolean }>) || []).filter(
+                (w) => typeof w?.text === 'string' && w.text.trim().length > 0
+              );
+              if (rawWords.length === 0) continue;
 
-              rawWords.forEach((w, idx) => {
-                const absAudioStart = chunkOffsetSec + Math.max(0, Number(w.startTime) || 0);
-                const absAudioEnd =
-                  chunkOffsetSec +
-                  Math.max(Number(w.endTime) || 0, (Number(w.startTime) || 0) + 0.08);
-                const mappedStart = timelineStart + absAudioStart / clipSpeed;
-                const mappedEnd = timelineStart + absAudioEnd / clipSpeed;
+              // Gemini gives the text; the times come from the audio itself.
+              setTranscribeStage(
+                lang === 'tr'
+                  ? 'Kelime zamanları ses üzerinden ölçülüyor...'
+                  : 'Measuring word timings from the audio...'
+              );
+              const timing = await (await loadLocalModelEngine()).timeTranscriptAgainstAudio({
+                tokens: rawWords.map((w) => w.text.trim()),
+                pcm: slicePcm,
+                language: settings.transcriptionLang,
+                hasWebGpu: gpuAvailable || capabilities.hasWebGPU,
+                computeDevice: settings.computeDevice,
+              });
+              if (timing.source === 'estimated') {
+                estimatedChunks += 1;
+                console.warn('[transcribe] word timing fell back to estimates:', timing.error);
+              }
+
+              timing.words.forEach((w, idx) => {
+                const mappedStart = timelineStart + (chunkOffsetSec + Math.max(0, w.start)) / clipSpeed;
+                const mappedEnd = timelineStart + (chunkOffsetSec + Math.max(w.end, w.start + 0.04)) / clipSpeed;
                 const start = Number(Math.max(prevEnd, mappedStart).toFixed(2));
-                const end = Number(Math.max(start + 0.08, mappedEnd).toFixed(2));
+                const end = Number(Math.max(start + 0.04, mappedEnd).toFixed(2));
                 prevEnd = end;
+                const source = rawWords[idx];
                 newWords.push({
                   id: `w_gem_${Date.now()}_${cIdx}_${idx}`,
                   text: w.text,
                   startTime: start,
                   endTime: end,
+                  timing: w.timing,
                   censored:
-                    Boolean(w.censored) ||
+                    Boolean(source?.censored) ||
                     isProfaneWord(
                       w.text,
                       project.captionStyle.customProfanity,
@@ -5318,58 +5325,6 @@ export default function App() {
               });
             }
           }
-        } else if (project.captions.length > 0) {
-          const transcriptText = project.captions.map((w) => w.text).join(' ');
-          const durationSec = resolved.duration * clipSpeed || totalDuration;
-          setTranscribeProgress(55);
-          setTranscribeStage(
-            lang === 'tr'
-              ? 'Gemini AI metni yeniden hizalıyor...'
-              : 'Gemini AI re-aligning transcript...'
-          );
-
-          const resp = await fetch('/api/transcribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              transcriptText,
-              durationSec,
-              language: settings.transcriptionLang,
-              autoPunctuate: project.captionStyle.autoPunctuate,
-              detectProfanity: true,
-            }),
-          });
-          const data = await resp.json();
-          if (!resp.ok) throw new Error(data.error || 'Transcription failed');
-          const rawWords =
-            (data.words as Array<{
-              text: string;
-              startTime: number;
-              endTime: number;
-              censored: boolean;
-            }>) || [];
-          rawWords.forEach((w, idx) => {
-            const mappedStart = timelineStart + Math.max(0, Number(w.startTime) || 0) / clipSpeed;
-            const mappedEnd =
-              timelineStart +
-              Math.max(Number(w.endTime) || 0, (Number(w.startTime) || 0) + 0.08) / clipSpeed;
-            const start = Number(Math.max(prevEnd, mappedStart).toFixed(2));
-            const end = Number(Math.max(start + 0.08, mappedEnd).toFixed(2));
-            prevEnd = end;
-            newWords.push({
-              id: `w_gem_${Date.now()}_${idx}`,
-              text: w.text,
-              startTime: start,
-              endTime: end,
-              censored:
-                Boolean(w.censored) ||
-                isProfaneWord(
-                  w.text,
-                  project.captionStyle.customProfanity,
-                  settings.profanitySensitivity
-                ),
-            });
-          });
         } else {
           throw new Error(
             lang === 'tr'
@@ -5393,9 +5348,13 @@ export default function App() {
             words: newWords,
           });
           showToast(
-            lang === 'tr'
-              ? `ClipCut + Gemini ${newWords.length} kelimeyi sesle senkron işledi ve Medya alanına ekledi.`
-              : `ClipCut + Gemini synced ${newWords.length} words and saved to Media.`
+            estimatedChunks > 0
+              ? lang === 'tr'
+                ? `${newWords.length} kelime eklendi. Kelime zamanlama modeli yüklenemediği için zamanlar ses seviyesine göre tahmin edildi; internet bağlantısını kontrol edip tekrar deneyebilirsiniz.`
+                : `${newWords.length} words added. The word timing model could not load, so times were estimated from loudness; check your connection and try again.`
+              : lang === 'tr'
+                ? `ClipCut + Gemini ${newWords.length} kelimeyi sesten ölçülen zamanlarla işledi ve Medya alanına ekledi.`
+                : `ClipCut + Gemini added ${newWords.length} words with timings measured from the audio, saved to Media.`
           );
         }
       } catch (err: unknown) {
@@ -5416,8 +5375,11 @@ export default function App() {
       registerSubtitleAsset,
       resolveTranscriptionTarget,
       settings.transcriptionLang,
+      settings.computeDevice,
+      settings.profanitySensitivity,
+      gpuAvailable,
+      capabilities.hasWebGPU,
       showToast,
-      totalDuration,
     ]
   );
 
