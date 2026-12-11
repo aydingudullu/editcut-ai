@@ -18,6 +18,13 @@ import {
 } from './src/engine/viralTranscript';
 import { registerGpuRoutes } from './server/gpuJobs';
 import {
+  createTtsRegistry,
+  handleAdapterTts,
+  registerTtsRoutes,
+  type GeminiTtsClient,
+} from './server/tts';
+import { getEmotion } from './server/tts/emotions';
+import {
   createCrossSiteGuard,
   createHostHeaderGuard,
   createMcpAuthMiddleware,
@@ -1381,6 +1388,9 @@ async function startServer() {
     '/api/transcribe',
     '/api/video-understand',
     '/api/ai/scoreboard-ocr',
+    '/api/tts',
+    '/api/tts/clone',
+    '/api/tts/voice-changer',
   ]);
   app.use((req, res, next) => {
     // The GPU queue streams media and parses its own (larger) JSON bodies.
@@ -2657,77 +2667,61 @@ For EACH candidate id, return strictly valid JSON:
     return parsed;
   }
 
-  // Multi-Provider Dubbing / TTS Readiness Endpoint (never returns secrets)
-  app.get('/api/tts-providers', (_req, res) => {
-    const geminiReady = Boolean(
-      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-    );
-    const openaiReady = hasRealKey(process.env.OPENAI_API_KEY);
-    const elevenLabsReady = Boolean(process.env.ELEVENLABS_API_KEY?.trim());
-    const fishAudioReady = Boolean(process.env.FISH_AUDIO_API_KEY?.trim());
-    const voxCpmEnvUrl = (process.env.VOXCPM2_BASE_URL || '').trim();
+  // Provider-agnostic cloud TTS layer (server/tts). Keys stay in process.env.
+  const ttsRegistry = createTtsRegistry({
+    getGeminiClient: () => getGeminiTtsClient() as unknown as GeminiTtsClient,
+  });
+  const ttsRoutes = registerTtsRoutes(app, { registry: ttsRegistry });
 
-    res.json({
-      providers: [
-        {
-          id: 'harfiyen_local',
-          label: 'Türkçe Yerel ONNX (EMA 48kHz)',
-          configured: true,
-          supportsEmotion: false,
-          isLocal: true,
-          models: ['ema-lightning-tr', 'supertonic-onnx'],
-        },
-        {
-          id: 'edge',
-          label: 'Edge Neural TTS (TR/EN Ücretsiz)',
-          configured: true,
-          supportsEmotion: true,
-          models: [
-            'tr-TR-AhmetNeural',
-            'tr-TR-EmelNeural',
-            'en-US-AndrewMultilingualNeural',
-            'en-US-AvaMultilingualNeural',
-          ],
-        },
-        {
-          id: 'gemini',
-          label: 'Gemini TTS',
-          configured: geminiReady,
-          supportsEmotion: true,
-          models: ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'],
-        },
-        {
-          id: 'voxcpm2',
-          label: 'VoxCPM2 (OpenBMB Klonlama)',
-          configured: Boolean(voxCpmEnvUrl),
-          supportsEmotion: true,
-          supportsVoiceClone: true,
-          defaultBaseUrl: voxCpmEnvUrl || 'http://127.0.0.1:8000',
-          models: ['openbmb/VoxCPM2'],
-        },
-        {
-          id: 'openai',
-          label: 'OpenAI TTS',
-          configured: openaiReady,
-          supportsEmotion: true,
-          models: ['gpt-4o-mini-tts', 'tts-1-hd', 'tts-1'],
-        },
-        {
-          id: 'elevenlabs',
-          label: 'ElevenLabs',
-          configured: elevenLabsReady,
-          supportsEmotion: true,
-          models: ['eleven_v3', 'eleven_multilingual_v2', 'eleven_flash_v2_5'],
-        },
-        {
-          id: 'fishaudio',
-          label: 'Fish Audio (FishAI)',
-          configured: fishAudioReady,
-          supportsEmotion: true,
-          models: ['s3-pro', 's3-pro-free', 'drama-3', 's2.1-pro'],
-        },
-      ],
-    });
+  // Multi-Provider Dubbing / TTS Readiness Endpoint (never returns secrets)
+  app.get('/api/tts-providers', async (_req, res) => {
+    const openaiReady = hasRealKey(process.env.OPENAI_API_KEY);
+    const voxCpmEnvUrl = (process.env.VOXCPM2_BASE_URL || '').trim();
+    const localProviders = [
+      {
+        id: 'harfiyen_local',
+        label: 'Türkçe Yerel ONNX (EMA 48kHz)',
+        configured: true,
+        supportsEmotion: false,
+        isLocal: true,
+        models: ['ema-lightning-tr', 'supertonic-onnx'],
+      },
+      {
+        id: 'edge',
+        label: 'Edge Neural TTS (TR/EN Ücretsiz)',
+        configured: true,
+        supportsEmotion: true,
+        models: [
+          'tr-TR-AhmetNeural',
+          'tr-TR-EmelNeural',
+          'en-US-AndrewMultilingualNeural',
+          'en-US-AvaMultilingualNeural',
+        ],
+      },
+      {
+        id: 'voxcpm2',
+        label: 'VoxCPM2 (OpenBMB Klonlama)',
+        configured: Boolean(voxCpmEnvUrl),
+        supportsEmotion: true,
+        supportsVoiceClone: true,
+        defaultBaseUrl: voxCpmEnvUrl || 'http://127.0.0.1:8000',
+        models: ['openbmb/VoxCPM2'],
+      },
+      {
+        id: 'openai',
+        label: 'OpenAI TTS',
+        configured: openaiReady,
+        supportsEmotion: true,
+        models: ['gpt-4o-mini-tts', 'tts-1-hd', 'tts-1'],
+      },
+    ];
+    try {
+      const cloud = await ttsRoutes.catalog();
+      res.json({ providers: [...localProviders, ...cloud] });
+    } catch (err) {
+      console.error('[/api/tts-providers] Error:', err instanceof Error ? err.message : err);
+      res.json({ providers: localProviders });
+    }
   });
 
   // ClipCut Studio Multi-Provider Dubbing / Text-to-Speech (Edge Neural TR, OpenAI, Gemini 3.8 TTS, VoxCPM2, ElevenLabs, Fish Audio)
@@ -2758,7 +2752,7 @@ For EACH candidate id, return strictly valid JSON:
         // Fish Audio options
         fishReferenceId,
       } = req.body as {
-        provider?: 'edge' | 'openai' | 'gemini' | 'voxcpm2' | 'elevenlabs' | 'fishaudio';
+        provider?: string;
         model?: string;
         text?: string;
         mode?: 'single' | 'dual';
@@ -2794,85 +2788,16 @@ For EACH candidate id, return strictly valid JSON:
         return;
       }
 
-      // Map unified emotion id to native provider syntax
-      const emotionDescriptors: Record<
-        string,
-        {
-          geminiStyle: string;
-          voxcpmTag: string;
-          elevenV3Tag: string;
-          elevenStability: number;
-          elevenStyle: number;
-          fishTag: string;
-        }
-      > = {
-        neutral: {
-          geminiStyle: 'Clear, natural studio dubbing narrator',
-          voxcpmTag: '',
-          elevenV3Tag: '',
-          elevenStability: 0.52,
-          elevenStyle: 0.12,
-          fishTag: '',
-        },
-        excited: {
-          geminiStyle: 'Energetic, excited, charismatic, enthusiastic delivery',
-          voxcpmTag: 'energetic, excited, enthusiastic tone, slightly faster',
-          elevenV3Tag: '[excited]',
-          elevenStability: 0.34,
-          elevenStyle: 0.42,
-          fishTag: '[excited]',
-        },
-        dramatic: {
-          geminiStyle: 'Deep, cinematic, dramatic movie trailer narrator with deliberate pauses',
-          voxcpmTag: 'deep, dramatic, cinematic, intense authoritative narrator',
-          elevenV3Tag: '[dramatic]',
-          elevenStability: 0.38,
-          elevenStyle: 0.48,
-          fishTag: '[dramatic]',
-        },
-        serious: {
-          geminiStyle: 'Calm, serious, articulate broadcast news anchor',
-          voxcpmTag: 'calm, serious, professional news anchor tone',
-          elevenV3Tag: '',
-          elevenStability: 0.68,
-          elevenStyle: 0.1,
-          fishTag: '',
-        },
-        sad: {
-          geminiStyle: 'Soft, melancholic, emotional, empathetic delivery',
-          voxcpmTag: 'soft, sad, emotional, gentle slow pace',
-          elevenV3Tag: '[sighs]',
-          elevenStability: 0.35,
-          elevenStyle: 0.35,
-          fishTag: '[sad]',
-        },
-        angry: {
-          geminiStyle: 'Intense, firm, angry, urgent forceful delivery',
-          voxcpmTag: 'angry, intense, firm forceful tone',
-          elevenV3Tag: '[angry]',
-          elevenStability: 0.3,
-          elevenStyle: 0.55,
-          fishTag: '[angry]',
-        },
-        whisper: {
-          geminiStyle: 'Low, mysterious, intimate suspenseful whisper',
-          voxcpmTag: 'low, soft whisper, mysterious suspenseful tone',
-          elevenV3Tag: '[whispers]',
-          elevenStability: 0.4,
-          elevenStyle: 0.3,
-          fishTag: '[whisper]',
-        },
-        cheerful: {
-          geminiStyle: 'Warm, cheerful, smiling, friendly conversational storyteller',
-          voxcpmTag: 'warm, cheerful, friendly smiling tone',
-          elevenV3Tag: '[laughs warmly]',
-          elevenStability: 0.42,
-          elevenStyle: 0.35,
-          fishTag: '[happy]',
-        },
-      };
+      // Cloud vendors (ElevenLabs, Gemini, Fish Audio, MiniMax, Cartesia, Qwen, Inworld,
+      // Speechify) go through the provider-agnostic adapter layer in server/tts.
+      if (await handleAdapterTts(ttsRegistry, req.body as Record<string, unknown>, res, {
+        env: process.env,
+        fetch: (input, init) => fetch(input, init),
+      })) {
+        return;
+      }
 
-      const emo = emotionDescriptors[emotion || 'neutral'] ?? emotionDescriptors.neutral;
+      const emo = getEmotion(emotion);
 
       // ---------- PROVIDER 0: EDGE NEURAL TTS (Free Instant Native Turkish & Multilingual Neural Voices) ----------
       if (provider === 'edge') {
@@ -2998,7 +2923,7 @@ For EACH candidate id, return strictly valid JSON:
           response_format: 'mp3',
         };
         if (oaiModel === 'gpt-4o-mini-tts') {
-          const instr = [emo.geminiStyle, style && style.trim() ? style.trim() : '']
+          const instr = [emo.styleText, style && style.trim() ? style.trim() : '']
             .filter(Boolean)
             .join('. ');
           if (instr) payload.instructions = instr;
@@ -3087,248 +3012,7 @@ For EACH candidate id, return strictly valid JSON:
         return;
       }
 
-      // ---------- PROVIDER 2: ELEVENLABS (v1 /text-to-speech/{voice_id}) ----------
-      if (provider === 'elevenlabs') {
-        const apiKey = (process.env.ELEVENLABS_API_KEY || '').trim();
-        if (!apiKey) {
-          res.status(400).json({
-            error:
-              'ELEVENLABS_API_KEY tanımlı değil. Settings > Secrets bölümünden ELEVENLABS_API_KEY ekledikten sonra ElevenLabs dublajı kullanabilirsiniz.',
-          });
-          return;
-        }
-
-        const allowedElevenModels = new Set([
-          'eleven_v3',
-          'eleven_multilingual_v2',
-          'eleven_flash_v2_5',
-          'eleven_turbo_v2_5',
-        ]);
-        const elevenModel =
-          model && allowedElevenModels.has(model) ? model : 'eleven_multilingual_v2';
-        const voiceIdClean = (elevenVoiceId || voiceName || '21m00Tcm4TlvDq8ikWAM').trim();
-        if (!/^[a-zA-Z0-9_-]{8,64}$/.test(voiceIdClean)) {
-          res.status(400).json({ error: 'Geçersiz ElevenLabs Voice ID.' });
-          return;
-        }
-
-        const clamp01 = (v: unknown, fallback: number) =>
-          typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback;
-
-        const elevenTextRaw =
-          mode === 'dual' && secondText.trim() ? `${cleaned}\n${secondText.trim()}` : cleaned;
-        const elevenText =
-          elevenModel === 'eleven_v3' && emo.elevenV3Tag
-            ? `${emo.elevenV3Tag} ${elevenTextRaw}`
-            : elevenTextRaw;
-
-        const elResp = await fetch(
-          `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceIdClean)}?output_format=mp3_44100_128`,
-          {
-            method: 'POST',
-            headers: {
-              'xi-api-key': apiKey,
-              'Content-Type': 'application/json',
-              Accept: 'audio/mpeg',
-            },
-            body: JSON.stringify({
-              text: elevenText,
-              model_id: elevenModel,
-              voice_settings: {
-                stability: clamp01(stability, emo.elevenStability),
-                similarity_boost: clamp01(similarityBoost, 0.78),
-                style: clamp01(styleExaggeration, emo.elevenStyle),
-                use_speaker_boost: true,
-              },
-            }),
-            signal: AbortSignal.timeout(90000),
-          }
-        );
-
-        if (!elResp.ok) {
-          const errText = await elResp.text().catch(() => '');
-          throw new Error(`ElevenLabs HTTP ${elResp.status}: ${errText.slice(0, 260)}`);
-        }
-        const arrBuf = await elResp.arrayBuffer();
-        res.json({
-          audioBase64: Buffer.from(arrBuf).toString('base64'),
-          mimeType: 'audio/mpeg',
-          providerUsed: 'elevenlabs',
-          modelUsed: elevenModel,
-          voiceName: voiceIdClean,
-        });
-        return;
-      }
-
-      // ---------- PROVIDER 3: FISH AUDIO / FISHAI (POST https://api.fish.audio/v1/tts) ----------
-      if (provider === 'fishaudio') {
-        const apiKey = (process.env.FISH_AUDIO_API_KEY || '').trim();
-        if (!apiKey) {
-          res.status(400).json({
-            error:
-              'FISH_AUDIO_API_KEY tanımlı değil. Settings > Secrets bölümünden FISH_AUDIO_API_KEY ekledikten sonra Fish Audio (FishAI) dublajı kullanabilirsiniz.',
-          });
-          return;
-        }
-
-        const allowedFishModels = new Set(['s3-pro', 's3-pro-free', 'drama-3', 's2.1-pro', 's2-pro']);
-        const fishModel = model && allowedFishModels.has(model) ? model : 's3-pro';
-
-        const fishTextRaw =
-          mode === 'dual' && secondText.trim()
-            ? `${cleaned}\n${secondText.trim()}`
-            : cleaned;
-        const fishText = emo.fishTag ? `${emo.fishTag} ${fishTextRaw}` : fishTextRaw;
-
-        const fishBody: Record<string, unknown> = {
-          text: fishText,
-          format: 'mp3',
-        };
-        const refIdClean = (fishReferenceId || '').trim();
-        if (refIdClean) {
-          if (!/^[a-zA-Z0-9_-]{6,80}$/.test(refIdClean)) {
-            res.status(400).json({ error: 'Geçersiz Fish Audio Reference ID.' });
-            return;
-          }
-          fishBody.reference_id = refIdClean;
-        }
-
-        const fishResp = await fetch('https://api.fish.audio/v1/tts', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            model: fishModel,
-          },
-          body: JSON.stringify(fishBody),
-          signal: AbortSignal.timeout(90000),
-        });
-
-        if (!fishResp.ok) {
-          const errText = await fishResp.text().catch(() => '');
-          throw new Error(`Fish Audio HTTP ${fishResp.status}: ${errText.slice(0, 260)}`);
-        }
-        const arrBuf = await fishResp.arrayBuffer();
-        res.json({
-          audioBase64: Buffer.from(arrBuf).toString('base64'),
-          mimeType: 'audio/mpeg',
-          providerUsed: 'fishaudio',
-          modelUsed: `fish/${fishModel}`,
-          voiceName: refIdClean || fishModel,
-        });
-        return;
-      }
-
-      // ---------- PROVIDER 4 (DEFAULT): GEMINI 3.8 TTS ----------
-      const allowedVoices = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
-      const primaryVoice = allowedVoices.has(voiceName) ? voiceName : 'Kore';
-      const secondaryVoice = allowedVoices.has(secondVoiceName) ? secondVoiceName : 'Puck';
-      const geminiStyleCombined = [emo.geminiStyle, style && style.trim() ? style.trim() : '']
-        .filter(Boolean)
-        .join('. ');
-
-      const ttsClient = getGeminiTtsClient();
-
-      if (mode === 'dual' && secondText.trim()) {
-        const sp1 = speakerOneName.trim() || 'Speaker1';
-        const sp2 = speakerTwoName.trim() || 'Speaker2';
-        const response = await ttsClient.models.generateContent({
-          model: 'gemini-3.8-flash-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `${sp1}: ${cleaned}`,
-                  speechMetadata: {
-                    speaker: sp1,
-                    style: geminiStyleCombined || 'Engaging studio host',
-                  },
-                },
-                {
-                  text: `${sp2}: ${secondText.trim()}`,
-                  speechMetadata: {
-                    speaker: sp2,
-                    style: geminiStyleCombined || 'Articulate co-host',
-                  },
-                },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              multiSpeakerVoiceConfig: {
-                speakerVoiceConfigs: [
-                  {
-                    speaker: sp1,
-                    voiceConfig: { prebuiltVoiceConfig: { voiceName: primaryVoice } },
-                  },
-                  {
-                    speaker: sp2,
-                    voiceConfig: { prebuiltVoiceConfig: { voiceName: secondaryVoice } },
-                  },
-                ],
-              },
-            },
-          },
-        });
-
-        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (!base64Audio) {
-          throw new Error('TTS model returned no audio data.');
-        }
-
-        res.json({
-          audioBase64: base64Audio,
-          mimeType: 'audio/wav',
-          providerUsed: 'gemini',
-          modelUsed: 'gemini-3.8-flash-tts',
-          voiceName: `${primaryVoice} + ${secondaryVoice}`,
-        });
-        return;
-      }
-
-      const geminiModel =
-        model === 'gemini-3.8-flash-tts' ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
-
-      const response = await ttsClient.models.generateContent({
-        model: geminiModel,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: cleaned,
-                speechMetadata: {
-                  style: geminiStyleCombined || 'Clear, professional studio dubbing narrator',
-                },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: primaryVoice },
-            },
-          },
-        },
-      });
-
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
-        throw new Error('TTS model returned no audio data.');
-      }
-
-      res.json({
-        audioBase64: base64Audio,
-        mimeType: 'audio/wav',
-        providerUsed: 'gemini',
-        modelUsed: geminiModel,
-        voiceName: primaryVoice,
-      });
+      res.status(400).json({ error: 'Bilinmeyen seslendirme sağlayıcısı.', code: 'UNKNOWN_PROVIDER' });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Dubbing TTS generation failed';
       console.error('[/api/tts] Error:', message);
