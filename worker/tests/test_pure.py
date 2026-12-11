@@ -79,6 +79,19 @@ def test_build_command_cuts_concats_and_picks_encoder():
     assert "concat=n=2:v=1:a=0" in cpu[cpu.index("-filter_complex") + 1]
 
 
+def test_cropped_render_fills_the_frame_without_padding():
+    # 320x240 source to 360x640: the even-pixel crop (134x240) is not exactly 9:16,
+    # so fit-and-pad would leave a black strip at the edge.
+    spec = {
+        "segments": [{"start": 0, "end": 2}],
+        "output": {"width": 360, "height": 640, "fps": 30, "codec": "h264", "quality": 21},
+        "crop": {"keyframes": [{"t": 0, "x": 0.2, "y": 0, "w": 0.5625, "h": 1}]},
+    }
+    fc = build_command(spec, "in.mp4", Probe(6, 320, 240, 30, True, False), "o.mp4", None, use_nvenc=False)
+    graph = fc[fc.index("-filter_complex") + 1]
+    assert "crop=w=" in graph and "scale=360:640:flags" in graph and "pad=" not in graph
+
+
 def test_tracks_from_pickles_normalises_boxes():
     tracks = [{"track": {"frame": list(range(10)), "bbox": [[192, 108, 384, 324]] * 10}}]
     scores = [[-1, -1, -1, 2, 2, 2, 2, 2, 2, 2]]

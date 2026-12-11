@@ -224,6 +224,34 @@ describe('GPU routes', () => {
     user = undefined;
   });
 
+  it("does not start jobs on another account's upload", async () => {
+    user = { id: 21, role: 'user' };
+    const up = await fetch(`${base}/api/gpu/media`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: Buffer.alloc(512, 2) });
+    const { mediaId } = (await up.json()) as { mediaId: string };
+    const start = () =>
+      fetch(`${base}/api/gpu/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'scenes', mediaId, options: {} }),
+      });
+    user = { id: 22, role: 'user' };
+    const other = await start();
+    expect(other.status).toBe(400);
+    expect(((await other.json()) as { error: string }).error).toBe('Upload the media first.');
+    user = { id: 21, role: 'user' };
+    const own = await start();
+    expect(own.status).toBe(201);
+    user = { id: 1, role: 'admin' };
+    const admin = await start();
+    expect(admin.status).toBe(201);
+    // Leave the queue empty for the next tests.
+    for (const r of [own, admin]) {
+      const { job } = (await r.json()) as { job: { id: string } };
+      expect((await fetch(`${base}/api/gpu/jobs/${job.id}`, { method: 'DELETE' })).status).toBe(200);
+    }
+    user = undefined;
+  });
+
   it('refuses bad uploads and unknown media', async () => {
     expect((await fetch(`${base}/api/gpu/media`, { method: 'POST', headers: { 'Content-Type': 'text/html' }, body: '<x>' })).status).toBe(415);
     const big = await fetch(`${base}/api/gpu/media`, {

@@ -95,12 +95,17 @@ def build_command(spec: dict, src_path: str, src: Probe, out_path: str, ass_path
             continue
         v = f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS"
         if keys:
+            # The crop already has the output's aspect (within the even-pixel rounding),
+            # so scale straight to the output size: fitting and padding here would leave
+            # a thin black edge of a few pixels.
             v += "," + crop_filter(keys, a, b, src, W, H)
-        # Without a crop, fit the frame inside the output and pad (no stretching).
-        v += (
-            f",scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,"
-            f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p[v{i}]"
-        )
+            v += f",scale={W}:{H}:flags=lanczos,setsar=1,fps={fps},format=yuv420p[v{i}]"
+        else:
+            # Without a crop, fit the frame inside the output and pad (no stretching).
+            v += (
+                f",scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p[v{i}]"
+            )
         parts.append(v)
         if src.has_audio:
             parts.append(f"[0:a]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS,aresample=48000[a{i}]")

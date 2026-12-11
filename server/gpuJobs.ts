@@ -504,6 +504,20 @@ const ownerOf = (req: Request) => {
 };
 const isAdmin = (req: Request) => (req as OwnedRequest).authUser?.role === 'admin';
 
+/** Uploads made while signed in remember their owner in a small file beside the media. */
+const OWNER_SUFFIX = '.owner';
+
+function mayUseMedia(req: Request, mediaDir: string, mediaId: string): boolean {
+  let owner: string;
+  try {
+    owner = fs.readFileSync(path.join(mediaDir, mediaId + OWNER_SUFFIX), 'utf8').trim();
+  } catch {
+    // No note: uploaded with login turned off, so there is no owner to protect.
+    return true;
+  }
+  return isAdmin(req) || ownerOf(req) === owner;
+}
+
 function loadJobs(file: string): GpuJob[] {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -556,6 +570,14 @@ export function registerGpuRoutes(app: Express, opts: GpuRoutesOptions) {
     const inUse = queue.mediaInUse();
     const t = Date.now();
     for (const f of fs.readdirSync(mediaDir)) {
+      // Owner notes outlive nothing: drop one once its media is gone.
+      if (f.endsWith(OWNER_SUFFIX)) {
+        const media = f.slice(0, -OWNER_SUFFIX.length);
+        if (isMediaId(media) && !fs.existsSync(path.join(mediaDir, media))) {
+          fs.rmSync(path.join(mediaDir, f), { force: true });
+        }
+        continue;
+      }
       if (!isMediaId(f) || inUse.has(f)) continue;
       try {
         if (t - fs.statSync(path.join(mediaDir, f)).mtimeMs > mediaTtl) fs.rmSync(path.join(mediaDir, f));
@@ -607,6 +629,8 @@ export function registerGpuRoutes(app: Express, opts: GpuRoutesOptions) {
         res.status(400).json({ error: 'The upload was empty.' });
         return;
       }
+      const owner = ownerOf(req);
+      if (owner !== undefined) fs.writeFileSync(path.join(mediaDir, mediaId + OWNER_SUFFIX), owner);
       res.json({ mediaId, bytes });
     } catch (err) {
       const tooLarge = (err as { code?: string }).code === 'TOO_LARGE';
@@ -621,7 +645,12 @@ export function registerGpuRoutes(app: Express, opts: GpuRoutesOptions) {
       return;
     }
     const type = body.type as GpuJobType;
-    if (!isMediaId(body.mediaId) || !fs.existsSync(path.join(mediaDir, body.mediaId))) {
+    if (
+      !isMediaId(body.mediaId) ||
+      !fs.existsSync(path.join(mediaDir, body.mediaId)) ||
+      !mayUseMedia(req, mediaDir, body.mediaId)
+    ) {
+      // Someone else's upload reads the same as a missing one.
       res.status(400).json({ error: 'Upload the media first.' });
       return;
     }
