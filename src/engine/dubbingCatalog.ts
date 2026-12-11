@@ -358,7 +358,8 @@ export interface DubVoiceInfo {
  */
 export function modelOptionsFor(
   provider: DubProviderId,
-  status?: DubProviderStatusInfo
+  status?: DubProviderStatusInfo,
+  lang: 'tr' | 'en' = 'tr'
 ): Array<{ id: string; label: string; recommended?: boolean; verified?: boolean; supportsAudioTags?: boolean }> {
   const details = status?.modelDetails;
   if (details && details.length > 0) {
@@ -372,7 +373,7 @@ export function modelOptionsFor(
   }
   return (DUB_PROVIDER_MODELS[provider] ?? []).map((m, i) => ({
     id: m.id,
-    label: m.labelTr,
+    label: lang === 'tr' ? m.labelTr : m.labelEn,
     recommended: i === 0,
     verified: true,
   }));
