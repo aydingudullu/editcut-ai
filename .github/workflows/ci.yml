@@ -18,6 +18,11 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      # Tests run under Node; the user database uses node:sqlite (Node 22.13+).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
@@ -29,3 +34,22 @@ jobs:
 
       - name: Build
         run: bun run build
+
+  gpu-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg and pytest
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          pip install pytest
+
+      - name: Worker tests
+        working-directory: worker
+        run: python -m pytest -q

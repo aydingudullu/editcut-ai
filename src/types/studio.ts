@@ -404,7 +404,11 @@ export interface CameraSmoothingParams {
   switchConfirmSec?: number; // 0.25..2.5 (continuous talking required from new speaker before switching)
   speakerDecisionMode?: SpeakerDecisionMode; // 'hybrid' | 'diarization_priority' | 'visual_lips'
   ignoreHeadNodding?: boolean; // true = ignore nodding/head-moving listeners while active speaker keeps talking
+  pathSolver?: CameraPathSolver; // 'rules' (default) or 'l1' optimal camera path (experimental)
 }
+
+/** How the camera path is smoothed: the rule-based follower or the L1-optimal solver. */
+export type CameraPathSolver = 'rules' | 'l1';
 
 export const SMOOTHING_PRESET_PARAMS: Record<CameraTrackSmoothing, CameraSmoothingParams> = {
   cinematic: {
@@ -662,8 +666,66 @@ export interface CaptionWord {
   startTime: number;
   endTime: number;
   censored: boolean;
+  /** Caption emphasis override: true forces, false suppresses the auto keyword pick. */
+  emphasis?: boolean;
+  /** Optional emoji drawn after this word when emphasis emoji are on. */
+  emoji?: string;
   cut?: boolean; // Harfiyen text-based editing (skip during playback & export)
   speakerId?: string; // Harfiyen speaker diarization link
+  /**
+   * Where the word's times came from: 'asr' word timestamps from the model that wrote the text,
+   * 'aligned' to a word-timestamp model heard on the same audio, 'interpolated' between aligned
+   * neighbours, or 'estimated' from speech loudness only (no word timing model was available).
+   */
+  timing?: 'asr' | 'aligned' | 'interpolated' | 'estimated';
+}
+
+/** Caption style schema v2 layers (see engine/captionStyleV2.ts). */
+export type CaptionFill =
+  | { type: 'solid'; color: string }
+  | { type: 'gradient'; angle: number; stops: Array<{ offset: number; color: string }> };
+
+export interface CaptionStrokeLayer {
+  color: string;
+  width: number; // style px at a 54px caption
+}
+
+export interface CaptionShadowLayer {
+  color: string;
+  blur: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+export type CaptionWordBoxMode = 'none' | 'active' | 'all';
+export type CaptionEntryAnimation = 'none' | 'spring' | 'fade' | 'slide';
+
+export interface CaptionEffectsV2 {
+  fill?: CaptionFill;
+  /** Drawn outermost first, under the base stroke and fill. */
+  strokes?: CaptionStrokeLayer[];
+  /** Drawn in order under the text; offset 0 with blur reads as a glow. */
+  shadows?: CaptionShadowLayer[];
+  wordBox?: {
+    mode: CaptionWordBoxMode;
+    color: string;
+    opacity: number;
+    padding: number;
+    radius: number;
+    activeTextColor?: string;
+  };
+  active?: { color?: string; scale: number; lift: number };
+  /** Opacity of words not spoken yet (1 = same as spoken). */
+  inactiveOpacity?: number;
+  entry?: { type: CaptionEntryAnimation; duration: number; stagger: number; bounce: number };
+  emphasis?: {
+    enabled: boolean;
+    color?: string;
+    scale: number;
+    emoji: boolean;
+    maxPerLine: number;
+  };
+  layout?: { lineBreak: 'semantic' | 'words'; maxCharsPerLine?: number; maxLines: number };
 }
 
 export interface CaptionStyle {
@@ -704,6 +766,8 @@ export interface CaptionStyle {
   kineticPalette?: KineticPaletteId;
   bgMode?: SceneBgMode;
   auraPalette?: AuraPaletteId;
+  /** Schema v2 layers on top of the flat fields; undefined = classic look. */
+  effects?: CaptionEffectsV2;
 }
 
 export type ShortcutAction =
@@ -868,6 +932,8 @@ export interface MagicAction {
   durationSec?: number;
   transcriptionLang?: TranscriptionLangCode;
   targetLang?: TargetLangCode;
+  originalAudioHandling?: 'mute' | 'duck' | 'keep';
+  voiceGender?: 'male' | 'female';
   showCaptions?: boolean;
   displayMode?: CaptionDisplayMode;
   showSpeakerNames?: boolean;
@@ -902,6 +968,7 @@ export interface MagicAction {
   fromIndex?: number;
   toIndex?: number;
   maxChapters?: number;
+  maxInserts?: number;
   name?: string;
   role?: string;
   accentColor?: string;

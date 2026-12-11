@@ -6,6 +6,7 @@ import {
   SMOOTHING_PRESET_PARAMS,
   TimelineTrack,
 } from '../types/studio';
+import { sanitizeCaptionEffects } from '../engine/captionStyleV2';
 
 export const INITIAL_TRACKS: TimelineTrack[] = [
   { id: 'V2', name: 'Overlay', type: 'video', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
@@ -92,6 +93,7 @@ export function normalizeLoadedProject(raw: Partial<ProjectState>, lang: Languag
       customProfanity: Array.isArray(raw.captionStyle?.customProfanity)
         ? raw.captionStyle!.customProfanity
         : [],
+      effects: sanitizeCaptionEffects(raw.captionStyle?.effects),
     },
     tracks: loadedTracks,
     clips: Array.isArray(raw.clips) ? raw.clips : [],

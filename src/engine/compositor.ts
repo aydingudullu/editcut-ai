@@ -24,7 +24,14 @@ import {
   TimelineTrack,
 } from '../types/studio';
 import { formatCensoredText, groupWordsIntoLines } from './harfiyenEngine';
-import { detectCaptionLocale, toCaptionCase } from './captionLocale';
+import { detectCaptionLocale, toCaptionCase, type CaptionCaseLocale } from './captionLocale';
+import {
+  defaultCharsPerLine,
+  emojiForWord,
+  pickEmphasisWords,
+  semanticLineBreak,
+} from './captionLayout';
+import { entryState, gradientPoints } from './captionStyleV2';
 import { applyCubeLutToContext } from './cubeLutEngine';
 import { evaluateCropFocalAtTime } from './faceTrackingEngine';
 import { getScoreboardRoiBox } from './directorOcrEngine';
@@ -1230,8 +1237,8 @@ export function renderStudioFrame(input: CompositorInput): void {
   // Simultaneous Original + Translated Harfiyen Captions OR Kinetic Typography
   const captionTrack = tracks.find((tr) => tr.type === 'caption');
   const translationTrack = tracks.find((tr) => tr.type === 'translation');
-  const activeOriginalWords = captions.filter((w) => !w.cut);
-  const activeTranslatedWords = translatedCaptions.filter((w) => !w.cut);
+  const activeOriginalWords = uncutWords(captions);
+  const activeTranslatedWords = uncutWords(translatedCaptions);
   const captionsGloballyVisible =
     captionStyle.showCaptions !== false && captionStyle.sceneMode !== 'none';
   const origVisible =
@@ -2522,7 +2529,9 @@ function renderHarfiyenCaptions(
   speakers: SpeakerProfile[] = [],
   hasTranslationBelow = false
 ): RenderedCaptionBounds | null {
-  const lines = groupWordsIntoLines(captions, style.wordsPerLine);
+  const fx = style.effects;
+  const captionLocale = detectCaptionLocale(captions);
+  const { cards: lines, emphasis } = captionCardsFor(captions, style, width, height, captionLocale);
   const activeLine = lines.find((line) => {
     const start = line[0].startTime - 0.08;
     const end = line[line.length - 1].endTime + 0.18;
@@ -2538,16 +2547,24 @@ function renderHarfiyenCaptions(
 
   if (visibleWords.length === 0) return null;
 
-  const captionLocale = detectCaptionLocale(captions);
-  const renderedItems = visibleWords.flatMap((w) => {
-    let displayText = w.censored ? formatCensoredText(w.text, style.censorMode) : w.text;
-    displayText = toCaptionCase(displayText, style.textTransform, captionLocale);
-    return displayText
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((tok) => ({ word: w, displayText: tok }));
-  });
+  const wordIndexInLine = new Map(activeLine.map((w, i) => [w.id, i]));
+  const renderedItems: Array<{ word: CaptionWord; displayText: string; isEmoji?: boolean }> =
+    visibleWords.flatMap((w) => {
+      let displayText = w.censored ? formatCensoredText(w.text, style.censorMode) : w.text;
+      displayText = toCaptionCase(displayText, style.textTransform, captionLocale);
+      const items: Array<{ word: CaptionWord; displayText: string; isEmoji?: boolean }> = displayText
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((tok) => ({ word: w, displayText: tok }));
+      if (items.length > 0 && fx?.emphasis?.emoji && emphasis.has(w.id) && !w.censored) {
+        const emoji = w.emoji ?? emojiForWord(w.text, captionLocale);
+        if (emoji) items.push({ word: w, displayText: emoji, isEmoji: true });
+      }
+      return items;
+    });
+  const emphasisScale = (item: { word: CaptionWord; isEmoji?: boolean }) =>
+    fx?.emphasis && !item.isEmoji && emphasis.has(item.word.id) ? fx.emphasis.scale : 1;
 
   if (renderedItems.length === 0) return null;
 
@@ -2563,12 +2580,14 @@ function renderHarfiyenCaptions(
     const letterSp = style.letterSpacing * (sizePx / 54);
     const spacingPx = Math.max(8, sizePx * 0.28);
     ctx.font = `${fontStyle} ${style.fontWeight} ${sizePx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
-    const widths = renderedItems.map((item) =>
-      measureWithLetterSpacing(ctx, item.displayText, letterSp)
+    const textWidths = renderedItems.map((item) =>
+      measureWithLetterSpacing(ctx, item.displayText, item.isEmoji ? 0 : letterSp)
     );
+    // Emphasized words grow, so give them a wider slot and keep neighbours clear.
+    const widths = textWidths.map((w, i) => w * emphasisScale(renderedItems[i]));
     const rows = wrapSubtitleWidthsBalanced(widths, spacingPx, frame.maxTextWidth);
     const maxRowWidth = rows.reduce((m, r) => Math.max(m, r.width), 0);
-    return { letterSp, spacingPx, widths, rows, maxRowWidth };
+    return { letterSp, spacingPx, widths, textWidths, rows, maxRowWidth };
   };
 
   // Auto-fit font size when narrow vertical screens require wrapping or hold an extra-long word
@@ -2581,7 +2600,9 @@ function renderHarfiyenCaptions(
     layout = measureLayout(fontSizePx);
   }
 
-  const { letterSp, spacingPx, widths, rows, maxRowWidth } = layout;
+  const { letterSp, spacingPx, widths, textWidths, rows, maxRowWidth } = layout;
+  const fxScale = fontSizePx / 54;
+  const sinceLineStart = currentTime - (activeLine[0].startTime - 0.08);
   const lineHeight = Math.round(fontSizePx * 1.24);
   const padX = Math.round(fontSizePx * 0.44);
   const padY = Math.round(fontSizePx * 0.28);
@@ -2637,17 +2658,72 @@ function renderHarfiyenCaptions(
           : (width - row.width) / 2;
 
     for (const itemIdx of row.indices) {
-      const { word, displayText } = renderedItems[itemIdx];
-      const wordW = widths[itemIdx];
+      const { word, displayText, isEmoji } = renderedItems[itemIdx];
+      const slotW = widths[itemIdx];
+      const wordW = textWidths[itemIdx];
       const isActive = currentTime >= word.startTime && currentTime <= word.endTime + 0.04;
+      const isEmphasized = !!fx?.emphasis && emphasis.has(word.id);
+      const textX = cursorX + (slotW - wordW) / 2;
+      const midX = cursorX + slotW / 2;
 
       ctx.save();
+
+      // Layered v2 state: entry animation, dimmed upcoming words, active and emphasis scale.
+      let alpha = 1;
+      let scale = 1;
+      let offsetY = 0;
+      if (fx) {
+        if (fx.entry) {
+          const st = entryState(fx.entry, sinceLineStart, wordIndexInLine.get(word.id) ?? 0);
+          alpha *= st.alpha;
+          scale *= st.scale;
+          offsetY += st.offsetEm * fontSizePx;
+        }
+        if (fx.inactiveOpacity !== undefined && currentTime < word.startTime) {
+          alpha *= fx.inactiveOpacity;
+        }
+        if (isEmphasized && !isEmoji) scale *= fx.emphasis!.scale;
+        if (isActive && fx.active) {
+          scale *= fx.active.scale;
+          offsetY -= fx.active.lift * fxScale;
+        }
+      }
+      if (alpha <= 0.001) {
+        ctx.restore();
+        cursorX += slotW + spacingPx;
+        continue;
+      }
+      if (alpha < 1) ctx.globalAlpha *= alpha;
+      if (scale !== 1 || offsetY !== 0) {
+        ctx.translate(midX, rowY + offsetY);
+        ctx.scale(scale, scale);
+        ctx.translate(-midX, -rowY);
+      }
+
+      const box = fx?.wordBox;
+      const boxed = !!box && !isEmoji && (box.mode === 'all' || (box.mode === 'active' && isActive));
+      if (boxed && box) {
+        const pad = box.padding * fxScale;
+        ctx.save();
+        ctx.globalAlpha *= box.opacity;
+        ctx.fillStyle = box.color;
+        roundRect(
+          ctx,
+          textX - pad,
+          rowY - fontSizePx * 0.56 - pad * 0.4,
+          wordW + pad * 2,
+          fontSizePx * 1.12 + pad * 0.8,
+          Math.min(box.radius * fxScale, (fontSizePx * 1.12 + pad * 0.8) / 2)
+        );
+        ctx.fill();
+        ctx.restore();
+      }
 
       if (isActive && style.animation === 'box') {
         ctx.fillStyle = style.activeColor;
         roundRect(
           ctx,
-          cursorX - 8,
+          textX - 8,
           rowY - fontSizePx * 0.56,
           wordW + 16,
           fontSizePx * 1.12,
@@ -2657,7 +2733,6 @@ function renderHarfiyenCaptions(
       }
 
       if (isActive && (style.animation === 'karaoke' || style.animation === 'pop')) {
-        const midX = cursorX + wordW / 2;
         const wordElapsed = Math.max(0, currentTime - word.startTime);
         const scaleFactor =
           style.animation === 'pop'
@@ -2673,53 +2748,108 @@ function renderHarfiyenCaptions(
         ctx.filter = 'blur(9px)';
       }
 
-      if (style.shadowEnabled && style.shadowBlur > 0 && !(isActive && style.animation === 'box')) {
+      const glyphSp = isEmoji ? 0 : letterSp;
+
+      // Fill: active > emphasis > v2 fill > base text color.
+      let fillStyle: string | CanvasGradient;
+      if (isEmoji) {
+        fillStyle = '#FFFFFF';
+      } else if (isActive && style.animation === 'box') {
+        fillStyle = '#09090B';
+      } else if (boxed && box?.activeTextColor && (isActive || box.mode === 'all')) {
+        fillStyle = box.activeTextColor;
+      } else if (isActive) {
+        fillStyle = fx?.active?.color ?? style.activeColor;
+      } else if (isEmphasized) {
+        fillStyle = fx!.emphasis!.color ?? style.activeColor;
+      } else if (fx?.fill?.type === 'gradient') {
+        const [x0, y0, x1, y1] = gradientPoints(
+          fx.fill.angle,
+          textX,
+          rowY - fontSizePx / 2,
+          wordW,
+          fontSizePx
+        );
+        const g = ctx.createLinearGradient(x0, y0, x1, y1);
+        for (const stop of fx.fill.stops) g.addColorStop(stop.offset, stop.color);
+        fillStyle = g;
+      } else if (fx?.fill?.type === 'solid') {
+        fillStyle = fx.fill.color;
+      } else {
+        fillStyle = style.textColor;
+      }
+
+      const inBoxAnim = isActive && style.animation === 'box';
+
+      // v2 shadows and glows, drawn as shadow only so the text is not painted twice.
+      if (fx?.shadows && !inBoxAnim && !isEmoji) {
+        const m = ctx.getTransform();
+        const far = 4096;
+        for (const sh of fx.shadows) {
+          ctx.save();
+          ctx.shadowColor = sh.color;
+          ctx.shadowBlur = sh.blur * fxScale * Math.abs(m.a || 1);
+          ctx.shadowOffsetX = far * m.a + sh.offsetX * fxScale * m.a;
+          ctx.shadowOffsetY = far * m.b + sh.offsetY * fxScale * m.d;
+          ctx.fillStyle = '#000000';
+          drawGlyphs(ctx, displayText, textX - far, rowY, glyphSp, 'fill');
+          ctx.restore();
+        }
+      }
+
+      // v2 extra strokes, widest first, under the base stroke.
+      if (fx?.strokes && !inBoxAnim && !isEmoji) {
+        const ordered = [...fx.strokes].sort((a, b) => b.width - a.width);
+        ctx.save();
+        ctx.lineJoin = 'round';
+        for (const st of ordered) {
+          ctx.lineWidth = st.width * fxScale * 2;
+          ctx.strokeStyle = st.color;
+          drawGlyphs(ctx, displayText, textX, rowY, glyphSp, 'stroke');
+        }
+        ctx.restore();
+      }
+
+      if (style.shadowEnabled && style.shadowBlur > 0 && !inBoxAnim) {
         ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-        ctx.shadowBlur = style.shadowBlur * (fontSizePx / 54);
+        ctx.shadowBlur = style.shadowBlur * fxScale;
         ctx.shadowOffsetY = Math.max(1, fontSizePx * 0.04);
       }
 
-      const fillColor =
-        isActive && style.animation === 'box'
-          ? '#09090B'
-          : isActive
-            ? style.activeColor
-            : style.textColor;
-
-      const useStroke = style.strokeWidth > 0 && !(isActive && style.animation === 'box');
+      const useStroke = style.strokeWidth > 0 && !inBoxAnim && !isEmoji;
       if (useStroke) {
         ctx.lineWidth = style.strokeWidth * 1.4;
         ctx.strokeStyle = style.strokeColor;
         ctx.lineJoin = 'round';
       }
 
-      ctx.fillStyle = fillColor;
-      drawTextWithLetterSpacing(ctx, displayText, cursorX, rowY, letterSp, useStroke);
+      ctx.fillStyle = fillStyle;
+      drawTextWithLetterSpacing(ctx, displayText, textX, rowY, glyphSp, useStroke);
       ctx.filter = 'none';
       ctx.shadowBlur = 0;
       ctx.shadowOffsetY = 0;
 
       if (word.censored && style.censorMode === 'bar') {
         ctx.fillStyle = '#09090B';
-        ctx.fillRect(cursorX - 4, rowY - fontSizePx * 0.45, wordW + 8, fontSizePx * 0.9);
+        ctx.fillRect(textX - 4, rowY - fontSizePx * 0.45, wordW + 8, fontSizePx * 0.9);
         ctx.strokeStyle = '#E5484D';
         ctx.lineWidth = 2;
-        ctx.strokeRect(cursorX - 4, rowY - fontSizePx * 0.45, wordW + 8, fontSizePx * 0.9);
+        ctx.strokeRect(textX - 4, rowY - fontSizePx * 0.45, wordW + 8, fontSizePx * 0.9);
         ctx.fillStyle = '#E5484D';
         ctx.font = `700 ${Math.max(10, Math.round(fontSizePx * 0.34))}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
-        ctx.fillText('BIP', cursorX + wordW / 2, rowY);
+        ctx.fillText('BIP', textX + wordW / 2, rowY);
         ctx.font = `${fontStyle} ${style.fontWeight} ${fontSizePx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
         ctx.textAlign = 'left';
       }
 
-      if (isActive && style.animation === 'underline') {
-        ctx.fillStyle = style.activeColor;
-        ctx.fillRect(cursorX, rowY + fontSizePx * 0.54, wordW, 4);
+      if (isActive && style.animation === 'underline' && !isEmoji) {
+        ctx.fillStyle = fx?.active?.color ?? style.activeColor;
+        ctx.fillRect(textX, rowY + fontSizePx * 0.54, wordW, 4);
       }
 
       ctx.restore();
-      cursorX += wordW + spacingPx;
+      cursorX += slotW + spacingPx;
     }
   }
 
@@ -2758,6 +2888,73 @@ function renderHarfiyenCaptions(
 
   ctx.restore();
   return { topY: blockTopY, bottomY: blockBottomY, fontSizePx };
+}
+
+/** Only fill or only stroke the glyphs, with the same spacing as drawTextWithLetterSpacing. */
+function drawGlyphs(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  spacingPx: number,
+  mode: 'fill' | 'stroke'
+) {
+  if (spacingPx === 0 || text.length <= 1) {
+    if (mode === 'stroke') ctx.strokeText(text, x, y);
+    else ctx.fillText(text, x, y);
+    return;
+  }
+  let cx = x;
+  for (const ch of text) {
+    if (mode === 'stroke') ctx.strokeText(ch, cx, y);
+    else ctx.fillText(ch, cx, y);
+    cx += ctx.measureText(ch).width + spacingPx;
+  }
+}
+
+const uncutCache = new WeakMap<CaptionWord[], CaptionWord[]>();
+/** Words not cut from the edit; the same input array returns the same output array. */
+function uncutWords(words: CaptionWord[]): CaptionWord[] {
+  let out = uncutCache.get(words);
+  if (!out) {
+    out = words.filter((w) => !w.cut);
+    uncutCache.set(words, out);
+  }
+  return out;
+}
+
+interface CaptionCards {
+  key: string;
+  cards: CaptionWord[][];
+  emphasis: Set<string>;
+}
+const captionCardsCache = new WeakMap<CaptionWord[], CaptionCards>();
+const NO_EMPHASIS = new Set<string>();
+
+/** Caption cards (lines shown together) and emphasized word ids, cached per caption array. */
+export function captionCardsFor(
+  captions: CaptionWord[],
+  style: CaptionStyle,
+  width: number,
+  height: number,
+  locale: CaptionCaseLocale
+): { cards: CaptionWord[][]; emphasis: Set<string> } {
+  const layout = style.effects?.layout;
+  const semantic = layout?.lineBreak === 'semantic';
+  const perLine = semantic ? (layout?.maxCharsPerLine ?? defaultCharsPerLine(width, height)) : 0;
+  const emph = style.effects?.emphasis;
+  const key = semantic
+    ? `s:${perLine}:${layout?.maxLines ?? 2}:${emph?.maxPerLine ?? 0}:${locale ?? ''}`
+    : `w:${style.wordsPerLine}:${emph?.maxPerLine ?? 0}:${locale ?? ''}`;
+  const hit = captionCardsCache.get(captions);
+  if (hit && hit.key === key) return hit;
+  const cards = semantic
+    ? semanticLineBreak(captions, { maxCharsPerLine: perLine, maxLines: layout?.maxLines ?? 2 }, locale)
+    : groupWordsIntoLines(captions, style.wordsPerLine);
+  const emphasis = emph?.enabled ? pickEmphasisWords(cards, emph.maxPerLine, locale) : NO_EMPHASIS;
+  const entry = { key, cards, emphasis };
+  captionCardsCache.set(captions, entry);
+  return entry;
 }
 
 function roundRect(

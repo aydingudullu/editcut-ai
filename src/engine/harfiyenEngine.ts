@@ -7,6 +7,8 @@ import {
   SpeakerProfile,
 } from '../types/studio';
 import { extractTopicFromShortVideoPrompt } from './editorCommandsEngine';
+import { semanticLineBreak, type SemanticBreakOptions } from './captionLayout';
+import { detectCaptionLocale } from './captionLocale';
 
 // Curated Turkish & English profanity / sensitive dictionary tiered by sensitivity (low / medium / high)
 const PROFANITY_LOW_CORE = new Set([
@@ -156,15 +158,23 @@ export function groupWordsIntoLines(words: CaptionWord[], wordsPerLine: number):
   return lines;
 }
 
+/** How subtitle files group words: a word count, or semantic cards. */
+export type SubtitleGrouping = number | SemanticBreakOptions;
+
+function groupForExport(words: CaptionWord[], grouping: SubtitleGrouping): CaptionWord[][] {
+  if (typeof grouping === 'number') return groupWordsIntoLines(words, grouping);
+  return semanticLineBreak(words, grouping, detectCaptionLocale(words));
+}
+
 export function exportToSRT(
   words: CaptionWord[],
-  wordsPerLine: number,
+  wordsPerLine: SubtitleGrouping,
   censorMode: CensorMode,
   speakers: SpeakerProfile[] = []
 ): string {
   const activeWords = words.filter((w) => !w.cut);
   const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
-  const lines = groupWordsIntoLines(activeWords, wordsPerLine);
+  const lines = groupForExport(activeWords, wordsPerLine);
   let lastSpeakerId: string | undefined;
   return lines
     .map((line, idx) => {
@@ -194,13 +204,13 @@ export function exportToSRT(
 
 export function exportToVTT(
   words: CaptionWord[],
-  wordsPerLine: number,
+  wordsPerLine: SubtitleGrouping,
   censorMode: CensorMode,
   speakers: SpeakerProfile[] = []
 ): string {
   const activeWords = words.filter((w) => !w.cut);
   const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
-  const lines = groupWordsIntoLines(activeWords, wordsPerLine);
+  const lines = groupForExport(activeWords, wordsPerLine);
   const body = lines
     .map((line) => {
       const start = line[0].startTime;

@@ -1,4 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountMenu } from './auth/AccountMenu';
 import {
   AlertTriangle,
   AudioWaveform,
@@ -88,6 +89,7 @@ import {
   parseLocalMagicPrompt,
   parseSrtOrVttBuffer,
 } from './engine/harfiyenEngine';
+import { subtitleGroupingFor } from './engine/captionLayout';
 import {
   detectRepeatedTakesAndFillers,
   exportProjectToFcpxml,
@@ -130,6 +132,7 @@ import {
   getCalibratedWeights,
   saveViralClipRating,
 } from './engine/viralClipEngine';
+import { applyBrollSuggestions, brollSources, buildBrollWindows, suggestBroll } from './engine/brollEngine';
 import {
   buildEvaluatePrompt,
   buildProposePrompt,
@@ -233,6 +236,7 @@ import { ComputeDeviceMenu } from './components/header/ComputeDeviceMenu';
 import { AsrModelMenu } from './components/header/AsrModelMenu';
 import { AiProviderMenu } from './components/header/AiProviderMenu';
 import { ProjectsMenu } from './components/header/ProjectsMenu';
+import { buildAutoDubOptions, planProjectDub } from './engine/projectDub';
 import type {
   DubbingProgress,
   DubProviderStatusInfo,
@@ -246,6 +250,17 @@ import { t } from './i18n/translations';
 import { createEmptyProject, normalizeLoadedProject } from './app/projectFactory';
 import { formatKeyEventCombo } from './app/keyboard';
 import { playheadStore } from './app/playheadStore';
+import {
+  fetchGpuStatus,
+  gpuCan,
+  gpuTranscriptToCaptions,
+  pcm16kToWavBlob,
+  submitGpuJob,
+  uploadGpuMedia,
+  waitForGpuJob,
+  type GpuStatus,
+  type GpuTranscriptResult,
+} from './engine/gpuWorkerClient';
 import type { SpeechRecognitionLike } from './app/speechRecognition';
 import { StudioErrorBoundary } from './components/StudioErrorBoundary';
 import { CommandPaletteModal, PaletteCommand } from './components/CommandPaletteModal';
@@ -1605,13 +1620,13 @@ export default function App() {
           subFormat === 'vtt'
             ? exportToVTT(
                 params.words,
-                capStyle.wordsPerLine || 4,
+                subtitleGroupingFor(capStyle),
                 capStyle.censorMode,
                 params.speakers ?? projectRef.current.speakers ?? []
               )
             : exportToSRT(
                 params.words,
-                capStyle.wordsPerLine || 4,
+                subtitleGroupingFor(capStyle),
                 capStyle.censorMode,
                 params.speakers ?? projectRef.current.speakers ?? []
               );
@@ -3971,9 +3986,85 @@ export default function App() {
     scanViral?: () => Promise<void>;
     runFaceTracking?: (mode?: Exclude<CameraTrackMode, 'off'>) => Promise<void>;
     openExport?: () => void;
+    dubProject?: (opts: {
+      targetLang?: TargetLangCode;
+      originalAudioHandling?: OriginalAudioHandling;
+      voiceGender?: 'male' | 'female';
+    }) => Promise<string | null>;
   }>({});
 
   // Apply Structured Magic Actions (used by Gemini AI, Local Parser, AND MCP Bridge)
+  // B-roll from the user's own media: speech windows matched to other footage, placed on V2.
+  const handleAutoBroll = useCallback(
+    async (params: { maxInserts?: number; durationSec?: number } = {}): Promise<string> => {
+      const live = projectRef.current;
+      const words = live.captions.length > 0 ? live.captions : live.translatedCaptions;
+      const tr = lang === 'tr';
+      if (words.length === 0) {
+        const msg = tr ? 'B-roll için önce videonun deşifresi gerekiyor.' : 'B-roll needs a transcript first.';
+        showToast(msg);
+        return msg;
+      }
+      const sources = brollSources(live, assets, sceneAnalyses);
+      if (sources.length === 0) {
+        const msg = tr
+            ? 'B-roll için kütüphanede ana videodan başka video veya görsel yok.'
+            : 'No other videos or images in the Media library to cut away to.';
+        showToast(msg);
+        return msg;
+      }
+      const windows = buildBrollWindows(words);
+      // Meaning match against scene analyses, when the on-device index is ready.
+      const semantic = new Map<string, number>();
+      const index = getSemanticIndex();
+      if (index.isReady() && sceneAnalyses.length > 0) {
+        const deadline = Date.now() + 8000;
+        for (let i = 0; i < Math.min(windows.length, 40) && Date.now() < deadline; i++) {
+          try {
+            const hits = await index.searchScenes(windows[i].text, 4);
+            for (const h of hits) {
+              const src = sources.find((x) => x.name === h.assetName);
+              // e5 cosine scores sit in a narrow band; map 0.76..0.88 onto 0..1.
+              if (src) semantic.set(`${i}|${src.assetId}`, Math.max(0, Math.min(1, (h.score - 0.76) / 0.12)));
+            }
+          } catch {
+            break;
+          }
+        }
+      }
+      const suggestions = suggestBroll(
+        windows,
+        sources,
+        {
+          maxInserts: Math.max(1, Math.min(12, Math.round(params.maxInserts ?? 6))),
+          durationSec: Math.max(1.5, Math.min(8, params.durationSec ?? 3.5)),
+        },
+        semantic.size ? (wi, assetId) => semantic.get(`${wi}|${assetId}`) : undefined
+      );
+      if (suggestions.length === 0) {
+        const msg = tr
+            ? 'Konuşmayla eşleşen B-roll bulunamadı. Dosya adlarını anlamlı yapmak veya Sahne Analizi çalıştırmak eşleşmeyi artırır.'
+            : 'No footage matched the speech. Descriptive file names or a scene analysis improve matching.';
+        showToast(msg);
+        return msg;
+      }
+      // Count from the live project: the state updater itself may run later.
+      const placedCount = applyBrollSuggestions(projectRef.current, assets, suggestions).placed.length;
+      commitProject((prev) => applyBrollSuggestions(prev, assets, suggestions).project, true);
+      const msg =
+        placedCount === 0
+          ? tr
+            ? 'Önerilen yerlerin hepsinde V2 dolu olduğu için yeni B-roll eklenmedi.'
+            : 'Every suggested spot already has a clip on V2, so nothing was added.'
+          : tr
+            ? `${placedCount} B-roll ara çekimi V2'ye eklendi (Ctrl+Z ile geri alınabilir).`
+            : `Placed ${placedCount} B-roll cutaways on V2 (Ctrl+Z to undo).`;
+      showToast(msg);
+      return msg;
+    },
+    [assets, commitProject, lang, sceneAnalyses, showToast]
+  );
+
   const applyMagicActions = useCallback(
     async (actions: MagicAction[]): Promise<string | null> => {
       if (actions.length === 0) return null;
@@ -3987,10 +4078,12 @@ export default function App() {
         'assemble_auto_edit',
         'transcribe_media',
         'translate_captions',
+        'dub_project',
         'detect_speakers',
         'scan_viral_clips',
         'run_face_tracking',
         'convert_to_shorts',
+        'auto_broll',
         'open_export',
         'zoom_timeline',
         'undo',
@@ -4738,6 +4831,13 @@ export default function App() {
             displayMode: act.displayMode,
           });
           if (resMsg) asyncSummaries.push(resMsg);
+        } else if (act.type === 'dub_project') {
+          const resMsg = await studioToolRefs.current.dubProject?.({
+            targetLang: act.targetLang,
+            originalAudioHandling: act.originalAudioHandling,
+            voiceGender: act.voiceGender,
+          });
+          if (resMsg) asyncSummaries.push(resMsg);
         } else if (act.type === 'detect_speakers') {
           // 0 = detect the number of speakers automatically.
           const count = typeof act.speakerCount === 'number' ? Math.max(0, Math.min(6, Math.round(act.speakerCount))) : 0;
@@ -4806,6 +4906,8 @@ export default function App() {
               ? 'Video 9:16 Shorts/Reels formatına dönüştürüldü (dikey kadraj + yüz takibi + altyazı).'
               : 'Converted to 9:16 Shorts/Reels (vertical framing + face tracking + captions).'
           );
+        } else if (act.type === 'auto_broll') {
+          asyncSummaries.push(await handleAutoBroll({ maxInserts: act.maxInserts, durationSec: act.durationSec }));
         } else if (act.type === 'open_export') {
           studioToolRefs.current.openExport?.();
           asyncSummaries.push(
@@ -4832,6 +4934,7 @@ export default function App() {
       assets,
       commitProject,
       handleAutoBalanceAudio,
+      handleAutoBroll,
       handleCutToBeat,
       handleExecuteMagicAutoCut,
       handleJumpCutSilences,
@@ -5118,7 +5221,12 @@ export default function App() {
       );
 
       try {
+        // Decoded audio already in memory gives the talking-face score a fine loudness curve.
+        const lme = await loadLocalModelEngine().catch(() => null);
         const result = await scanVideoForFaceAndSpeakerTracking({
+          audioForAsset: lme
+            ? (id) => lme.peekCachedAudio16k([id, assetsMap.get(id)?.url])
+            : undefined,
           clips: projectRef.current.clips,
           assets: assetsMap,
           mediaElements: mediaElementsRef.current,
@@ -5169,10 +5277,12 @@ export default function App() {
           result.autoSplitFrames > 0 ? ` · ${result.autoSplitFrames} auto 2-Up Split keyframes` : '';
         const peopleTr = ` · ${result.faceIndex.people.length} kişi${linkedCount ? `, ${linkedCount} ses eşleşti` : ''}`;
         const peopleEn = ` · ${result.faceIndex.people.length} people${linkedCount ? `, ${linkedCount} voices matched` : ''}`;
+        const fpsTr = result.scanFps ? ` · saniyede ${Math.round(result.scanFps)} kare${result.sequentialDecode ? '' : ' (yavaş yol)'}` : '';
+        const fpsEn = result.scanFps ? ` · ${Math.round(result.scanFps)} frames/s${result.sequentialDecode ? '' : ' (slow path)'}` : '';
         showToast(
           lang === 'tr'
-            ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}).`
-            : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}${peopleEn}).`
+            ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}${fpsTr}).`
+            : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}${peopleEn}${fpsEn}).`
         );
       } catch (err: unknown) {
         showToast(
@@ -5240,6 +5350,7 @@ export default function App() {
 
         const newWords: CaptionWord[] = [];
         let prevEnd = timelineStart;
+        let estimatedChunks = 0;
 
         if (resolved.file) {
           const { pcm: pcm16k } = await (await loadLocalModelEngine()).resampleTo16kMonoFloat32(resolved.file, {
@@ -5263,12 +5374,6 @@ export default function App() {
 
               const chunkOffsetSec = startSample / SR;
               const encoded = encodePcm16kToWavBase64(slicePcm, CHUNK_SEC + 5);
-              const speechSegments = (await loadLocalModelEngine()).detectSpeechSegmentsFromPcm(
-                slicePcm,
-                SR,
-                22
-              ).map((s) => ({ startSec: s.startSec, endSec: s.endSec }));
-
               const pctBase = 15 + Math.round((cIdx / totalChunks) * 78);
               setTranscribeProgress(pctBase);
               setTranscribeStage(
@@ -5288,7 +5393,6 @@ export default function App() {
                   audioBase64: encoded.base64,
                   mimeType: 'audio/wav',
                   durationSec: encoded.encodedDurationSec,
-                  speechSegments,
                   language: settings.transcriptionLang,
                   autoPunctuate: project.captionStyle.autoPunctuate,
                   detectProfanity: true,
@@ -5304,31 +5408,44 @@ export default function App() {
                 throw new Error(data.error || 'Transcription failed');
               }
 
-              const rawWords =
-                (data.words as Array<{
-                  text: string;
-                  startTime: number;
-                  endTime: number;
-                  censored: boolean;
-                }>) || [];
+              const rawWords = ((data.words as Array<{ text: string; censored?: boolean }>) || []).filter(
+                (w) => typeof w?.text === 'string' && w.text.trim().length > 0
+              );
+              if (rawWords.length === 0) continue;
 
-              rawWords.forEach((w, idx) => {
-                const absAudioStart = chunkOffsetSec + Math.max(0, Number(w.startTime) || 0);
-                const absAudioEnd =
-                  chunkOffsetSec +
-                  Math.max(Number(w.endTime) || 0, (Number(w.startTime) || 0) + 0.08);
-                const mappedStart = timelineStart + absAudioStart / clipSpeed;
-                const mappedEnd = timelineStart + absAudioEnd / clipSpeed;
+              // Gemini gives the text; the times come from the audio itself.
+              setTranscribeStage(
+                lang === 'tr'
+                  ? 'Kelime zamanları ses üzerinden ölçülüyor...'
+                  : 'Measuring word timings from the audio...'
+              );
+              const timing = await (await loadLocalModelEngine()).timeTranscriptAgainstAudio({
+                tokens: rawWords.map((w) => w.text.trim()),
+                pcm: slicePcm,
+                language: settings.transcriptionLang,
+                hasWebGpu: gpuAvailable || capabilities.hasWebGPU,
+                computeDevice: settings.computeDevice,
+              });
+              if (timing.source === 'estimated') {
+                estimatedChunks += 1;
+                console.warn('[transcribe] word timing fell back to estimates:', timing.error);
+              }
+
+              timing.words.forEach((w, idx) => {
+                const mappedStart = timelineStart + (chunkOffsetSec + Math.max(0, w.start)) / clipSpeed;
+                const mappedEnd = timelineStart + (chunkOffsetSec + Math.max(w.end, w.start + 0.04)) / clipSpeed;
                 const start = Number(Math.max(prevEnd, mappedStart).toFixed(2));
-                const end = Number(Math.max(start + 0.08, mappedEnd).toFixed(2));
+                const end = Number(Math.max(start + 0.04, mappedEnd).toFixed(2));
                 prevEnd = end;
+                const source = rawWords[idx];
                 newWords.push({
                   id: `w_gem_${Date.now()}_${cIdx}_${idx}`,
                   text: w.text,
                   startTime: start,
                   endTime: end,
+                  timing: w.timing,
                   censored:
-                    Boolean(w.censored) ||
+                    Boolean(source?.censored) ||
                     isProfaneWord(
                       w.text,
                       project.captionStyle.customProfanity,
@@ -5338,58 +5455,6 @@ export default function App() {
               });
             }
           }
-        } else if (project.captions.length > 0) {
-          const transcriptText = project.captions.map((w) => w.text).join(' ');
-          const durationSec = resolved.duration * clipSpeed || totalDuration;
-          setTranscribeProgress(55);
-          setTranscribeStage(
-            lang === 'tr'
-              ? 'Gemini AI metni yeniden hizalıyor...'
-              : 'Gemini AI re-aligning transcript...'
-          );
-
-          const resp = await fetch('/api/transcribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              transcriptText,
-              durationSec,
-              language: settings.transcriptionLang,
-              autoPunctuate: project.captionStyle.autoPunctuate,
-              detectProfanity: true,
-            }),
-          });
-          const data = await resp.json();
-          if (!resp.ok) throw new Error(data.error || 'Transcription failed');
-          const rawWords =
-            (data.words as Array<{
-              text: string;
-              startTime: number;
-              endTime: number;
-              censored: boolean;
-            }>) || [];
-          rawWords.forEach((w, idx) => {
-            const mappedStart = timelineStart + Math.max(0, Number(w.startTime) || 0) / clipSpeed;
-            const mappedEnd =
-              timelineStart +
-              Math.max(Number(w.endTime) || 0, (Number(w.startTime) || 0) + 0.08) / clipSpeed;
-            const start = Number(Math.max(prevEnd, mappedStart).toFixed(2));
-            const end = Number(Math.max(start + 0.08, mappedEnd).toFixed(2));
-            prevEnd = end;
-            newWords.push({
-              id: `w_gem_${Date.now()}_${idx}`,
-              text: w.text,
-              startTime: start,
-              endTime: end,
-              censored:
-                Boolean(w.censored) ||
-                isProfaneWord(
-                  w.text,
-                  project.captionStyle.customProfanity,
-                  settings.profanitySensitivity
-                ),
-            });
-          });
         } else {
           throw new Error(
             lang === 'tr'
@@ -5413,9 +5478,13 @@ export default function App() {
             words: newWords,
           });
           showToast(
-            lang === 'tr'
-              ? `ClipCut + Gemini ${newWords.length} kelimeyi sesle senkron işledi ve Medya alanına ekledi.`
-              : `ClipCut + Gemini synced ${newWords.length} words and saved to Media.`
+            estimatedChunks > 0
+              ? lang === 'tr'
+                ? `${newWords.length} kelime eklendi. Kelime zamanlama modeli yüklenemediği için zamanlar ses seviyesine göre tahmin edildi; internet bağlantısını kontrol edip tekrar deneyebilirsiniz.`
+                : `${newWords.length} words added. The word timing model could not load, so times were estimated from loudness; check your connection and try again.`
+              : lang === 'tr'
+                ? `ClipCut + Gemini ${newWords.length} kelimeyi sesten ölçülen zamanlarla işledi ve Medya alanına ekledi.`
+                : `ClipCut + Gemini added ${newWords.length} words with timings measured from the audio, saved to Media.`
           );
         }
       } catch (err: unknown) {
@@ -5436,10 +5505,129 @@ export default function App() {
       registerSubtitleAsset,
       resolveTranscriptionTarget,
       settings.transcriptionLang,
+      settings.computeDevice,
+      settings.profanitySensitivity,
+      gpuAvailable,
+      capabilities.hasWebGPU,
       showToast,
-      totalDuration,
     ]
   );
+
+  // Faz 2: transcription on the GPU worker (faster-whisper / WhisperX + pyannote speakers).
+  const [gpuStatus, setGpuStatus] = useState<GpuStatus | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const ctrl = new AbortController();
+    const check = () => {
+      if (document.visibilityState === 'hidden') return;
+      void fetchGpuStatus(ctrl.signal).then((s) => {
+        if (alive) setGpuStatus(s);
+      });
+    };
+    check();
+    const timer = window.setInterval(check, 30_000);
+    return () => {
+      alive = false;
+      ctrl.abort();
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const handleRunGpuTranscribe = useCallback(async () => {
+    setIsTranscribing(true);
+    setTranscribeProgress(5);
+    setTranscribeError(null);
+    const say = (tr: string, en: string) => setTranscribeStage(lang === 'tr' ? tr : en);
+    try {
+      const resolved = resolveTranscriptionTarget();
+      if (!resolved.file) {
+        throw new Error(
+          lang === 'tr'
+            ? 'GPU deşifresi için önce ses içeren bir video veya ses dosyası ekleyin.'
+            : 'Import a video or audio file with speech first.'
+        );
+      }
+      const autoPlacedStart = ensureTargetPlacedOnTimeline(resolved);
+      const timelineStart = autoPlacedStart ?? resolved.startTime;
+      const clipSpeed = Math.max(0.25, resolved.speed || 1);
+      say('Ses hazırlanıyor...', 'Preparing audio...');
+      const { pcm } = await (await loadLocalModelEngine()).resampleTo16kMonoFloat32(resolved.file, {
+        startSec: resolved.sourceOffset,
+        durationSec: resolved.duration * clipSpeed,
+        cacheKey: resolved.asset?.id,
+        fallbackUrl: resolved.asset?.url,
+      });
+      if (pcm.length < 16000 * 0.5) throw new Error(lang === 'tr' ? 'Dosyada ses bulunamadı.' : 'No audio found.');
+      setTranscribeProgress(10);
+      say('Ses GPU sunucusuna yükleniyor...', 'Uploading audio to the GPU server...');
+      const mediaId = await uploadGpuMedia(pcm16kToWavBlob(pcm));
+      const diarize = gpuCan(gpuStatus, 'diarize');
+      const job = await submitGpuJob('transcribe', mediaId, {
+        language: settings.transcriptionLang,
+        model: 'large-v3',
+        diarize,
+      });
+      const { result } = await waitForGpuJob<GpuTranscriptResult>(job.id, {
+        onProgress: (j) => {
+          setTranscribeProgress(15 + Math.round(j.progress * 80));
+          if (j.status === 'queued') say('GPU sırasında bekliyor...', 'Waiting in the GPU queue...');
+          else say(`GPU: ${j.stage ?? 'çalışıyor'}`, `GPU: ${j.stage ?? 'working'}`);
+        },
+      });
+      const { words, speakers } = gpuTranscriptToCaptions(result, {
+        timelineStart,
+        clipSpeed,
+        lang,
+        existingSpeakers: projectRef.current.speakers,
+        isCensored: (t) =>
+          isProfaneWord(t, project.captionStyle.customProfanity, settings.profanitySensitivity),
+      });
+      if (words.length === 0) {
+        throw new Error(lang === 'tr' ? 'GPU deşifresi konuşma bulamadı.' : 'The GPU transcript found no speech.');
+      }
+      setTranscribeProgress(100);
+      commitProject((prev) => ({
+        ...prev,
+        captions: words,
+        speakers: speakers.length > 0 ? speakers : (prev.speakers ?? []),
+      }));
+      const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      registerSubtitleAsset({
+        name:
+          lang === 'tr'
+            ? `Deşifre GPU (${result.language.toUpperCase()}) · ${stamp}`
+            : `Transcript GPU (${result.language.toUpperCase()}) · ${stamp}`,
+        track: 'T1',
+        origin: 'generated',
+        langCode: settings.transcriptionLang,
+        words,
+        speakers,
+      });
+      const warn = result.warnings?.length ? ` ${result.warnings.join(' ')}` : '';
+      showToast(
+        lang === 'tr'
+          ? `GPU sunucusu ${words.length} kelime${speakers.length ? `, ${speakers.length} konuşmacı` : ''} çıkardı.${warn}`
+          : `The GPU server found ${words.length} words${speakers.length ? ` and ${speakers.length} speakers` : ''}.${warn}`
+      );
+    } catch (err: unknown) {
+      setTranscribeError(err instanceof Error ? err.message : 'GPU transcription error');
+    } finally {
+      setIsTranscribing(false);
+      setTranscribeProgress(0);
+      setTranscribeStage('');
+    }
+  }, [
+    commitProject,
+    ensureTargetPlacedOnTimeline,
+    gpuStatus,
+    lang,
+    project.captionStyle.customProfanity,
+    registerSubtitleAsset,
+    resolveTranscriptionTarget,
+    settings.profanitySensitivity,
+    settings.transcriptionLang,
+    showToast,
+  ]);
 
   // Harfiyen Local WebGPU / WASM ONNX Model Transcription (VAD-Synchronized per Speech Segment)
   const handleRunLocalModelTranscribe = useCallback(
@@ -6330,7 +6518,7 @@ export default function App() {
         originalAudioHandling: OriginalAudioHandling;
         segmentOverrides?: Record<number, DubSegmentOverride>;
       }
-    ) => {
+    ): Promise<string | null> => {
       const words =
         opts.source === 'translation'
           ? projectRef.current.translatedCaptions
@@ -6346,7 +6534,7 @@ export default function App() {
               ? 'No translated captions found. Translate captions first.'
               : 'No transcript found. Transcribe the video first.'
         );
-        return;
+        return lang === 'tr' ? 'Dublajlanacak metin bulunamadı.' : 'Nothing to dub.';
       }
 
       dubAbortRef.current?.abort();
@@ -6397,23 +6585,26 @@ export default function App() {
           replacePreviousDub: true,
         });
 
-        showToast(
+        const okMsg =
           lang === 'tr'
             ? `Tüm transkript zaman hizalı dublajlandı (${result.segmentsCount} cümle · ${result.modelUsed}) ve A1 kanalına eklendi.`
-            : `Full transcript dubbed (${result.segmentsCount} lines · ${result.modelUsed}) and synced to Track A1.`
-        );
+            : `Full transcript dubbed (${result.segmentsCount} lines · ${result.modelUsed}) and synced to Track A1.`;
+        showToast(okMsg);
+        return okMsg;
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
-          showToast(lang === 'tr' ? 'Transkript dublajı iptal edildi.' : 'Transcript dubbing cancelled.');
-        } else {
-          setDubbingError(
-            err instanceof Error
-              ? err.message
-              : lang === 'tr'
-                ? 'Tüm transkript dublajlanırken hata oluştu.'
-                : 'Failed to dub full transcript.'
-          );
+          const msg = lang === 'tr' ? 'Transkript dublajı iptal edildi.' : 'Transcript dubbing cancelled.';
+          showToast(msg);
+          return msg;
         }
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : lang === 'tr'
+              ? 'Tüm transkript dublajlanırken hata oluştu.'
+              : 'Failed to dub full transcript.';
+        setDubbingError(errMsg);
+        return errMsg;
       } finally {
         dubAbortRef.current = null;
         setIsDubbingTranscript(false);
@@ -7811,6 +8002,51 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       }),
     runFaceTracking: (mode) => handleRunFaceTracking(mode ?? 'active_speaker', false),
     openExport: () => setExportOpen(true),
+    dubProject: async (opts) => {
+      const hasLiveWords = (ws?: CaptionWord[]) => !!ws && ws.some((w) => !w.cut && w.text.trim());
+      // 1) Transcribe first when the project has media but no transcript yet.
+      if (!hasLiveWords(projectRef.current.captions)) {
+        const hasAv = assets.some((a) => a.type === 'video' || a.type === 'audio');
+        if (!hasAv) {
+          return lang === 'tr'
+            ? 'Dublaj için önce bir video ya da ses yükleyin.'
+            : 'Load a video or audio file before dubbing.';
+        }
+        await handleRunLocalModelTranscribe(undefined, { language: 'auto', showCaptions: true });
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+      const plan = planProjectDub({
+        targetLang: opts.targetLang,
+        captions: projectRef.current.captions,
+        translatedCaptions: projectRef.current.translatedCaptions,
+        transcriptionLang: settings.transcriptionLang,
+        translationLang: settings.targetTranslationLang,
+        originalAudioHandling: opts.originalAudioHandling,
+      });
+      if (plan.kind === 'error') {
+        return lang === 'tr'
+          ? 'Dublaj için transkript çıkarılamadı.'
+          : 'Could not get a transcript to dub.';
+      }
+      // 2) Translate when the target language has no translation yet.
+      if (plan.translateFirst && plan.targetLang) {
+        const before = projectRef.current.translatedCaptions;
+        const transMsg = await handleTranslateCaptions({ targetLang: plan.targetLang, displayMode: 'translation' });
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        const after = projectRef.current.translatedCaptions;
+        if (after === before || !hasLiveWords(after)) {
+          return transMsg || (lang === 'tr' ? 'Çeviri üretilemediği için dublaj başlamadı.' : 'Translation failed, so the dub did not start.');
+        }
+      }
+      // 3) Time-aligned dub on A1 with free Edge Neural voices.
+      const voiceLang: TargetLangCode = plan.voiceLang ?? (lang === 'tr' ? 'tr' : 'en');
+      return handleDubFullTranscript({
+        ...buildAutoDubOptions(voiceLang, opts.voiceGender),
+        source: plan.source,
+        autoMultiSpeaker: (projectRef.current.speakers?.length ?? 0) > 1,
+        originalAudioHandling: plan.originalAudioHandling,
+      });
+    },
   };
 
   const handleRenameSpeaker = useCallback(
@@ -8171,7 +8407,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         if (visualReq.has(act.type) && !hasVisual) { blocked = 'media'; return false; }
         if (avReq.has(act.type) && !hasAv) { blocked = 'media'; return false; }
         if (clipReq.has(act.type) && !hasClips) { blocked = 'clips'; return false; }
-        if ((act.type === 'translate_captions' || act.type === 'detect_speakers') && !hasCaptions && !hasAv) {
+        if ((act.type === 'translate_captions' || act.type === 'detect_speakers' || act.type === 'dub_project') && !hasCaptions && !hasAv) {
           blocked = 'captions'; return false;
         }
         if ((act.type === 'bleep_words' || act.type === 'remove_filler_words' || act.type === 'cut_by_transcript') && !hasCaptions) {
@@ -9306,6 +9542,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
         {/* Zone 3 (Right): AI Provider + ASR + Compute + Export CTA + CapCut Overflow Menu (•••) */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <AccountMenu lang={lang} />
 
           {/* Quick AI Provider & Ollama Vision Model Switcher (Gemini ↔ Ollama) */}
           <div ref={aiMenuRef} className="relative">
@@ -9772,6 +10009,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               onAlignPastedText={handleAlignPastedText}
               onRunLocalModelTranscribe={() => void handleRunLocalModelTranscribe()}
               onRunGeminiTranscribe={() => void handleRunGeminiTranscribe()}
+              gpuTranscribeAvailable={gpuCan(gpuStatus, 'transcribe')}
+              gpuDiarizeAvailable={gpuCan(gpuStatus, 'diarize')}
+              onRunGpuTranscribe={() => void handleRunGpuTranscribe()}
               onSeek={handleSeek}
               onUpdateWord={(id, patch) =>
                 commitProject((prev) => ({
@@ -11118,7 +11358,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                   )
                 : exportToSRT(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
-                    project.captionStyle.wordsPerLine,
+                    subtitleGroupingFor(project.captionStyle),
                     project.captionStyle.censorMode,
                     project.speakers
                   );
@@ -11158,7 +11398,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                   )
                 : exportToVTT(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
-                    project.captionStyle.wordsPerLine,
+                    subtitleGroupingFor(project.captionStyle),
                     project.captionStyle.censorMode,
                     project.speakers
                   );

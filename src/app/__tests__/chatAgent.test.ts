@@ -358,6 +358,7 @@ describe('applyIntentGuard trim_clip target duration', () => {
         'auto_duck_music',
         'convert_to_shorts',
         'generate_chapters',
+        'auto_broll',
         'open_export',
       ]),
     };
@@ -386,5 +387,15 @@ describe('applyIntentGuard trim_clip target duration', () => {
       includeCaptions: true,
       startFaceTracking: true,
     });
+
+    const brollOut = { reply: '', actions: [] as Array<Record<string, unknown>> };
+    applyIntentGuard(fullDeps, brollOut, 'konuşmada geçen yerlere B-roll ekle', richSummary, 'tr');
+    expect(brollOut.actions).toContainEqual({ type: 'auto_broll' });
+    const araOut = { reply: '', actions: [] as Array<Record<string, unknown>> };
+    applyIntentGuard(fullDeps, araOut, 'kütüphanedeki görüntülerden ara çekim koy', richSummary, 'tr');
+    expect(araOut.actions).toContainEqual({ type: 'auto_broll' });
+    const noneOut = { reply: '', actions: [] as Array<Record<string, unknown>> };
+    applyIntentGuard(fullDeps, noneOut, 'rolü değiştir', richSummary, 'tr');
+    expect(noneOut.actions).not.toContainEqual({ type: 'auto_broll' });
   });
 });

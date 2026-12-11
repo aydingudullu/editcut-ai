@@ -6,11 +6,19 @@
 //   src-tauri/sidecar/dist/                        built client served by it
 //
 // It copies the Node binary that runs this script, so build the desktop app
-// with the Node version you want to ship (20+). Run `npm run build:client`
+// with the Node version you want to ship (22.13+, needed for node:sqlite). Run `npm run build:client`
 // first for a release build; tauri.conf.json does this in beforeBuildCommand.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+
+const [major, minor] = process.versions.node.split('.').map(Number);
+if (major < 22 || (major === 22 && minor < 13)) {
+  console.error(
+    `[prepare-sidecar] Node ${process.version} is too old: the bundled server keeps user accounts in node:sqlite, which needs Node 22.13 or newer.`
+  );
+  process.exit(1);
+}
 
 const root = path.resolve(import.meta.dirname, '..');
 const tauriDir = path.join(root, 'src-tauri');
