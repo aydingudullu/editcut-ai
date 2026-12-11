@@ -18,6 +18,12 @@ import {
   redistributeTranslatedPhrasesToWords,
   SUPPORTED_LANGUAGES,
 } from './localModelCatalog';
+import {
+  alignTextToTimedWords,
+  alignmentCoverage,
+  type AlignedToken,
+  type TimedToken,
+} from './wordAlignment';
 
 export * from './localModelCatalog';
 
@@ -1063,6 +1069,7 @@ function distributeTokensIntoSpan(params: {
       startTime: Number(tlStart.toFixed(2)),
       endTime: Number(Math.max(tlEnd, tlStart + 0.07).toFixed(2)),
       censored: isProfaneWord(cleaned[i], customProfanity, profanitySensitivity),
+      timing: 'estimated',
     });
   }
   return words;
@@ -1083,6 +1090,11 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   timeOffsetSec: number;
   speed?: number;
   onProgress?: (pct: number, statusText: string) => void;
+  /**
+   * When the model gives no word timestamps, a small word-timestamp Whisper model listens again
+   * and the text is aligned onto its words. Set false to skip that pass (used by the pass itself).
+   */
+  wordTimingPass?: boolean;
 }): Promise<CaptionWord[]> {
   const {
     modelId,
@@ -1245,6 +1257,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
               startTime: Number(tlStart.toFixed(2)),
               endTime: Number(Math.max(tlEnd, tlStart + 0.07).toFixed(2)),
               censored: isProfaneWord(tok, customProfanity, profanitySensitivity),
+              timing: timestampMode === 'word' ? 'asr' : 'estimated',
             });
           }
         } else {
@@ -1290,8 +1303,149 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     }
   }
 
+  if (params.wordTimingPass !== false && allWords.some((w) => w.timing === 'estimated')) {
+    const timingModelId = pickWordTimingModel(modelId);
+    if (timingModelId && timingModelId !== modelId) {
+      try {
+        onProgress?.(97, 'Kelime zamanları ses üzerinden ölçülüyor...');
+        const timed = await transcribePcmWithLocalOnnxModel({
+          ...params,
+          modelId: timingModelId,
+          accuracyMode: 'fast',
+          autoPunctuate: false,
+          wordTimingPass: false,
+          onProgress: undefined,
+        });
+        const asrTimed = timed.filter((w) => w.timing === 'asr');
+        if (asrTimed.length >= Math.max(2, timed.length * 0.5)) {
+          const aligned = alignTextToTimedWords(
+            allWords.map((w) => w.text),
+            asrTimed.map((w) => ({ text: w.text, start: w.startTime, end: w.endTime }))
+          );
+          if (alignmentCoverage(aligned) >= 0.3) {
+            aligned.forEach((a, i) => {
+              allWords[i].startTime = Number(a.start.toFixed(2));
+              allWords[i].endTime = Number(Math.max(a.end, a.start + 0.04).toFixed(2));
+              allWords[i].timing = a.timing === 'aligned' ? 'aligned' : 'interpolated';
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('[word-timing] timing pass failed; keeping loudness-based estimates.', err);
+      }
+    }
+  }
+
   onProgress?.(100, 'Tamamlandı');
   return allWords;
+}
+
+/** Local Whisper models whose ONNX export returns word-level timestamps. */
+export function isWordTimestampModel(modelId: LocalModelId): boolean {
+  const spec = HARFIYEN_MODEL_SPECS.find((m) => m.id === modelId);
+  return Boolean(spec?.hfModelId && spec.hfModelId.includes('_timestamped'));
+}
+
+/** The model used to time words for a transcript whose text came from `modelId`. */
+export function pickWordTimingModel(modelId: LocalModelId | 'gemini'): LocalModelId | null {
+  if (modelId !== 'gemini' && isWordTimestampModel(modelId as LocalModelId)) return modelId as LocalModelId;
+  // whisper-base_timestamped: small download, multilingual, good enough for timing.
+  const preferred = HARFIYEN_MODEL_SPECS.find((m) => m.id === 'seda' && isWordTimestampModel(m.id));
+  if (preferred) return preferred.id;
+  const any = HARFIYEN_MODEL_SPECS.find((m) => isWordTimestampModel(m.id));
+  return any ? any.id : null;
+}
+
+/**
+ * Times the words of `tokens` (text from Gemini or any other source) against the audio in
+ * `pcm` (16 kHz mono). Returns times in seconds from the start of `pcm`. Uses a local
+ * word-timestamp Whisper model; if that model cannot run, falls back to loudness-based
+ * estimates inside the detected speech windows and marks every word 'estimated'.
+ */
+export async function timeTranscriptAgainstAudio(params: {
+  tokens: string[];
+  pcm: Float32Array;
+  language: TranscriptionLangCode;
+  hasWebGpu: boolean;
+  computeDevice?: ComputeDeviceMode;
+  onProgress?: (pct: number, statusText: string) => void;
+}): Promise<{ words: AlignedToken[]; source: 'aligned' | 'estimated'; error?: string }> {
+  const { tokens, pcm, language, hasWebGpu, computeDevice, onProgress } = params;
+  if (tokens.length === 0) return { words: [], source: 'aligned' };
+  const timingModelId = pickWordTimingModel('gemini');
+  let failure = 'no word-timestamp model in the catalog';
+  if (timingModelId) {
+    try {
+      const timed = await transcribePcmWithLocalOnnxModel({
+        modelId: timingModelId,
+        pcm,
+        hasWebGpu,
+        computeDevice,
+        language,
+        accuracyMode: 'fast',
+        autoPunctuate: false,
+        timeOffsetSec: 0,
+        speed: 1,
+        wordTimingPass: false,
+        onProgress,
+      });
+      const asrTimed: TimedToken[] = timed
+        .filter((w) => w.timing === 'asr')
+        .map((w) => ({ text: w.text, start: w.startTime, end: w.endTime }));
+      if (asrTimed.length >= 2) {
+        const words = alignTextToTimedWords(tokens, asrTimed);
+        if (alignmentCoverage(words) >= 0.3) return { words, source: 'aligned' };
+        failure = 'the timing model heard too few of the transcript words';
+      } else {
+        failure = 'the timing model returned no word timestamps';
+      }
+    } catch (err) {
+      failure = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return { words: estimateTokenTimesFromPcm(tokens, pcm), source: 'estimated', error: failure };
+}
+
+/** Loudness-based placement of `tokens` across the speech windows of `pcm` (no ASR). */
+export function estimateTokenTimesFromPcm(tokens: string[], pcm: Float32Array): AlignedToken[] {
+  const SR = 16000;
+  const duration = pcm.length / SR;
+  let segments = detectSpeechSegmentsFromPcm(pcm, SR, 10);
+  if (segments.length === 0) segments = [{ startSec: 0, endSec: duration }];
+  const totalSpeech = segments.reduce((s, seg) => s + (seg.endSec - seg.startSec), 0) || 1;
+  const letters = tokens.map((t) => Math.max(1, t.replace(/[^\p{L}\p{N}]/gu, '').length));
+  const totalLetters = letters.reduce((s, n) => s + n, 0);
+  const out: AlignedToken[] = [];
+  let tokenIdx = 0;
+  let lettersUsed = 0;
+  let speechUsed = 0;
+  for (let s = 0; s < segments.length && tokenIdx < tokens.length; s += 1) {
+    const seg = segments[s];
+    speechUsed += seg.endSec - seg.startSec;
+    const lettersHere = s === segments.length - 1 ? totalLetters : Math.round((speechUsed / totalSpeech) * totalLetters);
+    const group: string[] = [];
+    while (tokenIdx < tokens.length && (lettersUsed < lettersHere || group.length === 0)) {
+      lettersUsed += letters[tokenIdx];
+      group.push(tokens[tokenIdx]);
+      tokenIdx += 1;
+    }
+    if (s === segments.length - 1) {
+      while (tokenIdx < tokens.length) group.push(tokens[tokenIdx++]);
+    }
+    const placed = distributeTokensIntoSpan({
+      tokens: group,
+      spanStartSec: seg.startSec,
+      spanEndSec: seg.endSec,
+      timeOffsetSec: 0,
+      speed: 1,
+      autoPunctuate: true,
+      customProfanity: [],
+      idPrefix: 'est',
+      pcm16k: pcm,
+    });
+    for (const w of placed) out.push({ text: w.text, start: w.startTime, end: w.endTime, timing: 'estimated' });
+  }
+  return out;
 }
 
 export async function transcribeWithLocalOnnxModel(params: {

@@ -1977,43 +1977,21 @@ async function startServer() {
         return;
       }
 
-      const safeDuration = Math.max(0.5, Number(durationSec) || 10);
-      const validSegments = Array.isArray(speechSegments)
-        ? speechSegments
-            .filter(
-              (s) =>
-                typeof s.startSec === 'number' &&
-                typeof s.endSec === 'number' &&
-                s.endSec > s.startSec
-            )
-            .slice(0, 60)
-        : [];
-
-      const vadGuidance =
-        validSegments.length > 0
-          ? `\nMEASURED ACOUSTIC VOICE-ACTIVITY WINDOWS (STRICTLY place ALL spoken words ONLY inside these real speech intervals — NEVER place words during silent gaps outside them!):\n${JSON.stringify(
-              validSegments.map((s) => ({
-                start: Number(s.startSec.toFixed(2)),
-                end: Number(s.endSec.toFixed(2)),
-              }))
-            )}\nDistribute the spoken words across these exact measured intervals in chronological order, matching total speech duration proportionally.`
-          : '';
-
+      // Word timing is measured on the client from the audio (a word-timestamp Whisper model),
+      // never estimated by a language model. Here Gemini only splits, punctuates and flags words.
       const { response: structureResp } = await generateGeminiWithFallback(ai, {
         model: 'gemini-4-hydrogen',
-        contents: `You are the ClipCut precision caption alignment engine.
+        contents: `You are the ClipCut caption text engine.
 Input transcript: "${rawTranscript}"
-Exact encoded audio duration in seconds: ${safeDuration.toFixed(2)}
 Target language: ${SERVER_LANG_LABELS[language] || language}
 Auto-punctuation enabled: ${autoPunctuate}
-Profanity / sensitive word detection enabled: ${detectProfanity}${vadGuidance}
+Profanity / sensitive word detection enabled: ${detectProfanity}
 
 Task:
-1. Split the transcript into individual spoken words in order.
-2. ${autoPunctuate ? 'Apply natural, accurate punctuation and capitalization in the spoken language.' : 'Keep words unpunctuated.'}
-3. Estimate accurate sequential startTime and endTime (in seconds, within [0, ${safeDuration.toFixed(2)}], strictly non-overlapping, locked inside the measured acoustic voice-activity windows above).
-4. ${detectProfanity ? 'Set censored=true for profanity, slurs, or swear words. Otherwise false.' : 'Set censored=false for all words.'}
-5. Return strictly valid JSON matching the schema.`,
+1. Split the transcript into individual spoken words in order. Do not add, drop or reorder words.
+2. ${autoPunctuate ? 'Apply natural, accurate punctuation and capitalization in the spoken language, attached to the words.' : 'Keep words unpunctuated.'}
+3. ${detectProfanity ? 'Set censored=true for profanity, slurs, or swear words. Otherwise false.' : 'Set censored=false for all words.'}
+4. Return strictly valid JSON matching the schema. Do not return any timing.`,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
@@ -2028,11 +2006,9 @@ Task:
                   type: Type.OBJECT,
                   properties: {
                     text: { type: Type.STRING },
-                    startTime: { type: Type.NUMBER },
-                    endTime: { type: Type.NUMBER },
                     censored: { type: Type.BOOLEAN },
                   },
-                  required: ['text', 'startTime', 'endTime', 'censored'],
+                  required: ['text', 'censored'],
                 },
               },
             },
@@ -2042,11 +2018,17 @@ Task:
       });
 
       const parsed = JSON.parse((structureResp.text ?? '{}').trim());
+      const words = (Array.isArray(parsed.words) ? parsed.words : [])
+        .filter((w: unknown): w is { text: string; censored?: boolean } =>
+          Boolean(w && typeof (w as { text?: unknown }).text === 'string' && (w as { text: string }).text.trim())
+        )
+        .map((w: { text: string; censored?: boolean }) => ({ text: w.text.trim(), censored: Boolean(w.censored) }));
       res.json({
         engine: 'gemini',
+        timing: 'none',
         fullText: parsed.fullText ?? rawTranscript,
         detectedLanguage: parsed.detectedLanguage ?? language,
-        words: Array.isArray(parsed.words) ? parsed.words : [],
+        words,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Transcription failed';

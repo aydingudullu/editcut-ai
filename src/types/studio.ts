@@ -650,6 +650,12 @@ export interface CaptionWord {
   censored: boolean;
   cut?: boolean; // Harfiyen text-based editing (skip during playback & export)
   speakerId?: string; // Harfiyen speaker diarization link
+  /**
+   * Where the word's times came from: 'asr' word timestamps from the model that wrote the text,
+   * 'aligned' to a word-timestamp model heard on the same audio, 'interpolated' between aligned
+   * neighbours, or 'estimated' from speech loudness only (no word timing model was available).
+   */
+  timing?: 'asr' | 'aligned' | 'interpolated' | 'estimated';
 }
 
 export interface CaptionStyle {
