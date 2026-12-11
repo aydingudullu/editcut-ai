@@ -664,7 +664,26 @@ export interface TimelineClip {
   preDubMuted?: boolean;
   textConfig?: TextLayerConfig;
   solidConfig?: SolidLayerConfig;
+  /** How a text or solid layer comes on screen. */
+  layerAnimIn?: LayerAnimation;
+  /** How a text or solid layer leaves the screen. */
+  layerAnimOut?: LayerAnimation;
+  /** Seconds each of the two takes (default 0.5). */
+  layerAnimDuration?: number;
 }
+
+/** Entrance and exit animations of a text or solid layer, around its own place on screen. */
+export type LayerAnimation =
+  | 'none'
+  | 'fade'
+  | 'pop'
+  | 'slide_up'
+  | 'slide_down'
+  | 'slide_left'
+  | 'slide_right'
+  | 'zoom'
+  | 'blur'
+  | 'typewriter';
 
 export interface TimelineMarker {
   id: string;

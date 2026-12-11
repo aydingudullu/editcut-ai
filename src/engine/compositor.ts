@@ -35,6 +35,7 @@ import {
 import { entryState, gradientPoints } from './captionStyleV2';
 import { applyCubeLutToContext } from './cubeLutEngine';
 import { evaluateCropFocalAtTime } from './faceTrackingEngine';
+import { layerAnimationState } from './layerAnimation';
 import { getScoreboardRoiBox } from './directorOcrEngine';
 
 export function getCanvasResolution(
@@ -240,8 +241,23 @@ export interface CompositorInput {
   };
   showSafeMargins: boolean;
   previewOnlyGuides?: boolean;
+  /**
+   * Filled with where each text and solid layer sits on the frame (canvas
+   * pixels, at its resting place), so the player can pick and drag them.
+   */
+  layerBoxes?: LayerBox[];
   splitCompare?: boolean;
   splitCompareX?: number; // 0..1
+}
+
+export interface LayerBox {
+  clipId: string;
+  /** Centre and size in canvas pixels. */
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+  rotation: number;
 }
 
 interface MediaDrawRect {
@@ -250,6 +266,33 @@ interface MediaDrawRect {
   drawW: number;
   drawH: number;
   effZoom: number;
+}
+
+/**
+ * Notes where a text or solid layer rests on the frame: its box in the layer's
+ * own drawing space, moved by the clip's position and size (not by its
+ * animation, so the box holds still while the layer animates).
+ */
+function recordLayerBox(
+  input: CompositorInput,
+  clip: TimelineClip,
+  localCx: number,
+  localCy: number,
+  localW: number,
+  localH: number
+) {
+  const boxes = input.layerBoxes;
+  if (!boxes || boxes.some((b) => b.clipId === clip.id)) return;
+  const { width, height } = input;
+  const scale = Math.abs(clip.transform.scale || 1);
+  boxes.push({
+    clipId: clip.id,
+    cx: width / 2 + clip.transform.x + (localCx - width / 2) * scale,
+    cy: height / 2 + clip.transform.y + (localCy - height / 2) * scale,
+    w: localW * scale,
+    h: localH * scale,
+    rotation: clip.transform.rotation || 0,
+  });
 }
 
 function drawVisualLayersPass(
@@ -487,6 +530,18 @@ function drawVisualLayersPass(
       }
     }
 
+    // Entrance and exit animation of a text or solid layer, around its own place.
+    let textReveal = 1;
+    if (clip.type === 'text' || clip.type === 'solid') {
+      const anim = layerAnimationState(clip, localTime);
+      alpha *= anim.alpha;
+      slideOffsetX += anim.dx * height;
+      slideOffsetY += anim.dy * height;
+      transScale *= anim.scale;
+      transBlurPx = Math.max(transBlurPx, anim.blurPx);
+      textReveal = anim.reveal;
+    }
+
     // Real-Time Clip Video Effects Engine (14 popular CapCut/Premiere effects)
     const fxId = clip.videoEffect ?? 'none';
     const fxInt = Math.max(0.1, Math.min(1, clip.videoEffectIntensity ?? 0.7));
@@ -619,6 +674,7 @@ function drawVisualLayersPass(
         ctx.fillStyle = clip.solidConfig.color;
       }
       ctx.fillRect(0, 0, width, height);
+      recordLayerBox(input, clip, width / 2, height / 2, width, height);
     } else if (clip.type === 'text' && clip.textConfig) {
       const cfg = clip.textConfig;
       const baseDim = Math.min(width, height);
@@ -670,6 +726,16 @@ function drawVisualLayersPass(
       const subtextBlockH = cfg.subtext ? subtextSize * 1.45 : 0;
       const totalTextH = lines.length * lineHeight + subtextBlockH;
 
+      {
+        // The box the player uses to pick the layer: the background box, or the text itself.
+        const padX = cfg.bgColor && cfg.bgColor !== 'transparent' ? Math.round(scaledSize * 0.65) : 6;
+        const padY = cfg.bgColor && cfg.bgColor !== 'transparent' ? Math.round(scaledSize * 0.36) : 6;
+        const boxW = Math.min(width * 0.9, maxLineW + padX * 2);
+        const boxCx =
+          cfg.align === 'left' ? tx - padX + boxW / 2 : cfg.align === 'right' ? tx + padX - boxW / 2 : tx;
+        recordLayerBox(input, clip, boxCx, ty, boxW, totalTextH + padY * 2);
+      }
+
       if (cfg.bgColor && cfg.bgColor !== 'transparent' && lines.length > 0) {
         const padX = Math.round(scaledSize * 0.65);
         const padY = Math.round(scaledSize * 0.36);
@@ -700,13 +766,28 @@ function drawVisualLayersPass(
       ctx.shadowOffsetY = 2;
       ctx.fillStyle = cfg.color;
       const firstLineY = ty - totalTextH / 2 + lineHeight / 2;
+      // Typewriter: the layout stays put while the letters appear one by one.
+      const allChars = lines.reduce((n, ln) => n + ln.length, 0) + (cfg.subtext?.length ?? 0);
+      let charsLeft = textReveal >= 1 ? Infinity : Math.floor(allChars * textReveal);
       lines.forEach((ln, idx) => {
-        ctx.fillText(ln, tx, firstLineY + idx * lineHeight);
+        if (charsLeft <= 0) return;
+        const shown = charsLeft >= ln.length ? ln : ln.slice(0, charsLeft);
+        charsLeft -= ln.length;
+        if (shown.length < ln.length && cfg.align !== 'left') {
+          // Keep the visible letters where they sit in the full line.
+          const fullW = ctx.measureText(ln).width;
+          const startX = cfg.align === 'right' ? tx - fullW : tx - fullW / 2;
+          ctx.textAlign = 'left';
+          ctx.fillText(shown, startX, firstLineY + idx * lineHeight);
+          ctx.textAlign = cfg.align;
+        } else {
+          ctx.fillText(shown, tx, firstLineY + idx * lineHeight);
+        }
       });
-      if (cfg.subtext) {
+      if (cfg.subtext && charsLeft > 0) {
         ctx.font = `600 ${subtextSize}px "${cfg.fontFamily}", "Plus Jakarta Sans", sans-serif`;
         ctx.fillStyle = 'rgba(244,244,245,0.86)';
-        ctx.fillText(cfg.subtext, tx, firstLineY + lines.length * lineHeight + subtextSize * 0.15);
+        ctx.fillText(cfg.subtext.slice(0, charsLeft), tx, firstLineY + lines.length * lineHeight + subtextSize * 0.15);
       }
       ctx.restore();
     } else if (clipAsset && clipMediaEl) {

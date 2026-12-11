@@ -110,7 +110,9 @@ import {
   computeSpeedRampTime,
   getCanvasResolution,
   renderStudioFrame,
+  type LayerBox,
 } from './engine/compositor';
+import { canvasContentRect, hitTestLayerBoxes, snapLayerMove } from './engine/stageLayers';
 import {
   groupCaptionWordsIntoPhrases,
   HARFIYEN_MODEL_SPECS,
@@ -558,6 +560,33 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stageWrapperRef = useRef<HTMLDivElement>(null);
   const stageBoxRef = useRef<HTMLDivElement>(null);
+  // Where text and solid layers sit on the frame, as the last paint drew them.
+  const layerBoxesRef = useRef<{ boxes: LayerBox[]; width: number; height: number; key: string }>({
+    boxes: [],
+    width: 0,
+    height: 0,
+    key: '',
+  });
+  const [stageLayers, setStageLayers] = useState<{ boxes: LayerBox[]; width: number; height: number }>({
+    boxes: [],
+    width: 0,
+    height: 0,
+  });
+  const layerDragRef = useRef<{
+    mode: 'move' | 'scale';
+    clipId: string;
+    box: LayerBox;
+    startX: number;
+    startY: number;
+    initX: number;
+    initY: number;
+    initScale: number;
+    /** Canvas pixels per screen pixel. */
+    ratio: number;
+    moved: boolean;
+  } | null>(null);
+  const [layerDragGuides, setLayerDragGuides] = useState<null | { v: boolean; h: boolean }>(null);
+  const stageLayerOverlayRef = useRef<HTMLDivElement>(null);
   const mediaElementsRef = useRef<Map<string, HTMLVideoElement | HTMLImageElement>>(new Map());
   const audioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -2987,7 +3016,9 @@ export default function App() {
       }
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
+      const layerBoxes: LayerBox[] = [];
       renderStudioFrame({
+        layerBoxes,
         ctx,
         width: res.width,
         height: res.height,
@@ -3013,9 +3044,96 @@ export default function App() {
         splitCompare: splitCompareRef.current,
         splitCompareX: splitCompareXRef.current,
       });
+      // The player's pick-and-drag layer follows what was drawn; React only
+      // hears about it when a layer appears, moves or goes.
+      const key = `${res.width}x${res.height}|${layerBoxes
+        .map((b) => `${b.clipId}:${Math.round(b.cx)}:${Math.round(b.cy)}:${Math.round(b.w)}:${Math.round(b.h)}:${b.rotation}`)
+        .join('|')}`;
+      if (key !== layerBoxesRef.current.key) {
+        layerBoxesRef.current = { boxes: layerBoxes, width: res.width, height: res.height, key };
+        setStageLayers({ boxes: layerBoxes, width: res.width, height: res.height });
+      }
     },
     [assetsMap, customLutsMap, showSafeMargins]
   );
+
+  // Text and solid layers: click on the player to select, drag to move, pull
+  // the corner to resize. Centre guides show only while dragging.
+  const handleStageLayerPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLElement>, scaleClipId?: string) => {
+      const canvas = canvasRef.current;
+      const { boxes, width, height } = layerBoxesRef.current;
+      if (!canvas || width === 0) return;
+      const view = canvasContentRect(canvas.getBoundingClientRect(), width, height);
+      const ratio = width / Math.max(1, view.width);
+      const x = (e.clientX - view.left) * ratio;
+      const y = (e.clientY - view.top) * ratio;
+      const box = scaleClipId ? boxes.find((b) => b.clipId === scaleClipId) : hitTestLayerBoxes(boxes, x, y);
+      if (!box) return;
+      const clip = projectRef.current.clips.find((c) => c.id === box.clipId);
+      if (!clip) return;
+      e.stopPropagation();
+      e.preventDefault();
+      stageLayerOverlayRef.current?.setPointerCapture?.(e.pointerId);
+      setSelectedClipId(clip.id);
+      // Its text, colours and animations are under Edit.
+      setInspectorTab('edit');
+      layerDragRef.current = {
+        mode: scaleClipId ? 'scale' : 'move',
+        clipId: clip.id,
+        box,
+        startX: e.clientX,
+        startY: e.clientY,
+        initX: clip.transform.x,
+        initY: clip.transform.y,
+        initScale: clip.transform.scale || 1,
+        ratio,
+        moved: false,
+      };
+    },
+    []
+  );
+
+  const handleStageLayerPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = layerDragRef.current;
+      if (!drag) return;
+      const rawDx = (e.clientX - drag.startX) * drag.ratio;
+      const rawDy = (e.clientY - drag.startY) * drag.ratio;
+      if (!drag.moved && Math.hypot(rawDx, rawDy) < 2 * drag.ratio) return;
+      const { width, height } = layerBoxesRef.current;
+      let patch: Partial<TimelineClip['transform']>;
+      if (drag.mode === 'move') {
+        const snapped = snapLayerMove(drag.box, rawDx, rawDy, width, height);
+        patch = { x: Math.round(drag.initX + snapped.dx), y: Math.round(drag.initY + snapped.dy) };
+        setLayerDragGuides({ v: snapped.guideV, h: snapped.guideH });
+      } else {
+        const startDist = Math.hypot(drag.box.w / 2, drag.box.h / 2);
+        const nowDist = Math.hypot(drag.box.w / 2 + rawDx, drag.box.h / 2 + rawDy);
+        const next = Math.max(0.1, Math.min(6, drag.initScale * (nowDist / Math.max(1, startDist))));
+        patch = { scale: Number(next.toFixed(3)) };
+        setLayerDragGuides({ v: false, h: false });
+      }
+      // One undo step for the whole drag: history is recorded on the first move only.
+      const first = !drag.moved;
+      drag.moved = true;
+      commitProject(
+        (prev) => ({
+          ...prev,
+          clips: prev.clips.map((c) => (c.id === drag.clipId ? { ...c, transform: { ...c.transform, ...patch } } : c)),
+        }),
+        first
+      );
+    },
+    [commitProject]
+  );
+
+  const handleStageLayerPointerUp = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (!layerDragRef.current) return;
+    stageLayerOverlayRef.current?.releasePointerCapture?.(e.pointerId);
+    layerDragRef.current = null;
+    setLayerDragGuides(null);
+  }, []);
 
   // Real-time Master Playback + Animated Aura Loop (NEVER depends on currentTime or project!)
   const bgModeIsAnimated = ['aura', 'halo', 'horizon', 'ridges'].includes(
@@ -10253,22 +10371,68 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               ref={stageBoxRef}
               style={stageAspectStyle}
               className={`studio-video-stage bg-cc-stage rounded-sm overflow-visible flex items-center justify-center relative select-none shrink-0 transition-shadow ${
-                project.clips.length > 0
-                  ? 'ring-[1.5px] ring-[#00CAE0] shadow-md'
-                  : 'border border-cc-border shadow-xs'
+                project.clips.length > 0 ? 'shadow-md' : 'border border-cc-border shadow-xs'
               }`}
             >
-              {/* CapCut Turquoise Selection Corner Handles when video is present */}
-              {project.clips.length > 0 && !cropOverlayOpen && (
-                <>
-                  <span className="pointer-events-none absolute -top-1.5 -left-1.5 w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-[#00CAE0] z-20" />
-                  <span className="pointer-events-none absolute -top-1.5 -right-1.5 w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-[#00CAE0] z-20" />
-                  <span className="pointer-events-none absolute -bottom-1.5 -left-1.5 w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-[#00CAE0] z-20" />
-                  <span className="pointer-events-none absolute -bottom-1.5 -right-1.5 w-2.5 h-2.5 rounded-full bg-white border-[1.5px] border-[#00CAE0] z-20" />
-                </>
-              )}
-
               <canvas ref={canvasRef} className="w-full h-full object-contain block rounded-sm" />
+
+              {/* Text and solid layers: pick, drag and resize on the player itself */}
+              {!cropOverlayOpen && stageLayers.boxes.length > 0 && (() => {
+                const { boxes, width: cw, height: ch } = stageLayers;
+                const pct = (v: number, of: number) => `${(v / of) * 100}%`;
+                const selectedBox = boxes.find((b) => b.clipId === selectedClipId);
+                const dragging = layerDragGuides !== null;
+                return (
+                  <div
+                    ref={stageLayerOverlayRef}
+                    className="absolute inset-0 z-10"
+                    style={{ cursor: dragging ? 'grabbing' : undefined }}
+                    onPointerDown={(e) => handleStageLayerPointerDown(e)}
+                    onPointerMove={(e) => {
+                      if (layerDragRef.current) {
+                        handleStageLayerPointerMove(e);
+                        return;
+                      }
+                      // Show a move cursor over a layer that can be dragged.
+                      const canvas = canvasRef.current;
+                      if (!canvas) return;
+                      const view = canvasContentRect(canvas.getBoundingClientRect(), cw, ch);
+                      const r = cw / Math.max(1, view.width);
+                      const over = hitTestLayerBoxes(boxes, (e.clientX - view.left) * r, (e.clientY - view.top) * r);
+                      e.currentTarget.style.cursor = over ? 'move' : '';
+                    }}
+                    onPointerUp={handleStageLayerPointerUp}
+                    onPointerCancel={handleStageLayerPointerUp}
+                  >
+                    {dragging && layerDragGuides.v && (
+                      <div className="pointer-events-none absolute top-0 bottom-0 left-1/2 w-px -translate-x-1/2 bg-[#00CAE0]" />
+                    )}
+                    {dragging && layerDragGuides.h && (
+                      <div className="pointer-events-none absolute left-0 right-0 top-1/2 h-px -translate-y-1/2 bg-[#00CAE0]" />
+                    )}
+                    {selectedBox && !isPlaying && (
+                      <div
+                        className={`pointer-events-none absolute ${
+                          dragging ? 'border-[1.5px] border-[#00CAE0]' : 'border border-dashed border-white/70'
+                        }`}
+                        style={{
+                          left: pct(selectedBox.cx - selectedBox.w / 2, cw),
+                          top: pct(selectedBox.cy - selectedBox.h / 2, ch),
+                          width: pct(selectedBox.w, cw),
+                          height: pct(selectedBox.h, ch),
+                          transform: selectedBox.rotation ? `rotate(${selectedBox.rotation}deg)` : undefined,
+                        }}
+                      >
+                        <span
+                          className="pointer-events-auto absolute -right-1.5 -bottom-1.5 w-3 h-3 rounded-full bg-white border-[1.5px] border-[#00CAE0] cursor-nwse-resize"
+                          title={lang === 'tr' ? 'Boyutlandırmak için sürükleyin' : 'Drag to resize'}
+                          onPointerDown={(e) => handleStageLayerPointerDown(e, selectedBox.clipId)}
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Clean CapCut Empty Stage Dropzone (Adapts cleanly to Light & Dark themes) */}
               {project.clips.length === 0 && project.captions.length === 0 && !bgModeIsAnimated && (
