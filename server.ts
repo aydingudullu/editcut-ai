@@ -2682,11 +2682,11 @@ For EACH candidate id, return strictly valid JSON:
     const localProviders = [
       {
         id: 'clipcut_local',
-        label: 'Türkçe Yerel ONNX (EMA 48kHz)',
+        label: 'Türkçe Yerel (tarayıcıda, ücretsiz)',
         configured: true,
         supportsEmotion: false,
         isLocal: true,
-        models: ['ema-lightning-tr', 'supertonic-onnx'],
+        models: ['ema-lightning-tr', 'antalia-mini-tr', 'ahenk-cep-tr', 'supertonic-onnx'],
       },
       {
         id: 'edge',

@@ -56,6 +56,10 @@ export interface SpeakerProfile {
   dubVoiceName?: string;
   dubEmotion?: string;
   dubTone?: 'deep' | 'normal' | 'bright';
+  /** Browser voices only: pitch change in semitones (-3..3), length unchanged. */
+  dubLocalPitch?: number;
+  /** Browser voices only: the seed, which reads the same voice with another intonation. */
+  dubLocalSeed?: number;
   cloneRefAudioBase64?: string;
   cloneRefAudioName?: string;
   /** Person on screen matched to this voice by lip movement (FaceIndex person id). */

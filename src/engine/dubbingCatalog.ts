@@ -1,4 +1,5 @@
 import { CaptionWord, Language, SpeakerProfile } from '../types/studio';
+import { BROWSER_TTS_MODELS, isBrowserTtsModel } from './browserTts/models';
 
 // Dubbing provider/voice catalog and option types. Kept separate from
 // transcriptDubbingEngine so the Inspector UI can render them without loading the
@@ -123,11 +124,11 @@ export interface DubProviderModelSpec {
 
 export const DUB_PROVIDER_MODELS: Record<DubProviderId, DubProviderModelSpec[]> = {
   clipcut_local: [
-    {
-      id: 'ema-lightning-tr',
-      labelTr: 'EMA Lightning 48kHz (Türkçe Yerel ONNX · Çevrimdışı)',
-      labelEn: 'EMA Lightning 48kHz (Turkish On-Device ONNX · Offline)',
-    },
+    ...BROWSER_TTS_MODELS.map((m) => ({
+      id: m.id,
+      labelTr: `${m.name} · ${m.sizeMb} MB (tarayıcıda, ücretsiz)`,
+      labelEn: `${m.name} · ${m.sizeMb} MB (in the browser, free)`,
+    })),
     {
       id: 'supertonic-onnx',
       labelTr: 'Supertonic ONNX (Çok Dilli Yerel Tarayıcı TTS)',
@@ -399,6 +400,8 @@ export interface DubSynthesisOptions {
   openaiVoiceId?: string;
   localSeed?: number;
   localSpeed?: number;
+  /** Browser voices: pitch change in semitones (-3..3). */
+  localPitch?: number;
   // VoxCPM2
   voxcpm2BaseUrl?: string;
   refAudioBase64?: string;
@@ -547,6 +550,44 @@ export interface ResolvedSegmentDubConfig {
   /** Plain voice id for MiniMax, Cartesia, Qwen, Inworld and Speechify. */
   voiceId?: string;
   refAudioBase64?: string;
+  /** Browser voices: the speaker's own pitch (semitones) and seed, when set. */
+  localPitch?: number;
+  localSeed?: number;
+}
+
+/** Pitch steps that tell speakers apart on a single-voice browser model, by speaker order. */
+const AUTO_LOCAL_PITCH = [0, -2, 2, -3, 3, -1, 1];
+
+/** The pitch a speaker gets on a browser voice when they have not picked one. */
+export function autoLocalPitch(speakerIndex: number, speakerCount: number): number {
+  if (speakerCount <= 1 || speakerIndex < 0) return 0;
+  return AUTO_LOCAL_PITCH[speakerIndex % AUTO_LOCAL_PITCH.length];
+}
+
+/** The seed a speaker gets on a browser voice when they have not picked one. */
+export function autoLocalSeed(speakerIndex: number, base = 42): number {
+  return Math.max(0, Math.floor(base)) + Math.max(0, speakerIndex) * 97;
+}
+
+/**
+ * Pitch and seed for one speaker on a browser voice: the speaker's own choice when set,
+ * otherwise the panel's base value plus a per-speaker step so speakers sound different.
+ */
+export function localVoiceFor(args: {
+  speakerPitch?: number;
+  speakerSeed?: number;
+  basePitch?: number;
+  baseSeed?: number;
+  speakerIndex: number;
+  speakerCount: number;
+}): { pitch: number; seed: number } {
+  const { speakerPitch, speakerSeed, basePitch = 0, baseSeed = 42, speakerIndex, speakerCount } = args;
+  const pitch =
+    typeof speakerPitch === 'number'
+      ? speakerPitch
+      : Math.max(-3, Math.min(3, basePitch + autoLocalPitch(speakerIndex, speakerCount)));
+  const seed = typeof speakerSeed === 'number' ? speakerSeed : autoLocalSeed(speakerIndex, baseSeed);
+  return { pitch, seed };
 }
 
 /**
@@ -573,7 +614,7 @@ export function resolveDubSegmentConfig(args: {
   const provider: DubProviderId =
     segmentOverride?.provider ?? speaker?.dubProvider ?? defaults.provider;
 
-  const model =
+  let model =
     provider !== defaults.provider
       ? defaultModelFor(provider) || defaults.model
       : defaults.model;
@@ -634,6 +675,8 @@ export function resolveDubSegmentConfig(args: {
       fishReferenceId = vid;
     } else if (isGenericVoiceProvider(provider)) {
       voiceId = vid;
+    } else if (provider === 'clipcut_local' && (isBrowserTtsModel(vid) || vid === 'supertonic-onnx')) {
+      model = vid;
     }
   };
 
@@ -657,7 +700,23 @@ export function resolveDubSegmentConfig(args: {
     fishReferenceId,
     voiceId,
     refAudioBase64,
+    ...(provider === 'clipcut_local'
+      ? {
+          localPitch: clampPitch(speaker?.dubLocalPitch),
+          localSeed: cleanSeed(speaker?.dubLocalSeed),
+        }
+      : {}),
   };
+}
+
+function clampPitch(v: number | undefined): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+  return Math.max(-3, Math.min(3, Math.round(v * 2) / 2));
+}
+
+function cleanSeed(v: number | undefined): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+  return Math.max(0, Math.min(2 ** 31 - 1, Math.floor(v)));
 }
 
 
@@ -737,6 +796,8 @@ export function resolvedToSynthesisOptions(
     fishReferenceId: resolved.fishReferenceId,
     voiceId: resolved.voiceId,
     refAudioBase64: resolved.refAudioBase64,
+    localPitch: resolved.localPitch,
+    localSeed: resolved.localSeed,
   };
 }
 
