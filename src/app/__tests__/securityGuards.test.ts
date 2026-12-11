@@ -177,3 +177,22 @@ describe('content security policy', () => {
     expect(csp).not.toContain('frame-ancestors');
   });
 });
+
+describe('Cross-site guard behind a trusted proxy', () => {
+  it('accepts the forwarded public host only when the proxy is trusted', () => {
+    const headers = {
+      host: 'clipcut-abc.a.run.app',
+      'x-forwarded-host': 'preview.example.com',
+      origin: 'https://preview.example.com',
+      'sec-fetch-site': 'same-origin',
+    };
+    expect(run(createCrossSiteGuard('', { trustForwardedHost: true }), headers).passed).toBe(true);
+    expect(run(createCrossSiteGuard('', { trustForwardedHost: false }), headers).status).toBe(403);
+    expect(
+      run(createCrossSiteGuard('', { trustForwardedHost: true }), {
+        ...headers,
+        origin: 'https://evil.example',
+      }).status
+    ).toBe(403);
+  });
+});

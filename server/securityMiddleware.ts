@@ -295,8 +295,29 @@ export function createHostHeaderGuard(boundHost: string, allowedHostsEnv = proce
  * rejected. Non-browser clients (MCP agents, curl) send neither header and are unaffected; their
  * mutation routes stay behind `MCP_AUTH_TOKEN`. Extra trusted origins can be listed in
  * `ALLOWED_ORIGINS` (comma separated, e.g. `https://studio.example.com`).
+ *
+ * Behind a trusted reverse proxy (`trustForwardedHost`), the proxy may rewrite `Host` to the
+ * upstream address while the browser still sends the public `Origin`. Then the first
+ * `X-Forwarded-Host` value counts as the public host too. Without a trusted proxy that header is
+ * ignored, because any client can set it.
  */
-export function createCrossSiteGuard(allowedOriginsEnv = process.env.ALLOWED_ORIGINS) {
+export const CROSS_SITE_BLOCKED = 'CROSS_SITE_BLOCKED';
+
+function crossSiteDenied(res: Response, origin: string, detail: string): void {
+  const shownOrigin = origin && origin !== 'null' ? origin.slice(0, 200) : '';
+  res.status(403).json({
+    error: shownOrigin
+      ? `İstek, sunucunun tanımadığı bir adresten (${shownOrigin}) geldiği için reddedildi. Bu adres size aitse sunucuda ALLOWED_ORIGINS=${shownOrigin} ayarlayıp sunucuyu yeniden başlatın.`
+      : 'Başka bir siteden gelen istek reddedildi.',
+    code: CROSS_SITE_BLOCKED,
+    detail,
+  });
+}
+
+export function createCrossSiteGuard(
+  allowedOriginsEnv = process.env.ALLOWED_ORIGINS,
+  options: { trustForwardedHost?: boolean } = {}
+) {
   const allowedOrigins = new Set(parseList(allowedOriginsEnv));
   return function crossSiteGuard(req: Request, res: Response, next: NextFunction) {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim().toLowerCase() : '';
@@ -310,24 +331,29 @@ export function createCrossSiteGuard(allowedOriginsEnv = process.env.ALLOWED_ORI
         ? req.headers['sec-fetch-site'].trim().toLowerCase()
         : '';
     if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
-      res.status(403).json({ error: 'Başka bir siteden gelen istek reddedildi.' });
+      crossSiteDenied(res, origin, fetchSite);
       return;
     }
 
     if (origin && origin !== 'null') {
       const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+      const forwardedRaw = req.headers['x-forwarded-host'];
+      const forwardedHost =
+        options.trustForwardedHost && typeof forwardedRaw === 'string'
+          ? (forwardedRaw.split(',')[0] ?? '').trim().toLowerCase()
+          : '';
       let originHost = '';
       try {
         originHost = new URL(origin).host.toLowerCase();
       } catch {
         originHost = '';
       }
-      if (!originHost || originHost !== hostHeader) {
-        res.status(403).json({ error: 'Başka bir siteden gelen istek reddedildi.' });
+      if (!originHost || (originHost !== hostHeader && originHost !== forwardedHost)) {
+        crossSiteDenied(res, origin, 'origin-host-mismatch');
         return;
       }
     } else if (origin === 'null') {
-      res.status(403).json({ error: 'Başka bir siteden gelen istek reddedildi.' });
+      crossSiteDenied(res, origin, 'null-origin');
       return;
     }
 

@@ -1,6 +1,8 @@
+import { resolveIdbName } from './legacyIdb';
 import { ProjectState, RuntimeCapabilities, StudioSettings } from '../types/studio';
 
 const DB_NAME = 'clipcut_local_db';
+const LEGACY_DB_NAME = 'editroom_harfiyen_local_db';
 const STORE_NAME = 'projects';
 const SETTINGS_KEY = 'clipcut_settings_v2';
 const LEGACY_SETTINGS_KEY = 'editroom_harfiyen_settings_v2';
@@ -179,9 +181,10 @@ export function saveStudioSettings(settings: StudioSettings): void {
   }
 }
 
-function openProjectDb(): Promise<IDBDatabase> {
+async function openProjectDb(): Promise<IDBDatabase> {
+  const dbName = await resolveIdbName(DB_NAME, LEGACY_DB_NAME);
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(dbName, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
