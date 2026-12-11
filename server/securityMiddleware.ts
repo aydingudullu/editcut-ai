@@ -305,6 +305,7 @@ export const CROSS_SITE_BLOCKED = 'CROSS_SITE_BLOCKED';
 
 function crossSiteDenied(res: Response, origin: string, detail: string): void {
   const shownOrigin = origin && origin !== 'null' ? origin.slice(0, 200) : '';
+  noteDenyReason(res, `cross-site guard: ${detail}`);
   res.status(403).json({
     error: shownOrigin
       ? `İstek, sunucunun tanımadığı bir adresten (${shownOrigin}) geldiği için reddedildi. Bu adres size aitse sunucuda ALLOWED_ORIGINS=${shownOrigin} ayarlayıp sunucuyu yeniden başlatın.`
@@ -312,6 +313,60 @@ function crossSiteDenied(res: Response, origin: string, detail: string): void {
     code: CROSS_SITE_BLOCKED,
     detail,
   });
+}
+
+/**
+ * Records why a request was refused, so the 403 logger below can print it. Middleware that
+ * answers 403 calls this before sending the response.
+ */
+export function noteDenyReason(res: Response, reason: string): void {
+  const locals = (res as { locals?: Record<string, unknown> }).locals;
+  if (locals) locals.denyReason = reason;
+}
+
+function headerText(value: unknown, max = 200): string {
+  const text = Array.isArray(value) ? value.join(',') : typeof value === 'string' ? value : '';
+  // Keep log lines on one line and short; headers come from the client.
+  return text.replace(/[\r\n\t]/g, ' ').slice(0, max) || '-';
+}
+
+/**
+ * Logs every 403 the API answers with, with the reason and the request headers that the
+ * cross-site and auth checks look at. At most `maxPerMinute` lines a minute, so a flood of
+ * refused requests cannot fill the log.
+ */
+export function createForbiddenLogger(
+  log: (line: string) => void = (line) => console.warn(line),
+  maxPerMinute = 30
+) {
+  let windowStart = 0;
+  let count = 0;
+  let dropped = 0;
+  return function forbiddenLogger(req: Request, res: Response, next: NextFunction) {
+    res.on('finish', () => {
+      if (res.statusCode !== 403) return;
+      const now = Date.now();
+      if (now - windowStart > 60_000) {
+        if (dropped > 0) log(`[security] ${dropped} more 403 responses were not logged in the last minute.`);
+        windowStart = now;
+        count = 0;
+        dropped = 0;
+      }
+      if (count >= maxPerMinute) {
+        dropped += 1;
+        return;
+      }
+      count += 1;
+      const reason = (res.locals?.denyReason as string | undefined) ?? 'unknown (no reason recorded)';
+      log(
+        `[security] 403 ${req.method} ${headerText(req.originalUrl ?? req.url, 120)} reason=${reason}` +
+          ` origin=${headerText(req.headers.origin)} host=${headerText(req.headers.host)}` +
+          ` x-forwarded-host=${headerText(req.headers['x-forwarded-host'])}` +
+          ` sec-fetch-site=${headerText(req.headers['sec-fetch-site'], 40)}`
+      );
+    });
+    next();
+  };
 }
 
 export function createCrossSiteGuard(
@@ -332,6 +387,13 @@ export function createCrossSiteGuard(
         : '';
     if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
       crossSiteDenied(res, origin, fetchSite);
+      return;
+    }
+    // The browser itself sets Sec-Fetch-Site and a page cannot change it, so "same-origin" is
+    // final. This matters behind preview proxies (Google AI Studio, Cloud Run) that rewrite the
+    // Host header: comparing Origin with Host would wrongly refuse the app's own requests.
+    if (fetchSite === 'same-origin') {
+      next();
       return;
     }
 

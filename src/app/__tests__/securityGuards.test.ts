@@ -6,6 +6,7 @@ import {
   createCspMiddleware,
   resolveCspMode,
   createCrossSiteGuard,
+  createForbiddenLogger,
   createHostHeaderGuard,
   createMcpAuthMiddleware,
   isSafeOutboundHostResolved,
@@ -179,12 +180,11 @@ describe('content security policy', () => {
 });
 
 describe('Cross-site guard behind a trusted proxy', () => {
-  it('accepts the forwarded public host only when the proxy is trusted', () => {
+  it('accepts the forwarded public host only when the proxy is trusted (browsers without Sec-Fetch-Site)', () => {
     const headers = {
       host: 'clipcut-abc.a.run.app',
       'x-forwarded-host': 'preview.example.com',
       origin: 'https://preview.example.com',
-      'sec-fetch-site': 'same-origin',
     };
     expect(run(createCrossSiteGuard('', { trustForwardedHost: true }), headers).passed).toBe(true);
     expect(run(createCrossSiteGuard('', { trustForwardedHost: false }), headers).status).toBe(403);
@@ -194,5 +194,62 @@ describe('Cross-site guard behind a trusted proxy', () => {
         origin: 'https://evil.example',
       }).status
     ).toBe(403);
+  });
+
+  it("trusts the browser's same-origin mark when a preview proxy rewrites Host (Google AI Studio)", () => {
+    const headers = {
+      host: 'localhost:3000',
+      origin: 'https://ais-dev-abc-123.europe-west3.run.app',
+      'sec-fetch-site': 'same-origin',
+    };
+    expect(run(createCrossSiteGuard(''), headers).passed).toBe(true);
+    expect(run(createCrossSiteGuard(''), { ...headers, 'sec-fetch-site': 'cross-site' }).status).toBe(403);
+  });
+});
+
+describe('403 logger', () => {
+  function fakeRes(statusCode: number, reason?: string) {
+    const handlers: Array<() => void> = [];
+    const res = {
+      statusCode,
+      locals: reason ? { denyReason: reason } : {},
+      on: (event: string, fn: () => void) => {
+        if (event === 'finish') handlers.push(fn);
+        return res;
+      },
+    };
+    return { res: res as unknown as Response, finish: () => handlers.forEach((fn) => fn()) };
+  }
+  const req = {
+    method: 'POST',
+    originalUrl: '/api/auth/register',
+    headers: { origin: 'https://a.example', host: 'localhost:3000\r\nX-Injected: 1', 'sec-fetch-site': 'same-origin' },
+  } as unknown as Request;
+
+  it('logs each 403 with its reason and the checked headers on one line', () => {
+    const lines: string[] = [];
+    const logger = createForbiddenLogger((l) => lines.push(l));
+    const r = fakeRes(403, 'auth: SETUP_TOKEN_INVALID');
+    logger(req, r.res, vi.fn() as unknown as NextFunction);
+    r.finish();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('403 POST /api/auth/register reason=auth: SETUP_TOKEN_INVALID');
+    expect(lines[0]).toContain('origin=https://a.example');
+    expect(lines[0]).not.toMatch(/[\r\n]/);
+  });
+
+  it('ignores other statuses and caps the lines per minute', () => {
+    const lines: string[] = [];
+    const logger = createForbiddenLogger((l) => lines.push(l), 2);
+    const ok = fakeRes(200);
+    logger(req, ok.res, vi.fn() as unknown as NextFunction);
+    ok.finish();
+    for (let i = 0; i < 5; i++) {
+      const r = fakeRes(403);
+      logger(req, r.res, vi.fn() as unknown as NextFunction);
+      r.finish();
+    }
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('reason=unknown');
   });
 });
