@@ -152,6 +152,16 @@ import {
   type BrandKit,
 } from './engine/brandKit';
 import {
+  clearFeedback,
+  feedbackTemplateCsv,
+  fitFeedbackWeights,
+  importPerformanceCsv,
+  loadFeedback,
+  recordClip,
+  summarizeFeedback,
+  type FeedbackSummary,
+} from './engine/viralFeedback';
+import {
   computeAssetRmsDb,
   detectBeatsFromBlob,
   encodeStereoPcmToWavBlob,
@@ -421,6 +431,7 @@ export default function App() {
   const [viralScanProgress, setViralScanProgress] = useState(0);
   const [viralScanStage, setViralScanStage] = useState('');
   const [viralError, setViralError] = useState<string | null>(null);
+  const [viralFeedbackSummary, setViralFeedbackSummary] = useState(() => summarizeFeedback());
   const [viralRatingsCount, setViralRatingsCount] = useState<number>(
     () => getCalibratedWeights('balanced').ratingsCount
   );
@@ -7234,6 +7245,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             language: lang === 'tr' ? 'tr' : 'en',
             energyAt,
             model,
+            weights: (() => {
+              const fitted = fitFeedbackWeights(loadFeedback(), opts.mixMode);
+              return fitted.strength > 0 ? { local: fitted.local, rubric: fitted.rubric } : undefined;
+            })(),
             onProgress: (fraction, stage) => {
               setViralScanProgress(35 + Math.round(fraction * 62));
               setViralScanStage(
@@ -7513,11 +7528,56 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     ]
   );
 
+  const handleImportViralPerformance = useCallback(
+    async (file: File) => {
+      try {
+        if (file.size > 5 * 1024 * 1024) throw new Error(lang === 'tr' ? 'Dosya 5 MB sınırını aşıyor.' : 'File is over 5 MB.');
+        const result = importPerformanceCsv(await file.text());
+        setViralFeedbackSummary(summarizeFeedback());
+        if (result.missingColumns) {
+          showToast(
+            lang === 'tr'
+              ? 'CSV okunamadı: "clip id" veya "başlık" sütunu ve "izlenme" ya da "izlenme oranı" sütunu gerekli.'
+              : 'Could not read the CSV: it needs a "clip id" or "title" column and a "views" or "retention" column.'
+          );
+          return;
+        }
+        showToast(
+          lang === 'tr'
+            ? `${result.matched}/${result.rowsRead} satır kliplerle eşleşti${result.unmatched.length ? `, ${result.unmatched.length} satır eşleşmedi` : ''}.`
+            : `${result.matched}/${result.rowsRead} rows matched clips${result.unmatched.length ? `, ${result.unmatched.length} did not match` : ''}.`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [lang, showToast]
+  );
+
+  const handleExportViralFeedbackTemplate = useCallback(() => {
+    const csv = feedbackTemplateCsv(loadFeedback(), lang === 'tr' ? 'tr' : 'en');
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'clipcut_klip_performansi.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }, [lang]);
+
+  const handleClearViralFeedback = useCallback(() => {
+    clearFeedback();
+    setViralFeedbackSummary(summarizeFeedback());
+    showToast(lang === 'tr' ? 'Klip performans geçmişi silindi.' : 'Clip performance history cleared.');
+  }, [lang, showToast]);
+
   const handleRateViralClip = useCallback(
     (clipId: string, rating: number) => {
       const target = viralCandidates.find((c) => c.id === clipId);
       if (!target) return;
       const weights = saveViralClipRating(target, rating);
+      recordClip(target, { rating });
+      setViralFeedbackSummary(summarizeFeedback());
       setViralRatingsCount(weights.ratingsCount);
       setViralCandidates((prev) =>
         prev.map((c) => (c.id === clipId ? { ...c, rating } : c))
@@ -7553,6 +7613,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     ) => {
       const asset = assets.find((a) => a.id === clip.assetId) ?? assets[clip.assetIndex];
       if (!asset) return;
+      recordClip(clip);
+      setViralFeedbackSummary(summarizeFeedback());
       commitProject(
         (prev) =>
           applyViralClipToProject(prev, clip, asset, {
@@ -7592,6 +7654,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       }
     ) => {
       if (selectedClips.length === 0) return;
+      for (const c of selectedClips) recordClip(c);
+      setViralFeedbackSummary(summarizeFeedback());
       const first = selectedClips[0];
       const asset = assets.find((a) => a.id === first.assetId) ?? assets[first.assetIndex];
       if (!asset) return;
@@ -11295,6 +11359,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           viralScanStage={viralScanStage}
           viralError={viralError}
           viralRatingsCount={viralRatingsCount}
+          viralFeedback={viralFeedbackSummary}
+          onImportViralPerformance={(file) => void handleImportViralPerformance(file)}
+          onExportViralFeedbackTemplate={handleExportViralFeedbackTemplate}
+          onClearViralFeedback={handleClearViralFeedback}
           onScanViralClips={(opts) => void handleScanViralClips(opts)}
           onRateViralClip={handleRateViralClip}
           onUpdateViralHook={handleUpdateViralHook}
