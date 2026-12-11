@@ -15,4 +15,40 @@ services:
       # Required when the server is reachable over the network: without it the
       # MCP command endpoints answer 503. Generate one with: openssl rand -hex 32
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN in .env}
+      # Only someone who knows this can create the first (admin) account.
+      AUTH_SETUP_TOKEN: ${AUTH_SETUP_TOKEN:?set AUTH_SETUP_TOKEN in .env}
+      DATA_DIR: /app/data
+    volumes:
+      # User accounts, sessions and the GPU queue. Keep this volume in your backups.
+      - editcut-data:/app/data
     restart: unless-stopped
+
+  # Optional GPU worker on the same machine: docker compose --profile gpu up -d
+  # Needs the NVIDIA Container Toolkit. A worker on another machine only needs
+  # CLIPCUT_SERVER and GPU_WORKER_TOKEN (see worker/README.md).
+  gpu-worker:
+    profiles: ["gpu"]
+    build:
+      context: ./worker
+    environment:
+      CLIPCUT_SERVER: http://editcut:3000
+      # Empty is allowed so "docker compose up" works without a GPU; the worker
+      # itself refuses to start until GPU_WORKER_TOKEN is set in .env.
+      GPU_WORKER_TOKEN: ${GPU_WORKER_TOKEN:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - hf-cache:/home/worker/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    depends_on:
+      - editcut
+    restart: unless-stopped
+
+volumes:
+  editcut-data:
+  hf-cache:

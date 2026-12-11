@@ -13,3 +13,4 @@ src-tauri/sidecar
 !.env.example
 *.log
 .DS_Store
+data

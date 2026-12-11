@@ -273,27 +273,28 @@ export interface DetectViralCandidatesParams {
   onProgress?: (pct: number, stage: string) => void;
 }
 
-/**
- * NeonClipping-inspired Audio-First Multi-Signal Highlight & Viral Candidate Finder:
- * Scores loudness jumps vs 2-minute rolling baseline, 2-4 kHz raised-voice energy,
- * quiet-to-loud transitions, and transcript keyword/dialogue density.
- */
-export async function detectAudioViralCandidates(
-  params: DetectViralCandidatesParams
-): Promise<ViralClipCandidate[]> {
-  const {
-    asset,
-    assetIndex,
-    captions,
-    mixMode,
-    minDurationSec,
-    maxDurationSec,
-    maxClips,
-    defaultLayout,
-    lang,
-    onProgress,
-  } = params;
+export interface AcousticProfile {
+  duration: number;
+  hopSec: number;
+  frameCount: number;
+  loudnessJumpScore: Float32Array;
+  raisedVoiceScore: Float32Array;
+  contrastScore: Float32Array;
+  peakDbDeltaArr: Float32Array;
+  maxJump: number;
+  maxVoice: number;
+  maxContrast: number;
+}
 
+/**
+ * Decode the asset's audio at 16 kHz and measure, every 0.5 s, the loudness jump
+ * against a 2-minute baseline, 2-4 kHz raised-voice energy and quiet-to-loud contrast.
+ */
+export async function computeAcousticProfile(
+  asset: MediaAsset,
+  lang: Language,
+  onProgress?: (pct: number, stage: string) => void
+): Promise<AcousticProfile> {
   onProgress?.(
     12,
     lang === 'tr'
@@ -316,11 +317,6 @@ export async function detectAudioViralCandidates(
     cacheKey: asset.id,
     fallbackUrl: asset.url,
   });
-
-  const safeDur = Math.max(2, fullDur || asset.duration || 10);
-  const effMinDur = Math.min(minDurationSec, Math.max(4, safeDur * 0.45));
-  const effMaxDur = Math.min(maxDurationSec, safeDur);
-  const targetWindowDur = Math.min(effMaxDur, Math.max(effMinDur, (effMinDur + effMaxDur) * 0.55));
 
   const hopSec = 0.5;
   const winSec = 1.5;
@@ -398,6 +394,69 @@ export async function detectAudioViralCandidates(
     if (voiceRatio > maxVoice) maxVoice = voiceRatio;
     if (contrast > maxContrast) maxContrast = contrast;
   }
+
+  return {
+    duration: fullDur,
+    hopSec,
+    frameCount,
+    loudnessJumpScore,
+    raisedVoiceScore,
+    contrastScore,
+    peakDbDeltaArr,
+    maxJump,
+    maxVoice,
+    maxContrast,
+  };
+}
+
+/** Audio excitement of a time span, 0..1: the mean of the loudest third of its frames. */
+export function acousticEnergyIn(profile: AcousticProfile, start: number, end: number): number {
+  const f0 = Math.max(0, Math.floor(start / profile.hopSec));
+  const f1 = Math.min(profile.frameCount - 1, Math.ceil(end / profile.hopSec));
+  if (f1 < f0) return 0;
+  const vals: number[] = [];
+  for (let f = f0; f <= f1; f++) {
+    vals.push(
+      0.45 * Math.min(1, profile.loudnessJumpScore[f] / profile.maxJump) +
+        0.35 * Math.min(1, profile.raisedVoiceScore[f] / profile.maxVoice) +
+        0.2 * Math.min(1, profile.contrastScore[f] / profile.maxContrast)
+    );
+  }
+  vals.sort((x, y) => y - x);
+  const top = vals.slice(0, Math.max(1, Math.ceil(vals.length / 3)));
+  return top.reduce((sum, v) => sum + v, 0) / top.length;
+}
+
+/**
+ * NeonClipping-inspired Audio-First Multi-Signal Highlight & Viral Candidate Finder:
+ * Scores loudness jumps vs 2-minute rolling baseline, 2-4 kHz raised-voice energy,
+ * quiet-to-loud transitions, and transcript keyword/dialogue density.
+ */
+export async function detectAudioViralCandidates(
+  params: DetectViralCandidatesParams
+): Promise<ViralClipCandidate[]> {
+  const {
+    asset,
+    assetIndex,
+    captions,
+    mixMode,
+    minDurationSec,
+    maxDurationSec,
+    maxClips,
+    defaultLayout,
+    lang,
+    onProgress,
+  } = params;
+
+  const profile = await computeAcousticProfile(asset, lang, onProgress);
+  const { duration: fullDur, hopSec, frameCount, loudnessJumpScore, raisedVoiceScore, contrastScore, peakDbDeltaArr } =
+    profile;
+  const { maxJump, maxVoice, maxContrast } = profile;
+
+  const safeDur = Math.max(2, fullDur || asset.duration || 10);
+  const effMinDur = Math.min(minDurationSec, Math.max(4, safeDur * 0.45));
+  const effMaxDur = Math.min(maxDurationSec, safeDur);
+  const targetWindowDur = Math.min(effMaxDur, Math.max(effMinDur, (effMinDur + effMaxDur) * 0.55));
 
   const weights = getCalibratedWeights(mixMode);
   const activeCaptions = captions.filter((w) => !w.cut && w.text.trim().length > 0);

@@ -312,6 +312,18 @@ export interface ViralClipCandidate {
   suggestedLayout: VerticalLayoutPreset;
   rating?: number; // 1..5 local preference calibration
   scoredBy: string;
+  /** How the moment was found: transcript-first or audio peaks only. */
+  selection?: 'transcript' | 'acoustic';
+  /** Second-pass reviewer grades, 0..10 each, when a model reviewed the clip. */
+  rubric?: ViralClipRubric;
+}
+
+export interface ViralClipRubric {
+  hook: number;
+  standalone: number;
+  payoff: number;
+  emotion: number;
+  share: number;
 }
 
 export interface AutoEditPlan {
@@ -390,7 +402,11 @@ export interface CameraSmoothingParams {
   switchConfirmSec?: number; // 0.25..2.5 (continuous talking required from new speaker before switching)
   speakerDecisionMode?: SpeakerDecisionMode; // 'hybrid' | 'diarization_priority' | 'visual_lips'
   ignoreHeadNodding?: boolean; // true = ignore nodding/head-moving listeners while active speaker keeps talking
+  pathSolver?: CameraPathSolver; // 'rules' (default) or 'l1' optimal camera path (experimental)
 }
+
+/** How the camera path is smoothed: the rule-based follower or the L1-optimal solver. */
+export type CameraPathSolver = 'rules' | 'l1';
 
 export const SMOOTHING_PRESET_PARAMS: Record<CameraTrackSmoothing, CameraSmoothingParams> = {
   cinematic: {
@@ -654,6 +670,12 @@ export interface CaptionWord {
   emoji?: string;
   cut?: boolean; // Harfiyen text-based editing (skip during playback & export)
   speakerId?: string; // Harfiyen speaker diarization link
+  /**
+   * Where the word's times came from: 'asr' word timestamps from the model that wrote the text,
+   * 'aligned' to a word-timestamp model heard on the same audio, 'interpolated' between aligned
+   * neighbours, or 'estimated' from speech loudness only (no word timing model was available).
+   */
+  timing?: 'asr' | 'aligned' | 'interpolated' | 'estimated';
 }
 
 /** Caption style schema v2 layers (see engine/captionStyleV2.ts). */
@@ -908,6 +930,8 @@ export interface MagicAction {
   durationSec?: number;
   transcriptionLang?: TranscriptionLangCode;
   targetLang?: TargetLangCode;
+  originalAudioHandling?: 'mute' | 'duck' | 'keep';
+  voiceGender?: 'male' | 'female';
   showCaptions?: boolean;
   displayMode?: CaptionDisplayMode;
   showSpeakerNames?: boolean;
@@ -942,6 +966,7 @@ export interface MagicAction {
   fromIndex?: number;
   toIndex?: number;
   maxChapters?: number;
+  maxInserts?: number;
   name?: string;
   role?: string;
   accentColor?: string;

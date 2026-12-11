@@ -1,4 +1,5 @@
 import { SpeakerProfile } from '../types/studio';
+import { orderEdgeVoicePool } from './projectDub';
 import {
   LocalTurkishTtsModelId,
   synthesizeLocalTurkishTts,
@@ -349,12 +350,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
       (id) => id !== (params.elevenVoiceId || ELEVENLABS_VOICE_PRESETS[0].id)
     ),
   ];
-  const orderedEdgePool: string[] = [
-    params.edgeVoiceId || EDGE_VOICE_PRESETS[0].id,
-    ...EDGE_VOICE_PRESETS.map((v) => v.id).filter(
-      (id) => id !== (params.edgeVoiceId || EDGE_VOICE_PRESETS[0].id)
-    ),
-  ];
+  const orderedEdgePool: string[] = orderEdgeVoicePool(params.edgeVoiceId || EDGE_VOICE_PRESETS[0].id);
   const orderedOpenAiPool: string[] = [
     params.openaiVoiceId || OPENAI_VOICE_PRESETS[0].id,
     ...OPENAI_VOICE_PRESETS.map((v) => v.id).filter(
@@ -443,7 +439,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
           : segProvider === 'harfiyen_local'
             ? 'EMA TR 48kHz'
             : segProvider === 'edge'
-              ? EDGE_VOICE_PRESETS.find((v) => v.id === segEdgeVoice)?.tr.split(' · ')[0] || 'Edge TR'
+              ? EDGE_VOICE_PRESETS.find((v) => v.id === segEdgeVoice)?.tr.split(' · ')[0] || segEdgeVoice.split('-')[2]?.replace('Neural', '') || 'Edge'
               : segProvider === 'openai'
                 ? `OpenAI ${segOpenAiVoice}`
                 : segProvider === 'gemini'

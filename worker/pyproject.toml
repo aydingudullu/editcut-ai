@@ -1,0 +1,8 @@
+[project]
+name = "clipcut-worker"
+version = "0.1.0"
+description = "GPU worker for the ClipCut studio server"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

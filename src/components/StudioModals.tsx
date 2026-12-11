@@ -1,3 +1,4 @@
+import { PublishPackPanel } from './PublishPackPanel';
 import React, { useState } from 'react';
 import {
   Camera,
@@ -87,12 +88,14 @@ export const MagicModal: React.FC<MagicModalProps> = ({
           'Müziğin ritmine göre kes, sıcak Kodachrome LUT uygula ve sesleri dengele',
           'Sessizlikleri at (jump cut) ve oynatma kafasına yeni başlık katmanı ekle',
           'Seçili klibi ters çevir, 1.25x hızlandır ve siyaha düşüş geçişi ekle',
+          'Konuşmada geçen yerlere kütüphanemdeki videolardan B-roll ekle',
         ]
       : [
           'Switch to 9:16 vertical fill, bold yellow box captions, and bleep profanity with blur',
           'Cut to the beat of music, apply warm Kodachrome LUT, and auto-balance audio',
           'Jump cut silences and add a title layer at the playhead',
           'Reverse selected clip, speed up 1.25x, and add dip to black transition',
+          'Add B-roll from my library where the speech mentions it',
         ];
 
   const mcpCurlSnippet = `curl -X POST http://localhost:3000/api/mcp/timeline/command \\
@@ -698,6 +701,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               {t(lang, 'exportProject')}
             </button>
           </div>
+
+          <PublishPackPanel lang={lang} project={project} />
 
           {/* Pro NLE Interchange (DaVinci Resolve / Final Cut Pro FCPXML & Adobe Premiere Pro XML) */}
           <div className="grid grid-cols-2 gap-2">

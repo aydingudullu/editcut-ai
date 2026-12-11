@@ -8,3 +8,6 @@ coverage/
 !.env.example
 server.js
 server.js.map
+data/
+__pycache__/
+.pytest_cache/

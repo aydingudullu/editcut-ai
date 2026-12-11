@@ -1,0 +1,11 @@
+# Speech to text (transcribe)
+faster-whisper>=1.1
+# Word alignment for transcribe (optional but recommended)
+whisperx>=3.3
+# Speakers (diarize, transcribe with diarize=true). Needs HF_TOKEN and the
+# pyannote/speaker-diarization-3.1 terms accepted on Hugging Face.
+pyannote.audio>=3.3
+# Shot boundaries (scenes). Without it the worker falls back to ffmpeg scdet.
+scenedetect[opencv-headless]>=0.6.4
+# Tests
+pytest>=8
