@@ -226,6 +226,17 @@ import { t } from './i18n/translations';
 import { createEmptyProject, normalizeLoadedProject } from './app/projectFactory';
 import { formatKeyEventCombo } from './app/keyboard';
 import { playheadStore } from './app/playheadStore';
+import {
+  fetchGpuStatus,
+  gpuCan,
+  gpuTranscriptToCaptions,
+  pcm16kToWavBlob,
+  submitGpuJob,
+  uploadGpuMedia,
+  waitForGpuJob,
+  type GpuStatus,
+  type GpuTranscriptResult,
+} from './engine/gpuWorkerClient';
 import type { SpeechRecognitionLike } from './app/speechRecognition';
 import { StudioErrorBoundary } from './components/StudioErrorBoundary';
 import { CommandPaletteModal, PaletteCommand } from './components/CommandPaletteModal';
@@ -5420,6 +5431,122 @@ export default function App() {
     ]
   );
 
+  // Faz 2: transcription on the GPU worker (faster-whisper / WhisperX + pyannote speakers).
+  const [gpuStatus, setGpuStatus] = useState<GpuStatus | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const ctrl = new AbortController();
+    const check = () => {
+      if (document.visibilityState === 'hidden') return;
+      void fetchGpuStatus(ctrl.signal).then((s) => {
+        if (alive) setGpuStatus(s);
+      });
+    };
+    check();
+    const timer = window.setInterval(check, 30_000);
+    return () => {
+      alive = false;
+      ctrl.abort();
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const handleRunGpuTranscribe = useCallback(async () => {
+    setIsTranscribing(true);
+    setTranscribeProgress(5);
+    setTranscribeError(null);
+    const say = (tr: string, en: string) => setTranscribeStage(lang === 'tr' ? tr : en);
+    try {
+      const resolved = resolveTranscriptionTarget();
+      if (!resolved.file) {
+        throw new Error(
+          lang === 'tr'
+            ? 'GPU deşifresi için önce ses içeren bir video veya ses dosyası ekleyin.'
+            : 'Import a video or audio file with speech first.'
+        );
+      }
+      const autoPlacedStart = ensureTargetPlacedOnTimeline(resolved);
+      const timelineStart = autoPlacedStart ?? resolved.startTime;
+      const clipSpeed = Math.max(0.25, resolved.speed || 1);
+      say('Ses hazırlanıyor...', 'Preparing audio...');
+      const { pcm } = await (await loadLocalModelEngine()).resampleTo16kMonoFloat32(resolved.file, {
+        startSec: resolved.sourceOffset,
+        durationSec: resolved.duration * clipSpeed,
+        cacheKey: resolved.asset?.id,
+        fallbackUrl: resolved.asset?.url,
+      });
+      if (pcm.length < 16000 * 0.5) throw new Error(lang === 'tr' ? 'Dosyada ses bulunamadı.' : 'No audio found.');
+      setTranscribeProgress(10);
+      say('Ses GPU sunucusuna yükleniyor...', 'Uploading audio to the GPU server...');
+      const mediaId = await uploadGpuMedia(pcm16kToWavBlob(pcm));
+      const diarize = gpuCan(gpuStatus, 'diarize');
+      const job = await submitGpuJob('transcribe', mediaId, {
+        language: settings.transcriptionLang,
+        model: 'large-v3',
+        diarize,
+      });
+      const { result } = await waitForGpuJob<GpuTranscriptResult>(job.id, {
+        onProgress: (j) => {
+          setTranscribeProgress(15 + Math.round(j.progress * 80));
+          if (j.status === 'queued') say('GPU sırasında bekliyor...', 'Waiting in the GPU queue...');
+          else say(`GPU: ${j.stage ?? 'çalışıyor'}`, `GPU: ${j.stage ?? 'working'}`);
+        },
+      });
+      const { words, speakers } = gpuTranscriptToCaptions(result, {
+        timelineStart,
+        clipSpeed,
+        lang,
+        existingSpeakers: projectRef.current.speakers,
+        isCensored: (t) =>
+          isProfaneWord(t, project.captionStyle.customProfanity, settings.profanitySensitivity),
+      });
+      if (words.length === 0) {
+        throw new Error(lang === 'tr' ? 'GPU deşifresi konuşma bulamadı.' : 'The GPU transcript found no speech.');
+      }
+      setTranscribeProgress(100);
+      commitProject((prev) => ({
+        ...prev,
+        captions: words,
+        speakers: speakers.length > 0 ? speakers : (prev.speakers ?? []),
+      }));
+      const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      registerSubtitleAsset({
+        name:
+          lang === 'tr'
+            ? `Deşifre GPU (${result.language.toUpperCase()}) · ${stamp}`
+            : `Transcript GPU (${result.language.toUpperCase()}) · ${stamp}`,
+        track: 'T1',
+        origin: 'generated',
+        langCode: settings.transcriptionLang,
+        words,
+        speakers,
+      });
+      const warn = result.warnings?.length ? ` ${result.warnings.join(' ')}` : '';
+      showToast(
+        lang === 'tr'
+          ? `GPU sunucusu ${words.length} kelime${speakers.length ? `, ${speakers.length} konuşmacı` : ''} çıkardı.${warn}`
+          : `The GPU server found ${words.length} words${speakers.length ? ` and ${speakers.length} speakers` : ''}.${warn}`
+      );
+    } catch (err: unknown) {
+      setTranscribeError(err instanceof Error ? err.message : 'GPU transcription error');
+    } finally {
+      setIsTranscribing(false);
+      setTranscribeProgress(0);
+      setTranscribeStage('');
+    }
+  }, [
+    commitProject,
+    ensureTargetPlacedOnTimeline,
+    gpuStatus,
+    lang,
+    project.captionStyle.customProfanity,
+    registerSubtitleAsset,
+    resolveTranscriptionTarget,
+    settings.profanitySensitivity,
+    settings.transcriptionLang,
+    showToast,
+  ]);
+
   // Harfiyen Local WebGPU / WASM ONNX Model Transcription (VAD-Synchronized per Speech Segment)
   const handleRunLocalModelTranscribe = useCallback(
     async (
@@ -9534,6 +9661,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               onAlignPastedText={handleAlignPastedText}
               onRunLocalModelTranscribe={() => void handleRunLocalModelTranscribe()}
               onRunGeminiTranscribe={() => void handleRunGeminiTranscribe()}
+              gpuTranscribeAvailable={gpuCan(gpuStatus, 'transcribe')}
+              gpuDiarizeAvailable={gpuCan(gpuStatus, 'diarize')}
+              onRunGpuTranscribe={() => void handleRunGpuTranscribe()}
               onSeek={handleSeek}
               onUpdateWord={(id, patch) =>
                 commitProject((prev) => ({

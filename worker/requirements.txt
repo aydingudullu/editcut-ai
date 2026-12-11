@@ -1,0 +1,2 @@
+# Core worker: stdlib only. FFmpeg (with libass) must be on PATH.
+# Optional extras by job type are in requirements-gpu.txt.

@@ -29,3 +29,22 @@ jobs:
 
       - name: Build
         run: bun run build
+
+  gpu-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg and pytest
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          pip install pytest
+
+      - name: Worker tests
+        working-directory: worker
+        run: python -m pytest -q
