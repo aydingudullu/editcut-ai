@@ -11,6 +11,12 @@ import { registerChatAgentRoute } from './server/chatAgent';
 import { generateGeminiWithFallback } from './server/geminiRetry';
 import { createAuthService, parseTrustProxy, resolveAuthConfig } from './server/auth';
 import {
+  buildEvaluatePrompt,
+  buildProposePrompt,
+  sanitizeEvaluationCandidates,
+  sanitizeSentences,
+} from './src/engine/viralTranscript';
+import {
   createCrossSiteGuard,
   createHostHeaderGuard,
   createMcpAuthMiddleware,
@@ -1433,6 +1439,7 @@ async function startServer() {
       '/api/video-understand',
       '/api/auto-edit-template',
       '/api/viral-score',
+      '/api/viral-transcript',
       '/api/tts',
       '/api/ai',
       '/api/ollama',
@@ -2517,6 +2524,65 @@ For EACH candidate id, return strictly valid JSON:
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Viral clip AI scoring failed';
       console.error('[/api/viral-score] Error:', message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Transcript-first viral selection: pass 1 proposes sentence ranges, pass 2 reviews them.
+  // Prompts are built here from structured data, so this is not a general model proxy.
+  app.post('/api/viral-transcript', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const provider = (['gemini', 'openai', 'claude', 'ollama'] as const).includes(
+        body.provider as AiProviderId
+      )
+        ? (body.provider as AiProviderId)
+        : 'gemini';
+      const language = body.language === 'en' ? 'en' : 'tr';
+      const mixMode = (['balanced', 'action', 'dialogue'] as const).includes(
+        body.mixMode as 'balanced' | 'action' | 'dialogue'
+      )
+        ? (body.mixMode as 'balanced' | 'action' | 'dialogue')
+        : 'balanced';
+      const minSec = Number(body.minSec);
+      const maxSec = Number(body.maxSec);
+      if (!Number.isFinite(minSec) || !Number.isFinite(maxSec) || minSec < 1 || maxSec < minSec || maxSec > 600) {
+        res.status(400).json({ error: 'Invalid clip length limits.' });
+        return;
+      }
+      const limits = { minSec, maxSec };
+      const sentences = sanitizeSentences(body.sentences);
+      if (!sentences) {
+        res.status(400).json({ error: 'Invalid transcript sentences.' });
+        return;
+      }
+
+      let prompts: { systemPrompt: string; userPrompt: string };
+      if (body.stage === 'propose') {
+        const maxMoments = Math.max(1, Math.min(12, Math.round(Number(body.maxMoments) || 4)));
+        prompts = buildProposePrompt({ sentences, limits, maxMoments, language, mixMode });
+      } else if (body.stage === 'evaluate') {
+        const candidates = sanitizeEvaluationCandidates(body.candidates);
+        if (!candidates) {
+          res.status(400).json({ error: 'Invalid clip candidates.' });
+          return;
+        }
+        prompts = buildEvaluatePrompt({ sentences, candidates, limits, language, mixMode });
+      } else {
+        res.status(400).json({ error: 'Unknown stage.' });
+        return;
+      }
+
+      const result = await runMultiProviderJson({
+        provider,
+        ollamaModel: typeof body.ollamaModel === 'string' ? body.ollamaModel : undefined,
+        ollamaBaseUrl: typeof body.ollamaBaseUrl === 'string' ? body.ollamaBaseUrl : undefined,
+        ...prompts,
+      });
+      res.json({ providerUsed: result.providerUsed, modelUsed: result.modelUsed, json: result.json });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Viral transcript selection failed';
+      console.error('[/api/viral-transcript] Error:', message);
       res.status(500).json({ error: message });
     }
   });

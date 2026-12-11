@@ -124,12 +124,22 @@ import {
 } from './engine/lazyEngines';
 import { parseCubeLut } from './engine/cubeLutEngine';
 import {
+  acousticEnergyIn,
   applyViralClipToProject,
   buildMultiSegmentViralReelProject,
+  computeAcousticProfile,
   detectAudioViralCandidates,
   getCalibratedWeights,
   saveViralClipRating,
 } from './engine/viralClipEngine';
+import {
+  buildEvaluatePrompt,
+  buildProposePrompt,
+  evaluationContext,
+  selectTranscriptFirst,
+  toViralClipCandidate,
+  type ViralModelCaller,
+} from './engine/viralTranscript';
 import {
   computeAssetRmsDb,
   detectBeatsFromBlob,
@@ -6894,6 +6904,170 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           );
         }
         const primaryAsset = assets[primaryAssetIdx];
+
+        // Transcript first: choose whole-sentence moments from what is said, with audio
+        // energy as one signal, and (when AI is on) a proposal pass plus a stricter review pass.
+        const transcriptWords = projectRef.current.captions.filter(
+          (w) => !w.cut && w.text.trim().length > 0
+        );
+        if (transcriptWords.length >= 30) {
+          let energyAt: ((start: number, end: number) => number) | undefined;
+          try {
+            const profile = await computeAcousticProfile(primaryAsset, lang, (pct, stage) => {
+              setViralScanProgress(Math.round(pct * 0.35));
+              setViralScanStage(stage);
+            });
+            energyAt = (start, end) => acousticEnergyIn(profile, start, end);
+          } catch {
+            energyAt = undefined; // the transcript still decides; audio is only one signal
+          }
+
+          const providerLabel =
+            settings.aiProvider === 'ollama'
+              ? `Ollama · ${settings.ollamaModel || 'model'}`
+              : settings.aiProvider.toUpperCase();
+          let modelUsedLabel = providerLabel;
+          const callServer = async (stage: 'propose' | 'evaluate', payload: Record<string, unknown>) => {
+            const resp = await fetch('/api/viral-transcript', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                stage,
+                provider: settings.aiProvider,
+                ollamaModel: settings.ollamaModel,
+                ollamaBaseUrl: settings.ollamaBaseUrl,
+                language: lang,
+                mixMode: opts.mixMode,
+                minSec: opts.minDurationSec,
+                maxSec: opts.maxDurationSec,
+                ...payload,
+              }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            if (data.providerUsed) {
+              modelUsedLabel = `${String(data.providerUsed).toUpperCase()}${data.modelUsed ? ` · ${data.modelUsed}` : ''}`;
+            }
+            return data.json;
+          };
+          const callOllama = async (prompts: { systemPrompt: string; userPrompt: string }) => {
+            const res = await callOllamaDirectJson({
+              baseUrl: settings.ollamaBaseUrl,
+              model: settings.ollamaModel,
+              ...prompts,
+            });
+            modelUsedLabel = `Ollama · ${res.modelUsed}`;
+            return res.json;
+          };
+          const model: ViralModelCaller | undefined = opts.useAiScoring
+            ? {
+                propose: async (req) => {
+                  if (settings.aiProvider === 'ollama') {
+                    try {
+                      return await callOllama(buildProposePrompt(req));
+                    } catch {
+                      // fall through to the server proxy
+                    }
+                  }
+                  return callServer('propose', {
+                    sentences: req.sentences,
+                    maxMoments: req.maxMoments,
+                  });
+                },
+                evaluate: async (req) => {
+                  if (settings.aiProvider === 'ollama') {
+                    try {
+                      return await callOllama(buildEvaluatePrompt(req));
+                    } catch {
+                      // fall through to the server proxy
+                    }
+                  }
+                  return callServer('evaluate', {
+                    sentences: evaluationContext(req.sentences, req.candidates),
+                    candidates: req.candidates.map((c) => ({
+                      id: c.id,
+                      from: c.from,
+                      to: c.to,
+                      start: c.start,
+                      end: c.end,
+                    })),
+                  });
+                },
+              }
+            : undefined;
+
+          const result = await selectTranscriptFirst({
+            words: transcriptWords,
+            limits: { minSec: opts.minDurationSec, maxSec: opts.maxDurationSec },
+            mixMode: opts.mixMode,
+            maxClips: opts.maxClips,
+            language: lang === 'tr' ? 'tr' : 'en',
+            energyAt,
+            model,
+            onProgress: (fraction, stage) => {
+              setViralScanProgress(35 + Math.round(fraction * 62));
+              setViralScanStage(
+                stage === 'local'
+                  ? lang === 'tr'
+                    ? 'Transkript cümlelere bölünüp anlar puanlanıyor...'
+                    : 'Splitting the transcript into sentences and scoring moments...'
+                  : stage === 'propose'
+                    ? lang === 'tr'
+                      ? `${providerLabel} transkriptten an öneriyor (1. aşama)...`
+                      : `${providerLabel} is proposing moments from the transcript (pass 1)...`
+                    : lang === 'tr'
+                      ? `${providerLabel} adayları ayrıca değerlendiriyor (2. aşama)...`
+                      : `${providerLabel} is reviewing the candidates (pass 2)...`
+              );
+            },
+          });
+
+          if (result.clips.length > 0) {
+            const aiWorked = !!model && result.evaluatedCount > 0;
+            const scoredBy = aiWorked
+              ? lang === 'tr'
+                ? `Transkript + ${modelUsedLabel} (2 aşama)`
+                : `Transcript + ${modelUsedLabel} (2 passes)`
+              : lang === 'tr'
+                ? 'Transkript analizi'
+                : 'Transcript analysis';
+            const totalDur = Math.max(primaryAsset.duration || 0, result.sentences.at(-1)?.end ?? 0);
+            const clips = result.clips
+              .map((c, rank) =>
+                toViralClipCandidate(c, result.sentences, {
+                  assetId: primaryAsset.id,
+                  assetIndex: primaryAssetIdx,
+                  totalDur,
+                  rank,
+                  lang: lang === 'tr' ? 'tr' : 'en',
+                  layout: opts.defaultLayout,
+                  scoredBy,
+                })
+              )
+              .sort((a, b) => b.viralScore - a.viralScore);
+            setViralCandidates(clips);
+            setViralScanProgress(100);
+            setViralScanStage(
+              lang === 'tr'
+                ? `${clips.length} an transkriptten seçildi.`
+                : `${clips.length} moments chosen from the transcript.`
+            );
+            if (model && !aiWorked) {
+              setViralError(
+                lang === 'tr'
+                  ? `AI değerlendirmesi alınamadı (${result.errors[0] || 'yanıt yok'}). Sonuçlar yalnızca transkript ve ses analizine dayanıyor.`
+                  : `AI review failed (${result.errors[0] || 'no answer'}). Results use transcript and audio analysis only.`
+              );
+            }
+            showToast(
+              lang === 'tr'
+                ? `${clips.length} viral an bulundu (${scoredBy}).`
+                : `${clips.length} viral moments found (${scoredBy}).`
+            );
+            return;
+          }
+        }
+
         const candidates = await detectAudioViralCandidates({
           asset: primaryAsset,
           assetIndex: primaryAssetIdx,

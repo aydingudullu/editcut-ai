@@ -312,6 +312,18 @@ export interface ViralClipCandidate {
   suggestedLayout: VerticalLayoutPreset;
   rating?: number; // 1..5 local preference calibration
   scoredBy: string;
+  /** How the moment was found: transcript-first or audio peaks only. */
+  selection?: 'transcript' | 'acoustic';
+  /** Second-pass reviewer grades, 0..10 each, when a model reviewed the clip. */
+  rubric?: ViralClipRubric;
+}
+
+export interface ViralClipRubric {
+  hook: number;
+  standalone: number;
+  payoff: number;
+  emotion: number;
+  share: number;
 }
 
 export interface AutoEditPlan {

@@ -1159,8 +1159,8 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                   >
                     <AudioWaveform className="w-3.5 h-3.5 text-[#38BDF8]" />
                     {lang === 'tr'
-                      ? 'Hızlı Ses Zirvesi Tara (AI’sız)'
-                      : 'Fast Acoustic Peak Scan (No AI)'}
+                      ? 'Hızlı Tara (AI’sız: transkript + ses)'
+                      : 'Fast Scan (No AI: transcript + audio)'}
                   </button>
 
                   <button
@@ -1188,8 +1188,8 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                         ? 'Viral Anlar Taranıyor...'
                         : 'Scanning Viral Peaks...'
                       : lang === 'tr'
-                        ? `Viral Anları Tara & Skorla (Ses + ${activeProvider === 'ollama' ? ollamaModel || 'Ollama' : activeProvider.toUpperCase()})`
-                        : `Scan & Score Viral Clips (Audio + ${activeProvider.toUpperCase()})`}
+                        ? `Viral Anları Tara & Skorla (Transkript + ${activeProvider === 'ollama' ? ollamaModel || 'Ollama' : activeProvider.toUpperCase()})`
+                        : `Scan & Score Viral Clips (Transcript + ${activeProvider.toUpperCase()})`}
                   </button>
                 </div>
 
@@ -1359,6 +1359,26 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                               <p className="text-[11px] text-cc-muted leading-snug">
                                 {clip.reason}
                               </p>
+                              {clip.rubric && (
+                                <div className="flex flex-wrap gap-1">
+                                  {(
+                                    [
+                                      ['hook', lang === 'tr' ? 'Açılış' : 'Hook'],
+                                      ['standalone', lang === 'tr' ? 'Tek başına' : 'Standalone'],
+                                      ['payoff', lang === 'tr' ? 'Final' : 'Payoff'],
+                                      ['emotion', lang === 'tr' ? 'Duygu' : 'Emotion'],
+                                      ['share', lang === 'tr' ? 'Paylaşım' : 'Share'],
+                                    ] as const
+                                  ).map(([key, label]) => (
+                                    <span
+                                      key={key}
+                                      className="text-[10px] font-mono tabular-nums text-cc-muted bg-cc-subtle border border-cc-border px-1.5 py-0.5 rounded"
+                                    >
+                                      {label} {Math.round(clip.rubric![key])}/10
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           </div>
 
