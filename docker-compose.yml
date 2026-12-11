@@ -15,4 +15,12 @@ services:
       # Required when the server is reachable over the network: without it the
       # MCP command endpoints answer 503. Generate one with: openssl rand -hex 32
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN in .env}
+      # Only someone who knows this can create the first (admin) account.
+      AUTH_SETUP_TOKEN: ${AUTH_SETUP_TOKEN:?set AUTH_SETUP_TOKEN in .env}
+    volumes:
+      # User accounts and sessions (SQLite). Keep this volume in your backups.
+      - editcut-data:/app/data
     restart: unless-stopped
+
+volumes:
+  editcut-data:
