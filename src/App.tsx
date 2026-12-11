@@ -142,6 +142,16 @@ import {
   type ViralModelCaller,
 } from './engine/viralTranscript';
 import {
+  applyBrandKit,
+  arrayBufferToDataUrl,
+  fontMimeFor,
+  listBrandKits,
+  registerBrandFonts,
+  rememberFontData,
+  sessionFontData,
+  type BrandKit,
+} from './engine/brandKit';
+import {
   clearFeedback,
   feedbackTemplateCsv,
   fitFeedbackWeights,
@@ -8448,6 +8458,44 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     setLeftDrawerOpen(true);
   }, []);
 
+  // Fonts a project lists but this session never loaded: restore them from saved brand kits.
+  useEffect(() => {
+    const missing = project.customFonts.filter((f) => !sessionFontData().has(f));
+    if (missing.length === 0) return;
+    let cancelled = false;
+    listBrandKits()
+      .then(async (kits) => {
+        for (const k of kits) {
+          if (cancelled) return;
+          const fonts = k.fonts.filter((f) => missing.includes(f.family) && !sessionFontData().has(f.family));
+          if (fonts.length) await registerBrandFonts({ ...k, fonts });
+        }
+      })
+      .catch(() => {
+        // no kit storage: nothing to restore
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.customFonts]);
+
+  const handleApplyBrandKit = useCallback(
+    async (kit: BrandKit) => {
+      const failed = await registerBrandFonts(kit);
+      commitProject((prev) => applyBrandKit(prev, kit), true);
+      showToast(
+        failed.length
+          ? lang === 'tr'
+            ? `"${kit.name}" uygulandı, ama şu fontlar yüklenemedi: ${failed.join(', ')}.`
+            : `Applied "${kit.name}", but these fonts failed to load: ${failed.join(', ')}.`
+          : lang === 'tr'
+            ? `"${kit.name}" marka kiti uygulandı (Ctrl+Z ile geri alınabilir).`
+            : `Applied brand kit "${kit.name}" (Ctrl+Z to undo).`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
   // Custom Font Uploader (.ttf / .otf / .woff2)
   const handleUploadCustomFont = useCallback(
     async (file: File) => {
@@ -8457,6 +8505,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         const face = new FontFace(fontName, buf);
         await face.load();
         document.fonts.add(face);
+        rememberFontData(fontName, arrayBufferToDataUrl(buf, fontMimeFor(file.name)));
         commitProject((prev) => ({
           ...prev,
           customFonts: prev.customFonts.includes(fontName)
@@ -10890,6 +10939,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             }))
           }
           onUploadLogo={handleUploadLogo}
+          onApplyBrandKit={(kit) => void handleApplyBrandKit(kit)}
           onClearLogo={() => commitProject((prev) => ({ ...prev, logoOverlay: undefined }))}
           isRecordingMic={isRecordingMic}
           micRecordSeconds={micRecordSeconds}
