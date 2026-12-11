@@ -220,6 +220,20 @@ class SemanticIndexClient {
     const best = ranked[0]?.score ?? 0;
     return { hits: ranked.filter((h) => h.score >= best - 0.08), ...base };
   }
+
+  /** Whether meaning search can answer right now without waiting on indexing. */
+  isReady(): boolean {
+    return this.state.enabled && this.vectors.size > 0;
+  }
+
+  /** Meaning search over scene documents only (one per analyzed asset); raw cosine scores. */
+  async searchScenes(query: string, k = 6): Promise<SemanticHit[]> {
+    if (!this.isReady()) return [];
+    const scenes = this.docs.filter((d) => d.kind === 'scene');
+    if (scenes.length === 0) return [];
+    const r = await this.embed('query', [`q:${query}`], [query]);
+    return rankDocs(r.vectors[0], scenes, this.vectors, { k, minScore: 0.6 });
+  }
 }
 
 let instance: SemanticIndexClient | null = null;

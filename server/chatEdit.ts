@@ -139,6 +139,7 @@ function buildActionItemSchema(actionTypes: string[]): Record<string, unknown> {
       intervalSec: num(), byScenes: bool,
       fromIndex: num(), toIndex: num(),
       maxChapters: num(),
+      maxInserts: num('Most B-roll cutaways for auto_broll (1..12).'),
       name: str('Speaker name for add_lower_third.'),
       role: str('Speaker title/role for add_lower_third.'),
       accentColor: str(),
@@ -304,7 +305,7 @@ const COMPACT_OLLAMA_ACTION_CATALOG = `Actions ("type" + fields):
 - run_face_tracking: {trackingMode?, smoothingPreset?, speakerDecisionMode?} | set_transform: {clipId?, scale?, x?, y?, rotation?, flipH?, flipV?, opacity?, reset?} | add_zoom_punch: {startTime?, endTime?, durationSec?, targetScale?, zoomStyle?}
 - auto_duck_music: {duckLevel?, trackId?} | set_audio_fade: {clipId?, fadeInSec?, fadeOutSec?} | enhance_speech: {clipId?, enhancePreset?: "studio"|"podcast"|"broadcast"|"off"}
 - add_media_to_timeline: {assetName?, assetId?, trackId?, startTime?, durationSec?, asBroll?} | apply_transition_all: {transition?, durationSec?, trackId?} | split_by_interval: {intervalSec?, byScenes?} | reorder_clip: {clipId?, fromIndex?, toIndex, trackId?}
-- generate_chapters: {maxChapters?} | add_lower_third: {name, role?, timeSec?, durationSec?, accentColor?, position?} | convert_to_shorts: {includeCaptions?, startFaceTracking?} | open_export: {resolution?, format?}
+- generate_chapters: {maxChapters?} | auto_broll: {maxInserts?, durationSec?} | add_lower_third: {name, role?, timeSec?, durationSec?, accentColor?, position?} | convert_to_shorts: {includeCaptions?, startFaceTracking?} | open_export: {resolution?, format?}
 - add_marker: {label?, timeSec?} | set_in_out: {inPoint?, outPoint?} | seek: {timeSec} | zoom_timeline: {zoomMode, pxPerSec?} | undo: {} | redo: {}`;
 
 function buildOllamaSystemPrompt(language: 'tr' | 'en', timelineSummary: unknown): string {
@@ -788,6 +789,10 @@ export function applyIntentGuard(
   if (wantsChapters && hasAnyClips && !out.actions.some((a) => a.type === 'generate_chapters')) {
     rescued.push({ type: 'generate_chapters' });
   }
+  const wantsBroll = /\bb[- ]?roll\b|ara [çc]ekim|cutaway/.test(norm) && /(ekle|koy|yerle[şs]tir|[öo]ner|add|insert|place|suggest|bul|find)/.test(norm);
+  if (wantsBroll && hasAnyClips && !out.actions.some((a) => a.type === 'auto_broll' || a.type === 'add_media_to_timeline')) {
+    rescued.push({ type: 'auto_broll' });
+  }
 
   const wantsExport =
     /(d[ıi][şs]a aktar|export|render|mp4 olarak kaydet|videoyu indir)/.test(norm) &&
@@ -874,6 +879,7 @@ export function applyIntentGuard(
     'split_by_interval',
     'reorder_clip',
     'generate_chapters',
+    'auto_broll',
     'convert_to_shorts',
     'open_export',
   ]);

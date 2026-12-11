@@ -964,6 +964,7 @@ export interface MagicAction {
   fromIndex?: number;
   toIndex?: number;
   maxChapters?: number;
+  maxInserts?: number;
   name?: string;
   role?: string;
   accentColor?: string;
