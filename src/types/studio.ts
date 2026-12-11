@@ -316,6 +316,8 @@ export interface ViralClipCandidate {
   selection?: 'transcript' | 'acoustic';
   /** Second-pass reviewer grades, 0..10 each, when a model reviewed the clip. */
   rubric?: ViralClipRubric;
+  /** Local transcript features, 0..1 each, as the scorer saw them (feeds performance feedback). */
+  features?: { hook: number; payoff: number; standalone: number; emotion: number; pace: number; energy: number };
 }
 
 export interface ViralClipRubric {
