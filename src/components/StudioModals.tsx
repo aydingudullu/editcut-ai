@@ -1,3 +1,4 @@
+import { PublishPackPanel } from './PublishPackPanel';
 import React, { useState } from 'react';
 import {
   Camera,
@@ -700,6 +701,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               {t(lang, 'exportProject')}
             </button>
           </div>
+
+          <PublishPackPanel lang={lang} project={project} />
 
           {/* Pro NLE Interchange (DaVinci Resolve / Final Cut Pro FCPXML & Adobe Premiere Pro XML) */}
           <div className="grid grid-cols-2 gap-2">
