@@ -608,6 +608,9 @@ export interface MediaAsset {
   subtitleLang?: string;
   subtitleWords?: CaptionWord[];
   subtitleSpeakers?: SpeakerProfile[];
+  /** The same words timed against the media file they transcribe, so they
+   *  can be laid back onto the timeline correctly after the video is cut. */
+  subtitleSource?: { assetId: string; words: CaptionWord[] };
   file?: File;
   capturedAtSec?: number;
   capturedKind?: 'frame_capture';
