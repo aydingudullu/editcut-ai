@@ -857,6 +857,7 @@ const ALLOWED_MCP_ACTION_TYPES = new Set([
   'split_by_interval',
   'reorder_clip',
   'generate_chapters',
+  'auto_broll',
   'add_lower_third',
   'convert_to_shorts',
   'open_export',
