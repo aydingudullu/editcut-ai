@@ -3956,22 +3956,22 @@ export default function App() {
   // Apply Structured Magic Actions (used by Gemini AI, Local Parser, AND MCP Bridge)
   // B-roll from the user's own media: speech windows matched to other footage, placed on V2.
   const handleAutoBroll = useCallback(
-    async (params: { maxInserts?: number; durationSec?: number } = {}) => {
+    async (params: { maxInserts?: number; durationSec?: number } = {}): Promise<string> => {
       const live = projectRef.current;
       const words = live.captions.length > 0 ? live.captions : live.translatedCaptions;
       const tr = lang === 'tr';
       if (words.length === 0) {
-        showToast(tr ? 'B-roll için önce videonun deşifresi gerekiyor.' : 'B-roll needs a transcript first.');
-        return;
+        const msg = tr ? 'B-roll için önce videonun deşifresi gerekiyor.' : 'B-roll needs a transcript first.';
+        showToast(msg);
+        return msg;
       }
       const sources = brollSources(live, assets, sceneAnalyses);
       if (sources.length === 0) {
-        showToast(
-          tr
+        const msg = tr
             ? 'B-roll için kütüphanede ana videodan başka video veya görsel yok.'
-            : 'No other videos or images in the Media library to cut away to.'
-        );
-        return;
+            : 'No other videos or images in the Media library to cut away to.';
+        showToast(msg);
+        return msg;
       }
       const windows = buildBrollWindows(words);
       // Meaning match against scene analyses, when the on-device index is ready.
@@ -4002,24 +4002,25 @@ export default function App() {
         semantic.size ? (wi, assetId) => semantic.get(`${wi}|${assetId}`) : undefined
       );
       if (suggestions.length === 0) {
-        showToast(
-          tr
+        const msg = tr
             ? 'Konuşmayla eşleşen B-roll bulunamadı. Dosya adlarını anlamlı yapmak veya Sahne Analizi çalıştırmak eşleşmeyi artırır.'
-            : 'No footage matched the speech. Descriptive file names or a scene analysis improve matching.'
-        );
-        return;
+            : 'No footage matched the speech. Descriptive file names or a scene analysis improve matching.';
+        showToast(msg);
+        return msg;
       }
-      let placedCount = 0;
-      commitProject((prev) => {
-        const res = applyBrollSuggestions(prev, assets, suggestions);
-        placedCount = res.placed.length;
-        return res.project;
-      }, true);
-      showToast(
-        tr
-          ? `${placedCount} B-roll ara çekimi V2'ye eklendi (Ctrl+Z ile geri alınabilir).`
-          : `Placed ${placedCount} B-roll cutaways on V2 (Ctrl+Z to undo).`
-      );
+      // Count from the live project: the state updater itself may run later.
+      const placedCount = applyBrollSuggestions(projectRef.current, assets, suggestions).placed.length;
+      commitProject((prev) => applyBrollSuggestions(prev, assets, suggestions).project, true);
+      const msg =
+        placedCount === 0
+          ? tr
+            ? 'Önerilen yerlerin hepsinde V2 dolu olduğu için yeni B-roll eklenmedi.'
+            : 'Every suggested spot already has a clip on V2, so nothing was added.'
+          : tr
+            ? `${placedCount} B-roll ara çekimi V2'ye eklendi (Ctrl+Z ile geri alınabilir).`
+            : `Placed ${placedCount} B-roll cutaways on V2 (Ctrl+Z to undo).`;
+      showToast(msg);
+      return msg;
     },
     [assets, commitProject, lang, sceneAnalyses, showToast]
   );
@@ -4041,6 +4042,7 @@ export default function App() {
         'scan_viral_clips',
         'run_face_tracking',
         'convert_to_shorts',
+        'auto_broll',
         'open_export',
         'zoom_timeline',
         'undo',
@@ -4857,10 +4859,7 @@ export default function App() {
               : 'Converted to 9:16 Shorts/Reels (vertical framing + face tracking + captions).'
           );
         } else if (act.type === 'auto_broll') {
-          void handleAutoBroll({ maxInserts: act.maxInserts, durationSec: act.durationSec });
-          asyncSummaries.push(
-            lang === 'tr' ? 'Konuşmayla eşleşen B-roll ara çekimleri aranıyor.' : 'Looking for B-roll that matches the speech.'
-          );
+          asyncSummaries.push(await handleAutoBroll({ maxInserts: act.maxInserts, durationSec: act.durationSec }));
         } else if (act.type === 'open_export') {
           studioToolRefs.current.openExport?.();
           asyncSummaries.push(
