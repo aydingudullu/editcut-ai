@@ -26,6 +26,36 @@ export const PROJECT_DUB_VOICES: Partial<Record<TargetLangCode, { male: string; 
   ar: { male: 'ar-SA-HamedNeural', female: MULTI_FEMALE },
 };
 
+/** Every Edge voice the server allowlists, so a speaker pool never asks for one it refuses. */
+export const EDGE_ALLOWED_VOICES = [
+  'tr-TR-AhmetNeural',
+  'tr-TR-EmelNeural',
+  MULTI_MALE,
+  MULTI_FEMALE,
+  'de-DE-ConradNeural',
+  'de-DE-KatjaNeural',
+  'fr-FR-HenriNeural',
+  'fr-FR-DeniseNeural',
+  'es-ES-AlvaroNeural',
+  'ar-SA-HamedNeural',
+];
+
+/**
+ * Voice order for multi-speaker Edge dubs: the chosen voice, then others in the same
+ * language, then the multilingual voices, and other languages only as a last resort.
+ * Without this, speaker 2 of a German dub could get a Turkish voice.
+ */
+export function orderEdgeVoicePool(primary: string): string[] {
+  const lang = primary.slice(0, 2).toLowerCase();
+  const rank = (id: string) =>
+    id === primary ? 0 : id.toLowerCase().startsWith(`${lang}-`) ? 1 : /Multilingual/.test(id) ? 2 : 3;
+  const all = [...new Set([primary, ...EDGE_ALLOWED_VOICES])];
+  return all
+    .map((id, i) => ({ id, i, r: rank(id) }))
+    .sort((a, b) => a.r - b.r || a.i - b.i)
+    .map((x) => x.id);
+}
+
 export function pickDubVoice(target: TargetLangCode, gender: DubVoiceGender = 'male'): string {
   const entry = PROJECT_DUB_VOICES[target];
   if (entry) return entry[gender];

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CaptionWord } from '../../types/studio';
-import { buildAutoDubOptions, guessCaptionLang, pickDubVoice, planProjectDub } from '../projectDub';
+import { buildAutoDubOptions, guessCaptionLang, orderEdgeVoicePool, pickDubVoice, planProjectDub } from '../projectDub';
 import { applyIntentGuard, detectDubTargetLang } from '../../../server/chatEdit';
 
 const words = (text: string): CaptionWord[] =>
@@ -56,6 +56,19 @@ describe('projectDub planning', () => {
     expect(pickDubVoice('de', 'female')).toBe('de-DE-KatjaNeural');
     expect(pickDubVoice('ja')).toBe('en-US-AndrewMultilingualNeural');
     expect(buildAutoDubOptions('fr')).toMatchObject({ provider: 'edge', edgeVoiceId: 'fr-FR-HenriNeural', emotion: 'neutral' });
+  });
+
+  it('keeps extra speakers in the dub language', () => {
+    expect(orderEdgeVoicePool('de-DE-ConradNeural').slice(0, 4)).toEqual([
+      'de-DE-ConradNeural',
+      'de-DE-KatjaNeural',
+      'en-US-AndrewMultilingualNeural',
+      'en-US-AvaMultilingualNeural',
+    ]);
+    expect(orderEdgeVoicePool('tr-TR-AhmetNeural')[1]).toBe('tr-TR-EmelNeural');
+    const pool = orderEdgeVoicePool('en-US-AndrewMultilingualNeural');
+    expect(pool[1]).toBe('en-US-AvaMultilingualNeural');
+    expect(new Set(pool).size).toBe(pool.length);
   });
 });
 
