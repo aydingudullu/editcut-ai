@@ -297,3 +297,36 @@ export function subtitleGroupingFor(style: {
   }
   return style.wordsPerLine || 4;
 }
+
+/**
+ * The caption card to show at time t. A card appears `lead` seconds before its
+ * first word and stays `tail` seconds after its last, so neighbouring cards'
+ * windows overlap when speech runs on (always, after a silence cut). Picking
+ * the first match then kept the old card, with its last word highlighted, on
+ * screen while the next words were already being spoken. The card whose words
+ * have started most recently wins; before any has started, the next one shows.
+ */
+export function pickActiveCaptionCard<T extends { startTime: number; endTime: number }>(
+  cards: T[][],
+  t: number,
+  lead = 0.08,
+  tail = 0.18
+): T[] | undefined {
+  let started: T[] | undefined;
+  let upcoming: T[] | undefined;
+  for (const card of cards) {
+    if (card.length === 0) continue;
+    const first = card[0].startTime;
+    const last = card[card.length - 1].endTime;
+    if (t < first - lead || t > last + tail) continue;
+    if (t >= first) {
+      if (!started || first >= started[0].startTime) started = card;
+    } else if (!upcoming) {
+      upcoming = card;
+    }
+  }
+  if (!started) return upcoming;
+  // A card that is only lingering after its last word gives way to the next one.
+  if (upcoming && t > started[started.length - 1].endTime) return upcoming;
+  return started;
+}

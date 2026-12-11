@@ -260,7 +260,14 @@ import { t } from './i18n/translations';
 import { createEmptyProject, normalizeLoadedProject } from './app/projectFactory';
 import { formatKeyEventCombo } from './app/keyboard';
 import { playheadStore } from './app/playheadStore';
-import { applyJumpCut } from './engine/jumpCut';
+import { applyJumpCut, clipsToSlice } from './engine/jumpCut';
+import { decodeAssetEnvelope, timelineEnergyEnvelope, type AssetEnvelope } from './engine/speechEnergy';
+import {
+  followVideoClock,
+  needsPlaybackSeek,
+  videoClipsByAssetAt,
+  videoFrameReady,
+} from './engine/playbackSync';
 import {
   DUB_CLIP_NAME_PREFIX,
   applyExportAudioVersion,
@@ -300,8 +307,26 @@ import {
 // Helpers for AI-driven text / solid layer actions
 /** How often the playback loop pushes the playhead into React state while playing. */
 const PLAYBACK_UI_SYNC_MS = 250;
+/** Longest the preview keeps showing the last frame while a video seeks. */
+const MAX_HOLD_FRAME_MS = 250;
 
 const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -300, center: 0, bottom: 300 };
+
+/** Loudness of the audio a silence cut will slice, laid out on the timeline. */
+async function jumpCutEnergyEnvelope(project: ProjectState, assets: Map<string, MediaAsset>) {
+  try {
+    const sliced = project.clips.filter((c) => clipsToSlice(project).has(c.id) && !c.audioMuted);
+    const envelopes = new Map<string, AssetEnvelope>();
+    for (const assetId of new Set(sliced.map((c) => c.assetId))) {
+      const asset = assets.get(assetId);
+      const env = asset ? await decodeAssetEnvelope(asset) : null;
+      if (env) envelopes.set(assetId, env);
+    }
+    return timelineEnergyEnvelope(sliced, envelopes);
+  } catch {
+    return null;
+  }
+}
 
 /** Matches diarized voices to on-screen people by lip movement and writes the links both ways. */
 function linkVoicesAndFaces(captions: CaptionWord[], speakers: SpeakerProfile[], faceIndex: FaceIndex) {
@@ -2552,8 +2577,8 @@ export default function App() {
     );
   }, [assetsMap, commitProject, lang, showToast]);
 
-  // ClipCut True Jump Cut Silences (removes gaps > 0.45s from clips & captions together)
-  const handleJumpCutSilences = useCallback(() => {
+  // ClipCut True Jump Cut Silences (removes gaps > ~0.6s from clips & captions together)
+  const handleJumpCutSilences = useCallback(async () => {
     const current = projectRef.current;
     if (current.captions.filter((w) => !w.cut).length < 2) {
       showToast(
@@ -2563,7 +2588,11 @@ export default function App() {
       );
       return;
     }
-    const result = applyJumpCut(current);
+    // Where the voice really starts and stops, from the audio of the clips
+    // being cut; without it the cut follows the word timings and padding only.
+    showToast(lang === 'tr' ? 'Konuşma sesi inceleniyor...' : 'Analyzing the speech audio...');
+    const energy = await jumpCutEnergyEnvelope(current, assetsMap);
+    const result = applyJumpCut(current, { energy });
     if (!result || result.slicedClipCount === 0) {
       showToast(
         lang === 'tr'
@@ -2575,18 +2604,18 @@ export default function App() {
     if (result.removedSeconds < 0.25) {
       showToast(
         lang === 'tr'
-          ? 'Atılacak belirgin sessizlik (0,4 sn üzeri) bulunmadı.'
-          : 'No significant silence gaps (>0.4s) detected.'
+          ? 'Atılacak belirgin sessizlik (0,6 sn üzeri) bulunmadı.'
+          : 'No significant silence gaps (>0.6s) detected.'
       );
       return;
     }
-    commitProject((prev) => (prev === current ? result.project : (applyJumpCut(prev)?.project ?? prev)));
+    commitProject((prev) => (prev === current ? result.project : (applyJumpCut(prev, { energy })?.project ?? prev)));
     showToast(
       lang === 'tr'
         ? `Sessizlikler kesildi: ${result.removedSeconds.toFixed(1)} sn çıkarıldı, ${result.keptRanges.length} konuşma parçası timeline'da arka arkaya dizildi.`
         : `Silences cut: removed ${result.removedSeconds.toFixed(1)}s, ${result.keptRanges.length} speech pieces closed up on the timeline.`
     );
-  }, [commitProject, lang, showToast]);
+  }, [assetsMap, commitProject, lang, showToast]);
 
   // Harfiyen Transcript Find & Replace
   const handleFindReplaceCaptions = useCallback(
@@ -3002,6 +3031,11 @@ export default function App() {
     let lastUiSyncTs = 0;
     let lastActiveV1ClipId: string | null = null;
     const playPending = new WeakSet<HTMLMediaElement>();
+    // Which clip last drove each asset's element: a change is a cut seam and
+    // must be seeked at once, not after the drift tolerance runs out.
+    const lastVideoClipByAsset = new Map<string, string>();
+    const lastAudioClipByAsset = new Map<string, string>();
+    let lastPaintTs = 0;
 
     const tick = (now: number) => {
       const dt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
@@ -3041,7 +3075,7 @@ export default function App() {
                 videoTimelinePos <= curClip.startTime + curClip.duration + 0.08 &&
                 Math.abs(videoTimelinePos - nextTime) < 0.65
               ) {
-                nextTime = videoTimelinePos;
+                nextTime = followVideoClock(currentTimeRef.current, nextTime, videoTimelinePos);
               }
             }
           }
@@ -3189,11 +3223,23 @@ export default function App() {
             const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : rawTarget;
             const targetSrc = Math.max(0, Math.min(maxDur - 0.02, rawTarget));
 
-            // Generous 0.65s drift tolerance prevents mid-playback keyframe re-seek stutters
-            const driftThreshold = el.paused ? 0.12 : 0.65;
-            if (!el.seeking && Math.abs(el.currentTime - targetSrc) > driftThreshold) {
+            // Generous drift tolerance inside one clip prevents keyframe re-seek
+            // stutter; a switch to another piece of the same asset (a cut seam)
+            // seeks at once so the gap really is skipped.
+            const prevVideoClip = lastVideoClipByAsset.get(assetId);
+            const clipChanged = prevVideoClip !== undefined && prevVideoClip !== clip.id;
+            if (
+              needsPlaybackSeek({
+                currentSrc: el.currentTime,
+                targetSrc,
+                clipChanged,
+                paused: el.paused,
+                seeking: el.seeking,
+              })
+            ) {
               el.currentTime = targetSrc;
             }
+            if (!el.seeking) lastVideoClipByAsset.set(assetId, clip.id);
             if (el.paused && !el.ended && !playPending.has(el)) {
               playPending.add(el);
               el.play()
@@ -3239,10 +3285,20 @@ export default function App() {
           const rawTarget = clip.sourceOffset + local * clip.speed;
           const maxDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : rawTarget;
           const targetSrc = Math.max(0, Math.min(maxDur - 0.02, rawTarget));
-          const driftThreshold = aud.paused ? 0.1 : 0.45;
-          if (!aud.seeking && Math.abs(aud.currentTime - targetSrc) > driftThreshold) {
+          const prevAudioClip = lastAudioClipByAsset.get(assetId);
+          const clipChanged = prevAudioClip !== undefined && prevAudioClip !== clip.id;
+          if (
+            needsPlaybackSeek({
+              currentSrc: aud.currentTime,
+              targetSrc,
+              clipChanged,
+              paused: aud.paused,
+              seeking: aud.seeking,
+            })
+          ) {
             aud.currentTime = targetSrc;
           }
+          if (!aud.seeking) lastAudioClipByAsset.set(assetId, clip.id);
           if (aud.paused && !aud.ended && !playPending.has(aud)) {
             playPending.add(aud);
             aud.play()
@@ -3269,7 +3325,19 @@ export default function App() {
         setAudioLevel(activePeak);
       }
 
-      paintCurrentCanvasFrame(tNow, isPlaying ? activePeak : 0.15);
+      // While a playing video is seeking (a cut seam) it has no frame to draw
+      // and the canvas would flash black; hold the last painted frame instead,
+      // but never for long.
+      const videoWaiting =
+        isPlaying &&
+        [...activeVideoByAsset.keys()].some((id) => {
+          const el = mediaElementsRef.current.get(id);
+          return el instanceof HTMLVideoElement && !videoFrameReady(el);
+        });
+      if (!videoWaiting || now - lastPaintTs > MAX_HOLD_FRAME_MS) {
+        lastPaintTs = now;
+        paintCurrentCanvasFrame(tNow, isPlaying ? activePeak : 0.15);
+      }
 
       rafId = requestAnimationFrame(tick);
     };
@@ -3296,9 +3364,20 @@ export default function App() {
       bleepGainRef.current.gain.setTargetAtTime(0, audioCtxRef.current.currentTime, 0.012);
     }
 
+    // Paint now unless a video on screen is still seeking: then its 'seeked'
+    // paints, so a scrub does not flash an empty frame (with a fallback in
+    // case the element never reports).
+    const activeVideosReady = () =>
+      [...videoClipsByAssetAt(projectRef.current.clips, currentTimeRef.current).keys()].every((id) => {
+        const el = mediaElementsRef.current.get(id);
+        return !(el instanceof HTMLVideoElement) || videoFrameReady(el);
+      });
     let rafId = requestAnimationFrame(() => {
-      paintCurrentCanvasFrame(currentTimeRef.current, 0.15);
+      if (activeVideosReady()) paintCurrentCanvasFrame(currentTimeRef.current, 0.15);
     });
+    const fallbackTimer = setTimeout(() => {
+      paintCurrentCanvasFrame(currentTimeRef.current, 0.15);
+    }, MAX_HOLD_FRAME_MS);
 
     const onVideoFrameReady = () => {
       cancelAnimationFrame(rafId);
@@ -3318,6 +3397,7 @@ export default function App() {
 
     return () => {
       cancelAnimationFrame(rafId);
+      clearTimeout(fallbackTimer);
       vids.forEach((v) => {
         v.removeEventListener('seeked', onVideoFrameReady);
         v.removeEventListener('loadeddata', onVideoFrameReady);
