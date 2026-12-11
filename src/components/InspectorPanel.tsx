@@ -131,6 +131,7 @@ import { BROWSER_TTS_MODELS, isBrowserTtsModel } from '../engine/browserTts/mode
 import { loadTranscriptDubbingEngine } from '../engine/lazyEngines';
 import { cloneTtsVoice, listTtsVoices, mergeProviderStatus, refreshTtsCatalog } from '../engine/ttsStudioApi';
 import { ElevenLabsVoiceLab } from './dubbing/ElevenLabsVoiceLab';
+import { DEFAULT_LAYER_ANIM_DURATION, LAYER_ANIMATIONS } from '../engine/layerAnimation';
 
 export type InspectorTab =
   | 'appearance'
@@ -656,6 +657,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [retranslatingSegKey, setRetranslatingSegKey] = useState<string | null>(null);
   const segDebounceRef = useRef<Record<string, number>>({});
   const [editSubSection, setEditSubSection] = useState<'color' | 'speed' | 'media'>('color');
+  // A text or solid layer's own settings (content, colours, animation) live
+  // under this part of Edit, so open it when one is picked.
+  const pickedLayerId =
+    selectedClip && (selectedClip.type === 'text' || selectedClip.type === 'solid') ? selectedClip.id : null;
+  useEffect(() => {
+    if (pickedLayerId) setEditSubSection('speed');
+  }, [pickedLayerId]);
   const [transitionTarget, setTransitionTarget] = useState<'in' | 'out' | 'both'>('in');
   const [transitionCategory, setTransitionCategory] = useState<TransitionCategory>('all');
 
@@ -5595,6 +5603,62 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             className="w-full h-7 rounded bg-cc-surface border border-cc-strong"
                           />
                         </div>
+                      </div>
+                    )}
+
+                    {(selectedClip.type === 'text' || selectedClip.type === 'solid') && (
+                      <div className="space-y-2.5 bg-cc-surface border border-cc-border rounded-md p-3">
+                        <p className="text-[11px] font-semibold text-cc-accent-ink">
+                          {lang === 'tr' ? 'Giriş ve çıkış animasyonu' : 'Entrance and exit animation'}
+                        </p>
+                        {(['in', 'out'] as const).map((side) => {
+                          const current =
+                            (side === 'in' ? selectedClip.layerAnimIn : selectedClip.layerAnimOut) ?? 'none';
+                          return (
+                            <div key={side} className="space-y-1">
+                              <p className="text-[10px] uppercase tracking-wide text-cc-muted">
+                                {side === 'in' ? (lang === 'tr' ? 'Giriş' : 'In') : lang === 'tr' ? 'Çıkış' : 'Out'}
+                              </p>
+                              <div className="grid grid-cols-5 gap-1">
+                                {LAYER_ANIMATIONS.filter(
+                                  (a) => a.id !== 'typewriter' || selectedClip.type === 'text'
+                                ).map((a) => (
+                                  <button
+                                    key={a.id}
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateClip(
+                                        selectedClip.id,
+                                        side === 'in' ? { layerAnimIn: a.id } : { layerAnimOut: a.id }
+                                      )
+                                    }
+                                    className={`py-1 px-0.5 text-[10px] leading-tight rounded border ${
+                                      current === a.id
+                                        ? 'bg-cc-accent-soft border-cc-accent text-cc-accent-ink'
+                                        : 'bg-cc-surface border-cc-border text-cc-secondary hover:border-cc-strong'
+                                    }`}
+                                  >
+                                    {lang === 'tr' ? a.tr : a.en}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                        <SliderRow
+                          label={lang === 'tr' ? 'Animasyon süresi' : 'Animation length'}
+                          value={selectedClip.layerAnimDuration ?? DEFAULT_LAYER_ANIM_DURATION}
+                          min={0.1}
+                          max={2}
+                          step={0.05}
+                          display={`${(selectedClip.layerAnimDuration ?? DEFAULT_LAYER_ANIM_DURATION).toFixed(2)} s`}
+                          onChange={(v) => onUpdateClip(selectedClip.id, { layerAnimDuration: v })}
+                        />
+                        <p className="text-[10px] text-cc-muted leading-relaxed">
+                          {lang === 'tr'
+                            ? 'Katmanı oynatıcıda tıklayıp sürükleyerek taşıyabilir, köşedeki noktadan boyutlandırabilirsiniz.'
+                            : 'Click and drag the layer on the player to move it, or pull the corner dot to resize it.'}
+                        </p>
                       </div>
                     )}
 
