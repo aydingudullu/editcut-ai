@@ -262,3 +262,30 @@ export function timeStretchWsola(input: Float32Array, rate: number, sampleRate: 
   for (let i = 0; i < outLen; i++) result[i] = norm[i] > 1e-3 ? out[i] / norm[i] : out[i];
   return result;
 }
+
+/** Largest pitch change, in semitones either way, that the local voices allow. */
+export const MAX_PITCH_SEMITONES = 3;
+
+/**
+ * Raises or lowers the pitch by whole or half semitones and keeps the length:
+ * a WSOLA stretch by 2^(n/12), then a resample back to the original length.
+ * Single-voice local models use it to tell speakers apart.
+ */
+export function pitchShiftSemitones(input: Float32Array, semitones: number, sampleRate: number): Float32Array {
+  const n = Math.max(-MAX_PITCH_SEMITONES, Math.min(MAX_PITCH_SEMITONES, Number(semitones) || 0));
+  if (Math.abs(n) < 0.01 || input.length === 0) return input;
+  const ratio = Math.pow(2, n / 12);
+  // Longer by `ratio` at the same pitch, then read `ratio` times faster.
+  const stretched = timeStretchWsola(input, 1 / ratio, sampleRate);
+  if (stretched === input) return input;
+  const out = new Float32Array(input.length);
+  const last = stretched.length - 1;
+  for (let i = 0; i < out.length; i++) {
+    const pos = i * ratio;
+    const i0 = Math.min(last, Math.floor(pos));
+    const i1 = Math.min(last, i0 + 1);
+    const t = pos - Math.floor(pos);
+    out[i] = stretched[i0] * (1 - t) + stretched[i1] * t;
+  }
+  return out;
+}

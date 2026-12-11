@@ -125,7 +125,9 @@ import {
   groupVoicesForPicker,
   resolveDubSegmentConfig,
   resolvedToSynthesisOptions,
+  localVoiceFor,
 } from '../engine/dubbingCatalog';
+import { BROWSER_TTS_MODELS, isBrowserTtsModel } from '../engine/browserTts/models';
 import { loadTranscriptDubbingEngine } from '../engine/lazyEngines';
 import { cloneTtsVoice, listTtsVoices, mergeProviderStatus, refreshTtsCatalog } from '../engine/ttsStudioApi';
 import { ElevenLabsVoiceLab } from './dubbing/ElevenLabsVoiceLab';
@@ -459,7 +461,7 @@ const VOICES: Array<{ id: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'; tr: 
 
 const DUB_PROVIDER_TABS: Array<{ id: DubProviderId; labelTr: string; labelEn: string }> = [
   { id: 'edge', labelTr: 'Edge TR (Ücretsiz)', labelEn: 'Edge Neural (Free)' },
-  { id: 'clipcut_local', labelTr: 'Türkçe Yerel (EMA)', labelEn: 'Turkish Local (EMA)' },
+  { id: 'clipcut_local', labelTr: 'Türkçe Yerel (Ücretsiz)', labelEn: 'Turkish Local (Free)' },
   { id: 'gemini', labelTr: 'Gemini TTS', labelEn: 'Gemini TTS' },
   { id: 'voxcpm2', labelTr: 'VoxCPM2 (Klon)', labelEn: 'VoxCPM2 (Clone)' },
   { id: 'openai', labelTr: 'OpenAI TTS', labelEn: 'OpenAI TTS' },
@@ -663,6 +665,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [dubProvider, setDubProvider] = useState<DubProviderId>('edge');
   const [dubModel, setDubModel] = useState<string>(DUB_PROVIDER_MODELS.edge[0].id);
   const [dubEmotion, setDubEmotion] = useState<DubEmotionId>('neutral');
+  /** Browser voices: base pitch (semitones) and seed for speakers who have not picked their own. */
+  const [localPitch, setLocalPitch] = useState(0);
+  const [localSeed, setLocalSeed] = useState(42);
   const [dubCustomStyle, setDubCustomStyle] = useState('');
   const [voMode, setVoMode] = useState<'single' | 'dual'>('single');
   const [voTone, setVoTone] = useState<DubTonePreset>('normal');
@@ -842,6 +847,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     voiceId: isGenericVoiceProvider(dubProvider) ? cloudVoiceId.trim() || undefined : undefined,
     language: dubLanguage || undefined,
     speed: dubSpeed,
+    localPitch,
+    localSeed,
   });
 
   const handleRefreshCatalog = async () => {
@@ -985,10 +992,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         defaults,
         pools: { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() },
       });
+      const spIdx = Math.max(0, speakers.findIndex((s) => s.id === spk.id));
+      const local = localVoiceFor({
+        speakerPitch: resolved.localPitch,
+        speakerSeed: resolved.localSeed,
+        basePitch: localPitch,
+        baseSeed: localSeed,
+        speakerIndex: spIdx,
+        speakerCount: speakers.length,
+      });
       const result = await (await loadTranscriptDubbingEngine()).synthesizeDubSegment({
         text,
         mode: 'single',
-        options: resolvedToSynthesisOptions(defaults, resolved),
+        options: { ...resolvedToSynthesisOptions(defaults, resolved), localPitch: local.pitch, localSeed: local.seed },
       });
       const url = URL.createObjectURL(result.blob);
       const audio = new Audio(url);
@@ -1052,7 +1068,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     const vid = key.slice(idx + 1);
     const listed =
       (prov === 'edge' && EDGE_VOICE_PRESETS.some((v) => v.id === vid)) ||
-      (prov === 'clipcut_local' && (vid === 'ema-lightning-tr' || vid === 'supertonic-onnx')) ||
+      (prov === 'clipcut_local' && (isBrowserTtsModel(vid) || vid === 'supertonic-onnx')) ||
       (prov === 'gemini' && VOICES.some((v) => v.id === vid)) ||
       (prov === 'openai' && OPENAI_VOICE_PRESETS.some((v) => v.id === vid)) ||
       (prov === 'elevenlabs' && ELEVENLABS_VOICE_PRESETS.some((v) => v.id === vid)) ||
@@ -1177,10 +1193,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </option>
                 ))}
               </optgroup>
-              <optgroup label={lang === 'tr' ? 'Türkçe Yerel ONNX (Tarayıcı)' : 'Turkish Local ONNX'}>
-                <option value="clipcut_local:ema-lightning-tr">
-                  {lang === 'tr' ? 'EMA Lightning 48kHz · Türkçe Yerel' : 'EMA Lightning 48kHz · TR Local'}
-                </option>
+              <optgroup label={lang === 'tr' ? 'Türkçe Yerel (tarayıcıda, ücretsiz)' : 'Turkish Local (in the browser, free)'}>
+                {BROWSER_TTS_MODELS.map((m) => (
+                  <option key={`clipcut_local:${m.id}`} value={`clipcut_local:${m.id}`}>
+                    {m.name} · {m.sizeMb} MB
+                  </option>
+                ))}
                 <option value="clipcut_local:supertonic-onnx">
                   Supertonic ONNX · Multilingual
                 </option>
@@ -1227,6 +1245,55 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               {previewingSpeakerId === spk.id ? '■' : '▶'}
             </button>
             </div>
+            {(spk.dubProvider ?? dubProvider) === 'clipcut_local' && (
+              <div className="grid grid-cols-2 gap-1" data-testid="speaker-local-voice">
+                <label className="flex items-center gap-1 text-[10px] text-cc-muted">
+                  {lang === 'tr' ? 'Yarım ton' : 'Semitones'}
+                  <select
+                    value={spk.dubLocalPitch === undefined ? 'auto' : String(spk.dubLocalPitch)}
+                    onChange={(e) =>
+                      onUpdateSpeaker(spk.id, {
+                        dubLocalPitch: e.target.value === 'auto' ? undefined : Number(e.target.value),
+                      })
+                    }
+                    title={
+                      lang === 'tr'
+                        ? 'Sesi kalınlaştırır (-) ya da inceltir (+); satırların süresi değişmez'
+                        : 'Lowers (-) or raises (+) the voice; line lengths stay the same'
+                    }
+                    className="flex-1 min-w-0 bg-cc-canvas border border-[#282830] rounded px-1 py-0.5 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+                  >
+                    <option value="auto">{lang === 'tr' ? 'Otomatik' : 'Auto'}</option>
+                    {[-3, -2.5, -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 2.5, 3].map((n) => (
+                      <option key={n} value={String(n)}>
+                        {n > 0 ? `+${n}` : n}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1 text-[10px] text-cc-muted">
+                  Seed
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={spk.dubLocalSeed ?? ''}
+                    placeholder={lang === 'tr' ? 'oto' : 'auto'}
+                    onChange={(e) =>
+                      onUpdateSpeaker(spk.id, {
+                        dubLocalSeed: e.target.value === '' ? undefined : Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                      })
+                    }
+                    title={
+                      lang === 'tr'
+                        ? 'Aynı sesi farklı bir vurguyla okutur'
+                        : 'Reads the same voice with a different intonation'
+                    }
+                    className="w-full min-w-0 bg-cc-canvas border border-[#282830] rounded px-1 py-0.5 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+                  />
+                </label>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-1">
               <select
                 value={spk.dubEmotion ?? ''}
@@ -3925,11 +3992,51 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
               {/* Provider-specific settings */}
               {dubProvider === 'clipcut_local' && (
-                <div className="space-y-1.5 pt-1 border-t border-cc-border">
+                <div className="space-y-1.5 pt-1 border-t border-cc-border" data-testid="local-tts-settings">
                   <p className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-[#2FB37E]/35 rounded px-2 py-1.5 leading-snug">
                     {lang === 'tr'
-                      ? 'EMA Lightning 48kHz Türkçe nöral modeli (ONNX/WebGPU) doğrudan tarayıcınızda çalışır — API anahtarı gerektirmez. İlk kullanımda model indirilir ve tarayıcı önbelleğinde saklanır.'
-                      : 'EMA Lightning 48kHz Turkish neural model (ONNX/WebGPU) runs locally in your browser — no API key required. Cached automatically after first download.'}
+                      ? 'Bu modeller ücretsizdir ve tamamen tarayıcınızda çalışır; API anahtarı gerekmez. Model ilk kullanımda bir kez indirilir, sonra çevrimdışı da çalışır. Üçü de tek seslidir: konuşmacılar yarım ton ve seed ile ayrılır.'
+                      : 'These models are free and run entirely in your browser; no API key. A model downloads once on first use and then works offline. All three have one voice: speakers are told apart by semitones and seed.'}
+                  </p>
+                  <ul className="space-y-0.5">
+                    {BROWSER_TTS_MODELS.map((m) => (
+                      <li key={m.id} className="text-[10px] text-cc-secondary leading-snug">
+                        <span className="font-medium text-cc-text">{m.name}</span> · {m.sizeMb} MB ·{' '}
+                        {lang === 'tr' ? m.noteTr : m.noteEn}
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <label className="text-[10px] text-cc-muted space-y-0.5">
+                      <span>
+                        {lang === 'tr' ? 'Yarım ton' : 'Semitones'}: {localPitch > 0 ? `+${localPitch}` : localPitch}
+                      </span>
+                      <input
+                        type="range"
+                        min={-3}
+                        max={3}
+                        step={0.5}
+                        value={localPitch}
+                        onChange={(e) => setLocalPitch(Number(e.target.value))}
+                        className="w-full accent-[#E5A93C]"
+                      />
+                    </label>
+                    <label className="text-[10px] text-cc-muted space-y-0.5">
+                      <span>Seed</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step={1}
+                        value={localSeed}
+                        onChange={(e) => setLocalSeed(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                        className="w-full bg-cc-surface border border-cc-strong rounded px-1.5 py-0.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
+                      />
+                    </label>
+                  </div>
+                  <p className="text-[9px] text-cc-muted leading-snug">
+                    {lang === 'tr'
+                      ? 'Yarım ton sesi kalınlaştırır ya da inceltir, satırların süresi değişmez. Seed aynı sesi farklı bir vurguyla okutur. Konuşmacı kartında kendi değerini seçmeyen konuşmacılar bunlardan otomatik ayrılır. Ahenk Cep ağırlıkları CC BY 4.0 (Özgür Güler).'
+                      : 'Semitones lower or raise the voice without changing line lengths. Seed reads the same voice with a different intonation. Speakers without their own values on their card are spread out from these automatically. Ahenk Cep weights are CC BY 4.0 (Özgür Güler).'}
                   </p>
                 </div>
               )}

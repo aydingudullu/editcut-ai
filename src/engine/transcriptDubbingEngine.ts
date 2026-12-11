@@ -1,9 +1,11 @@
 import { SpeakerProfile } from '../types/studio';
 import { orderEdgeVoicePool } from './projectDub';
 import {
+  isLocalTtsModel,
   LocalTurkishTtsModelId,
   synthesizeLocalTurkishTts,
 } from './localTurkishTtsEngine';
+import { BROWSER_TTS_MODELS } from './browserTts/models';
 import {
   DUB_EMOTIONS,
   DubbingSegment,
@@ -22,6 +24,7 @@ import {
   providerDisplayName,
   resolvedToSynthesisOptions,
   type ResolvedSegmentDubConfig,
+  localVoiceFor,
 } from './dubbingCatalog';
 import {
   type CharAlignment,
@@ -36,6 +39,12 @@ import {
 } from './dubNaturalness';
 
 export * from './dubbingCatalog';
+
+/** Display name of a local model, for progress lines and the voice list. */
+function localModelName(model: string): string {
+  if (model === 'supertonic-onnx') return 'Supertonic';
+  return BROWSER_TTS_MODELS.find((m) => m.id === model)?.name ?? 'EMA Lightning';
+}
 
 /** Most a dubbed line is sped up to fit before the next line starts. */
 const MAX_FIT_SPEEDUP = 1.25;
@@ -55,6 +64,8 @@ function voiceKeyOf(r: ResolvedSegmentDubConfig): string {
     r.elevenVoiceId ?? '',
     r.fishReferenceId ?? '',
     r.voiceId ?? '',
+    r.localPitch ?? '',
+    r.localSeed ?? '',
     ref,
   ].join('|');
 }
@@ -224,13 +235,13 @@ export async function synthesizeDubSegment(params: {
   if (options.provider === 'clipcut_local') {
     const localInput =
       mode === 'dual' && secondText.trim() ? `${text.trim()} ${secondText.trim()}` : text.trim();
-    const localModel: LocalTurkishTtsModelId =
-      options.model === 'supertonic-onnx' ? 'supertonic-onnx' : 'ema-lightning-tr';
+    const localModel: LocalTurkishTtsModelId = isLocalTtsModel(options.model) ? options.model : 'ema-lightning-tr';
     const res = await synthesizeLocalTurkishTts({
       text: localInput,
       model: localModel,
       speed: options.localSpeed ?? (options.tone === 'bright' ? 1.06 : options.tone === 'deep' ? 0.94 : 1.0),
       seed: options.localSeed ?? 42,
+      pitchSemitones: options.localPitch ?? 0,
       onProgress: onLocalStatus,
     });
     const arrayBuffer = base64ToArrayBuffer(res.audioBase64);
@@ -521,7 +532,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
         spProfile?.name
           ? `${spProfile.name}${spProfile.dubVoiceName ? ` · ${spProfile.dubVoiceName}` : ''}${spProfile.cloneRefAudioBase64 ? ' (Klon)' : ''}`
           : segProvider === 'clipcut_local'
-            ? 'EMA TR 48kHz'
+            ? localModelName(resolved.model)
             : segProvider === 'edge'
               ? EDGE_VOICE_PRESETS.find((v) => v.id === segEdgeVoice)?.tr.split(' · ')[0] || segEdgeVoice.split('-')[2]?.replace('Neural', '') || 'Edge'
               : segProvider === 'openai'
@@ -561,7 +572,17 @@ export async function synthesizeTimeAlignedTranscriptDub(
         mode: 'single',
         options: {
           ...resolvedToSynthesisOptions(params, resolved),
-          localSeed: 42 + spIdx * 97,
+          ...(() => {
+            const v = localVoiceFor({
+              speakerPitch: resolved.localPitch,
+              speakerSeed: resolved.localSeed,
+              basePitch: params.localPitch,
+              baseSeed: params.localSeed,
+              speakerIndex: spIdx,
+              speakerCount: firstSeg.speakerId ? speakerIndexMap.size : 1,
+            });
+            return { localPitch: v.pitch, localSeed: v.seed };
+          })(),
           localSpeed: Math.max(0.82, Math.min(1.22, baseLocalSpeed + toneSpeedOffset)),
         },
         continuity: {

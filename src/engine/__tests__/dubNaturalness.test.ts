@@ -5,6 +5,7 @@ import {
   groupSegmentsIntoUtterances,
   memberSpans,
   neighbourTexts,
+  pitchShiftSemitones,
   sliceAt,
   speakerSeed,
   timeStretchWsola,
@@ -118,5 +119,21 @@ describe('pitch-preserving time stretch', () => {
     expect(timeStretchWsola(input, 1, sr)).toBe(input);
     const tiny = input.subarray(0, 100);
     expect(timeStretchWsola(tiny, 1.2, sr)).toBe(tiny);
+  });
+
+  it('shifts the pitch by semitones and keeps the length', () => {
+    for (const n of [3, -3, 2, -1.5]) {
+      const out = pitchShiftSemitones(input, n, sr);
+      expect(out.length).toBe(input.length);
+      const want = freq * Math.pow(2, n / 12);
+      expect(Math.abs(zeroCrossFreq(out) - want) / want).toBeLessThan(0.03);
+    }
+  });
+
+  it('leaves the clip alone at zero and clamps to three semitones', () => {
+    expect(pitchShiftSemitones(input, 0, sr)).toBe(input);
+    const big = pitchShiftSemitones(input, 12, sr);
+    const want = freq * Math.pow(2, 3 / 12);
+    expect(Math.abs(zeroCrossFreq(big) - want) / want).toBeLessThan(0.03);
   });
 });
