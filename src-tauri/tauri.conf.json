@@ -39,7 +39,7 @@
       "icons/icon.ico"
     ],
     "externalBin": [
-      "binaries/editroom-node"
+      "binaries/clipcut-node"
     ],
     "resources": {
       "sidecar/": "sidecar/"

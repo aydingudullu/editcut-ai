@@ -590,7 +590,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const tauriBuildCmd = 'npm install && npm run tauri:build';
-  const bashcutExample = `# Editroom bashcut / MCP örneği
+  const bashcutExample = `# ClipCut bashcut / MCP örneği
 curl -X POST http://localhost:3000/api/mcp/timeline/command \\
   -H "Content-Type: application/json" \\
   -d '{"source":"bashcut","action":{"type":"cut_to_beat"}}'`;
@@ -1185,7 +1185,7 @@ curl -X POST http://localhost:3000/api/mcp/timeline/command \\
                 </div>
               )}
 
-              {/* Harfiyen Model Cards */}
+              {/* ClipCut ASR Model Cards */}
               <div className="space-y-2">
                 {HARFIYEN_MODEL_SPECS.map((spec) => {
                   const status = modelCache?.[spec.id];
@@ -2687,7 +2687,7 @@ curl -X POST http://localhost:3000/api/mcp/timeline/command \\
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-cc-text flex items-center gap-1.5">
                     <Terminal className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                    Editroom MCP & bashcut CLI
+                    ClipCut MCP & bashcut CLI
                   </span>
                   <button
                     type="button"

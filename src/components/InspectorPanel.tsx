@@ -444,7 +444,7 @@ const VOICES: Array<{ id: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'; tr: 
 
 const DUB_PROVIDER_TABS: Array<{ id: DubProviderId; labelTr: string; labelEn: string }> = [
   { id: 'edge', labelTr: 'Edge TR (Ücretsiz)', labelEn: 'Edge Neural (Free)' },
-  { id: 'harfiyen_local', labelTr: 'Türkçe Yerel (EMA)', labelEn: 'Turkish Local (EMA)' },
+  { id: 'clipcut_local', labelTr: 'Türkçe Yerel (EMA)', labelEn: 'Turkish Local (EMA)' },
   { id: 'gemini', labelTr: 'Gemini TTS', labelEn: 'Gemini TTS' },
   { id: 'voxcpm2', labelTr: 'VoxCPM2 (Klon)', labelEn: 'VoxCPM2 (Clone)' },
   { id: 'openai', labelTr: 'OpenAI TTS', labelEn: 'OpenAI TTS' },
@@ -882,10 +882,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ))}
               </optgroup>
               <optgroup label={lang === 'tr' ? 'Türkçe Yerel ONNX (Tarayıcı)' : 'Turkish Local ONNX'}>
-                <option value="harfiyen_local:ema-lightning-tr">
+                <option value="clipcut_local:ema-lightning-tr">
                   {lang === 'tr' ? 'EMA Lightning 48kHz · Türkçe Yerel' : 'EMA Lightning 48kHz · TR Local'}
                 </option>
-                <option value="harfiyen_local:supertonic-onnx">
+                <option value="clipcut_local:supertonic-onnx">
                   Supertonic ONNX · Multilingual
                 </option>
               </optgroup>
@@ -2544,7 +2544,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   disabled={isTranslating || captionsCount === 0}
                   onClick={onTranslateCaptions}
-                  className="harfiyen-primary-btn flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors whitespace-nowrap"
+                  className="clipcut-primary-btn flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors whitespace-nowrap"
                 >
                   <Languages className="w-3.5 h-3.5 shrink-0" />
                   {isTranslating
@@ -3295,7 +3295,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   const status = dubProviders.find((s) => s.id === p.id);
                   const active = dubProvider === p.id;
                   const ready =
-                    p.id === 'harfiyen_local' || p.id === 'edge' || p.id === 'voxcpm2'
+                    p.id === 'clipcut_local' || p.id === 'edge' || p.id === 'voxcpm2'
                       ? true
                       : status
                         ? status.configured
@@ -3379,7 +3379,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               {/* Provider-specific settings */}
-              {dubProvider === 'harfiyen_local' && (
+              {dubProvider === 'clipcut_local' && (
                 <div className="space-y-1.5 pt-1 border-t border-cc-border">
                   <p className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-[#2FB37E]/35 rounded px-2 py-1.5 leading-snug">
                     {lang === 'tr'
@@ -4136,7 +4136,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   disabled={voGenerating}
                   onClick={() => void handleGenerateInlineVoiceover()}
-                  className="harfiyen-primary-btn flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors"
+                  className="clipcut-primary-btn flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors"
                 >
                   {voGenerating ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -4634,7 +4634,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {/* ==================== TAB 4: KURGU (RENK/LUT, HIZ, MEDYA) ==================== */}
         {activeTab === 'edit' && (
           <div className="space-y-4">
-            {/* Compact Sub-Pill Selector for Editroom NLE Tools */}
+            {/* Compact Sub-Pill Selector for ClipCut NLE Tools */}
             <div className="grid grid-cols-3 gap-1 bg-cc-surface border border-cc-border rounded p-0.5">
               {(
                 [

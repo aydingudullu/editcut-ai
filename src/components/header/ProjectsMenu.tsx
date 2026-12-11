@@ -18,11 +18,11 @@ import type { Language, ProjectState, StudioSettings } from '../../types/studio'
 export interface ProjectsMenuProps {
   commitProject: (updater: (prev: ProjectState) => ProjectState, recordHistory?: boolean) => void;
   handleCloseAndClearProject: (customToast?: string) => void;
-  handleExportHarfiyenFile: () => Promise<void>;
+  handleExportClipCutFile: () => Promise<void>;
   handleMountFolder: () => Promise<void>;
   handleSaveProjectLocal: () => Promise<void>;
   handleUpdateSettings: (patch: Partial<StudioSettings>) => void;
-  harfiyenImportRef: React.RefObject<HTMLInputElement | null>;
+  clipcutImportRef: React.RefObject<HTMLInputElement | null>;
   lang: Language;
   projectRef: React.RefObject<ProjectState>;
   savedProjects: ProjectState[];
@@ -37,11 +37,11 @@ export interface ProjectsMenuProps {
 export function ProjectsMenu({
   commitProject,
   handleCloseAndClearProject,
-  handleExportHarfiyenFile,
+  handleExportClipCutFile,
   handleMountFolder,
   handleSaveProjectLocal,
   handleUpdateSettings,
-  harfiyenImportRef,
+  clipcutImportRef,
   lang,
   projectRef,
   savedProjects,
@@ -109,7 +109,7 @@ export function ProjectsMenu({
           type="button"
           onClick={() => {
             setProjectsMenuOpen(false);
-            void handleExportHarfiyenFile();
+            void handleExportClipCutFile();
           }}
           className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-secondary rounded"
         >
@@ -120,7 +120,7 @@ export function ProjectsMenu({
           type="button"
           onClick={() => {
             setProjectsMenuOpen(false);
-            harfiyenImportRef.current?.click();
+            clipcutImportRef.current?.click();
           }}
           className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-secondary rounded"
         >

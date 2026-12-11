@@ -344,7 +344,7 @@ function drawVisualLayersPass(
       alpha *= computeFadeCurve(remaining / clip.fadeOut, curve);
     }
 
-    // Advanced Editroom Transition-IN Engine (18 types)
+    // Advanced ClipCut Transition-IN Engine (18 types)
     if (clip.transitionIn !== 'none' && localTime < transDur) {
       const p = computeFadeCurve(localTime / transDur, curve);
       const inv = 1 - p;
@@ -415,7 +415,7 @@ function drawVisualLayersPass(
       }
     }
 
-    // Advanced Editroom Transition-OUT Engine (18 types)
+    // Advanced ClipCut Transition-OUT Engine (18 types)
     if (clip.transitionOut !== 'none' && remaining < transDur) {
       const p = computeFadeCurve(remaining / transDur, curve);
       const inv = 1 - p;
@@ -1289,7 +1289,7 @@ export function renderStudioFrame(input: CompositorInput): void {
         speakers
       );
     } else {
-      // Dual mode (Harfiyen + Editroom simultaneous display!)
+      // Dual mode (Original + Translated simultaneous display!)
       const origBounds = origVisible
         ? renderHarfiyenCaptions(
             ctx,

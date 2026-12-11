@@ -1,6 +1,6 @@
 import { CaptionStyle, CaptionWord, MediaAsset, TimelineClip, TimelineTrack } from '../types/studio';
 
-// Web Audio Beat Onset Detector for Editroom "Cut to the Beat"
+// Web Audio Beat Onset Detector for ClipCut "Cut to the Beat"
 export async function detectBeatsFromBlob(
   blob: Blob,
   clipStartTime = 0
@@ -73,7 +73,7 @@ export async function detectBeatsFromBlob(
   return { bpm, beatTimes };
 }
 
-// Compute RMS loudness in dBFS for Editroom Auto-Level Balancing across clips
+// Compute RMS loudness in dBFS for ClipCut Auto-Level Balancing across clips
 export async function computeAssetRmsDb(blob: Blob): Promise<number> {
   try {
     const arr = await blob.arrayBuffer();
@@ -99,7 +99,7 @@ export async function computeAssetRmsDb(blob: Blob): Promise<number> {
   }
 }
 
-// Offline Stereo PCM Audio + Harfiyen Bleep Mixer (used by WebCodecs MP4 Export & Audio-Only WAV Export)
+// Offline Stereo PCM Audio + ClipCut Bleep Mixer (used by WebCodecs MP4 Export & Audio-Only WAV Export)
 export async function mixTimelineAudioToStereoPcm(params: {
   startSec: number;
   endSec: number;

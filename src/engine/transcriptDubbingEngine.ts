@@ -153,8 +153,8 @@ export async function synthesizeDubSegment(params: {
     onLocalStatus,
   } = params;
 
-  // On-Device Harfiyen Local Turkish ONNX Engine (EMA Lightning 48kHz / Supertonic ONNX)
-  if (options.provider === 'harfiyen_local') {
+  // On-Device ClipCut Local Turkish ONNX Engine (EMA Lightning 48kHz / Supertonic ONNX)
+  if (options.provider === 'clipcut_local') {
     const localInput =
       mode === 'dual' && secondText.trim() ? `${text.trim()} ${secondText.trim()}` : text.trim();
     const localModel: LocalTurkishTtsModelId =
@@ -436,7 +436,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
       const labelVoice =
         spProfile?.name
           ? `${spProfile.name}${spProfile.cloneRefAudioBase64 ? ' (Klon)' : ''}`
-          : segProvider === 'harfiyen_local'
+          : segProvider === 'clipcut_local'
             ? 'EMA TR 48kHz'
             : segProvider === 'edge'
               ? EDGE_VOICE_PRESETS.find((v) => v.id === segEdgeVoice)?.tr.split(' · ')[0] || segEdgeVoice.split('-')[2]?.replace('Neural', '') || 'Edge'

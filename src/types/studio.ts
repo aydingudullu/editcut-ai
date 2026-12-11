@@ -38,7 +38,7 @@ export interface SpeakerProfile {
   id: string;
   name: string;
   color: string;
-  dubProvider?: 'harfiyen_local' | 'edge' | 'gemini' | 'voxcpm2' | 'openai' | 'elevenlabs' | 'fishaudio';
+  dubProvider?: 'clipcut_local' | 'edge' | 'gemini' | 'voxcpm2' | 'openai' | 'elevenlabs' | 'fishaudio';
   dubVoiceId?: string;
   dubEmotion?: string;
   dubTone?: 'deep' | 'normal' | 'bright';

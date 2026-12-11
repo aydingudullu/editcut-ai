@@ -2538,7 +2538,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
       {/* Main Timeline Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Editroom Layer Track Headers: Eye Visibility, Solo, Mute, Lock & Inline Volume */}
+        {/* ClipCut Layer Track Headers: Eye Visibility, Solo, Mute, Lock & Inline Volume */}
         <div className="w-[188px] shrink-0 bg-cc-surface border-r border-cc-border flex flex-col">
           <div className="h-6 border-b border-cc-border px-2 flex items-center justify-between text-[10px] font-mono text-cc-muted shrink-0">
             <span>{lang === 'tr' ? 'KATMANLAR' : 'LAYERS'}</span>
@@ -2806,7 +2806,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   </div>
                 </div>
 
-                {/* Inline Editroom Track Volume Mini-Slider for Audio Tracks */}
+                {/* Inline ClipCut Track Volume Mini-Slider for Audio Tracks */}
                 {tr.type === 'audio' && (
                   <div className="flex items-center gap-1.5">
                     <input
@@ -3819,7 +3819,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               />
                             )}
 
-                            {/* Editroom Interactive Draggable Volume Rubberband Line */}
+                            {/* ClipCut Interactive Draggable Volume Rubberband Line */}
                             {hasAudioTrack && !tr.locked && width >= 44 && (
                               <div
                                 onMouseDown={(e) => {
