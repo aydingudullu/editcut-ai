@@ -1,4 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountMenu } from './auth/AccountMenu';
 import {
   AlertTriangle,
   AudioWaveform,
@@ -88,6 +89,7 @@ import {
   parseLocalMagicPrompt,
   parseSrtOrVttBuffer,
 } from './engine/harfiyenEngine';
+import { subtitleGroupingFor } from './engine/captionLayout';
 import {
   detectRepeatedTakesAndFillers,
   exportProjectToFcpxml,
@@ -122,12 +124,22 @@ import {
 } from './engine/lazyEngines';
 import { parseCubeLut } from './engine/cubeLutEngine';
 import {
+  acousticEnergyIn,
   applyViralClipToProject,
   buildMultiSegmentViralReelProject,
+  computeAcousticProfile,
   detectAudioViralCandidates,
   getCalibratedWeights,
   saveViralClipRating,
 } from './engine/viralClipEngine';
+import {
+  buildEvaluatePrompt,
+  buildProposePrompt,
+  evaluationContext,
+  selectTranscriptFirst,
+  toViralClipCandidate,
+  type ViralModelCaller,
+} from './engine/viralTranscript';
 import {
   computeAssetRmsDb,
   detectBeatsFromBlob,
@@ -1595,13 +1607,13 @@ export default function App() {
           subFormat === 'vtt'
             ? exportToVTT(
                 params.words,
-                capStyle.wordsPerLine || 4,
+                subtitleGroupingFor(capStyle),
                 capStyle.censorMode,
                 params.speakers ?? projectRef.current.speakers ?? []
               )
             : exportToSRT(
                 params.words,
-                capStyle.wordsPerLine || 4,
+                subtitleGroupingFor(capStyle),
                 capStyle.censorMode,
                 params.speakers ?? projectRef.current.speakers ?? []
               );
@@ -5108,7 +5120,12 @@ export default function App() {
       );
 
       try {
+        // Decoded audio already in memory gives the talking-face score a fine loudness curve.
+        const lme = await loadLocalModelEngine().catch(() => null);
         const result = await scanVideoForFaceAndSpeakerTracking({
+          audioForAsset: lme
+            ? (id) => lme.peekCachedAudio16k([id, assetsMap.get(id)?.url])
+            : undefined,
           clips: projectRef.current.clips,
           assets: assetsMap,
           mediaElements: mediaElementsRef.current,
@@ -5159,10 +5176,12 @@ export default function App() {
           result.autoSplitFrames > 0 ? ` · ${result.autoSplitFrames} auto 2-Up Split keyframes` : '';
         const peopleTr = ` · ${result.faceIndex.people.length} kişi${linkedCount ? `, ${linkedCount} ses eşleşti` : ''}`;
         const peopleEn = ` · ${result.faceIndex.people.length} people${linkedCount ? `, ${linkedCount} voices matched` : ''}`;
+        const fpsTr = result.scanFps ? ` · saniyede ${Math.round(result.scanFps)} kare${result.sequentialDecode ? '' : ' (yavaş yol)'}` : '';
+        const fpsEn = result.scanFps ? ` · ${Math.round(result.scanFps)} frames/s${result.sequentialDecode ? '' : ' (slow path)'}` : '';
         showToast(
           lang === 'tr'
-            ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}).`
-            : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}${peopleEn}).`
+            ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}${fpsTr}).`
+            : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}${peopleEn}${fpsEn}).`
         );
       } catch (err: unknown) {
         showToast(
@@ -5230,6 +5249,7 @@ export default function App() {
 
         const newWords: CaptionWord[] = [];
         let prevEnd = timelineStart;
+        let estimatedChunks = 0;
 
         if (resolved.file) {
           const { pcm: pcm16k } = await (await loadLocalModelEngine()).resampleTo16kMonoFloat32(resolved.file, {
@@ -5253,12 +5273,6 @@ export default function App() {
 
               const chunkOffsetSec = startSample / SR;
               const encoded = encodePcm16kToWavBase64(slicePcm, CHUNK_SEC + 5);
-              const speechSegments = (await loadLocalModelEngine()).detectSpeechSegmentsFromPcm(
-                slicePcm,
-                SR,
-                22
-              ).map((s) => ({ startSec: s.startSec, endSec: s.endSec }));
-
               const pctBase = 15 + Math.round((cIdx / totalChunks) * 78);
               setTranscribeProgress(pctBase);
               setTranscribeStage(
@@ -5278,7 +5292,6 @@ export default function App() {
                   audioBase64: encoded.base64,
                   mimeType: 'audio/wav',
                   durationSec: encoded.encodedDurationSec,
-                  speechSegments,
                   language: settings.transcriptionLang,
                   autoPunctuate: project.captionStyle.autoPunctuate,
                   detectProfanity: true,
@@ -5294,31 +5307,44 @@ export default function App() {
                 throw new Error(data.error || 'Transcription failed');
               }
 
-              const rawWords =
-                (data.words as Array<{
-                  text: string;
-                  startTime: number;
-                  endTime: number;
-                  censored: boolean;
-                }>) || [];
+              const rawWords = ((data.words as Array<{ text: string; censored?: boolean }>) || []).filter(
+                (w) => typeof w?.text === 'string' && w.text.trim().length > 0
+              );
+              if (rawWords.length === 0) continue;
 
-              rawWords.forEach((w, idx) => {
-                const absAudioStart = chunkOffsetSec + Math.max(0, Number(w.startTime) || 0);
-                const absAudioEnd =
-                  chunkOffsetSec +
-                  Math.max(Number(w.endTime) || 0, (Number(w.startTime) || 0) + 0.08);
-                const mappedStart = timelineStart + absAudioStart / clipSpeed;
-                const mappedEnd = timelineStart + absAudioEnd / clipSpeed;
+              // Gemini gives the text; the times come from the audio itself.
+              setTranscribeStage(
+                lang === 'tr'
+                  ? 'Kelime zamanları ses üzerinden ölçülüyor...'
+                  : 'Measuring word timings from the audio...'
+              );
+              const timing = await (await loadLocalModelEngine()).timeTranscriptAgainstAudio({
+                tokens: rawWords.map((w) => w.text.trim()),
+                pcm: slicePcm,
+                language: settings.transcriptionLang,
+                hasWebGpu: gpuAvailable || capabilities.hasWebGPU,
+                computeDevice: settings.computeDevice,
+              });
+              if (timing.source === 'estimated') {
+                estimatedChunks += 1;
+                console.warn('[transcribe] word timing fell back to estimates:', timing.error);
+              }
+
+              timing.words.forEach((w, idx) => {
+                const mappedStart = timelineStart + (chunkOffsetSec + Math.max(0, w.start)) / clipSpeed;
+                const mappedEnd = timelineStart + (chunkOffsetSec + Math.max(w.end, w.start + 0.04)) / clipSpeed;
                 const start = Number(Math.max(prevEnd, mappedStart).toFixed(2));
-                const end = Number(Math.max(start + 0.08, mappedEnd).toFixed(2));
+                const end = Number(Math.max(start + 0.04, mappedEnd).toFixed(2));
                 prevEnd = end;
+                const source = rawWords[idx];
                 newWords.push({
                   id: `w_gem_${Date.now()}_${cIdx}_${idx}`,
                   text: w.text,
                   startTime: start,
                   endTime: end,
+                  timing: w.timing,
                   censored:
-                    Boolean(w.censored) ||
+                    Boolean(source?.censored) ||
                     isProfaneWord(
                       w.text,
                       project.captionStyle.customProfanity,
@@ -5328,58 +5354,6 @@ export default function App() {
               });
             }
           }
-        } else if (project.captions.length > 0) {
-          const transcriptText = project.captions.map((w) => w.text).join(' ');
-          const durationSec = resolved.duration * clipSpeed || totalDuration;
-          setTranscribeProgress(55);
-          setTranscribeStage(
-            lang === 'tr'
-              ? 'Gemini AI metni yeniden hizalıyor...'
-              : 'Gemini AI re-aligning transcript...'
-          );
-
-          const resp = await fetch('/api/transcribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              transcriptText,
-              durationSec,
-              language: settings.transcriptionLang,
-              autoPunctuate: project.captionStyle.autoPunctuate,
-              detectProfanity: true,
-            }),
-          });
-          const data = await resp.json();
-          if (!resp.ok) throw new Error(data.error || 'Transcription failed');
-          const rawWords =
-            (data.words as Array<{
-              text: string;
-              startTime: number;
-              endTime: number;
-              censored: boolean;
-            }>) || [];
-          rawWords.forEach((w, idx) => {
-            const mappedStart = timelineStart + Math.max(0, Number(w.startTime) || 0) / clipSpeed;
-            const mappedEnd =
-              timelineStart +
-              Math.max(Number(w.endTime) || 0, (Number(w.startTime) || 0) + 0.08) / clipSpeed;
-            const start = Number(Math.max(prevEnd, mappedStart).toFixed(2));
-            const end = Number(Math.max(start + 0.08, mappedEnd).toFixed(2));
-            prevEnd = end;
-            newWords.push({
-              id: `w_gem_${Date.now()}_${idx}`,
-              text: w.text,
-              startTime: start,
-              endTime: end,
-              censored:
-                Boolean(w.censored) ||
-                isProfaneWord(
-                  w.text,
-                  project.captionStyle.customProfanity,
-                  settings.profanitySensitivity
-                ),
-            });
-          });
         } else {
           throw new Error(
             lang === 'tr'
@@ -5403,9 +5377,13 @@ export default function App() {
             words: newWords,
           });
           showToast(
-            lang === 'tr'
-              ? `ClipCut + Gemini ${newWords.length} kelimeyi sesle senkron işledi ve Medya alanına ekledi.`
-              : `ClipCut + Gemini synced ${newWords.length} words and saved to Media.`
+            estimatedChunks > 0
+              ? lang === 'tr'
+                ? `${newWords.length} kelime eklendi. Kelime zamanlama modeli yüklenemediği için zamanlar ses seviyesine göre tahmin edildi; internet bağlantısını kontrol edip tekrar deneyebilirsiniz.`
+                : `${newWords.length} words added. The word timing model could not load, so times were estimated from loudness; check your connection and try again.`
+              : lang === 'tr'
+                ? `ClipCut + Gemini ${newWords.length} kelimeyi sesten ölçülen zamanlarla işledi ve Medya alanına ekledi.`
+                : `ClipCut + Gemini added ${newWords.length} words with timings measured from the audio, saved to Media.`
           );
         }
       } catch (err: unknown) {
@@ -5426,8 +5404,11 @@ export default function App() {
       registerSubtitleAsset,
       resolveTranscriptionTarget,
       settings.transcriptionLang,
+      settings.computeDevice,
+      settings.profanitySensitivity,
+      gpuAvailable,
+      capabilities.hasWebGPU,
       showToast,
-      totalDuration,
     ]
   );
 
@@ -7050,6 +7031,170 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           );
         }
         const primaryAsset = assets[primaryAssetIdx];
+
+        // Transcript first: choose whole-sentence moments from what is said, with audio
+        // energy as one signal, and (when AI is on) a proposal pass plus a stricter review pass.
+        const transcriptWords = projectRef.current.captions.filter(
+          (w) => !w.cut && w.text.trim().length > 0
+        );
+        if (transcriptWords.length >= 30) {
+          let energyAt: ((start: number, end: number) => number) | undefined;
+          try {
+            const profile = await computeAcousticProfile(primaryAsset, lang, (pct, stage) => {
+              setViralScanProgress(Math.round(pct * 0.35));
+              setViralScanStage(stage);
+            });
+            energyAt = (start, end) => acousticEnergyIn(profile, start, end);
+          } catch {
+            energyAt = undefined; // the transcript still decides; audio is only one signal
+          }
+
+          const providerLabel =
+            settings.aiProvider === 'ollama'
+              ? `Ollama · ${settings.ollamaModel || 'model'}`
+              : settings.aiProvider.toUpperCase();
+          let modelUsedLabel = providerLabel;
+          const callServer = async (stage: 'propose' | 'evaluate', payload: Record<string, unknown>) => {
+            const resp = await fetch('/api/viral-transcript', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                stage,
+                provider: settings.aiProvider,
+                ollamaModel: settings.ollamaModel,
+                ollamaBaseUrl: settings.ollamaBaseUrl,
+                language: lang,
+                mixMode: opts.mixMode,
+                minSec: opts.minDurationSec,
+                maxSec: opts.maxDurationSec,
+                ...payload,
+              }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            if (data.providerUsed) {
+              modelUsedLabel = `${String(data.providerUsed).toUpperCase()}${data.modelUsed ? ` · ${data.modelUsed}` : ''}`;
+            }
+            return data.json;
+          };
+          const callOllama = async (prompts: { systemPrompt: string; userPrompt: string }) => {
+            const res = await callOllamaDirectJson({
+              baseUrl: settings.ollamaBaseUrl,
+              model: settings.ollamaModel,
+              ...prompts,
+            });
+            modelUsedLabel = `Ollama · ${res.modelUsed}`;
+            return res.json;
+          };
+          const model: ViralModelCaller | undefined = opts.useAiScoring
+            ? {
+                propose: async (req) => {
+                  if (settings.aiProvider === 'ollama') {
+                    try {
+                      return await callOllama(buildProposePrompt(req));
+                    } catch {
+                      // fall through to the server proxy
+                    }
+                  }
+                  return callServer('propose', {
+                    sentences: req.sentences,
+                    maxMoments: req.maxMoments,
+                  });
+                },
+                evaluate: async (req) => {
+                  if (settings.aiProvider === 'ollama') {
+                    try {
+                      return await callOllama(buildEvaluatePrompt(req));
+                    } catch {
+                      // fall through to the server proxy
+                    }
+                  }
+                  return callServer('evaluate', {
+                    sentences: evaluationContext(req.sentences, req.candidates),
+                    candidates: req.candidates.map((c) => ({
+                      id: c.id,
+                      from: c.from,
+                      to: c.to,
+                      start: c.start,
+                      end: c.end,
+                    })),
+                  });
+                },
+              }
+            : undefined;
+
+          const result = await selectTranscriptFirst({
+            words: transcriptWords,
+            limits: { minSec: opts.minDurationSec, maxSec: opts.maxDurationSec },
+            mixMode: opts.mixMode,
+            maxClips: opts.maxClips,
+            language: lang === 'tr' ? 'tr' : 'en',
+            energyAt,
+            model,
+            onProgress: (fraction, stage) => {
+              setViralScanProgress(35 + Math.round(fraction * 62));
+              setViralScanStage(
+                stage === 'local'
+                  ? lang === 'tr'
+                    ? 'Transkript cümlelere bölünüp anlar puanlanıyor...'
+                    : 'Splitting the transcript into sentences and scoring moments...'
+                  : stage === 'propose'
+                    ? lang === 'tr'
+                      ? `${providerLabel} transkriptten an öneriyor (1. aşama)...`
+                      : `${providerLabel} is proposing moments from the transcript (pass 1)...`
+                    : lang === 'tr'
+                      ? `${providerLabel} adayları ayrıca değerlendiriyor (2. aşama)...`
+                      : `${providerLabel} is reviewing the candidates (pass 2)...`
+              );
+            },
+          });
+
+          if (result.clips.length > 0) {
+            const aiWorked = !!model && result.evaluatedCount > 0;
+            const scoredBy = aiWorked
+              ? lang === 'tr'
+                ? `Transkript + ${modelUsedLabel} (2 aşama)`
+                : `Transcript + ${modelUsedLabel} (2 passes)`
+              : lang === 'tr'
+                ? 'Transkript analizi'
+                : 'Transcript analysis';
+            const totalDur = Math.max(primaryAsset.duration || 0, result.sentences.at(-1)?.end ?? 0);
+            const clips = result.clips
+              .map((c, rank) =>
+                toViralClipCandidate(c, result.sentences, {
+                  assetId: primaryAsset.id,
+                  assetIndex: primaryAssetIdx,
+                  totalDur,
+                  rank,
+                  lang: lang === 'tr' ? 'tr' : 'en',
+                  layout: opts.defaultLayout,
+                  scoredBy,
+                })
+              )
+              .sort((a, b) => b.viralScore - a.viralScore);
+            setViralCandidates(clips);
+            setViralScanProgress(100);
+            setViralScanStage(
+              lang === 'tr'
+                ? `${clips.length} an transkriptten seçildi.`
+                : `${clips.length} moments chosen from the transcript.`
+            );
+            if (model && !aiWorked) {
+              setViralError(
+                lang === 'tr'
+                  ? `AI değerlendirmesi alınamadı (${result.errors[0] || 'yanıt yok'}). Sonuçlar yalnızca transkript ve ses analizine dayanıyor.`
+                  : `AI review failed (${result.errors[0] || 'no answer'}). Results use transcript and audio analysis only.`
+              );
+            }
+            showToast(
+              lang === 'tr'
+                ? `${clips.length} viral an bulundu (${scoredBy}).`
+                : `${clips.length} viral moments found (${scoredBy}).`
+            );
+            return;
+          }
+        }
+
         const candidates = await detectAudioViralCandidates({
           asset: primaryAsset,
           assetIndex: primaryAssetIdx,
@@ -9195,6 +9340,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
         {/* Zone 3 (Right): AI Provider + ASR + Compute + Export CTA + CapCut Overflow Menu (•••) */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <AccountMenu lang={lang} />
 
           {/* Quick AI Provider & Ollama Vision Model Switcher (Gemini ↔ Ollama) */}
           <div ref={aiMenuRef} className="relative">
@@ -11006,7 +11152,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                   )
                 : exportToSRT(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
-                    project.captionStyle.wordsPerLine,
+                    subtitleGroupingFor(project.captionStyle),
                     project.captionStyle.censorMode,
                     project.speakers
                   );
@@ -11046,7 +11192,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                   )
                 : exportToVTT(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
-                    project.captionStyle.wordsPerLine,
+                    subtitleGroupingFor(project.captionStyle),
                     project.captionStyle.censorMode,
                     project.speakers
                   );

@@ -9,11 +9,19 @@ import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
 import { registerChatEditRoute } from './server/chatEdit';
 import { registerChatAgentRoute } from './server/chatAgent';
 import { generateGeminiWithFallback } from './server/geminiRetry';
+import { createAuthService, parseTrustProxy, resolveAuthConfig } from './server/auth';
+import {
+  buildEvaluatePrompt,
+  buildProposePrompt,
+  sanitizeEvaluationCandidates,
+  sanitizeSentences,
+} from './src/engine/viralTranscript';
 import { registerGpuRoutes } from './server/gpuJobs';
 import {
   createCrossSiteGuard,
   createHostHeaderGuard,
   createMcpAuthMiddleware,
+  hasValidMcpToken,
   createRateLimiter,
   isLoopbackHost,
   isSafeOutboundHostResolved,
@@ -1389,6 +1397,39 @@ async function startServer() {
     defaultJson(req, res, next);
   });
 
+  // ---- Local user accounts (login / sign-up) ----
+  const trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
+  if (trustProxy !== undefined) app.set('trust proxy', trustProxy);
+  const authConfig = resolveAuthConfig(process.env, { hostIsLoopback: HOST_IS_LOOPBACK });
+  for (const warning of authConfig.warnings) console.warn(`[auth] ${warning}`);
+  const auth = createAuthService(authConfig);
+  app.use('/api/auth', auth.router);
+  // External agents drive the studio through these routes; they keep their own
+  // MCP_AUTH_TOKEN check (createMcpAuthMiddleware below) instead of a login session.
+  const mcpAgentRoutes = new Set([
+    '/mcp',
+    '/mcp/timeline/command',
+    '/mcp/timeline/batch',
+    '/mcp/prompt',
+  ]);
+  // Read-only MCP routes an agent may also read with a valid MCP_AUTH_TOKEN.
+  const mcpTokenReadable = new Set(['/mcp/tools', '/mcp/history']);
+  const requireLogin = auth.requireAuth({
+    allowMcpToken: (req) =>
+      req.method === 'GET' && mcpTokenReadable.has(req.path) && hasValidMcpToken(req),
+  });
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health' || req.path === '/auth' || req.path.startsWith('/auth/')) {
+      next();
+      return;
+    }
+    if (req.method === 'POST' && mcpAgentRoutes.has(req.path)) {
+      next();
+      return;
+    }
+    requireLogin(req, res, next);
+  });
+
   // Sliding-window rate limits for AI & automation endpoints
   const aiRateLimit = createRateLimiter({ windowMs: 60_000, max: 60, keyPrefix: 'ai' });
   const mcpRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, keyPrefix: 'mcp' });
@@ -1404,6 +1445,7 @@ async function startServer() {
       '/api/video-understand',
       '/api/auto-edit-template',
       '/api/viral-score',
+      '/api/viral-transcript',
       '/api/tts',
       '/api/ai',
       '/api/ollama',
@@ -2002,43 +2044,21 @@ async function startServer() {
         return;
       }
 
-      const safeDuration = Math.max(0.5, Number(durationSec) || 10);
-      const validSegments = Array.isArray(speechSegments)
-        ? speechSegments
-            .filter(
-              (s) =>
-                typeof s.startSec === 'number' &&
-                typeof s.endSec === 'number' &&
-                s.endSec > s.startSec
-            )
-            .slice(0, 60)
-        : [];
-
-      const vadGuidance =
-        validSegments.length > 0
-          ? `\nMEASURED ACOUSTIC VOICE-ACTIVITY WINDOWS (STRICTLY place ALL spoken words ONLY inside these real speech intervals — NEVER place words during silent gaps outside them!):\n${JSON.stringify(
-              validSegments.map((s) => ({
-                start: Number(s.startSec.toFixed(2)),
-                end: Number(s.endSec.toFixed(2)),
-              }))
-            )}\nDistribute the spoken words across these exact measured intervals in chronological order, matching total speech duration proportionally.`
-          : '';
-
+      // Word timing is measured on the client from the audio (a word-timestamp Whisper model),
+      // never estimated by a language model. Here Gemini only splits, punctuates and flags words.
       const { response: structureResp } = await generateGeminiWithFallback(ai, {
         model: 'gemini-4-hydrogen',
-        contents: `You are the ClipCut precision caption alignment engine.
+        contents: `You are the ClipCut caption text engine.
 Input transcript: "${rawTranscript}"
-Exact encoded audio duration in seconds: ${safeDuration.toFixed(2)}
 Target language: ${SERVER_LANG_LABELS[language] || language}
 Auto-punctuation enabled: ${autoPunctuate}
-Profanity / sensitive word detection enabled: ${detectProfanity}${vadGuidance}
+Profanity / sensitive word detection enabled: ${detectProfanity}
 
 Task:
-1. Split the transcript into individual spoken words in order.
-2. ${autoPunctuate ? 'Apply natural, accurate punctuation and capitalization in the spoken language.' : 'Keep words unpunctuated.'}
-3. Estimate accurate sequential startTime and endTime (in seconds, within [0, ${safeDuration.toFixed(2)}], strictly non-overlapping, locked inside the measured acoustic voice-activity windows above).
-4. ${detectProfanity ? 'Set censored=true for profanity, slurs, or swear words. Otherwise false.' : 'Set censored=false for all words.'}
-5. Return strictly valid JSON matching the schema.`,
+1. Split the transcript into individual spoken words in order. Do not add, drop or reorder words.
+2. ${autoPunctuate ? 'Apply natural, accurate punctuation and capitalization in the spoken language, attached to the words.' : 'Keep words unpunctuated.'}
+3. ${detectProfanity ? 'Set censored=true for profanity, slurs, or swear words. Otherwise false.' : 'Set censored=false for all words.'}
+4. Return strictly valid JSON matching the schema. Do not return any timing.`,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
@@ -2053,11 +2073,9 @@ Task:
                   type: Type.OBJECT,
                   properties: {
                     text: { type: Type.STRING },
-                    startTime: { type: Type.NUMBER },
-                    endTime: { type: Type.NUMBER },
                     censored: { type: Type.BOOLEAN },
                   },
-                  required: ['text', 'startTime', 'endTime', 'censored'],
+                  required: ['text', 'censored'],
                 },
               },
             },
@@ -2067,11 +2085,17 @@ Task:
       });
 
       const parsed = JSON.parse((structureResp.text ?? '{}').trim());
+      const words = (Array.isArray(parsed.words) ? parsed.words : [])
+        .filter((w: unknown): w is { text: string; censored?: boolean } =>
+          Boolean(w && typeof (w as { text?: unknown }).text === 'string' && (w as { text: string }).text.trim())
+        )
+        .map((w: { text: string; censored?: boolean }) => ({ text: w.text.trim(), censored: Boolean(w.censored) }));
       res.json({
         engine: 'gemini',
+        timing: 'none',
         fullText: parsed.fullText ?? rawTranscript,
         detectedLanguage: parsed.detectedLanguage ?? language,
-        words: Array.isArray(parsed.words) ? parsed.words : [],
+        words,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Transcription failed';
@@ -2525,6 +2549,65 @@ For EACH candidate id, return strictly valid JSON:
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Viral clip AI scoring failed';
       console.error('[/api/viral-score] Error:', message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Transcript-first viral selection: pass 1 proposes sentence ranges, pass 2 reviews them.
+  // Prompts are built here from structured data, so this is not a general model proxy.
+  app.post('/api/viral-transcript', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const provider = (['gemini', 'openai', 'claude', 'ollama'] as const).includes(
+        body.provider as AiProviderId
+      )
+        ? (body.provider as AiProviderId)
+        : 'gemini';
+      const language = body.language === 'en' ? 'en' : 'tr';
+      const mixMode = (['balanced', 'action', 'dialogue'] as const).includes(
+        body.mixMode as 'balanced' | 'action' | 'dialogue'
+      )
+        ? (body.mixMode as 'balanced' | 'action' | 'dialogue')
+        : 'balanced';
+      const minSec = Number(body.minSec);
+      const maxSec = Number(body.maxSec);
+      if (!Number.isFinite(minSec) || !Number.isFinite(maxSec) || minSec < 1 || maxSec < minSec || maxSec > 600) {
+        res.status(400).json({ error: 'Invalid clip length limits.' });
+        return;
+      }
+      const limits = { minSec, maxSec };
+      const sentences = sanitizeSentences(body.sentences);
+      if (!sentences) {
+        res.status(400).json({ error: 'Invalid transcript sentences.' });
+        return;
+      }
+
+      let prompts: { systemPrompt: string; userPrompt: string };
+      if (body.stage === 'propose') {
+        const maxMoments = Math.max(1, Math.min(12, Math.round(Number(body.maxMoments) || 4)));
+        prompts = buildProposePrompt({ sentences, limits, maxMoments, language, mixMode });
+      } else if (body.stage === 'evaluate') {
+        const candidates = sanitizeEvaluationCandidates(body.candidates);
+        if (!candidates) {
+          res.status(400).json({ error: 'Invalid clip candidates.' });
+          return;
+        }
+        prompts = buildEvaluatePrompt({ sentences, candidates, limits, language, mixMode });
+      } else {
+        res.status(400).json({ error: 'Unknown stage.' });
+        return;
+      }
+
+      const result = await runMultiProviderJson({
+        provider,
+        ollamaModel: typeof body.ollamaModel === 'string' ? body.ollamaModel : undefined,
+        ollamaBaseUrl: typeof body.ollamaBaseUrl === 'string' ? body.ollamaBaseUrl : undefined,
+        ...prompts,
+      });
+      res.json({ providerUsed: result.providerUsed, modelUsed: result.modelUsed, json: result.json });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Viral transcript selection failed';
+      console.error('[/api/viral-transcript] Error:', message);
       res.status(500).json({ error: message });
     }
   });
@@ -4660,10 +4743,25 @@ Return strictly valid JSON:
   app.listen(PORT, HOST, () => {
     const shownHost = HOST_IS_LOOPBACK ? 'localhost' : HOST;
     console.log(`ClipCut studio server listening on http://${shownHost}:${PORT}`);
+    if (!authConfig.enabled) {
+      console.warn('[auth] Login is turned off (AUTH_DISABLED=true); only use this on your own computer.');
+    } else {
+      console.log(`[auth] User database: ${authConfig.dbPath}`);
+      if (auth.registrationState().firstUser) {
+        console.warn(
+          '[auth] No account exists yet. The first person to sign up becomes admin.' +
+            (authConfig.setupToken
+              ? ' Signing up needs AUTH_SETUP_TOKEN.'
+              : HOST_IS_LOOPBACK
+                ? ''
+                : ' Set AUTH_SETUP_TOKEN so only you can create that first account.')
+        );
+      }
+    }
     if (!HOST_IS_LOOPBACK) {
       console.warn(
-        `[security] Server is reachable from the network (HOST=${HOST}). The studio API has no user login yet: ` +
-          'put it behind an authenticating proxy or VPN.' +
+        `[security] Server is reachable from the network (HOST=${HOST}). Serve it over HTTPS (reverse proxy with TLS)` +
+          ' so login cookies are not sent in clear text.' +
           (process.env.MCP_AUTH_TOKEN?.trim()
             ? ''
             : ' MCP command endpoints stay disabled until MCP_AUTH_TOKEN is set.')
