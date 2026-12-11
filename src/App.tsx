@@ -260,6 +260,7 @@ import { t } from './i18n/translations';
 import { createEmptyProject, normalizeLoadedProject } from './app/projectFactory';
 import { formatKeyEventCombo } from './app/keyboard';
 import { playheadStore } from './app/playheadStore';
+import { applyJumpCut } from './engine/jumpCut';
 import {
   fetchGpuStatus,
   gpuCan,
@@ -288,6 +289,9 @@ import {
 } from './engine/mediaVault';
 
 // Helpers for AI-driven text / solid layer actions
+/** How often the playback loop pushes the playhead into React state while playing. */
+const PLAYBACK_UI_SYNC_MS = 250;
+
 const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -300, center: 0, bottom: 300 };
 
 /** Matches diarized voices to on-screen people by lip movement and writes the links both ways. */
@@ -532,6 +536,16 @@ export default function App() {
   const micChunksRef = useRef<BlobPart[]>([]);
   const micStartPlayheadRef = useRef(0);
   const currentTimeRef = useRef(0);
+  const isPlayingRef = useRef(false);
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+  // While paused, React state is the source of truth for the playhead (seeks,
+  // project loads); keep the store in step so needle and timecodes agree. While
+  // playing, the playback loop writes the store first and state lags behind.
+  useEffect(() => {
+    if (!isPlaying) playheadStore.setTime(currentTime);
+  }, [currentTime, isPlaying]);
   const projectRef = useRef(project);
   projectRef.current = project;
   const settingsRef = useRef(settings);
@@ -991,6 +1005,10 @@ export default function App() {
   useEffect(() => {
     const intervalSec = Math.max(20, settings.autosaveSeconds || 30);
     const id = setInterval(() => {
+      // Saving serializes the whole project on the main thread; doing it mid
+      // playback caused a hitch every autosave. Playback does not change the
+      // project, so the next tick after pausing saves instead.
+      if (isPlayingRef.current) return;
       const proj = projectRef.current;
       const hasContent = proj.clips.length > 0 || proj.captions.length > 0;
       if (hasContent) {
@@ -2526,87 +2544,39 @@ export default function App() {
 
   // Harfiyen & Editroom True Jump Cut Silences (removes gaps > 0.45s from clips & captions together)
   const handleJumpCutSilences = useCallback(() => {
-    const words = [...projectRef.current.captions].sort((a, b) => a.startTime - b.startTime);
-    if (words.length < 2) {
+    const current = projectRef.current;
+    if (current.captions.filter((w) => !w.cut).length < 2) {
       showToast(
         lang === 'tr'
-          ? 'Jump Cut için önce deşifre oluşturun veya altyazı ekleyin.'
-          : 'Generate captions first to jump-cut silence gaps.'
+          ? 'Sessizlikleri kesmek için önce deşifre oluşturun veya altyazı ekleyin; kesimler konuşulan kelimelerin zamanına göre yapılır.'
+          : 'Generate captions first: silences are cut at the gaps between spoken words.'
       );
       return;
     }
-
-    // Build speech keep-intervals merging words closer than 0.45s
-    const keepRanges: Array<{ start: number; end: number }> = [];
-    for (const w of words) {
-      const s = Math.max(0, w.startTime - 0.08);
-      const e = w.endTime + 0.08;
-      if (keepRanges.length === 0 || s - keepRanges[keepRanges.length - 1].end > 0.42) {
-        keepRanges.push({ start: s, end: e });
-      } else {
-        keepRanges[keepRanges.length - 1].end = Math.max(keepRanges[keepRanges.length - 1].end, e);
-      }
-    }
-
-    // Build compacted timeline mapping
-    const mappedRanges: Array<{ origStart: number; origEnd: number; newStart: number }> = [];
-    let cursor = 0;
-    for (const r of keepRanges) {
-      mappedRanges.push({ origStart: r.start, origEnd: r.end, newStart: cursor });
-      cursor += r.end - r.start;
-    }
-
-    const removedTotal = Math.max(0, totalDuration - cursor);
-    if (removedTotal < 0.25) {
+    const result = applyJumpCut(current);
+    if (!result || result.slicedClipCount === 0) {
       showToast(
         lang === 'tr'
-          ? 'Atılacak belirgin sessizlik aralığı (>0.45s) bulunmadı.'
-          : 'No significant silence gaps (>0.45s) detected.'
+          ? 'Kesilecek video klip bulunamadı (kilitli kanallar atlanır).'
+          : 'No video clip to cut (locked tracks are skipped).'
       );
       return;
     }
-
-    commitProject((prev) => {
-      const nextClips: TimelineClip[] = [];
-      for (const clip of prev.clips) {
-        const clipEnd = clip.startTime + clip.duration;
-        for (const r of mappedRanges) {
-          const ovStart = Math.max(clip.startTime, r.origStart);
-          const ovEnd = Math.min(clipEnd, r.origEnd);
-          if (ovEnd - ovStart > 0.08) {
-            const deltaFromClipStart = ovStart - clip.startTime;
-            const newStart = r.newStart + (ovStart - r.origStart);
-            nextClips.push({
-              ...clip,
-              id: `clip_jc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              startTime: Number(newStart.toFixed(3)),
-              duration: Number((ovEnd - ovStart).toFixed(3)),
-              sourceOffset: Number((clip.sourceOffset + deltaFromClipStart * clip.speed).toFixed(3)),
-            });
-          }
-        }
-      }
-
-      const nextCaptions = prev.captions.map((w) => {
-        const r = mappedRanges.find((m) => w.startTime >= m.origStart - 0.1 && w.startTime <= m.origEnd + 0.1);
-        if (!r) return w;
-        const shift = r.newStart - r.origStart;
-        return {
-          ...w,
-          startTime: Number(Math.max(0, w.startTime + shift).toFixed(2)),
-          endTime: Number(Math.max(0.1, w.endTime + shift).toFixed(2)),
-        };
-      });
-
-      return { ...prev, clips: nextClips, captions: nextCaptions };
-    });
-
+    if (result.removedSeconds < 0.25) {
+      showToast(
+        lang === 'tr'
+          ? 'Atılacak belirgin sessizlik (0,4 sn üzeri) bulunmadı.'
+          : 'No significant silence gaps (>0.4s) detected.'
+      );
+      return;
+    }
+    commitProject((prev) => (prev === current ? result.project : (applyJumpCut(prev)?.project ?? prev)));
     showToast(
       lang === 'tr'
-        ? `Jump Cut uygulandı — ${removedTotal.toFixed(1)}s sessizlik kesildi.`
-        : `Jump Cut applied — removed ${removedTotal.toFixed(1)}s of silence.`
+        ? `Sessizlikler kesildi: ${result.removedSeconds.toFixed(1)} sn çıkarıldı, ${result.keptRanges.length} konuşma parçası timeline'da arka arkaya dizildi.`
+        : `Silences cut: removed ${result.removedSeconds.toFixed(1)}s, ${result.keptRanges.length} speech pieces closed up on the timeline.`
     );
-  }, [commitProject, lang, showToast, totalDuration]);
+  }, [commitProject, lang, showToast]);
 
   // Harfiyen Transcript Find & Replace
   const handleFindReplaceCaptions = useCallback(
@@ -2864,6 +2834,7 @@ export default function App() {
   const handleSeek = useCallback((timeSec: number) => {
     const clamped = Math.max(0, timeSec);
     currentTimeRef.current = clamped;
+    playheadStore.setTime(clamped);
     setCurrentTime(clamped);
     setSeekRevision((n) => n + 1);
 
@@ -3100,12 +3071,16 @@ export default function App() {
         currentTimeRef.current = nextTime;
         playheadStore.setTime(nextTime);
 
-        // Throttle heavy root React re-renders to ~11 Hz (canvas still renders smoothly at 60 FPS!)
+        // Root React re-renders are throttled to ~4 Hz while playing: every one
+        // re-renders the whole studio (timeline, transcript, inspector) on the
+        // main thread that also feeds the video decoder, which showed up as
+        // stutter. The timeline needle and timecodes follow playheadStore at
+        // full frame rate instead, and the canvas paints every frame below.
         if (reachedBoundary) {
           shouldSyncUi = true;
           setCurrentTime(nextTime);
           setIsPlaying(false);
-        } else if (now - lastUiSyncTs >= 90) {
+        } else if (now - lastUiSyncTs >= PLAYBACK_UI_SYNC_MS) {
           lastUiSyncTs = now;
           shouldSyncUi = true;
           setCurrentTime(nextTime);
@@ -4960,6 +4935,9 @@ export default function App() {
   // Sync & Poll ClipCut AI MCP Bridge every 2.5s (with rich live state + execution acknowledgments)
   useEffect(() => {
     const timer = setInterval(async () => {
+      // Skip while playing: the sync serializes every clip and an MCP action
+      // applied mid-playback would re-render the studio under the video.
+      if (isPlayingRef.current) return;
       try {
         const proj = projectRef.current;
         await fetch('/api/mcp/timeline/sync', {

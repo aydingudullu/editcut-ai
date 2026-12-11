@@ -3070,10 +3070,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   onClick={onJumpCutSilences}
-                  className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-amber-600 dark:text-amber-400 rounded transition-colors whitespace-nowrap"
+                  title={
+                    lang === 'tr'
+                      ? 'Konuşma olmayan bölümleri videodan keser ve kalan parçaları timeline\'da arka arkaya dizer'
+                      : 'Cuts silent parts out of the video and closes the gaps on the timeline'
+                  }
+                  className="flex min-w-0 items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium leading-tight text-center bg-cc-subtle hover:bg-cc-hover border border-cc-border text-amber-600 dark:text-amber-400 rounded transition-colors"
                 >
                   <Scissors className="w-3 h-3 shrink-0" />
-                  {t(lang, 'jumpCutSilences')}
+                  <span className="min-w-0 break-words">{t(lang, 'jumpCutSilences')}</span>
                 </button>
                 <button
                   type="button"
@@ -3083,10 +3088,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       ? 'Ses dalga formundaki yüksek sesli bölümleri zaman çizelgesinde düzenlenebilir blok olarak işaretler'
                       : 'Marks loud audio intervals as editable blocks on the timeline'
                   }
-                  className="flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-secondary rounded transition-colors whitespace-nowrap"
+                  className="flex min-w-0 items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] font-medium leading-tight text-center bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-secondary rounded transition-colors"
                 >
                   <AudioWaveform className="w-3 h-3 shrink-0" />
-                  {lang === 'tr' ? 'Ses Aralıklarını İşaretle' : 'Mark Speech Spans'}
+                  <span className="min-w-0 break-words">
+                    {lang === 'tr' ? 'Ses Aralıklarını İşaretle' : 'Mark Speech Spans'}
+                  </span>
                 </button>
               </div>
 
