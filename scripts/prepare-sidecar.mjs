@@ -1,7 +1,7 @@
 // Prepares everything the Tauri desktop app needs to run the Express API
 // as a sidecar process:
 //
-//   src-tauri/binaries/editroom-node-<triple>[.exe]  the Node runtime (externalBin)
+//   src-tauri/binaries/clipcut-node-<triple>[.exe]   the Node runtime (externalBin)
 //   src-tauri/sidecar/server.mjs                   self-contained server bundle
 //   src-tauri/sidecar/dist/                        built client served by it
 //
@@ -48,7 +48,7 @@ const triple =
   execFileSync('rustc', ['--print', 'host-tuple'], { encoding: 'utf8' }).trim();
 const ext = triple.includes('windows') ? '.exe' : '';
 const binDir = path.join(tauriDir, 'binaries');
-const nodeDst = path.join(binDir, `editroom-node-${triple}${ext}`);
+const nodeDst = path.join(binDir, `clipcut-node-${triple}${ext}`);
 fs.mkdirSync(binDir, { recursive: true });
 fs.copyFileSync(process.execPath, nodeDst);
 fs.chmodSync(nodeDst, 0o755);

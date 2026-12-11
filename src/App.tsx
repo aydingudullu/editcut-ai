@@ -377,7 +377,8 @@ export default function App() {
   const [playbackRate, setPlaybackRate] = useState(1);
   const [masterVolume, setMasterVolume] = useState<number>(() => {
     try {
-      const saved = localStorage.getItem('editroom_master_vol');
+      const saved =
+        localStorage.getItem('clipcut_master_vol') ?? localStorage.getItem('editroom_master_vol');
       const v = saved != null ? parseFloat(saved) : 1;
       return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
     } catch {
@@ -513,7 +514,7 @@ export default function App() {
   const overflowMenuRef = useRef<HTMLDivElement>(null);
   const stageRatioMenuRef = useRef<HTMLDivElement>(null);
   const headerFileInputRef = useRef<HTMLInputElement>(null);
-  const harfiyenImportRef = useRef<HTMLInputElement>(null);
+  const clipcutImportRef = useRef<HTMLInputElement>(null);
   const srtStageInputRef = useRef<HTMLInputElement>(null);
 
   const [isMagicApplying, setIsMagicApplying] = useState(false);
@@ -696,7 +697,7 @@ export default function App() {
     const clamped = Math.max(0, Math.min(1, Number(vol.toFixed(2))));
     setMasterVolume(clamped);
     try {
-      localStorage.setItem('editroom_master_vol', String(clamped));
+      localStorage.setItem('clipcut_master_vol', String(clamped));
     } catch {
       // ignore storage quota errors
     }
@@ -1870,7 +1871,7 @@ export default function App() {
     [commitProject, lang, showToast]
   );
 
-  // Editroom Text & Solid Color Layer Generators
+  // ClipCut Text & Solid Color Layer Generators
   const handleAddTextLayer = useCallback(
     (customText?: string, atTimeSec?: number) => {
       commitProject((prev) => {
@@ -2457,7 +2458,7 @@ export default function App() {
     [commitProject, lang, selectedClipId, showToast]
   );
 
-  // Editroom Beat Detection & "Cut to the Beat"
+  // ClipCut Beat Detection & "Cut to the Beat"
   const handleCutToBeat = useCallback(async () => {
     const audioClip =
       projectRef.current.clips.find((c) => c.type === 'audio' && assetsMap.get(c.assetId)?.file) ??
@@ -2520,7 +2521,7 @@ export default function App() {
     }
   }, [assetsMap, commitProject, lang, showToast]);
 
-  // Editroom Auto-Level Balancing across all audio/video clips
+  // ClipCut Auto-Level Balancing across all audio/video clips
   const handleAutoBalanceAudio = useCallback(async () => {
     const targetDb = projectRef.current.targetLufs;
     const gainMap = new Map<string, number>();
@@ -2551,7 +2552,7 @@ export default function App() {
     );
   }, [assetsMap, commitProject, lang, showToast]);
 
-  // Harfiyen & Editroom True Jump Cut Silences (removes gaps > 0.45s from clips & captions together)
+  // ClipCut True Jump Cut Silences (removes gaps > 0.45s from clips & captions together)
   const handleJumpCutSilences = useCallback(() => {
     const current = projectRef.current;
     if (current.captions.filter((w) => !w.cut).length < 2) {
@@ -8210,7 +8211,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     );
   }, [assetsMap, lang, showToast]);
 
-  const handleExportHarfiyenFile = useCallback(async () => {
+  const handleExportClipCutFile = useCallback(async () => {
     await saveBlobToDisk(
       new Blob([JSON.stringify(projectRef.current, null, 2)], { type: 'application/json' }),
       `${projectRef.current.name.replace(/\s+/g, '_')}.clipcut`,
@@ -8219,7 +8220,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     showToast(lang === 'tr' ? '.clipcut proje dosyası kaydedildi.' : 'Saved .clipcut project file.');
   }, [lang, showToast]);
 
-  const handleImportHarfiyenFile = useCallback(
+  const handleImportClipCutFile = useCallback(
     async (file: File) => {
       try {
         const text = await file.text();
@@ -9384,14 +9385,14 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         }}
       />
       <input
-        ref={harfiyenImportRef}
+        ref={clipcutImportRef}
         type="file"
-        accept=".clipcut,.harfiyen,.json"
+        accept=".clipcut,.json"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) {
-            void handleImportHarfiyenFile(f);
+            void handleImportClipCutFile(f);
             e.target.value = '';
           }
         }}
@@ -9448,11 +9449,11 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               <ProjectsMenu
                 commitProject={commitProject}
                 handleCloseAndClearProject={handleCloseAndClearProject}
-                handleExportHarfiyenFile={handleExportHarfiyenFile}
+                handleExportClipCutFile={handleExportClipCutFile}
                 handleMountFolder={handleMountFolder}
                 handleSaveProjectLocal={handleSaveProjectLocal}
                 handleUpdateSettings={handleUpdateSettings}
-                harfiyenImportRef={harfiyenImportRef}
+                clipcutImportRef={clipcutImportRef}
                 lang={lang}
                 projectRef={projectRef}
                 savedProjects={savedProjects}
@@ -10111,9 +10112,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               const files = Array.from(e.dataTransfer.files);
               if (files.length === 0) return;
               const srtFile = files.find((f) => /\.(srt|vtt)$/i.test(f.name));
-              const harfFile = files.find((f) => /\.(clipcut|harfiyen|json)$/i.test(f.name));
-              const mediaFiles = files.filter((f) => !/\.(srt|vtt|clipcut|harfiyen|json)$/i.test(f.name));
-              if (harfFile) void handleImportHarfiyenFile(harfFile);
+              const projectFile = files.find((f) => /\.(clipcut|json)$/i.test(f.name));
+              const mediaFiles = files.filter((f) => !/\.(srt|vtt|clipcut|json)$/i.test(f.name));
+              if (projectFile) void handleImportClipCutFile(projectFile);
               if (srtFile) void handleImportSrtVtt(srtFile);
               if (mediaFiles.length > 0) void handleImportFiles(mediaFiles);
             }}
@@ -11505,7 +11506,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onExportProjectJson={async () => {
             await saveBlobToDisk(
               new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' }),
-              `${project.name.replace(/\s+/g, '_')}.editroom.json`,
+              `${project.name.replace(/\s+/g, '_')}.clipcut.json`,
               'application/json'
             );
             showToast(lang === 'tr' ? 'Proje paketi indirildi.' : 'Project bundle exported.');

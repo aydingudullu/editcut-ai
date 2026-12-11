@@ -39,7 +39,7 @@ export interface SpeakerProfile {
   name: string;
   color: string;
   dubProvider?:
-    | 'harfiyen_local'
+    | 'clipcut_local'
     | 'edge'
     | 'gemini'
     | 'voxcpm2'
@@ -52,6 +52,8 @@ export interface SpeakerProfile {
     | 'inworld'
     | 'speechify';
   dubVoiceId?: string;
+  /** Display name of dubVoiceId (e.g. a cloned voice), so the card reads well before voices load. */
+  dubVoiceName?: string;
   dubEmotion?: string;
   dubTone?: 'deep' | 'normal' | 'bright';
   cloneRefAudioBase64?: string;

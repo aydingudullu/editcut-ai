@@ -223,7 +223,7 @@ export const MagicModal: React.FC<MagicModalProps> = ({
             </div>
           )}
 
-          {/* Editroom MCP & bashcut Bridge */}
+          {/* ClipCut MCP & bashcut Bridge */}
           <div className="pt-4 border-t border-cc-border space-y-2">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-xs font-medium text-cc-secondary">
@@ -793,10 +793,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
           <label className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-cc-surface hover:bg-cc-subtle border border-dashed border-cc-strong rounded-md text-cc-muted hover:text-cc-text transition-colors cursor-pointer">
             <FolderOpen className="w-3.5 h-3.5" />
-            {lang === 'tr' ? 'Kayıtlı Proje İçe Aktar (.editroom.json)' : 'Import Project Bundle (.editroom.json)'}
+            {lang === 'tr' ? 'Kayıtlı Proje İçe Aktar (.clipcut.json)' : 'Import Project Bundle (.clipcut.json)'}
             <input
               type="file"
-              accept=".json"
+              accept=".json,.clipcut"
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];

@@ -121,9 +121,13 @@ import {
   isGenericVoiceProvider,
   modelOptionsFor,
   providerDisplayName,
+  findLoadedVoice,
+  groupVoicesForPicker,
+  resolveDubSegmentConfig,
+  resolvedToSynthesisOptions,
 } from '../engine/dubbingCatalog';
 import { loadTranscriptDubbingEngine } from '../engine/lazyEngines';
-import { listTtsVoices, mergeProviderStatus, refreshTtsCatalog } from '../engine/ttsStudioApi';
+import { cloneTtsVoice, listTtsVoices, mergeProviderStatus, refreshTtsCatalog } from '../engine/ttsStudioApi';
 import { ElevenLabsVoiceLab } from './dubbing/ElevenLabsVoiceLab';
 
 export type InspectorTab =
@@ -455,7 +459,7 @@ const VOICES: Array<{ id: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'; tr: 
 
 const DUB_PROVIDER_TABS: Array<{ id: DubProviderId; labelTr: string; labelEn: string }> = [
   { id: 'edge', labelTr: 'Edge TR (Ücretsiz)', labelEn: 'Edge Neural (Free)' },
-  { id: 'harfiyen_local', labelTr: 'Türkçe Yerel (EMA)', labelEn: 'Turkish Local (EMA)' },
+  { id: 'clipcut_local', labelTr: 'Türkçe Yerel (EMA)', labelEn: 'Turkish Local (EMA)' },
   { id: 'gemini', labelTr: 'Gemini TTS', labelEn: 'Gemini TTS' },
   { id: 'voxcpm2', labelTr: 'VoxCPM2 (Klon)', labelEn: 'VoxCPM2 (Clone)' },
   { id: 'openai', labelTr: 'OpenAI TTS', labelEn: 'OpenAI TTS' },
@@ -691,7 +695,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [refreshedCatalog, setRefreshedCatalog] = useState<DubProviderStatusInfo[] | null>(null);
   const [catalogRefreshing, setCatalogRefreshing] = useState(false);
   const [cloudVoices, setCloudVoices] = useState<Partial<Record<DubProviderId, DubVoiceInfo[]>>>({});
-  const [cloudVoicesLoading, setCloudVoicesLoading] = useState(false);
+  const [voiceListLoading, setVoiceListLoading] = useState<Partial<Record<DubProviderId, boolean>>>({});
+  const cloudVoicesLoading = Boolean(voiceListLoading[dubProvider]);
+  const voiceListAttemptedRef = useRef<Set<DubProviderId>>(new Set());
+  const [previewingSpeakerId, setPreviewingSpeakerId] = useState<string | null>(null);
+  // Cloning a speaker's reference sample into the ElevenLabs account.
+  const [cloudCloneSpeakerId, setCloudCloneSpeakerId] = useState<string | null>(null);
+  const [cloudCloneConsent, setCloudCloneConsent] = useState(false);
+  const [cloudCloningBusy, setCloudCloningBusy] = useState(false);
+  const [cloudCloneError, setCloudCloneError] = useState<string | null>(null);
+  const [speakerPreviewError, setSpeakerPreviewError] = useState<string | null>(null);
+  const speakerPreviewRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
   const [cloudVoiceError, setCloudVoiceError] = useState<string | null>(null);
   const [cloudVoiceId, setCloudVoiceId] = useState<string>('');
   const [dubLanguage, setDubLanguage] = useState<string>('');
@@ -842,19 +856,152 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     }
   };
 
-  const handleLoadCloudVoices = async (provider: DubProviderId = dubProvider, refresh = false) => {
-    setCloudVoicesLoading(true);
-    setCloudVoiceError(null);
+  /**
+   * Loads a provider's account voices (premade, cloned, designed, library).
+   * Lists are not filtered by language: the language only affects synthesis.
+   * A silent load (automatic) keeps its error out of the panel.
+   */
+  const handleLoadCloudVoices = async (
+    provider: DubProviderId = dubProvider,
+    refresh = false,
+    silent = false
+  ) => {
+    voiceListAttemptedRef.current.add(provider);
+    setVoiceListLoading((prev) => ({ ...prev, [provider]: true }));
+    if (!silent) setCloudVoiceError(null);
     try {
-      const voices = await listTtsVoices(provider, { language: dubLanguage || undefined, refresh });
+      const voices = await listTtsVoices(provider, { refresh });
       setCloudVoices((prev) => ({ ...prev, [provider]: voices }));
-      if (voices.length === 0) {
-        setCloudVoiceError(lang === 'tr' ? 'Bu filtreyle ses bulunamadı.' : 'No voices found for this filter.');
+      if (voices.length === 0 && !silent) {
+        setCloudVoiceError(lang === 'tr' ? 'Bu hesapta ses bulunamadı.' : 'No voices found in this account.');
       }
     } catch (err) {
-      setCloudVoiceError(err instanceof Error ? err.message : 'Sesler alınamadı.');
+      if (!silent) setCloudVoiceError(err instanceof Error ? err.message : 'Sesler alınamadı.');
     } finally {
-      setCloudVoicesLoading(false);
+      setVoiceListLoading((prev) => ({ ...prev, [provider]: false }));
+    }
+  };
+
+  /** Providers whose account voices can be listed with the key on the server. */
+  const listableVoiceProviders = useMemo(
+    () =>
+      providerStatuses
+        .filter(
+          (p) =>
+            p.configured &&
+            p.id !== 'gemini' &&
+            CLOUD_VOICE_PROVIDERS.includes(p.id) &&
+            p.capabilities?.voiceList !== false
+        )
+        .map((p) => p.id),
+    [providerStatuses]
+  );
+
+  // Load each configured provider's voices once, so speakers can pick any
+  // ElevenLabs voice or clone without pressing a button first.
+  useEffect(() => {
+    for (const provider of listableVoiceProviders) {
+      if (voiceListAttemptedRef.current.has(provider)) continue;
+      void handleLoadCloudVoices(provider, false, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listableVoiceProviders]);
+
+  const handleReloadAllVoiceLists = () => {
+    for (const provider of listableVoiceProviders) void handleLoadCloudVoices(provider, true, true);
+  };
+
+  const voicePickerGroups = useMemo(() => groupVoicesForPicker(cloudVoices, lang), [cloudVoices, lang]);
+  const anyVoiceListLoading = Object.values(voiceListLoading).some(Boolean);
+
+  const stopSpeakerPreview = () => {
+    const cur = speakerPreviewRef.current;
+    if (cur) {
+      cur.audio.pause();
+      if (cur.url.startsWith('blob:')) URL.revokeObjectURL(cur.url);
+    }
+    speakerPreviewRef.current = null;
+    setPreviewingSpeakerId(null);
+  };
+
+  useEffect(() => () => stopSpeakerPreview(), []);
+
+  const elevenCloneReady = Boolean(
+    providerStatuses.find((p) => p.id === 'elevenlabs' && p.configured && p.capabilities?.voiceClone !== false)
+  );
+
+  /** Clones the speaker's reference sample into ElevenLabs and assigns the new voice to them. */
+  const handleCloneSpeakerToEleven = async (spk: SpeakerProfile) => {
+    if (!onUpdateSpeaker || !spk.cloneRefAudioBase64 || !cloudCloneConsent) return;
+    setCloudCloningBusy(true);
+    setCloudCloneError(null);
+    try {
+      const dataUrl = spk.cloneRefAudioBase64;
+      const mimeType = /^data:([^;,]+)/.exec(dataUrl)?.[1] || 'audio/wav';
+      const dataBase64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : dataUrl;
+      const name = `${spk.name} · ClipCut`.slice(0, 60);
+      const voice = await cloneTtsVoice({
+        provider: 'elevenlabs',
+        name,
+        description: lang === 'tr' ? 'ClipCut konuşmacı klonu' : 'ClipCut speaker clone',
+        files: [{ name: spk.cloneRefAudioName || `${spk.id}.wav`, mimeType, dataBase64 }],
+        removeBackgroundNoise: true,
+        consent: true,
+      });
+      onUpdateSpeaker(spk.id, { dubProvider: 'elevenlabs', dubVoiceId: voice.voiceId, dubVoiceName: voice.name });
+      setCloudVoices((prev) => ({
+        ...prev,
+        elevenlabs: [
+          { id: voice.voiceId, name: voice.name, isCustom: true, category: 'cloned' },
+          ...(prev.elevenlabs ?? []).filter((v) => v.id !== voice.voiceId),
+        ],
+      }));
+      setCloudCloneSpeakerId(null);
+      setCloudCloneConsent(false);
+    } catch (err) {
+      setCloudCloneError(err instanceof Error ? err.message : lang === 'tr' ? 'Ses klonlanamadı.' : 'Clone failed.');
+    } finally {
+      setCloudCloningBusy(false);
+    }
+  };
+
+  /** Speaks a line of this speaker's own text in the voice assigned to them. */
+  const handlePreviewSpeakerVoice = async (spk: SpeakerProfile) => {
+    const wasThis = previewingSpeakerId === spk.id;
+    stopSpeakerPreview();
+    if (wasThis) return;
+    setSpeakerPreviewError(null);
+    setPreviewingSpeakerId(spk.id);
+    try {
+      const own = dubSegments.find((seg) => seg.speakerId === spk.id)?.text?.trim();
+      const text =
+        (own && own.slice(0, 120)) ||
+        (lang === 'tr' ? `Merhaba, ben ${spk.name}. Bu ses bana atandı.` : `Hi, I'm ${spk.name}. This voice is mine.`);
+      const defaults = buildCurrentDubOptions();
+      const resolved = resolveDubSegmentConfig({
+        segment: { index: 0, startTime: 0, endTime: 2, text, speakerId: spk.id },
+        speaker: spk,
+        autoMultiSpeaker: false,
+        defaults,
+        pools: { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() },
+      });
+      const result = await (await loadTranscriptDubbingEngine()).synthesizeDubSegment({
+        text,
+        mode: 'single',
+        options: resolvedToSynthesisOptions(defaults, resolved),
+      });
+      const url = URL.createObjectURL(result.blob);
+      const audio = new Audio(url);
+      speakerPreviewRef.current = { audio, url };
+      audio.onended = () => {
+        if (speakerPreviewRef.current?.audio === audio) stopSpeakerPreview();
+      };
+      await audio.play();
+    } catch (err) {
+      stopSpeakerPreview();
+      setSpeakerPreviewError(
+        err instanceof Error ? err.message : lang === 'tr' ? 'Ses önizlenemedi.' : 'Preview failed.'
+      );
     }
   };
 
@@ -882,22 +1029,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   };
 
 
-  /** Voices loaded from provider accounts, for the speaker and segment selects. */
+  /** Voices loaded from provider accounts (clones first), for the speaker and segment selects. */
   const renderLoadedVoiceGroups = (compact: boolean) =>
-    (Object.entries(cloudVoices) as Array<[DubProviderId, DubVoiceInfo[] | undefined]>)
-      .filter(([p, list]) => p !== 'gemini' && list && list.length > 0)
-      .map(([p, list]) => (
-        <optgroup key={`lv_${p}`} label={`${providerDisplayName(p)} · ${lang === 'tr' ? 'hesap' : 'account'}`}>
-          {(list ?? []).map((v) => (
-            <option key={`${p}:${v.id}`} value={`${p}:${v.id}`}>
-              {compact ? v.name : `${providerDisplayName(p)} · ${v.isCustom ? '★ ' : ''}${v.name}`}
-            </option>
-          ))}
-        </optgroup>
-      ));
+    voicePickerGroups.map((g) => (
+      <optgroup key={`lv_${g.key}`} label={g.label}>
+        {g.voices.map((v) => (
+          <option key={`${g.provider}:${v.id}`} value={`${g.provider}:${v.id}`}>
+            {compact
+              ? v.name
+              : `${providerDisplayName(g.provider)} · ${v.isCustom ? '★ ' : ''}${v.name}${v.gender ? ` · ${v.gender}` : ''}${v.language ? ` · ${v.language}` : ''}`}
+          </option>
+        ))}
+      </optgroup>
+    ));
 
   /** Keeps a select showing a saved voice that no list above contains (e.g. an ID typed earlier). */
-  const renderUnlistedVoiceOption = (key: string) => {
+  const renderUnlistedVoiceOption = (key: string, savedName?: string) => {
     if (key === 'auto' || key === 'default' || key === 'voxcpm2:clone') return null;
     const idx = key.indexOf(':');
     if (idx < 0) return null;
@@ -905,7 +1052,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     const vid = key.slice(idx + 1);
     const listed =
       (prov === 'edge' && EDGE_VOICE_PRESETS.some((v) => v.id === vid)) ||
-      (prov === 'harfiyen_local' && (vid === 'ema-lightning-tr' || vid === 'supertonic-onnx')) ||
+      (prov === 'clipcut_local' && (vid === 'ema-lightning-tr' || vid === 'supertonic-onnx')) ||
       (prov === 'gemini' && VOICES.some((v) => v.id === vid)) ||
       (prov === 'openai' && OPENAI_VOICE_PRESETS.some((v) => v.id === vid)) ||
       (prov === 'elevenlabs' && ELEVENLABS_VOICE_PRESETS.some((v) => v.id === vid)) ||
@@ -913,7 +1060,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     if (listed) return null;
     return (
       <option value={key}>
-        {providerDisplayName(prov)} · {vid || (lang === 'tr' ? 'varsayılan' : 'default')}
+        {providerDisplayName(prov)} · {savedName || vid || (lang === 'tr' ? 'varsayılan' : 'default')}
       </option>
     );
   };
@@ -929,16 +1076,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const handleAssignSpeakerVoice = (speakerId: string, compositeVal: string) => {
     if (!onUpdateSpeaker) return;
     if (compositeVal === 'auto') {
-      onUpdateSpeaker(speakerId, { dubProvider: undefined, dubVoiceId: undefined });
+      onUpdateSpeaker(speakerId, { dubProvider: undefined, dubVoiceId: undefined, dubVoiceName: undefined });
       return;
     }
     const idx = compositeVal.indexOf(':');
     if (idx < 0) return;
     const prov = compositeVal.slice(0, idx) as SpeakerProfile['dubProvider'];
     const vid = compositeVal.slice(idx + 1);
+    const loaded = findLoadedVoice(cloudVoices, prov, vid);
     onUpdateSpeaker(speakerId, {
       dubProvider: prov,
       dubVoiceId: vid === 'clone' ? undefined : vid,
+      dubVoiceName: loaded?.name,
     });
   };
 
@@ -1006,10 +1155,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
         {onUpdateSpeaker && (
           <div className="space-y-1">
+            <div className="flex items-center gap-1">
             <select
               value={getSpeakerVoiceKey(spk)}
               onChange={(e) => handleAssignSpeakerVoice(spk.id, e.target.value)}
-              className="w-full bg-cc-canvas border border-[#282830] rounded px-1.5 py-1 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
+              aria-label={lang === 'tr' ? `${spk.name} için ses` : `Voice for ${spk.name}`}
+              className="flex-1 min-w-0 bg-cc-canvas border border-[#282830] rounded px-1.5 py-1 text-[10px] text-cc-secondary focus:outline-none focus:border-[#E5A93C]"
             >
               <option value="auto">
                 {lang === 'tr' ? 'Ses: Otomatik (Seçili Motor)' : 'Voice: Auto (Selected Engine)'}
@@ -1027,10 +1178,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ))}
               </optgroup>
               <optgroup label={lang === 'tr' ? 'Türkçe Yerel ONNX (Tarayıcı)' : 'Turkish Local ONNX'}>
-                <option value="harfiyen_local:ema-lightning-tr">
+                <option value="clipcut_local:ema-lightning-tr">
                   {lang === 'tr' ? 'EMA Lightning 48kHz · Türkçe Yerel' : 'EMA Lightning 48kHz · TR Local'}
                 </option>
-                <option value="harfiyen_local:supertonic-onnx">
+                <option value="clipcut_local:supertonic-onnx">
                   Supertonic ONNX · Multilingual
                 </option>
               </optgroup>
@@ -1056,8 +1207,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ))}
               </optgroup>
               {renderLoadedVoiceGroups(false)}
-              {renderUnlistedVoiceOption(getSpeakerVoiceKey(spk))}
+              {renderUnlistedVoiceOption(getSpeakerVoiceKey(spk), spk.dubVoiceName)}
             </select>
+            <button
+              type="button"
+              data-testid="speaker-voice-preview"
+              onClick={() => handlePreviewSpeakerVoice(spk)}
+              title={
+                lang === 'tr'
+                  ? 'Bu konuşmacının kendi cümlesini atanan sesle dinle (bulut sağlayıcıda birkaç karakter kredi harcar)'
+                  : "Hear this speaker's own line in the assigned voice (uses a few characters of cloud credit)"
+              }
+              className={`shrink-0 px-1.5 py-1 text-[10px] rounded border ${
+                previewingSpeakerId === spk.id
+                  ? 'border-[#E5A93C] text-amber-600 dark:text-amber-400'
+                  : 'border-cc-strong text-cc-secondary hover:text-cc-text'
+              }`}
+            >
+              {previewingSpeakerId === spk.id ? '■' : '▶'}
+            </button>
+            </div>
             <div className="grid grid-cols-2 gap-1">
               <select
                 value={spk.dubEmotion ?? ''}
@@ -1154,6 +1323,73 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </button>
           )}
         </div>
+
+        {spk.cloneRefAudioBase64 && onUpdateSpeaker && elevenCloneReady && (
+          cloudCloneSpeakerId === spk.id ? (
+            <div className="space-y-1 rounded border border-[#E5A93C]/40 p-1.5">
+              <label className="flex items-start gap-1.5 text-[10px] text-cc-secondary leading-snug">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={cloudCloneConsent}
+                  onChange={(e) => setCloudCloneConsent(e.target.checked)}
+                />
+                <span>
+                  {lang === 'tr'
+                    ? `${spk.name} sesinin sahibi benim ya da sahibinden bu sesi klonlamak için açık izin aldım.`
+                    : `I own ${spk.name}'s voice or have the owner's explicit permission to clone it.`}
+                </span>
+              </label>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={!cloudCloneConsent || cloudCloningBusy}
+                  onClick={() => handleCloneSpeakerToEleven(spk)}
+                  className="flex-1 py-1 px-1.5 text-[10px] font-medium rounded bg-[#E5A93C] text-[#09090B] disabled:opacity-40"
+                >
+                  {cloudCloningBusy
+                    ? lang === 'tr'
+                      ? 'Klonlanıyor…'
+                      : 'Cloning…'
+                    : lang === 'tr'
+                      ? 'ElevenLabs klonu oluştur ve ata'
+                      : 'Create ElevenLabs clone and assign'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCloudCloneSpeakerId(null);
+                    setCloudCloneConsent(false);
+                    setCloudCloneError(null);
+                  }}
+                  className="py-1 px-1.5 text-[10px] rounded border border-cc-strong text-cc-secondary"
+                >
+                  {lang === 'tr' ? 'Vazgeç' : 'Cancel'}
+                </button>
+              </div>
+              {cloudCloneError && (
+                <p className="text-[10px] text-red-600 dark:text-red-300">{cloudCloneError}</p>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setCloudCloneSpeakerId(spk.id);
+                setCloudCloneConsent(false);
+                setCloudCloneError(null);
+              }}
+              title={
+                lang === 'tr'
+                  ? 'Bu konuşmacının ses örneğini ElevenLabs hesabına klon olarak ekler; klon listesinde görünür'
+                  : "Adds this speaker's sample to your ElevenLabs account as a clone"
+              }
+              className="w-full py-1 px-1.5 text-[10px] font-medium rounded border border-[#E5A93C]/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10"
+            >
+              {lang === 'tr' ? 'Bu sesi ElevenLabs\'te klonla' : 'Clone this voice in ElevenLabs'}
+            </button>
+          )
+        )}
       </div>
     );
   };
@@ -2691,7 +2927,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   disabled={isTranslating || captionsCount === 0}
                   onClick={onTranslateCaptions}
-                  className="harfiyen-primary-btn flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors whitespace-nowrap"
+                  className="clipcut-primary-btn flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors whitespace-nowrap"
                 >
                   <Languages className="w-3.5 h-3.5 shrink-0" />
                   {isTranslating
@@ -3442,7 +3678,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   const status = providerStatuses.find((s) => s.id === p.id);
                   const active = dubProvider === p.id;
                   const ready =
-                    p.id === 'harfiyen_local' || p.id === 'edge' || p.id === 'voxcpm2'
+                    p.id === 'clipcut_local' || p.id === 'edge' || p.id === 'voxcpm2'
                       ? true
                       : status
                         ? status.configured
@@ -3688,7 +3924,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
 
               {/* Provider-specific settings */}
-              {dubProvider === 'harfiyen_local' && (
+              {dubProvider === 'clipcut_local' && (
                 <div className="space-y-1.5 pt-1 border-t border-cc-border">
                   <p className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-[#2FB37E]/35 rounded px-2 py-1.5 leading-snug">
                     {lang === 'tr'
@@ -4064,7 +4300,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   )}
                   {speakers.length > 0 && (
                     <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-cc-muted">
+                        <span className="min-w-0 truncate">
+                          {listableVoiceProviders.length === 0
+                            ? lang === 'tr'
+                              ? 'Hesap sesleri için sunucuya bir ses sağlayıcı anahtarı ekleyin.'
+                              : 'Add a voice provider key on the server to list account voices.'
+                            : lang === 'tr'
+                              ? `Hesap sesleri: ${voicePickerGroups.reduce((n, g) => n + g.voices.length, 0)} (klonlar dahil)`
+                              : `Account voices: ${voicePickerGroups.reduce((n, g) => n + g.voices.length, 0)} (clones included)`}
+                        </span>
+                        {listableVoiceProviders.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleReloadAllVoiceLists}
+                            disabled={anyVoiceListLoading}
+                            className="shrink-0 text-cc-accent-ink hover:underline disabled:opacity-50"
+                          >
+                            {anyVoiceListLoading
+                              ? lang === 'tr'
+                                ? 'Yükleniyor…'
+                                : 'Loading…'
+                              : lang === 'tr'
+                                ? 'Ses listelerini yenile'
+                                : 'Reload voice lists'}
+                          </button>
+                        )}
+                      </div>
                       {speakers.map((spk) => renderSpeakerVoiceCard(spk))}
+                      {speakerPreviewError && (
+                        <p className="text-[10px] text-red-600 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-400/40 rounded px-2 py-1">
+                          {speakerPreviewError}
+                        </p>
+                      )}
                     </div>
                   )}
                   {speakers.length > 1 && (
@@ -4459,7 +4727,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   disabled={voGenerating}
                   onClick={() => void handleGenerateInlineVoiceover()}
-                  className="harfiyen-primary-btn flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors"
+                  className="clipcut-primary-btn flex-1 flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors"
                 >
                   {voGenerating ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -4957,7 +5225,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {/* ==================== TAB 4: KURGU (RENK/LUT, HIZ, MEDYA) ==================== */}
         {activeTab === 'edit' && (
           <div className="space-y-4">
-            {/* Compact Sub-Pill Selector for Editroom NLE Tools */}
+            {/* Compact Sub-Pill Selector for ClipCut NLE Tools */}
             <div className="grid grid-cols-3 gap-1 bg-cc-surface border border-cc-border rounded p-0.5">
               {(
                 [

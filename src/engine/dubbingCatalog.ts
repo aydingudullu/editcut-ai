@@ -5,7 +5,7 @@ import { CaptionWord, Language, SpeakerProfile } from '../types/studio';
 // synthesis engine up front. transcriptDubbingEngine re-exports everything here.
 
 export type DubProviderId =
-  | 'harfiyen_local'
+  | 'clipcut_local'
   | 'edge'
   | 'gemini'
   | 'voxcpm2'
@@ -122,7 +122,7 @@ export interface DubProviderModelSpec {
 }
 
 export const DUB_PROVIDER_MODELS: Record<DubProviderId, DubProviderModelSpec[]> = {
-  harfiyen_local: [
+  clipcut_local: [
     {
       id: 'ema-lightning-tr',
       labelTr: 'EMA Lightning 48kHz (Türkçe Yerel ONNX · Çevrimdışı)',
@@ -662,7 +662,7 @@ export function resolveDubSegmentConfig(args: {
 
 
 const PROVIDER_DISPLAY_NAMES: Record<DubProviderId, string> = {
-  harfiyen_local: 'Türkçe Yerel',
+  clipcut_local: 'Türkçe Yerel',
   edge: 'Edge',
   gemini: 'Gemini',
   voxcpm2: 'VoxCPM2',
@@ -715,4 +715,79 @@ export function buildCloudTtsFields(options: DubSynthesisOptions): Record<string
     fields.voiceId = options.voiceId.trim();
   }
   return fields;
+}
+
+
+/** Synthesis options for one segment: the panel defaults with the segment's resolved voice on top. */
+export function resolvedToSynthesisOptions(
+  defaults: DubSynthesisOptions,
+  resolved: ResolvedSegmentDubConfig
+): DubSynthesisOptions {
+  return {
+    ...defaults,
+    provider: resolved.provider,
+    model: resolved.model,
+    emotion: resolved.emotion,
+    tone: resolved.tone,
+    customStyle: resolved.customStyle,
+    voiceName: resolved.voiceName,
+    edgeVoiceId: resolved.edgeVoiceId,
+    openaiVoiceId: resolved.openaiVoiceId,
+    elevenVoiceId: resolved.elevenVoiceId,
+    fishReferenceId: resolved.fishReferenceId,
+    voiceId: resolved.voiceId,
+    refAudioBase64: resolved.refAudioBase64,
+  };
+}
+
+export interface VoicePickerGroup {
+  key: string;
+  provider: DubProviderId;
+  label: string;
+  voices: DubVoiceInfo[];
+}
+
+/**
+ * Account voices grouped for a voice menu: each provider's own clones and
+ * designed voices first, then the rest of the account, in a stable order.
+ */
+export function groupVoicesForPicker(
+  voices: Partial<Record<DubProviderId, DubVoiceInfo[]>>,
+  lang: 'tr' | 'en' = 'tr'
+): VoicePickerGroup[] {
+  const groups: VoicePickerGroup[] = [];
+  for (const provider of CLOUD_VOICE_PROVIDERS) {
+    const list = voices[provider];
+    if (!list || list.length === 0 || provider === 'gemini') continue;
+    const name = providerDisplayName(provider);
+    const custom = list.filter((v) => v.isCustom);
+    const rest = list.filter((v) => !v.isCustom);
+    if (custom.length > 0) {
+      groups.push({
+        key: `${provider}_custom`,
+        provider,
+        label: `${name} · ${lang === 'tr' ? 'klonların ve tasarladıkların' : 'your clones and designs'}`,
+        voices: custom,
+      });
+    }
+    if (rest.length > 0) {
+      groups.push({
+        key: `${provider}_account`,
+        provider,
+        label: `${name} · ${lang === 'tr' ? 'hesaptaki sesler' : 'account voices'}`,
+        voices: rest,
+      });
+    }
+  }
+  return groups;
+}
+
+/** Finds a loaded voice by provider and id. */
+export function findLoadedVoice(
+  voices: Partial<Record<DubProviderId, DubVoiceInfo[]>>,
+  provider: DubProviderId | undefined,
+  id: string | undefined
+): DubVoiceInfo | undefined {
+  if (!provider || !id) return undefined;
+  return (voices[provider] ?? []).find((v) => v.id === id);
 }

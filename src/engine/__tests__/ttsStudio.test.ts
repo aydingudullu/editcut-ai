@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { CaptionWord, SpeakerProfile } from '../../types/studio';
 import {
   buildCloudTtsFields,
   defaultModelFor,
+  findLoadedVoice,
+  groupCaptionWordsForDubbing,
+  groupVoicesForPicker,
+  resolvedToSynthesisOptions,
   modelOptionsFor,
   orderGenericVoicePool,
   resolveDubSegmentConfig,
@@ -195,5 +200,82 @@ describe('ttsStudioApi', () => {
     expect(audioExtensionFor('audio/mpeg')).toBe('mp3');
     expect(audioExtensionFor('audio/ogg; codecs=opus')).toBe('ogg');
     expect(audioExtensionFor('audio/wav')).toBe('wav');
+  });
+});
+
+describe('speaker voice mapping', () => {
+  const accountVoices = {
+    elevenlabs: [
+      { id: 'premadeRachel', name: 'Rachel', category: 'premade' },
+      { id: 'cloneAydin01', name: 'Aydın · ClipCut', category: 'cloned', isCustom: true },
+    ],
+    minimax: [{ id: 'mm_male_1', name: 'Male 1' }],
+  };
+
+  it('lists clones first, then each account, for the voice menus', () => {
+    const groups = groupVoicesForPicker(accountVoices, 'tr');
+    expect(groups.map((g) => g.key)).toEqual(['elevenlabs_custom', 'elevenlabs_account', 'minimax_account']);
+    expect(groups[0].voices.map((v) => v.id)).toEqual(['cloneAydin01']);
+    expect(groups[0].label).toContain('klon');
+    expect(groupVoicesForPicker({ gemini: [{ id: 'Kore', name: 'Kore' }] })).toEqual([]);
+  });
+
+  it('finds a loaded voice to store its name on the speaker', () => {
+    expect(findLoadedVoice(accountVoices, 'elevenlabs', 'cloneAydin01')?.name).toBe('Aydın · ClipCut');
+    expect(findLoadedVoice(accountVoices, 'minimax', 'nope')).toBeUndefined();
+    expect(findLoadedVoice(accountVoices, undefined, 'x')).toBeUndefined();
+  });
+
+  it('dubs each diarized segment with its own speaker voice', () => {
+    const w = (id: string, t: number, speakerId: string): CaptionWord => ({
+      id,
+      text: `${id}.`,
+      startTime: t,
+      endTime: t + 0.4,
+      censored: false,
+      speakerId,
+    });
+    const words = [w('a1', 0, 'spk_1'), w('b1', 3, 'spk_2'), w('c1', 6, 'spk_3'), w('a2', 9, 'spk_1')];
+    const speakers: SpeakerProfile[] = [
+      { id: 'spk_1', name: 'Aydın', color: '#fff', dubProvider: 'elevenlabs', dubVoiceId: 'cloneAydin01', dubVoiceName: 'Aydın · ClipCut' },
+      { id: 'spk_2', name: 'Konuk', color: '#fff', dubProvider: 'minimax', dubVoiceId: 'mm_male_1' },
+      { id: 'spk_3', name: 'Sunucu', color: '#fff' },
+    ];
+    const defaults = baseOptions({ provider: 'gemini', model: 'gemini-3.8-flash-tts', voiceName: 'Kore' });
+    const pools = { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() };
+    const segments = groupCaptionWordsForDubbing(words);
+    expect(segments.map((s) => s.speakerId)).toEqual(['spk_1', 'spk_2', 'spk_3', 'spk_1']);
+
+    const bodies = segments.map((segment) => {
+      const resolved = resolveDubSegmentConfig({
+        segment,
+        speaker: speakers.find((s) => s.id === segment.speakerId),
+        autoMultiSpeaker: true,
+        defaults,
+        pools,
+      });
+      const opts = resolvedToSynthesisOptions(defaults, resolved);
+      return { provider: opts.provider, model: opts.model, voiceName: opts.voiceName, ...buildCloudTtsFields(opts) } as Record<string, unknown>;
+    });
+
+    expect(bodies[0]).toMatchObject({ provider: 'elevenlabs', elevenVoiceId: 'cloneAydin01' });
+    expect(bodies[0].model).toMatch(/^eleven_/);
+    expect(bodies[1]).toMatchObject({ provider: 'minimax', voiceId: 'mm_male_1' });
+    expect(bodies[2]).toMatchObject({ provider: 'gemini', voiceName: 'Kore', model: 'gemini-3.8-flash-tts' });
+    expect(bodies[2].voiceId).toBeUndefined();
+    expect(bodies[3]).toMatchObject({ provider: 'elevenlabs', elevenVoiceId: 'cloneAydin01' });
+  });
+
+  it('a segment override beats the speaker voice', () => {
+    const speaker: SpeakerProfile = { id: 'spk_1', name: 'A', color: '#fff', dubProvider: 'elevenlabs', dubVoiceId: 'cloneAydin01' };
+    const resolved = resolveDubSegmentConfig({
+      segment: { index: 0, startTime: 0, endTime: 1, text: 'x', speakerId: 'spk_1' },
+      segmentOverride: { provider: 'elevenlabs', voiceId: 'premadeRachel' },
+      speaker,
+      autoMultiSpeaker: true,
+      defaults: baseOptions(),
+      pools: { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() },
+    });
+    expect(resolved.elevenVoiceId).toBe('premadeRachel');
   });
 });
