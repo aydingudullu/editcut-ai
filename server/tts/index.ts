@@ -15,6 +15,7 @@ import {
   type TtsContext,
   type TtsModelInfo,
   type TtsProviderAdapter,
+  type TtsContinuity,
   type TtsSynthesisInput,
   type TtsVoiceInfo,
 } from './types';
@@ -142,7 +143,36 @@ export function toSynthesisInput(provider: string, body: Body, env: TtsContext['
       useSpeakerBoost: typeof body.useSpeakerBoost === 'boolean' ? body.useSpeakerBoost : undefined,
       cloneStrength: num(body.cloneStrength),
     },
+    continuity: readContinuity(body),
+    wantAlignment: body.wantAlignment === true,
   };
+}
+
+const REQUEST_ID_RE = /^[A-Za-z0-9_-]{6,80}$/;
+const CONTEXT_TEXT_MAX = 600;
+
+function contextText(v: unknown, keep: 'start' | 'end'): string | undefined {
+  const t = (str(v) || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!t) return undefined;
+  if (t.length <= CONTEXT_TEXT_MAX) return t;
+  return keep === 'end' ? t.slice(-CONTEXT_TEXT_MAX) : t.slice(0, CONTEXT_TEXT_MAX);
+}
+
+/** Validates the continuity fields of an /api/tts body. Anything malformed is dropped. */
+export function readContinuity(body: Body): TtsContinuity | undefined {
+  const ids = Array.isArray(body.previousRequestIds)
+    ? body.previousRequestIds.filter((id): id is string => typeof id === 'string' && REQUEST_ID_RE.test(id)).slice(-3)
+    : [];
+  const seedRaw = num(body.seed);
+  const seed =
+    seedRaw !== undefined && Number.isInteger(seedRaw) && seedRaw >= 0 && seedRaw <= 4294967295 ? seedRaw : undefined;
+  const continuity: TtsContinuity = {
+    previousText: contextText(body.previousText, 'end'),
+    nextText: contextText(body.nextText, 'start'),
+    previousRequestIds: ids.length > 0 ? ids : undefined,
+    seed,
+  };
+  return Object.values(continuity).some((v) => v !== undefined) ? continuity : undefined;
 }
 
 export function sendTtsError(res: Response, err: unknown, route: string): void {
@@ -181,6 +211,8 @@ export async function handleAdapterTts(
       providerUsed: adapter.id,
       modelUsed: result.modelUsed,
       voiceName: result.voiceUsed,
+      ...(result.requestId && REQUEST_ID_RE.test(result.requestId) ? { requestId: result.requestId } : {}),
+      ...(result.alignment ? { alignment: result.alignment } : {}),
     });
   } catch (err) {
     sendTtsError(res, err, '/api/tts');

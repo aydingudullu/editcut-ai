@@ -64,7 +64,14 @@ export function createSpeechifyAdapter(): TtsProviderAdapter {
           provider: PROVIDER,
         });
       }
-      const body: Record<string, unknown> = { input: text, voice_id: voiceId, model, audio_format: 'mp3' };
+      const body: Record<string, unknown> = {
+        input: text,
+        voice_id: voiceId,
+        model,
+        audio_format: 'mp3',
+        // Speechify docs: numbers and dates read as words; same loudness for every utterance.
+        options: { text_normalization: true, loudness_normalization: true },
+      };
       if (input.language?.trim()) body.language = input.language.trim();
       const resp = await vendorFetch(ctx, PROVIDER, `${API}/v1/audio/speech`, {
         method: 'POST',

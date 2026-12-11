@@ -36,7 +36,17 @@ export function createFishAudioAdapter(): TtsProviderAdapter {
       const body: Record<string, unknown> = {
         text,
         format: 'mp3',
-        prosody: { speed: clamp(toneSpeed(input.tone, input.speed), 0.5, 2, 1), volume: 0 },
+        prosody: {
+          speed: clamp(toneSpeed(input.tone, input.speed), 0.5, 2, 1),
+          volume: 0,
+          // Same loudness for every utterance of a dub.
+          normalize_loudness: true,
+        },
+        // Fish docs: 'normal' is the higher-quality mode, and conditioning on earlier chunks
+        // keeps one voice consistent across a long text.
+        latency: 'normal',
+        normalize: true,
+        condition_on_previous_chunks: true,
       };
       const lang = baseLanguage(input.language);
       if (lang) body.language = lang;

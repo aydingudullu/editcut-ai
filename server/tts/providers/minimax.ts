@@ -130,6 +130,8 @@ export function createMiniMaxAdapter(): TtsProviderAdapter {
           audio_setting: { format: 'mp3', sample_rate: 32000, bitrate: 128000, channel: 1 },
           language_boost: (lang && LANGUAGE_BOOST[lang]) || 'auto',
           output_format: 'hex',
+          // MiniMax docs: 'basic' is the recommended text normalization for most requests.
+          text_normalization_mode: 'basic',
         }),
       });
       const data = await readJson<MinimaxBaseResp & { data?: { audio?: string } }>(resp, PROVIDER);

@@ -3,6 +3,12 @@ import { TtsError, type TtsProviderAdapter, type TtsVoiceInfo } from '../types';
 import { baseLanguage, clamp, ensureAudio, hasEnvKey, isSafeModelId, isSafeVoiceId, readJson, requireKey, vendorFetch } from '../util';
 
 const PROVIDER = 'Inworld';
+
+/** Inworld takes a BCP-47 tag such as "tr-TR"; a bare language code is passed as is. */
+function inworldLanguage(lang?: string): string | undefined {
+  const t = lang?.trim();
+  return t && /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(t) ? t : undefined;
+}
 const API = 'https://api.inworld.ai';
 
 export function createInworldAdapter(): TtsProviderAdapter {
@@ -72,6 +78,7 @@ export function createInworldAdapter(): TtsProviderAdapter {
           text,
           voiceId,
           modelId: model,
+          ...(inworldLanguage(input.language) ? { language: inworldLanguage(input.language) } : {}),
           audioConfig: {
             audioEncoding: 'MP3',
             speakingRate: clamp(toneSpeed(input.tone, input.speed), 0.5, 1.5, 1),

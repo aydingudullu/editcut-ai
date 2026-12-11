@@ -2,6 +2,7 @@ import { getEmotion, toneSpeed } from '../emotions';
 import { TTS_MODEL_REGISTRY } from '../modelRegistry';
 import {
   TtsError,
+  type TtsAlignment,
   type TtsAudioResult,
   type TtsContext,
   type TtsModelInfo,
@@ -55,6 +56,43 @@ function supportsAudioTags(model: string): boolean {
   return Boolean(m && Number(m[1]) >= 3);
 }
 
+/** Request stitching is documented as unavailable for Eleven v3. */
+export function supportsRequestStitching(model: string): boolean {
+  return model !== 'eleven_v3';
+}
+
+/** language_code is documented as unsupported on multilingual_v2; other models ignore unknown codes. */
+function supportsLanguageCode(model: string): boolean {
+  return !/multilingual_v2/.test(model);
+}
+
+/**
+ * Body for POST /v1/text-to-speech/{voice_id}[/with-timestamps], with the continuity fields from
+ * ElevenLabs' docs: previous_text / next_text, previous_request_ids (not on v3), seed,
+ * apply_text_normalization and language_code.
+ */
+export function buildElevenTtsBody(model: string, text: string, input: TtsSynthesisInput): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    text,
+    model_id: model,
+    voice_settings: buildElevenVoiceSettings(model, input),
+    apply_text_normalization: 'auto',
+  };
+  const c = input.continuity;
+  const ids = c?.previousRequestIds?.slice(-3) ?? [];
+  if (ids.length > 0 && supportsRequestStitching(model)) {
+    // The docs say request ids take precedence over previous_text when both are sent.
+    body.previous_request_ids = ids;
+  } else if (c?.previousText) {
+    body.previous_text = c.previousText;
+  }
+  if (c?.nextText) body.next_text = c.nextText;
+  if (typeof c?.seed === 'number') body.seed = c.seed;
+  const lang = input.language?.trim().toLowerCase().split(/[-_]/)[0];
+  if (lang && /^[a-z]{2}$/.test(lang) && supportsLanguageCode(model)) body.language_code = lang;
+  return body;
+}
+
 function supportsCloneStrength(model: string): boolean {
   const m = /^eleven_v(\d+)/.exec(model);
   return Boolean(m && Number(m[1]) >= 4);
@@ -77,6 +115,23 @@ export function buildElevenVoiceSettings(
     settings.clone_strength = clamp(vs.cloneStrength, 0, 1, 0);
   }
   return settings;
+}
+
+function parseAlignment(raw: {
+  characters?: unknown;
+  character_start_times_seconds?: unknown;
+  character_end_times_seconds?: unknown;
+} | undefined): TtsAlignment | undefined {
+  if (!raw) return undefined;
+  const chars = raw.characters;
+  const starts = raw.character_start_times_seconds;
+  const ends = raw.character_end_times_seconds;
+  if (!Array.isArray(chars) || !Array.isArray(starts) || !Array.isArray(ends)) return undefined;
+  const n = chars.length;
+  if (n === 0 || n > 20000 || starts.length !== n || ends.length !== n) return undefined;
+  const okNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 3600;
+  if (!chars.every((c) => typeof c === 'string') || !starts.every(okNum) || !ends.every(okNum)) return undefined;
+  return { characters: chars as string[], startTimes: starts as number[], endTimes: ends as number[] };
 }
 
 export function createElevenLabsAdapter(): TtsProviderAdapter {
@@ -171,22 +226,44 @@ export function createElevenLabsAdapter(): TtsProviderAdapter {
       const tag = getEmotion(input.emotion).elevenTag;
       const text = tag && supportsAudioTags(model) ? `${tag} ${raw}` : raw;
 
+      const body = buildElevenTtsBody(model, text, input);
+      const path = input.wantAlignment ? '/with-timestamps' : '';
       const resp = await vendorFetch(
         ctx,
         PROVIDER,
-        `${API}/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${OUTPUT_FORMAT}`,
+        `${API}/v1/text-to-speech/${encodeURIComponent(voiceId)}${path}?output_format=${OUTPUT_FORMAT}`,
         {
           method: 'POST',
-          headers: { 'xi-api-key': key, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
-          body: JSON.stringify({
-            text,
-            model_id: model,
-            voice_settings: buildElevenVoiceSettings(model, input),
-          }),
+          headers: {
+            'xi-api-key': key,
+            'Content-Type': 'application/json',
+            Accept: input.wantAlignment ? 'application/json' : 'audio/mpeg',
+          },
+          body: JSON.stringify(body),
         }
       );
+      const requestId = resp.headers.get('request-id')?.trim() || undefined;
+      if (input.wantAlignment) {
+        const data = await readJson<{
+          audio_base64?: string;
+          alignment?: {
+            characters?: unknown;
+            character_start_times_seconds?: unknown;
+            character_end_times_seconds?: unknown;
+          };
+        }>(resp, PROVIDER);
+        const audio = ensureAudio(Buffer.from(data.audio_base64 || '', 'base64'), PROVIDER);
+        return {
+          audio,
+          mimeType: 'audio/mpeg',
+          modelUsed: model,
+          voiceUsed: voiceId,
+          requestId,
+          alignment: parseAlignment(data.alignment),
+        };
+      }
       const audio = ensureAudio(Buffer.from(await resp.arrayBuffer()), PROVIDER);
-      return { audio, mimeType: 'audio/mpeg', modelUsed: model, voiceUsed: voiceId };
+      return { audio, mimeType: 'audio/mpeg', modelUsed: model, voiceUsed: voiceId, requestId };
     },
 
     async cloneVoice(input, ctx) {
