@@ -1517,6 +1517,28 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             </span>
                           </span>
                         </label>
+                        <label className="flex items-start gap-2 pt-0.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={(sp.pathSolver ?? basePreset.pathSolver ?? 'rules') === 'l1'}
+                            onChange={(e) =>
+                              patchSmoothing({ pathSolver: e.target.checked ? 'l1' : 'rules' })
+                            }
+                            className="mt-0.5 accent-[#2FB37E] rounded"
+                          />
+                          <span className="text-[10px] text-cc-secondary leading-snug">
+                            <span className="font-medium text-cc-text block">
+                              {lang === 'tr'
+                                ? 'Optimal Kamera Yolu (deneysel)'
+                                : 'Optimal Camera Path (experimental)'}
+                            </span>
+                            <span className="text-[9.5px] text-cc-muted">
+                              {lang === 'tr'
+                                ? 'Kamera ya tam sabit durur, ya sabit hızla kayar, ya da yumuşakça hızlanıp yavaşlar. Tarama gerekmez, açıp kapatarak karşılaştırabilirsiniz.'
+                                : 'The camera either holds still, pans at constant speed, or eases in and out. No rescan needed: toggle to compare.'}
+                            </span>
+                          </span>
+                        </label>
                       </div>
 
                       <SliderRow

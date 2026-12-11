@@ -390,7 +390,11 @@ export interface CameraSmoothingParams {
   switchConfirmSec?: number; // 0.25..2.5 (continuous talking required from new speaker before switching)
   speakerDecisionMode?: SpeakerDecisionMode; // 'hybrid' | 'diarization_priority' | 'visual_lips'
   ignoreHeadNodding?: boolean; // true = ignore nodding/head-moving listeners while active speaker keeps talking
+  pathSolver?: CameraPathSolver; // 'rules' (default) or 'l1' optimal camera path (experimental)
 }
+
+/** How the camera path is smoothed: the rule-based follower or the L1-optimal solver. */
+export type CameraPathSolver = 'rules' | 'l1';
 
 export const SMOOTHING_PRESET_PARAMS: Record<CameraTrackSmoothing, CameraSmoothingParams> = {
   cinematic: {

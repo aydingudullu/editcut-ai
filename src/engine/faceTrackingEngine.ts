@@ -14,6 +14,7 @@ function loadMediaPipeVision() {
 }
 import {
   AspectRatio,
+  CameraPathSolver,
   CameraSmoothingParams,
   CameraTrackKeyframe,
   CameraTrackMode,
@@ -40,6 +41,8 @@ import {
   linkSpeakersToFaces,
   RawTrackSample,
 } from './faceIdentity';
+import { FaceTracker } from './tracking/faceTracker';
+import { solveL1CameraPathWithCuts } from './tracking/cameraPathL1';
 
 export interface EvaluatedCropFocal {
   focalX: number;
@@ -796,6 +799,7 @@ export function resolveCameraSmoothingParams(
   switchConfirmSec: number;
   speakerDecisionMode: SpeakerDecisionMode;
   ignoreHeadNodding: boolean;
+  pathSolver: CameraPathSolver;
 } {
   const base = SMOOTHING_PRESET_PARAMS[smoothing] ?? SMOOTHING_PRESET_PARAMS.balanced;
   const rawMode = overrides?.speakerDecisionMode ?? base.speakerDecisionMode ?? 'hybrid';
@@ -819,6 +823,7 @@ export function resolveCameraSmoothingParams(
     ),
     speakerDecisionMode,
     ignoreHeadNodding: overrides?.ignoreHeadNodding ?? base.ignoreHeadNodding ?? true,
+    pathSolver: (overrides?.pathSolver ?? base.pathSolver) === 'l1' ? 'l1' : 'rules',
   };
 }
 
@@ -1145,6 +1150,20 @@ export function resmoothFocalTrack(
     return out;
   };
 
+  // L1-optimal path (opt-in): still, constant-speed pan or eased move, never
+  // chasing detector noise. Slack is how far the subject may sit from the
+  // crop centre before the camera has to move.
+  const useL1 = cfg.pathSolver === 'l1';
+  const l1SlackX = Math.max(0.035, cfg.deadzone * 1.4);
+  const l1SlackY = Math.max(0.03, cfg.deadzone * 1.3);
+  const solveAxisL1 = (targets: number[], slack: number, min: number, max: number) =>
+    solveL1CameraPathWithCuts(targets, {
+      slack,
+      min,
+      max,
+      jumpThreshold: Math.max(0.12, cfg.cutDistanceThreshold),
+    });
+
   for (const seg of segments) {
     const len = seg.end - seg.start + 1;
     const segRawX = new Array<number>(len);
@@ -1258,12 +1277,16 @@ export function resmoothFocalTrack(
         const rLockX = rExcX <= tripodExcursionX || rLen <= 4;
         const rLockY = rExcY <= tripodExcursionY || rLen <= 4;
 
-        const smoothRX = rLockX
-          ? new Array<number>(rLen).fill(rMedX)
-          : followAxisSmooth(rCleanX, rTimes, cfg.deadzone, cfg.maxPanSpeed);
-        const smoothRY = rLockY
-          ? new Array<number>(rLen).fill(rMedY)
-          : followAxisSmooth(rCleanY, rTimes, cfg.deadzone * 1.1, cfg.maxPanSpeed * 0.65);
+        const smoothRX = useL1
+          ? solveAxisL1(rCleanX, l1SlackX, 0.06, 0.94)
+          : rLockX
+            ? new Array<number>(rLen).fill(rMedX)
+            : followAxisSmooth(rCleanX, rTimes, cfg.deadzone, cfg.maxPanSpeed);
+        const smoothRY = useL1
+          ? solveAxisL1(rCleanY, l1SlackY, 0.1, 0.86)
+          : rLockY
+            ? new Array<number>(rLen).fill(rMedY)
+            : followAxisSmooth(rCleanY, rTimes, cfg.deadzone * 1.1, cfg.maxPanSpeed * 0.65);
 
         for (let m = 0; m < rLen; m++) {
           runBaseX[run.startK + m] = smoothRX[m];
@@ -1307,12 +1330,16 @@ export function resmoothFocalTrack(
         }
       }
     } else {
-      const segOutX = lockX
-        ? new Array<number>(len).fill(medianX)
-        : followAxisSmooth(cleanX, segTimes, cfg.deadzone, cfg.maxPanSpeed);
-      const segOutY = lockY
-        ? new Array<number>(len).fill(medianY)
-        : followAxisSmooth(cleanY, segTimes, cfg.deadzone * 1.1, cfg.maxPanSpeed * 0.65);
+      const segOutX = useL1
+        ? solveAxisL1(cleanX, l1SlackX, 0.06, 0.94)
+        : lockX
+          ? new Array<number>(len).fill(medianX)
+          : followAxisSmooth(cleanX, segTimes, cfg.deadzone, cfg.maxPanSpeed);
+      const segOutY = useL1
+        ? solveAxisL1(cleanY, l1SlackY, 0.1, 0.86)
+        : lockY
+          ? new Array<number>(len).fill(medianY)
+          : followAxisSmooth(cleanY, segTimes, cfg.deadzone * 1.1, cfg.maxPanSpeed * 0.65);
 
       for (let k = 0; k < len; k++) {
         outX[seg.start + k] = segOutX[k];
@@ -1674,8 +1701,12 @@ export async function scanVideoForFaceAndSpeakerTracking(
     lastYaw: number;
   }
 
-  let nextTrackId = 1;
   let activeTracklets: ActiveTrackletState[] = [];
+  // Kalman + Hungarian association (ByteTrack style). Every detection the
+  // detectors return may start a track: their own thresholds already filter
+  // weak faces. activeTracklets keeps the last *observed* box per track for
+  // lip and head-motion deltas; the tracker owns identity.
+  const tracker = new FaceTracker({ highScore: 0, lowScore: 0, minHits: 1, maxLostSec: 0.95 });
 
   try {
     for (let i = 0; i < sampleTimes.length; i++) {
@@ -1688,6 +1719,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
         prevRgba = null;
         prevClipId = clip.id;
         activeTracklets = [];
+        tracker.reset();
       }
 
       const asset = assets.get(clip.assetId);
@@ -1954,6 +1986,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
         frames.length > 0 && (clipChanged || (frameCutDelta > 0.28 && !hasContinuityFaceOverlap));
       if (isVisualCut) {
         activeTracklets = [];
+        tracker.reset();
       }
 
       const speechActive = isSpeechActiveAtTime(tSec, captions);
@@ -1962,11 +1995,17 @@ export async function scanVideoForFaceAndSpeakerTracking(
       // Prune stale tracklets (> 0.95s unseen)
       activeTracklets = activeTracklets.filter((tr) => tSec - tr.lastSeenTime <= 0.95);
 
-      // Associate detected faces with persistent tracklets (greedy closest/IoU match)
-      const usedTrackIds = new Set<number>();
+      // Associate detected faces with persistent tracklets (Kalman-predicted, globally optimal match)
+      const assignment = tracker.update(
+        tSec,
+        rawFaces.map((f) => ({ x: f.x, y: f.y, w: f.w, h: f.h, score: f.confidence }))
+      );
       const observations: TrackletObservation[] = [];
 
-      for (const f of rawFaces) {
+      for (let fi = 0; fi < rawFaces.length; fi++) {
+        const f = rawFaces[fi];
+        const assignedId = assignment.trackIds[fi];
+        if (assignedId == null) continue;
         const cx = f.x + f.w * 0.5;
         const cy = f.y + f.h * 0.5;
         const eyeY =
@@ -1974,25 +2013,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
             ? f.eyeY
             : clamp(f.y + f.h * (isVerticalFormat ? 0.36 : 0.42), 0.1, 0.86);
 
-        let bestMatch: ActiveTrackletState | null = null;
-        let bestCost = Infinity;
-        for (const tr of activeTracklets) {
-          if (usedTrackIds.has(tr.trackId)) continue;
-          const dist = Math.hypot(cx - tr.cx, cy - tr.cy);
-          const overlap = rectOverlapMinRatio(f, {
-            x: tr.cx - tr.w * 0.5,
-            y: tr.cy - tr.h * 0.5,
-            w: tr.w,
-            h: tr.h,
-          });
-          if (dist < 0.17 || overlap > 0.2) {
-            const cost = dist - overlap * 0.12;
-            if (cost < bestCost) {
-              bestCost = cost;
-              bestMatch = tr;
-            }
-          }
-        }
+        const bestMatch: ActiveTrackletState | null =
+          activeTracklets.find((tr) => tr.trackId === assignedId) ?? null;
 
         let tracklet: ActiveTrackletState;
         const curMar = f.mouthOpenRatio ?? 0;
@@ -2003,7 +2025,6 @@ export async function scanVideoForFaceAndSpeakerTracking(
 
         if (bestMatch) {
           tracklet = bestMatch;
-          usedTrackIds.add(tracklet.trackId);
 
           // Normalized per-frame head translation (nodding up/down, swaying left/right) + yaw turn speed
           const normFaceH = Math.max(0.05, f.h);
@@ -2035,9 +2056,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
           tracklet.lastJaw = curJaw;
           tracklet.lastYaw = curYaw;
         } else {
-          const newId = nextTrackId++;
           tracklet = {
-            trackId: newId,
+            trackId: assignedId,
             cx,
             cy,
             w: f.w,
@@ -2048,7 +2068,6 @@ export async function scanVideoForFaceAndSpeakerTracking(
             lastYaw: curYaw,
           };
           activeTracklets.push(tracklet);
-          usedTrackIds.add(newId);
 
           lipArticulation = f.fromLandmarker
             ? clamp(curMar * 1.6 + curJaw * 1.1, 0, 1)
