@@ -172,7 +172,7 @@ fn raw_http_probe(
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
 
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: EditroomPC-Tauri-Probe/1.0\r\nAccept: application/json\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ClipCutAI-Tauri-Probe/1.0\r\nAccept: application/json\r\n",
         method, path, host_header
     );
     for (k, v) in extra_headers {
@@ -292,7 +292,7 @@ fn probe_ollama_endpoint(raw_base_url: Option<&str>) -> OllamaHealthStatus {
     };
 
     // Probe 2: Verify OLLAMA_ORIGINS="*" using a foreign Origin preflight + GET check
-    let probe_origin = "https://probe.editroom.local";
+    let probe_origin = "https://probe.clipcut.local";
     let cors_headers_preflight = [
         ("Origin", probe_origin),
         ("Access-Control-Request-Method", "GET"),
@@ -382,7 +382,7 @@ fn projects_root() -> Result<PathBuf, String> {
         .or_else(|_| std::env::var("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
-    let dir = base.join(".editroom-harfiyen").join("projects");
+    let dir = base.join(".clipcut-ai").join("projects");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -428,7 +428,7 @@ fn save_project_json(id: String, json: String) -> Result<String, String> {
     if safe_id.is_empty() {
         return Err("Invalid project id".to_string());
     }
-    let path = projects_root()?.join(format!("{}.editroom.json", safe_id));
+    let path = projects_root()?.join(format!("{}.clipcut.json", safe_id));
     fs::write(&path, json).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
 }
@@ -439,8 +439,13 @@ fn load_project_json(id: String) -> Result<String, String> {
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    let path = projects_root()?.join(format!("{}.editroom.json", safe_id));
-    fs::read_to_string(&path).map_err(|e| e.to_string())
+    let root = projects_root()?;
+    let path = root.join(format!("{}.clipcut.json", safe_id));
+    if path.exists() {
+        return fs::read_to_string(&path).map_err(|e| e.to_string());
+    }
+    let legacy = root.join(format!("{}.editroom.json", safe_id));
+    fs::read_to_string(&legacy).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -473,7 +478,7 @@ fn start_api_server(app: &tauri::App) -> Result<String, Box<dyn std::error::Erro
         .parent()
         .ok_or("executable has no parent directory")?
         .to_path_buf();
-    let node = exe_dir.join(if cfg!(windows) { "editroom-node.exe" } else { "editroom-node" });
+    let node = exe_dir.join(if cfg!(windows) { "clipcut-node.exe" } else { "clipcut-node" });
     let script = app.path().resource_dir()?.join("sidecar").join("server.mjs");
 
     // API keys come from a .env file in the app's config directory
@@ -580,7 +585,7 @@ fn main() {
             get_system_info
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Editroom PC Tauri application")
+        .expect("error while building ClipCut AI Tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(mut child) = app.state::<ApiServer>().0.lock().unwrap().take() {

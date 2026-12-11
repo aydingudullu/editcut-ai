@@ -1587,7 +1587,7 @@ async function startServer() {
     const queryBaseUrl = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : undefined;
     const baseUrl = await resolveOllamaBaseUrl(queryBaseUrl);
     const started = Date.now();
-    const probeOrigin = 'https://probe.editroom.local';
+    const probeOrigin = 'https://probe.clipcut.local';
     const envOllamaOrigins = process.env.OLLAMA_ORIGINS ?? null;
 
     const ctrl1 = new AbortController();
@@ -1968,7 +1968,7 @@ async function startServer() {
     az: 'Azerbaijani (Azərbaycan)',
   };
 
-  // Harfiyen Hybrid Speech-to-Text + VAD-Locked Word Alignment + Auto-Punctuation + Profanity Flagging
+  // ClipCut Hybrid Speech-to-Text + VAD-Locked Word Alignment + Auto-Punctuation + Profanity Flagging
   app.post('/api/transcribe', async (req, res) => {
     try {
       const {
@@ -2106,7 +2106,7 @@ Task:
     }
   });
 
-  // Harfiyen Transcript / Subtitle Translation (Multi-Provider AI: Gemini, OpenAI, Claude, Ollama)
+  // ClipCut Transcript / Subtitle Translation (Multi-Provider AI: Gemini, OpenAI, Claude, Ollama)
   app.post('/api/translate-transcript', async (req, res) => {
     try {
       const {
@@ -2670,7 +2670,7 @@ For EACH candidate id, return strictly valid JSON:
     res.json({
       providers: [
         {
-          id: 'harfiyen_local',
+          id: 'clipcut_local',
           label: 'Türkçe Yerel ONNX (EMA 48kHz)',
           configured: true,
           supportsEmotion: false,
@@ -3336,7 +3336,7 @@ For EACH candidate id, return strictly valid JSON:
     }
   });
 
-  // Editroom "Magic" Natural-Language Timeline Editing Agent (Multi-Provider: Gemini, OpenAI, Claude, Ollama)
+  // ClipCut "Magic" Natural-Language Timeline Editing Agent (Multi-Provider: Gemini, OpenAI, Claude, Ollama)
   // Conversational multi-turn chat editing (native tool calling for Claude / OpenAI / Gemini)
   registerChatEditRoute(app, {
     allowedActionTypes: ALLOWED_MCP_ACTION_TYPES,
@@ -4150,7 +4150,7 @@ Return strictly valid JSON:
   });
 
   // ============================================================================
-  // Editroom Pro MCP Server (JSON-RPC 2.0 + REST Agent Helpers)
+  // ClipCut Pro MCP Server (JSON-RPC 2.0 + REST Agent Helpers)
   // Designed so any AI / LLM / MCP client can inspect, plan, and drive the full NLE
   // ============================================================================
 

@@ -99,7 +99,13 @@ export function normalizeLoadedProject(raw: Partial<ProjectState>, lang: Languag
     clips: Array.isArray(raw.clips) ? raw.clips : [],
     captions: Array.isArray(raw.captions) ? raw.captions : [],
     translatedCaptions: Array.isArray(raw.translatedCaptions) ? raw.translatedCaptions : [],
-    speakers: Array.isArray(raw.speakers) ? raw.speakers : [],
+    speakers: Array.isArray(raw.speakers)
+      ? raw.speakers.map((sp) =>
+          (sp as { dubProvider?: string }).dubProvider === 'harfiyen_local'
+            ? { ...sp, dubProvider: 'clipcut_local' }
+            : sp
+        )
+      : [],
     logoOverlay: raw.logoOverlay,
     matchScorebug: raw.matchScorebug,
     directorSceneCuts: Array.isArray(raw.directorSceneCuts) ? raw.directorSceneCuts : [],

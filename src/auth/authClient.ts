@@ -93,10 +93,12 @@ let interceptorInstalled = false;
  * on top of the studio without losing unsaved work.
  */
 export function installAuthInterceptor(): void {
-  if (interceptorInstalled || typeof window === 'undefined') return;
+  if (interceptorInstalled || typeof window === 'undefined' || typeof window.fetch !== 'function') {
+    return;
+  }
   interceptorInstalled = true;
   const originalFetch = window.fetch.bind(window);
-  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+  const wrappedFetch: typeof window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const res = await originalFetch(input, init);
     if (res.status === 401) {
       try {
@@ -115,4 +117,22 @@ export function installAuthInterceptor(): void {
     }
     return res;
   };
+
+  try {
+    const desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+    if (desc && !desc.writable) {
+      if (desc.configurable) {
+        Object.defineProperty(window, 'fetch', {
+          value: wrappedFetch,
+          writable: true,
+          configurable: true,
+        });
+      }
+      // If fetch is non-writable and non-configurable (sandboxed iframe), skip gracefully.
+      return;
+    }
+    window.fetch = wrappedFetch;
+  } catch {
+    // Some embedded runtimes expose a getter-only fetch on Window; do not crash the studio.
+  }
 }

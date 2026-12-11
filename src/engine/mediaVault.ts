@@ -1,6 +1,6 @@
 import type { MediaAsset, ProjectState } from '../types/studio';
 
-const VAULT_DB_NAME = 'editroom_media_vault_v1';
+const VAULT_DB_NAME = 'clipcut_media_vault_v1';
 const VAULT_DB_VERSION = 1;
 const BLOB_STORE = 'media_blobs';
 const AUTOSAVE_STORE = 'autosave_snapshots';

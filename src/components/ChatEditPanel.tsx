@@ -240,12 +240,16 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   const [showSemanticMenu, setShowSemanticMenu] = useState(false);
   const [transcribingFromMenu, setTranscribingFromMenu] = useState(false);
   const semanticMenuRef = useRef<HTMLDivElement>(null);
+  const semanticPopoverRef = useRef<HTMLDivElement>(null);
   const [semantic, setSemantic] = useState<SemanticState>(() => getSemanticIndex().state);
   useEffect(() => getSemanticIndex().subscribe(setSemantic), []);
   useEffect(() => {
     if (!showSemanticMenu) return;
     const onDown = (e: MouseEvent) => {
-      if (semanticMenuRef.current && !semanticMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const inTrigger = semanticMenuRef.current?.contains(target) ?? false;
+      const inPopover = semanticPopoverRef.current?.contains(target) ?? false;
+      if (!inTrigger && !inPopover) {
         setShowSemanticMenu(false);
       }
     };
@@ -628,7 +632,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col" data-testid="chat-edit-panel">
-      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-cc-border">
+      <div className="relative z-30 flex items-center justify-between gap-2 px-3 py-2 border-b border-cc-border">
         <div className="flex items-center gap-1.5 min-w-0">
           <Sparkles className="w-3.5 h-3.5 text-cc-accent-ink shrink-0" />
           <span className="text-[12px] font-semibold text-cc-text truncate">
@@ -680,7 +684,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             )}
           </button>
           {!showSemanticMenu && (
-            <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-1 px-2 py-1 rounded-md border border-cc-border bg-cc-surface shadow-lg text-[10.5px] font-medium whitespace-nowrap text-cc-text z-50">
+            <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 rounded-md border border-cc-border bg-cc-surface shadow-lg text-[10.5px] font-medium whitespace-nowrap text-cc-text z-50">
               {semantic.total === 0 && semantic.enabled
                 ? tr
                   ? 'Transkript yok'
@@ -690,141 +694,6 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
                     ? `Anlam indeksi hazır (${semantic.total})`
                     : `Meaning index ready (${semantic.total})`
                   : semanticLabel(semantic, tr)}
-            </div>
-          )}
-          {showSemanticMenu && (
-            <div className="absolute right-0 top-full mt-1.5 w-72 rounded-xl border border-cc-border bg-cc-surface shadow-xl p-3 z-50 space-y-2.5 text-[11.5px]">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-cc-text">
-                  <Brain className="w-3.5 h-3.5 text-cc-accent-ink" />
-                  <span>{tr ? 'Anlam İndeksi' : 'Meaning Index'}</span>
-                </div>
-                <span
-                  className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${
-                    semantic.status === 'ready'
-                      ? 'text-cc-success border-cc-success/40 bg-cc-success/10'
-                      : semantic.status === 'error'
-                        ? 'text-cc-danger border-cc-danger/40 bg-cc-danger/10'
-                        : 'text-cc-muted border-cc-border bg-cc-subtle'
-                  }`}
-                >
-                  {semanticLabel(semantic, tr)}
-                </span>
-              </div>
-
-              <p className="text-[11px] text-cc-muted leading-relaxed">
-                {tr
-                  ? 'Videonun transkriptini ve sahnelerini cihazında indeksler; "Sagrada Familia ile ilgili yerlerden kısa video yap" gibi konuya dayalı kesimleri mümkün kılar.'
-                  : 'Indexes your transcript and scenes on-device so you can cut clips by topic or meaning (e.g. "make a short video about Sagrada Familia").'}
-              </p>
-
-              {(semantic.status === 'downloading' || semantic.status === 'indexing') && (
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[10.5px] text-cc-muted">
-                    <span>
-                      {semantic.status === 'downloading'
-                        ? tr
-                          ? 'Model indiriliyor (~120 MB, tek sefer)'
-                          : 'Downloading model (~120 MB, once)'
-                        : tr
-                          ? 'Transkript indeksleniyor…'
-                          : 'Indexing transcript…'}
-                    </span>
-                    <span className="font-mono">
-                      {semantic.status === 'downloading'
-                        ? `${semantic.progress}%`
-                        : `${semantic.indexed}/${semantic.total}`}
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full rounded-full bg-cc-subtle overflow-hidden">
-                    <div
-                      className="h-full bg-cc-accent transition-all duration-300"
-                      style={{
-                        width: `${
-                          semantic.status === 'downloading'
-                            ? Math.max(4, Math.min(100, semantic.progress))
-                            : semantic.total > 0
-                              ? Math.max(6, Math.round((semantic.indexed / semantic.total) * 100))
-                              : 10
-                        }%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {semantic.total === 0 && semantic.enabled && (
-                <div className="rounded-lg border border-cc-border bg-cc-subtle/70 p-2 text-[11px] text-cc-muted">
-                  {tr
-                    ? 'İndeksleme otomatik başlar ama önce videonun konuşmaları yazıya dökülmeli (Transkript).'
-                    : 'Indexing starts automatically once your video has a transcript.'}
-                </div>
-              )}
-
-              {semantic.error && (
-                <div className="rounded-lg border border-cc-danger/40 bg-cc-danger/10 p-2 text-[10.5px] text-cc-danger break-words">
-                  {semantic.error}
-                </div>
-              )}
-
-              <div className="flex flex-col gap-1.5 pt-0.5">
-                {semantic.total === 0 ? (
-                  <button
-                    type="button"
-                    disabled={transcribingFromMenu || busy}
-                    onClick={async () => {
-                      const ctx = getAgentContext();
-                      const hasMedia =
-                        ctx.assets.some((a) => a.type === 'video' || a.type === 'audio') ||
-                        ctx.project.clips.some((c) => c.type === 'video' || c.type === 'audio');
-                      if (!hasMedia) return;
-                      setTranscribingFromMenu(true);
-                      setShowSemanticMenu(false);
-                      try {
-                        await onApplyActions([
-                          { type: 'transcribe_media', transcriptionLang: 'auto', showCaptions: true },
-                        ]);
-                        setTimeout(() => getSemanticIndex().reindexNow(), 300);
-                      } finally {
-                        setTranscribingFromMenu(false);
-                      }
-                    }}
-                    className="w-full py-1.5 px-2.5 rounded-lg bg-cc-accent text-cc-accent-fg font-medium text-[11px] hover:opacity-90 disabled:opacity-40"
-                  >
-                    {tr ? '1. Transkript Oluştur & İndeksle' : '1. Transcribe & Index Video'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      getSemanticIndex().reindexNow(semantic.status === 'error');
-                    }}
-                    className="w-full py-1.5 px-2.5 rounded-lg bg-cc-accent text-cc-accent-fg font-medium text-[11px] hover:opacity-90"
-                  >
-                    {semantic.status === 'ready'
-                      ? tr
-                        ? 'Yeniden İndeksle'
-                        : 'Re-index Now'
-                      : tr
-                        ? 'Şimdi İndeksle'
-                        : 'Index Now'}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => getSemanticIndex().setEnabled(!semantic.enabled)}
-                  className="w-full py-1.5 px-2.5 rounded-lg border border-cc-border text-cc-muted hover:text-cc-text hover:bg-cc-hover text-[11px]"
-                >
-                  {semantic.enabled
-                    ? tr
-                      ? 'Anlam İndeksini Kapat'
-                      : 'Turn Off Meaning Index'
-                    : tr
-                      ? 'Anlam İndeksini Aç'
-                      : 'Turn On Meaning Index'}
-                </button>
-              </div>
             </div>
           )}
         </div>
@@ -855,6 +724,144 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           {tr ? 'Yeni' : 'New'}
         </button>
         </div>
+        {showSemanticMenu && (
+          <div
+            ref={semanticPopoverRef}
+            className="absolute left-2 right-2 top-full mt-1.5 rounded-xl border border-cc-border bg-cc-surface shadow-xl p-3 z-50 space-y-2.5 text-[11.5px] max-h-[calc(100vh-140px)] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-cc-text">
+                <Brain className="w-3.5 h-3.5 text-cc-accent-ink" />
+                <span>{tr ? 'Anlam İndeksi' : 'Meaning Index'}</span>
+              </div>
+              <span
+                className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${
+                  semantic.status === 'ready'
+                    ? 'text-cc-success border-cc-success/40 bg-cc-success/10'
+                    : semantic.status === 'error'
+                      ? 'text-cc-danger border-cc-danger/40 bg-cc-danger/10'
+                      : 'text-cc-muted border-cc-border bg-cc-subtle'
+                }`}
+              >
+                {semanticLabel(semantic, tr)}
+              </span>
+            </div>
+
+            <p className="text-[11px] text-cc-muted leading-relaxed">
+              {tr
+                ? 'Videonun transkriptini ve sahnelerini cihazında indeksler; "Sagrada Familia ile ilgili yerlerden kısa video yap" gibi konuya dayalı kesimleri mümkün kılar.'
+                : 'Indexes your transcript and scenes on-device so you can cut clips by topic or meaning (e.g. "make a short video about Sagrada Familia").'}
+            </p>
+
+            {(semantic.status === 'downloading' || semantic.status === 'indexing') && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-[10.5px] text-cc-muted">
+                  <span>
+                    {semantic.status === 'downloading'
+                      ? tr
+                        ? 'Model indiriliyor (~120 MB, tek sefer)'
+                        : 'Downloading model (~120 MB, once)'
+                      : tr
+                        ? 'Transkript indeksleniyor…'
+                        : 'Indexing transcript…'}
+                  </span>
+                  <span className="font-mono">
+                    {semantic.status === 'downloading'
+                      ? `${semantic.progress}%`
+                      : `${semantic.indexed}/${semantic.total}`}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-cc-subtle overflow-hidden">
+                  <div
+                    className="h-full bg-cc-accent transition-all duration-300"
+                    style={{
+                      width: `${
+                        semantic.status === 'downloading'
+                          ? Math.max(4, Math.min(100, semantic.progress))
+                          : semantic.total > 0
+                            ? Math.max(6, Math.round((semantic.indexed / semantic.total) * 100))
+                            : 10
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {semantic.total === 0 && semantic.enabled && (
+              <div className="rounded-lg border border-cc-border bg-cc-subtle/70 p-2 text-[11px] text-cc-muted">
+                {tr
+                  ? 'İndeksleme otomatik başlar ama önce videonun konuşmaları yazıya dökülmeli (Transkript).'
+                  : 'Indexing starts automatically once your video has a transcript.'}
+              </div>
+            )}
+
+            {semantic.error && (
+              <div className="rounded-lg border border-cc-danger/40 bg-cc-danger/10 p-2 text-[10.5px] text-cc-danger break-words">
+                {semantic.error}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-1.5 pt-0.5">
+              {semantic.total === 0 ? (
+                <button
+                  type="button"
+                  disabled={transcribingFromMenu || busy}
+                  onClick={async () => {
+                    const ctx = getAgentContext();
+                    const hasMedia =
+                      ctx.assets.some((a) => a.type === 'video' || a.type === 'audio') ||
+                      ctx.project.clips.some((c) => c.type === 'video' || c.type === 'audio');
+                    if (!hasMedia) return;
+                    setTranscribingFromMenu(true);
+                    setShowSemanticMenu(false);
+                    try {
+                      await onApplyActions([
+                        { type: 'transcribe_media', transcriptionLang: 'auto', showCaptions: true },
+                      ]);
+                      setTimeout(() => getSemanticIndex().reindexNow(), 300);
+                    } finally {
+                      setTranscribingFromMenu(false);
+                    }
+                  }}
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-cc-accent text-cc-accent-fg font-medium text-[11px] hover:opacity-90 disabled:opacity-40"
+                >
+                  {tr ? '1. Transkript Oluştur & İndeksle' : '1. Transcribe & Index Video'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    getSemanticIndex().reindexNow(semantic.status === 'error');
+                  }}
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-cc-accent text-cc-accent-fg font-medium text-[11px] hover:opacity-90"
+                >
+                  {semantic.status === 'ready'
+                    ? tr
+                      ? 'Yeniden İndeksle'
+                      : 'Re-index Now'
+                    : tr
+                      ? 'Şimdi İndeksle'
+                      : 'Index Now'}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => getSemanticIndex().setEnabled(!semantic.enabled)}
+                className="w-full py-1.5 px-2.5 rounded-lg border border-cc-border text-cc-muted hover:text-cc-text hover:bg-cc-hover text-[11px]"
+              >
+                {semantic.enabled
+                  ? tr
+                    ? 'Anlam İndeksini Kapat'
+                    : 'Turn Off Meaning Index'
+                  : tr
+                    ? 'Anlam İndeksini Aç'
+                    : 'Turn On Meaning Index'}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">

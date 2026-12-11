@@ -399,6 +399,8 @@ export interface AuthConfig {
   setupToken: string;
   /** 'auto' marks the cookie Secure when the request arrived over HTTPS. */
   cookieSecure: 'auto' | boolean;
+  /** Defaults to 'Lax'. Use 'None' (with Secure + Partitioned) when embedded in a cross-site HTTPS iframe. */
+  cookieSameSite?: 'Lax' | 'None';
   scrypt: ScryptParams;
   warnings: string[];
 }
@@ -427,9 +429,26 @@ export function resolveAuthConfig(
     warnings.push(`AUTH_REGISTRATION="${rawMode}" tanınmadı; "first-user" kullanılıyor.`);
   }
 
+  const isAiStudioPreview = /^ais-(dev|pre)-/i.test(env.K_SERVICE?.trim() ?? '');
+  const rawSameSite = (env.COOKIE_SAMESITE ?? '').trim().toLowerCase();
+  const cookieSameSite: 'Lax' | 'None' =
+    rawSameSite === 'none'
+      ? 'None'
+      : rawSameSite === 'lax'
+        ? 'Lax'
+        : isAiStudioPreview
+          ? 'None'
+          : 'Lax';
+
   const rawSecure = (env.COOKIE_SECURE ?? '').trim().toLowerCase();
   const cookieSecure: 'auto' | boolean =
-    rawSecure === 'true' || rawSecure === '1' ? true : rawSecure === 'false' || rawSecure === '0' ? false : 'auto';
+    rawSecure === 'true' || rawSecure === '1'
+      ? true
+      : rawSecure === 'false' || rawSecure === '0'
+        ? false
+        : cookieSameSite === 'None'
+          ? true
+          : 'auto';
 
   const dataDir = env.DATA_DIR?.trim() || path.join(opts.cwd ?? process.cwd(), 'data');
   const dbPath = env.AUTH_DB_PATH?.trim() || path.join(dataDir, 'editcut-auth.db');
@@ -440,6 +459,7 @@ export function resolveAuthConfig(
     registrationMode,
     setupToken: env.AUTH_SETUP_TOKEN?.trim() ?? '',
     cookieSecure,
+    cookieSameSite,
     scrypt: DEFAULT_SCRYPT_PARAMS,
     warnings,
   };
@@ -478,21 +498,28 @@ function setSessionCookie(
   res: Response,
   token: string,
   maxAgeMs: number,
-  secureMode: 'auto' | boolean
+  secureMode: 'auto' | boolean,
+  sameSite: 'Lax' | 'None' = 'Lax'
 ): void {
   const parts = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    `SameSite=${sameSite}`,
     `Max-Age=${Math.max(0, Math.floor(maxAgeMs / 1000))}`,
   ];
-  if (isSecureRequest(req, secureMode)) parts.push('Secure');
+  if (sameSite === 'None' || isSecureRequest(req, secureMode)) parts.push('Secure');
+  if (sameSite === 'None') parts.push('Partitioned');
   res.append('Set-Cookie', parts.join('; '));
 }
 
-function clearSessionCookie(req: Request, res: Response, secureMode: 'auto' | boolean): void {
-  setSessionCookie(req, res, '', 0, secureMode);
+function clearSessionCookie(
+  req: Request,
+  res: Response,
+  secureMode: 'auto' | boolean,
+  sameSite: 'Lax' | 'None' = 'Lax'
+): void {
+  setSessionCookie(req, res, '', 0, secureMode, sameSite);
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +632,7 @@ export function createAuthService(config: AuthConfig, injectedStore?: AuthStore)
   function startSession(req: Request, res: Response, user: AuthUser): void {
     if (!store) return;
     const { token } = store.createSession(user.id);
-    setSessionCookie(req, res, token, SESSION_TTL_MS, config.cookieSecure);
+    setSessionCookie(req, res, token, SESSION_TTL_MS, config.cookieSecure, config.cookieSameSite);
   }
 
   function deny(res: Response, status: number, error: string, extra: Record<string, unknown> = {}) {
@@ -781,7 +808,7 @@ export function createAuthService(config: AuthConfig, injectedStore?: AuthStore)
   router.post('/logout', (req, res) => {
     const token = readCookie(req, SESSION_COOKIE);
     if (store && token) store.deleteSession(token);
-    clearSessionCookie(req, res, config.cookieSecure);
+    clearSessionCookie(req, res, config.cookieSecure, config.cookieSameSite);
     res.json({ ok: true });
   });
 

@@ -420,7 +420,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
               setAlignDraft('');
               setAlignOpen(false);
             }}
-            className="harfiyen-primary-btn w-full py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded transition-colors"
+            className="clipcut-primary-btn w-full py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded transition-colors"
           >
             {lang === 'tr' ? 'Zamanlara Hizala' : 'Align to Timestamps'}
           </button>
@@ -506,16 +506,16 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
             )}
           </div>
 
-          {/* Harfiyen Source Language Selector ("Videodaki dil") */}
+          {/* ClipCut Source Language Selector ("Videodaki dil") */}
           <div className="flex items-center justify-between gap-2.5">
             <label
-              htmlFor="harfiyen-video-lang"
+              htmlFor="clipcut-video-lang"
               className="text-xs text-cc-muted whitespace-nowrap shrink-0"
             >
               {lang === 'tr' ? 'Videodaki dil' : 'Video language'}
             </label>
             <select
-              id="harfiyen-video-lang"
+              id="clipcut-video-lang"
               value={transcriptionLang}
               onChange={(e) => onChangeTranscriptionLang(e.target.value as TranscriptionLangCode)}
               className="flex-1 min-w-0 bg-cc-surface border border-cc-strong focus:border-[#3B82F6] rounded-md px-2.5 py-1.5 text-xs text-cc-text focus:outline-none"
@@ -564,7 +564,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                   ? `${Math.min(100, Math.max(0, Math.round(transcribeProgress)))}% · ${transcribeStage}`
                   : undefined
               }
-              className="harfiyen-primary-btn w-full max-w-full overflow-hidden flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors shadow-sm"
+              className="clipcut-primary-btn w-full max-w-full overflow-hidden flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#3B82F6] disabled:opacity-45 text-white rounded-md transition-colors shadow-sm"
             >
               {selectedModel === 'gemini' ? (
                 <Wand2 className="w-3.5 h-3.5 shrink-0" />

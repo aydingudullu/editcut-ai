@@ -5,7 +5,7 @@ import { CaptionWord, Language, SpeakerProfile } from '../types/studio';
 // synthesis engine up front. transcriptDubbingEngine re-exports everything here.
 
 export type DubProviderId =
-  | 'harfiyen_local'
+  | 'clipcut_local'
   | 'edge'
   | 'gemini'
   | 'voxcpm2'
@@ -86,7 +86,7 @@ export interface DubProviderModelSpec {
 }
 
 export const DUB_PROVIDER_MODELS: Record<DubProviderId, DubProviderModelSpec[]> = {
-  harfiyen_local: [
+  clipcut_local: [
     {
       id: 'ema-lightning-tr',
       labelTr: 'EMA Lightning 48kHz (Türkçe Yerel ONNX · Çevrimdışı)',
