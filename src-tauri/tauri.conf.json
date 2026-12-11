@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Editroom PC",
+  "productName": "ClipCut",
   "version": "0.1.0",
   "identifier": "com.editroom.harfiyen.pc",
   "build": {
@@ -43,6 +43,11 @@
     ],
     "resources": {
       "sidecar/": "sidecar/"
+    },
+    "windows": {
+      "wix": {
+        "upgradeCode": "ab1f4f82-1f97-545d-80d1-5e7aaeaa20b6"
+      }
     }
   }
 }

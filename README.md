@@ -69,6 +69,15 @@ Tam liste ve açıklamalar `.env.example` içinde. Önemli olanlar:
 - Yönetici şifresini unutursanız: sunucuyu durdurup veritabanı dosyasını silin; hesaplar sıfırlanır ve ilk kayıt yeniden yönetici olur.
 - Yalnızca kendi bilgisayarınızda girişi kapatmak için `AUTH_DISABLED=true`. Sunucu ağa açıkken bu ayar yok sayılır.
 
+## Masaüstü uygulamasının adı
+
+Uygulama artık **ClipCut** adıyla kurulur (eski adı "Editroom PC"). Uygulama kimliği (`com.editroom.harfiyen.pc`) bilerek değişmedi: hesap veritabanı, `.env` ve kayıtlı projeler bu kimliğe bağlı klasörlerde durur, böylece güncellemede kaybolmaz.
+
+- **Windows (.msi):** yükseltme kodu eski sürümle aynı tutuldu; ClipCut kurulumu eski "Editroom PC"nin yerine geçer.
+- **Windows (setup.exe / NSIS):** ClipCut yeni bir klasöre kurulur ve eski "Editroom PC" listede kalır. Ayarlar > Uygulamalar'dan "Editroom PC"yi kaldırın; kaldırırken "uygulama verilerini sil" seçeneğini işaretlemeyin.
+- **macOS:** "ClipCut.app" yanına gelir; eski "Editroom PC.app"i Çöp'e atabilirsiniz.
+- **Linux (.deb / .rpm):** paket adı `clip-cut` olur; eski `editroom-pc` paketini kaldırın.
+
 ## Docker ile çalıştırma
 
 ```bash
