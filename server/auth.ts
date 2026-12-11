@@ -898,6 +898,15 @@ export function createAuthService(config: AuthConfig, injectedStore?: AuthStore)
  * when it is not set. "true" trusts one proxy hop (not every hop), so a client cannot
  * spoof its IP for the login limiter by sending its own X-Forwarded-For.
  */
+/**
+ * `trust proxy` for this process: TRUST_PROXY when set, otherwise one hop on Cloud Run (K_SERVICE
+ * is set there, and every request arrives through Google's front end), otherwise none.
+ */
+export function resolveTrustProxy(env: NodeJS.ProcessEnv): number | string | undefined {
+  if (env.TRUST_PROXY !== undefined && env.TRUST_PROXY.trim() !== '') return parseTrustProxy(env.TRUST_PROXY);
+  return env.K_SERVICE?.trim() ? 1 : undefined;
+}
+
 export function parseTrustProxy(raw: string | undefined): number | string | undefined {
   const value = raw?.trim();
   if (!value || /^(0|false|no)$/i.test(value)) return undefined;

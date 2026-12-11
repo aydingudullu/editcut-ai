@@ -1,6 +1,8 @@
+import { resolveIdbName } from './legacyIdb';
 import type { MediaAsset, ProjectState } from '../types/studio';
 
 const VAULT_DB_NAME = 'clipcut_media_vault_v1';
+const LEGACY_VAULT_DB_NAME = 'editroom_media_vault_v1';
 const VAULT_DB_VERSION = 1;
 const BLOB_STORE = 'media_blobs';
 const AUTOSAVE_STORE = 'autosave_snapshots';
@@ -40,11 +42,12 @@ function sanitizeOpfsFilename(assetId: string): string {
   return assetId.replace(/[^a-zA-Z0-9._-]/g, '_') + '.bin';
 }
 
-function openVaultDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+async function openVaultDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return null;
+  const dbName = await resolveIdbName(VAULT_DB_NAME, LEGACY_VAULT_DB_NAME);
   return new Promise((resolve) => {
     try {
-      const req = indexedDB.open(VAULT_DB_NAME, VAULT_DB_VERSION);
+      const req = indexedDB.open(dbName, VAULT_DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(BLOB_STORE)) {

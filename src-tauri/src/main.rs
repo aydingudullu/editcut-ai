@@ -383,6 +383,18 @@ fn projects_root() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     let dir = base.join(".clipcut-ai").join("projects");
+    // Projects saved before the rename live in ~/.editroom-harfiyen/projects. Move that folder
+    // to the new place once; if the move fails, keep reading the old folder.
+    let legacy = base.join(".editroom-harfiyen").join("projects");
+    if !dir.exists() && legacy.is_dir() {
+        let moved = dir
+            .parent()
+            .map(|p| fs::create_dir_all(p).is_ok() && fs::rename(&legacy, &dir).is_ok())
+            .unwrap_or(false);
+        if !moved {
+            return Ok(legacy);
+        }
+    }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }

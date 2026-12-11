@@ -33,6 +33,23 @@ export class AuthRequestError extends Error {
   }
 }
 
+/**
+ * Error text for a response that did not come from the ClipCut server itself (no JSON body), such
+ * as a hosting proxy, a preview environment or a firewall page.
+ */
+export function describeNonJsonAuthError(status: number): string {
+  if (status === 403) {
+    return 'İstek ClipCut sunucusuna ulaşmadan reddedildi (403). Uygulamanın önündeki barındırma ya da önizleme ortamı bu isteği engelliyor; uygulamayı doğrudan kendi adresinden açıp tekrar deneyin.';
+  }
+  if (status === 404) {
+    return 'Giriş servisi bulunamadı (404). Uygulama, ClipCut sunucusu (server.ts) olmadan yalnızca arayüz olarak çalışıyor olabilir.';
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return `ClipCut sunucusuna şu an ulaşılamıyor (${status}). Sunucunun çalıştığından emin olup tekrar deneyin.`;
+  }
+  return `Sunucu hatası (${status}).`;
+}
+
 async function authRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`/api/auth${path}`, {
     credentials: 'same-origin',
@@ -40,15 +57,22 @@ async function authRequest<T>(path: string, init: RequestInit = {}): Promise<T> 
     headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
   });
   let body: Record<string, unknown> = {};
+  let isJson = false;
   try {
     body = (await res.json()) as Record<string, unknown>;
+    isJson = true;
   } catch {
     // Non-JSON (e.g. a proxy error page).
   }
   if (!res.ok) {
     const message =
-      typeof body.error === 'string' ? body.error : `Sunucu hatası (${res.status}).`;
-    throw new AuthRequestError(message, res.status, typeof body.code === 'string' ? body.code : undefined);
+      typeof body.error === 'string'
+        ? body.error
+        : isJson
+          ? `Sunucu hatası (${res.status}).`
+          : describeNonJsonAuthError(res.status);
+    const code = typeof body.code === 'string' ? body.code : isJson ? undefined : 'UPSTREAM_REJECTED';
+    throw new AuthRequestError(message, res.status, code);
   }
   return body as T;
 }

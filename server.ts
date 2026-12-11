@@ -9,7 +9,7 @@ import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
 import { registerChatEditRoute } from './server/chatEdit';
 import { registerChatAgentRoute } from './server/chatAgent';
 import { generateGeminiWithFallback } from './server/geminiRetry';
-import { createAuthService, parseTrustProxy, resolveAuthConfig } from './server/auth';
+import { createAuthService, resolveAuthConfig, resolveTrustProxy } from './server/auth';
 import {
   buildEvaluatePrompt,
   buildProposePrompt,
@@ -1370,7 +1370,9 @@ async function startServer() {
   // Vite's dev server injects inline scripts, so the CSP only applies to the built app.
   if (isProd) app.use(createCspMiddleware(resolveCspMode(process.env.CSP_MODE)));
   // Browsers mark requests from other sites (or other localhost ports); refuse them on the API.
-  app.use('/api', createCrossSiteGuard());
+  const trustProxy = resolveTrustProxy(process.env);
+  if (trustProxy !== undefined) app.set('trust proxy', trustProxy);
+  app.use('/api', createCrossSiteGuard(process.env.ALLOWED_ORIGINS, { trustForwardedHost: trustProxy !== undefined }));
 
   // Scoped payload limits: large JSON payloads are accepted only on media/frame endpoints;
   // all other API routes enforce a tight 2 MB cap.
@@ -1400,8 +1402,6 @@ async function startServer() {
   });
 
   // ---- Local user accounts (login / sign-up) ----
-  const trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
-  if (trustProxy !== undefined) app.set('trust proxy', trustProxy);
   const authConfig = resolveAuthConfig(process.env, { hostIsLoopback: HOST_IS_LOOPBACK });
   for (const warning of authConfig.warnings) console.warn(`[auth] ${warning}`);
   const auth = createAuthService(authConfig);
