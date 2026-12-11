@@ -45,6 +45,7 @@ import { FaceTracker } from './tracking/faceTracker';
 import { solveL1CameraPathWithCuts } from './tracking/cameraPathL1';
 import { buildAudioEnvelope, envelopeAt, mouthOpenness, talkingFaceScores, type AudioEnvelope } from './tracking/talkingFace';
 import { SequentialFrameSource } from './scan/sequentialFrameClient';
+import { createScanPacer } from './scan/scanPacer';
 
 export interface EvaluatedCropFocal {
   focalX: number;
@@ -1591,6 +1592,11 @@ export interface FaceTrackingScanParams {
   audioForAsset?: (assetId: string) => { pcm16: Int16Array; sampleRate?: number } | null;
   /** Decode frames in order with WebCodecs and scan 15 per second (default true). */
   denseScan?: boolean;
+  /**
+   * True while the player is playing. The scan then works in short slices
+   * between painted frames, so the player keeps its own frame rate.
+   */
+  isPreviewPlaying?: () => boolean;
 }
 
 export interface FaceTrackingScanResult {
@@ -1630,7 +1636,9 @@ export async function scanVideoForFaceAndSpeakerTracking(
     lang = 'tr',
     audioForAsset,
     denseScan = true,
+    isPreviewPlaying,
   } = params;
+  const pacer = createScanPacer({ isBusy: isPreviewPlaying });
 
   const resolvedSmooth = resolveCameraSmoothingParams(smoothing, smoothingParams);
   const isVerticalFormat = aspectRatio === '9:16' || aspectRatio === '4:5';
@@ -1858,6 +1866,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
   try {
     for (let i = 0; i < plan.length; i++) {
       const { tSec, clip, asset, mediaEl, srcTime } = plan[i];
+      await pacer.checkpoint();
 
       const clipChanged = clip.id !== prevClipId;
       if (clipChanged) {
@@ -1917,6 +1926,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
 
       const imgData = ctx.getImageData(0, 0, scanW, scanH);
       const curRgba = imgData.data;
+      await pacer.checkpoint();
 
       let rawFaces: RawFaceRect[] = [];
 
@@ -1930,6 +1940,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
           // fall through cleanly to BlazeFace
         }
       }
+
+      await pacer.checkpoint();
 
       // 2. Supplement / Fallback: BlazeFace full frame + aspect-safe tiles for wide/distant speakers,
       //    then refine any BlazeFace-only face with FaceLandmarker on a padded crop so ALL speakers
@@ -2055,6 +2067,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
           // Ignore single-frame GPU context hiccup
         }
       }
+
+      await pacer.checkpoint();
 
       // 3. Fallback: Native browser FaceDetector
       if (rawFaces.length === 0 && nativeDetector) {
@@ -2244,6 +2258,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
           const sy = clamp((f.y + f.h / 2) * scanH - side / 2, 0, scanH - side);
           cropCtx.drawImage(offCanvas, sx, sy, side, side, 0, 0, 112, 112);
           if (imageEmbedder && info.app.length < 3 && tSec - info.lastEmbedTime >= 0.6) {
+            await pacer.checkpoint();
             try {
               const emb = withSuppressedTfliteInfoLogsSync(() => imageEmbedder.embed(cropCanvas)).embeddings[0]?.floatEmbedding;
               if (emb?.length) {
@@ -2311,11 +2326,10 @@ export async function scanVideoForFaceAndSpeakerTracking(
       prevRgba = new Uint8ClampedArray(curRgba);
 
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (onProgress && (now - lastProgressAt > 120 || i === plan.length - 1)) {
+      if (onProgress && (now - lastProgressAt > pacer.progressIntervalMs() || i === plan.length - 1)) {
         lastProgressAt = now;
         const pct = 0.08 + ((i + 1) / plan.length) * 0.86;
         onProgress(pct, `${engineLabel} · ${i + 1}/${plan.length} kare analiz edildi`);
-        await new Promise((r) => window.setTimeout(r, 0));
       }
     }
   } finally {
