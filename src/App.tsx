@@ -1,4 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountMenu } from './auth/AccountMenu';
 import {
   AlertTriangle,
   AudioWaveform,
@@ -9068,6 +9069,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
         {/* Zone 3 (Right): AI Provider + ASR + Compute + Export CTA + CapCut Overflow Menu (•••) */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <AccountMenu lang={lang} />
 
           {/* Quick AI Provider & Ollama Vision Model Switcher (Gemini ↔ Ollama) */}
           <div ref={aiMenuRef} className="relative">

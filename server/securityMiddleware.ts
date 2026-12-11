@@ -197,6 +197,29 @@ function timingSafeCompare(a: string, b: string): boolean {
  * - If no token is configured and `requireToken` is true (server reachable from the network), fails closed
  *   with 503 so remote clients cannot queue timeline commands or spend AI credits through `/api/mcp/prompt`.
  */
+/** The token an MCP client sent in `X-MCP-Token` or `Authorization: Bearer`. */
+export function presentedMcpToken(req: Request): string {
+  const headerToken =
+    typeof req.headers['x-mcp-token'] === 'string' ? req.headers['x-mcp-token'].trim() : '';
+  const authHeader =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  return headerToken || bearerToken;
+}
+
+/** True only when an MCP token is configured and the request presents it. */
+export function hasValidMcpToken(
+  req: Request,
+  configuredToken = process.env.MCP_AUTH_TOKEN ?? ''
+): boolean {
+  const token = configuredToken.trim();
+  if (!token) return false;
+  const presented = presentedMcpToken(req);
+  return Boolean(presented) && timingSafeCompare(presented, token);
+}
+
 export function createMcpAuthMiddleware(
   configuredToken?: string,
   options: { requireToken?: boolean } = {}
@@ -215,20 +238,7 @@ export function createMcpAuthMiddleware(
       return;
     }
 
-    const headerToken =
-      typeof req.headers['x-mcp-token'] === 'string'
-        ? req.headers['x-mcp-token'].trim()
-        : '';
-    const authHeader =
-      typeof req.headers.authorization === 'string'
-        ? req.headers.authorization.trim()
-        : '';
-    const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
-      ? authHeader.slice(7).trim()
-      : '';
-
-    const presented = headerToken || bearerToken;
-    if (!presented || !timingSafeCompare(presented, token)) {
+    if (!hasValidMcpToken(req, token)) {
       res.status(401).json({
         error: 'MCP kimlik doğrulaması gerekli. Geçerli X-MCP-Token veya Bearer token gönderin.',
       });

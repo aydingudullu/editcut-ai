@@ -9,10 +9,12 @@ import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
 import { registerChatEditRoute } from './server/chatEdit';
 import { registerChatAgentRoute } from './server/chatAgent';
 import { generateGeminiWithFallback } from './server/geminiRetry';
+import { createAuthService, parseTrustProxy, resolveAuthConfig } from './server/auth';
 import {
   createCrossSiteGuard,
   createHostHeaderGuard,
   createMcpAuthMiddleware,
+  hasValidMcpToken,
   createRateLimiter,
   isLoopbackHost,
   isSafeOutboundHostResolved,
@@ -1381,6 +1383,39 @@ async function startServer() {
       return;
     }
     defaultJson(req, res, next);
+  });
+
+  // ---- Local user accounts (login / sign-up) ----
+  const trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
+  if (trustProxy !== undefined) app.set('trust proxy', trustProxy);
+  const authConfig = resolveAuthConfig(process.env, { hostIsLoopback: HOST_IS_LOOPBACK });
+  for (const warning of authConfig.warnings) console.warn(`[auth] ${warning}`);
+  const auth = createAuthService(authConfig);
+  app.use('/api/auth', auth.router);
+  // External agents drive the studio through these routes; they keep their own
+  // MCP_AUTH_TOKEN check (createMcpAuthMiddleware below) instead of a login session.
+  const mcpAgentRoutes = new Set([
+    '/mcp',
+    '/mcp/timeline/command',
+    '/mcp/timeline/batch',
+    '/mcp/prompt',
+  ]);
+  // Read-only MCP routes an agent may also read with a valid MCP_AUTH_TOKEN.
+  const mcpTokenReadable = new Set(['/mcp/tools', '/mcp/history']);
+  const requireLogin = auth.requireAuth({
+    allowMcpToken: (req) =>
+      req.method === 'GET' && mcpTokenReadable.has(req.path) && hasValidMcpToken(req),
+  });
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health' || req.path === '/auth' || req.path.startsWith('/auth/')) {
+      next();
+      return;
+    }
+    if (req.method === 'POST' && mcpAgentRoutes.has(req.path)) {
+      next();
+      return;
+    }
+    requireLogin(req, res, next);
   });
 
   // Sliding-window rate limits for AI & automation endpoints
@@ -4635,10 +4670,25 @@ Return strictly valid JSON:
   app.listen(PORT, HOST, () => {
     const shownHost = HOST_IS_LOOPBACK ? 'localhost' : HOST;
     console.log(`ClipCut studio server listening on http://${shownHost}:${PORT}`);
+    if (!authConfig.enabled) {
+      console.warn('[auth] Login is turned off (AUTH_DISABLED=true); only use this on your own computer.');
+    } else {
+      console.log(`[auth] User database: ${authConfig.dbPath}`);
+      if (auth.registrationState().firstUser) {
+        console.warn(
+          '[auth] No account exists yet. The first person to sign up becomes admin.' +
+            (authConfig.setupToken
+              ? ' Signing up needs AUTH_SETUP_TOKEN.'
+              : HOST_IS_LOOPBACK
+                ? ''
+                : ' Set AUTH_SETUP_TOKEN so only you can create that first account.')
+        );
+      }
+    }
     if (!HOST_IS_LOOPBACK) {
       console.warn(
-        `[security] Server is reachable from the network (HOST=${HOST}). The studio API has no user login yet: ` +
-          'put it behind an authenticating proxy or VPN.' +
+        `[security] Server is reachable from the network (HOST=${HOST}). Serve it over HTTPS (reverse proxy with TLS)` +
+          ' so login cookies are not sent in clear text.' +
           (process.env.MCP_AUTH_TOKEN?.trim()
             ? ''
             : ' MCP command endpoints stay disabled until MCP_AUTH_TOKEN is set.')
