@@ -1,3 +1,5 @@
+import { BrandKitPanel } from './BrandKitPanel';
+import type { BrandKit } from '../engine/brandKit';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -195,6 +197,7 @@ interface InspectorPanelProps {
   onUpdateLogoOverlay: (patch: Partial<LogoOverlayConfig>) => void;
   onUploadLogo: (file: File) => void;
   onClearLogo: () => void;
+  onApplyBrandKit?: (kit: BrandKit) => void;
   // Dubbing & Microphone
   dubProviders?: DubProviderStatusInfo[];
   isRecordingMic: boolean;
@@ -548,6 +551,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateLogoOverlay,
   onUploadLogo,
   onClearLogo,
+  onApplyBrandKit,
   dubProviders = [],
   isRecordingMic,
   micRecordSeconds,
@@ -2330,6 +2334,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 />
               </label>
             </div>
+
+            {onApplyBrandKit && (
+              <BrandKitPanel
+                lang={lang}
+                captionStyle={captionStyle}
+                logoOverlay={logoOverlay}
+                customFonts={customFonts}
+                onApplyBrandKit={onApplyBrandKit}
+              />
+            )}
 
             {/* Harfiyen Logo / Watermark Overlay */}
             <div className="bg-cc-surface border border-cc-border rounded-md p-3 space-y-2.5">
