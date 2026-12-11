@@ -137,6 +137,31 @@ describe('ElevenLabs adapter', () => {
     expect(voices[1].isCustom).toBe(true);
   });
 
+  it('follows voice pages so clones past the first 100 are listed', async () => {
+    const { fn, calls } = fakeFetch((url) =>
+      url.includes('next_page_token=tok2')
+        ? jsonResponse({ voices: [{ voice_id: 'clonepage2x', name: 'Klon 2', category: 'cloned' }], has_more: false })
+        : jsonResponse({
+            voices: [{ voice_id: 'premade1234', name: 'Rachel', category: 'premade' }],
+            has_more: true,
+            next_page_token: 'tok2',
+          })
+    );
+    const voices = await createElevenLabsAdapter().listVoices!(ctxWith(fn, env), {});
+    expect(calls).toHaveLength(2);
+    expect(calls[1].url).toBe('https://api.elevenlabs.io/v2/voices?page_size=100&next_page_token=tok2');
+    expect(voices.map((v) => v.id)).toEqual(['premade1234', 'clonepage2x']);
+    expect(voices[1].isCustom).toBe(true);
+  });
+
+  it('stops paging on a malformed page token', async () => {
+    const { fn, calls } = fakeFetch(() =>
+      jsonResponse({ voices: [{ voice_id: 'premade1234' }], has_more: true, next_page_token: '../../x?y' })
+    );
+    await createElevenLabsAdapter().listVoices!(ctxWith(fn, env), {});
+    expect(calls).toHaveLength(1);
+  });
+
   it('clones a voice through multipart /v1/voices/add', async () => {
     const { fn, calls } = fakeFetch(() => jsonResponse({ voice_id: 'newclone1234' }));
     const res = await createElevenLabsAdapter().cloneVoice!(

@@ -36,6 +36,8 @@ interface ElevenModel {
   languages?: Array<{ language_id?: string; name?: string }>;
 }
 
+const VOICE_PAGE_LIMIT = 5;
+
 interface ElevenVoice {
   voice_id: string;
   name?: string;
@@ -120,14 +122,29 @@ export function createElevenLabsAdapter(): TtsProviderAdapter {
 
     async listVoices(ctx, opts): Promise<TtsVoiceInfo[]> {
       const key = requireKey(adapter, ctx.env);
-      const qs = new URLSearchParams({ page_size: '100' });
-      if (opts.search?.trim()) qs.set('search', opts.search.trim().slice(0, 80));
-      const resp = await vendorFetch(ctx, PROVIDER, `${API}/v2/voices?${qs}`, {
-        headers: { 'xi-api-key': key, Accept: 'application/json' },
-      }, 20_000);
-      const data = await readJson<{ voices?: ElevenVoice[] }>(resp, PROVIDER);
-      return (data.voices ?? [])
-        .filter((v) => isSafeVoiceId(v.voice_id))
+      // "My voices": premade, cloned, designed and the library voices the user
+      // added. Up to five pages so large accounts don't lose their clones.
+      const all: ElevenVoice[] = [];
+      let pageToken: string | undefined;
+      for (let page = 0; page < VOICE_PAGE_LIMIT; page++) {
+        const qs = new URLSearchParams({ page_size: '100' });
+        if (opts.search?.trim()) qs.set('search', opts.search.trim().slice(0, 80));
+        if (pageToken) qs.set('next_page_token', pageToken);
+        const resp = await vendorFetch(ctx, PROVIDER, `${API}/v2/voices?${qs}`, {
+          headers: { 'xi-api-key': key, Accept: 'application/json' },
+        }, 20_000);
+        const data = await readJson<{ voices?: ElevenVoice[]; has_more?: boolean; next_page_token?: string | null }>(
+          resp,
+          PROVIDER
+        );
+        all.push(...(data.voices ?? []));
+        const next = typeof data.next_page_token === 'string' ? data.next_page_token : '';
+        if (!data.has_more || !/^[A-Za-z0-9_\-=.]{1,200}$/.test(next)) break;
+        pageToken = next;
+      }
+      const seen = new Set<string>();
+      return all
+        .filter((v) => isSafeVoiceId(v.voice_id) && !seen.has(v.voice_id) && Boolean(seen.add(v.voice_id)))
         .map((v) => ({
           id: v.voice_id,
           name: v.name || v.voice_id,

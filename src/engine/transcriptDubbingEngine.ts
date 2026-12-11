@@ -20,6 +20,7 @@ import {
   buildCloudTtsFields,
   orderGenericVoicePool,
   providerDisplayName,
+  resolvedToSynthesisOptions,
 } from './dubbingCatalog';
 
 export * from './dubbingCatalog';
@@ -441,7 +442,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
 
       const labelVoice =
         spProfile?.name
-          ? `${spProfile.name}${spProfile.cloneRefAudioBase64 ? ' (Klon)' : ''}`
+          ? `${spProfile.name}${spProfile.dubVoiceName ? ` · ${spProfile.dubVoiceName}` : ''}${spProfile.cloneRefAudioBase64 ? ' (Klon)' : ''}`
           : segProvider === 'harfiyen_local'
             ? 'EMA TR 48kHz'
             : segProvider === 'edge'
@@ -479,19 +480,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
         text: seg.text,
         mode: 'single',
         options: {
-          ...params,
-          provider: segProvider,
-          model: segModel,
-          emotion: segEmotion,
-          tone: segTone,
-          customStyle: segCustomStyle,
-          voiceName: segVoice,
-          edgeVoiceId: segEdgeVoice,
-          openaiVoiceId: segOpenAiVoice,
-          elevenVoiceId: segElevenVoice,
-          fishReferenceId: segFishRef,
-          voiceId: segVoiceId,
-          refAudioBase64: segRefAudio,
+          ...resolvedToSynthesisOptions(params, resolved),
           localSeed: 42 + spIdx * 97,
           localSpeed: Math.max(0.82, Math.min(1.22, baseLocalSpeed + toneSpeedOffset)),
         },
