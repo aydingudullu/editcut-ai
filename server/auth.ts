@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { noteDenyReason } from './securityMiddleware';
 
 const scryptAsync = promisify(crypto.scrypt) as (
   password: crypto.BinaryLike,
@@ -636,6 +637,7 @@ export function createAuthService(config: AuthConfig, injectedStore?: AuthStore)
   }
 
   function deny(res: Response, status: number, error: string, extra: Record<string, unknown> = {}) {
+    if (status === 403) noteDenyReason(res, `auth: ${typeof extra.code === 'string' ? extra.code : error}`);
     res.status(status).json({ error, ...extra });
   }
 
