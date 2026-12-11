@@ -274,6 +274,7 @@ import {
   applyOriginalAudioHandling,
   exportAudioVersionSuffix,
   isDubClip,
+  withOfflineDubsRestored,
   restorePreDubAudio,
   type ExportAudioVersion,
 } from './engine/dubMix';
@@ -389,6 +390,8 @@ export default function App() {
   const [historyFuture, setHistoryFuture] = useState<ProjectState[]>([]);
 
   const [assets, setAssets] = useState<MediaAsset[]>([]);
+  /** Assets whose file is already in the media vault (or being written there). */
+  const vaultedAssetIdsRef = useRef(new Set<string>());
   const [mountedFolderName, setMountedFolderName] = useState<string | null>(null);
   const [leftRailTab, setLeftRailTab] = useState<LeftRailTab>('media');
   const [leftDrawerOpen, setLeftDrawerOpen] = useState<boolean>(true);
@@ -1250,6 +1253,8 @@ export default function App() {
       }
 
       if (hydrated.length > 0) {
+        // Already in the vault: no need to write them back.
+        for (const h of hydrated) vaultedAssetIdsRef.current.add(h.id);
         setAssets((prev) => {
           const byId = new Map(prev.map((a) => [a.id, a]));
           for (const h of hydrated) byId.set(h.id, h);
@@ -1261,6 +1266,19 @@ export default function App() {
     },
     [bindFileToExistingAssetId]
   );
+
+  // Every media file the project can use is kept in the vault, the generated
+  // ones too (dubs, voice-overs, music, microphone takes), so a reload or a
+  // restored project finds them instead of asking for the file again.
+  useEffect(() => {
+    for (const a of assets) {
+      if (!a.file || a.type === 'subtitle' || vaultedAssetIdsRef.current.has(a.id)) continue;
+      vaultedAssetIdsRef.current.add(a.id);
+      void saveMediaToVault(a.id, a.file, { name: a.name, mimeType: a.file.type || undefined }).then((ok) => {
+        if (!ok) vaultedAssetIdsRef.current.delete(a.id);
+      });
+    }
+  }, [assets]);
 
   // Automatically hydrate media vault assets whenever a saved/imported project is opened
   useEffect(() => {
@@ -1304,6 +1322,7 @@ export default function App() {
         const bound = await bindFileToExistingAssetId(assetId, file, meta);
         if (bound) {
           relinked.push(bound);
+          vaultedAssetIdsRef.current.add(assetId);
           void saveMediaToVault(assetId, file, { name: file.name, mimeType: file.type });
         }
       }
@@ -1503,13 +1522,8 @@ export default function App() {
       }
 
       if (added.length > 0) {
+        // The vault effect stores the new files in the background for reload recovery.
         setAssets((prev) => [...added, ...prev]);
-        // Persist uploaded media into OPFS/IndexedDB vault in background for reload recovery
-        for (const a of added) {
-          if (a.file && a.type !== 'subtitle') {
-            void saveMediaToVault(a.id, a.file, { name: a.name, mimeType: a.file.type });
-          }
-        }
 
         // Extract multi-frame timeline filmstrip thumbnails in background (isolated video probe)
         for (const a of added) {
@@ -3173,7 +3187,9 @@ export default function App() {
       >();
 
       if (isPlaying) {
-        for (const clip of proj.clips) {
+        // A dub whose file went offline must not leave the original muted.
+        const mixClips = withOfflineDubsRestored(proj.clips, (id) => audioElementsRef.current.has(id));
+        for (const clip of mixClips) {
           const local = tNow - clip.startTime;
           if (local < 0 || local >= clip.duration) continue;
 
@@ -3199,6 +3215,16 @@ export default function App() {
             mediaElementsRef.current.get(clip.assetId) instanceof HTMLVideoElement
           ) {
             activeVideoByAsset.set(clip.assetId, { clip, local, finalVol });
+          }
+          if (clip.type === 'audio' && !audioElementsRef.current.has(clip.assetId)) {
+            // The sound of a video plays from its own audio element; make it
+            // when a restored or relinked video came back without one.
+            const src = mediaElementsRef.current.has(clip.assetId) ? assetsMap.get(clip.assetId)?.url : undefined;
+            if (src) {
+              const linked = new Audio(src);
+              linked.preload = 'auto';
+              audioElementsRef.current.set(clip.assetId, linked);
+            }
           }
           if (clip.type === 'audio' && audioElementsRef.current.has(clip.assetId)) {
             activeAudioByAsset.set(clip.assetId, { clip, local, finalVol });
@@ -8618,7 +8644,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       const safeName = `${project.name.replace(/\s+/g, '_')}${exportAudioVersionSuffix(audioVersion)}`;
       const filename = `${safeName}_${project.aspectRatio.replace(':', 'x')}_${resolution}.mp4`;
       // Original or dub-only versions change the audio mix, never the picture.
-      const exportProject = applyExportAudioVersion(projectRef.current, audioVersion);
+      const exportProject = applyExportAudioVersion(
+        {
+          ...projectRef.current,
+          clips: withOfflineDubsRestored(projectRef.current.clips, (id) => Boolean(assetsMap.get(id)?.file)),
+        },
+        audioVersion
+      );
 
       try {
         if (format === 'mp4' && capabilities.hasWebCodecs) {
@@ -8835,7 +8867,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       setRenderStage(lang === 'tr' ? 'Stereo WAV miksleniyor...' : 'Mixing stereo WAV...');
       try {
         const { startSec, endSec } = getExportRange(useInOut);
-        const exportProject = applyExportAudioVersion(projectRef.current, audioVersion);
+        const exportProject = applyExportAudioVersion(
+          {
+            ...projectRef.current,
+            clips: withOfflineDubsRestored(projectRef.current.clips, (id) => Boolean(assetsMap.get(id)?.file)),
+          },
+          audioVersion
+        );
         const { left, right, sampleRate } = await mixTimelineAudioToStereoPcm({
           startSec,
           endSec,

@@ -8,6 +8,7 @@ import {
   hasDubClips,
   isDubClip,
   restorePreDubAudio,
+  withOfflineDubsRestored,
 } from '../dubMix';
 
 function clip(id: string, extra: Partial<TimelineClip>): TimelineClip {
@@ -127,5 +128,23 @@ describe('applyExportAudioVersion', () => {
     expect(exportAudioVersionSuffix('original')).toBe('_orijinal');
     expect(exportAudioVersionSuffix('dub')).toBe('_dublaj');
     expect(exportAudioVersionSuffix('timeline')).toBe('');
+  });
+});
+
+describe('an offline dub does not leave the video silent', () => {
+  it('plays the muted original at its earlier level when the dub file is gone', () => {
+    const p = dubbedProject('mute');
+    const clips = withOfflineDubsRestored(p.clips, (id) => id !== 'a_dub');
+    expect(clips.find((c) => c.id === 'd')).toBeUndefined();
+    const audio = clips.find((c) => c.id === 'a')!;
+    expect(audio.volume).toBe(0.9);
+    expect(audio.audioMuted).toBeFalsy();
+    // The video clip itself stays muted: its sound plays from the audio clip.
+    expect(clips.find((c) => c.id === 'v')!.audioMuted).toBe(true);
+  });
+
+  it('keeps the dub mix while the dub can play', () => {
+    const p = dubbedProject('mute');
+    expect(withOfflineDubsRestored(p.clips, () => true)).toBe(p.clips);
   });
 });
