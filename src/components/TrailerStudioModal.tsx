@@ -36,6 +36,7 @@ import {
 import { TRAILER_TEMPLATES } from '../engine/trailerTemplateEngine';
 import { OllamaModelPicker } from './OllamaModelPicker';
 import { t } from '../i18n/translations';
+import type { FeedbackSummary } from '../engine/viralFeedback';
 
 export interface DirectorGenerateParams {
   templateId: TrailerTemplateId;
@@ -77,6 +78,10 @@ interface TrailerStudioModalProps {
   viralScanStage: string;
   viralError: string | null;
   viralRatingsCount: number;
+  viralFeedback?: FeedbackSummary;
+  onImportViralPerformance?: (file: File) => void;
+  onExportViralFeedbackTemplate?: () => void;
+  onClearViralFeedback?: () => void;
   onScanViralClips: (opts: {
     mixMode: ViralMixMode;
     minDurationSec: number;
@@ -231,6 +236,10 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
   viralScanStage,
   viralError,
   viralRatingsCount,
+  viralFeedback,
+  onImportViralPerformance,
+  onExportViralFeedbackTemplate,
+  onClearViralFeedback,
   onScanViralClips,
   onRateViralClip,
   onUpdateViralHook,
@@ -984,6 +993,64 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                         : `Preference Ranker: ${viralRatingsCount}/5 votes`}
                   </div>
                 </div>
+
+                {viralFeedback && onImportViralPerformance && (
+                  <div className="rounded border border-cc-border bg-cc-surface px-3 py-2 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] font-medium text-cc-secondary">
+                        {lang === 'tr' ? 'Yayın sonrası performans öğrenimi' : 'Learning from published performance'}
+                      </p>
+                      <span className="text-[10px] font-mono text-cc-muted">
+                        {viralFeedback.active
+                          ? lang === 'tr'
+                            ? `Aktif: ${viralFeedback.samples} sonuç (${viralFeedback.performanceSamples} izlenme verisi)`
+                            : `Active: ${viralFeedback.samples} outcomes (${viralFeedback.performanceSamples} with views)`
+                          : lang === 'tr'
+                            ? `${viralFeedback.samples}/6 sonuç, ${viralFeedback.records} klip kayıtlı`
+                            : `${viralFeedback.samples}/6 outcomes, ${viralFeedback.records} clips saved`}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-cc-muted leading-snug">
+                      {lang === 'tr'
+                        ? 'Uyguladığın klipler burada hatırlanır. Şablonu indir, yayın sonrası izlenme ve izlenme oranını doldur, geri yükle. Transkript puanlayıcı ağırlıklarını senin kitlene göre ayarlar. Veriler yalnızca bu tarayıcıda kalır.'
+                        : 'Clips you apply are remembered here. Download the template, fill in views and retention after publishing, and import it. The transcript scorer tunes its weights to your audience. Data stays in this browser.'}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={onExportViralFeedbackTemplate}
+                        disabled={viralFeedback.records === 0}
+                        className="text-[10px] px-2 py-1 rounded border border-cc-border hover:bg-cc-hover disabled:opacity-40"
+                      >
+                        {lang === 'tr' ? 'Şablonu indir (CSV)' : 'Download template (CSV)'}
+                      </button>
+                      <label className="text-[10px] px-2 py-1 rounded border border-cc-border hover:bg-cc-hover cursor-pointer">
+                        {lang === 'tr' ? 'Performans CSV yükle' : 'Import performance CSV'}
+                        <input
+                          type="file"
+                          accept=".csv,text/csv,.tsv,.txt"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (f) onImportViralPerformance(f);
+                          }}
+                        />
+                      </label>
+                      {viralFeedback.records > 0 && onClearViralFeedback && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (window.confirm(lang === 'tr' ? 'Klip performans geçmişi silinsin mi?' : 'Clear clip performance history?')) onClearViralFeedback();
+                          }}
+                          className="text-[10px] px-2 py-1 rounded border border-cc-border text-cc-muted hover:bg-cc-hover"
+                        >
+                          {lang === 'tr' ? 'Geçmişi sil' : 'Clear history'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* Mix Mode, Duration & Clip Count */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

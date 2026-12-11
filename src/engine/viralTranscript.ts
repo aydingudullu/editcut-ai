@@ -1,4 +1,5 @@
 import type { CaptionWord, ViralClipCandidate, ViralClipRubric, ViralMixMode } from '../types/studio';
+import { BASE_LOCAL_WEIGHTS, BASE_RUBRIC_WEIGHTS, type LocalWeights, type RubricWeights } from './viralFeedback';
 
 /**
  * Transcript-first viral clip selection.
@@ -163,17 +164,16 @@ function paceFit(wordCount: number, dur: number): number {
   return Math.max(0.4, 1 - (wps - 3.6) * 0.3);
 }
 
-const MIX_WEIGHTS: Record<ViralMixMode, { hook: number; payoff: number; standalone: number; emotion: number; pace: number; energy: number }> = {
-  balanced: { hook: 0.28, payoff: 0.2, standalone: 0.17, emotion: 0.13, pace: 0.1, energy: 0.12 },
-  dialogue: { hook: 0.3, payoff: 0.24, standalone: 0.2, emotion: 0.12, pace: 0.1, energy: 0.04 },
-  action: { hook: 0.2, payoff: 0.14, standalone: 0.1, emotion: 0.16, pace: 0.06, energy: 0.34 },
-};
+const MIX_WEIGHTS = BASE_LOCAL_WEIGHTS;
 
 export interface LocalCandidateOptions extends SelectionLimits {
   mixMode: ViralMixMode;
   maxCandidates: number;
   /** Optional audio energy for a time span, 0..1. */
   energyAt?: (start: number, end: number) => number;
+  /** Learned weights from performance feedback; defaults per mix mode otherwise. */
+  weights?: LocalWeights;
+  rubricWeights?: RubricWeights;
 }
 
 const clipSpan = (sentences: TranscriptSentence[], r: SentenceRange) => ({
@@ -185,7 +185,7 @@ const clipSpan = (sentences: TranscriptSentence[], r: SentenceRange) => ({
 export function scoreRange(
   sentences: TranscriptSentence[],
   r: SentenceRange,
-  opts: Pick<LocalCandidateOptions, 'mixMode' | 'energyAt' | 'minSec' | 'maxSec'>
+  opts: Pick<LocalCandidateOptions, 'mixMode' | 'energyAt' | 'minSec' | 'maxSec' | 'weights'>
 ): { score: number; features: TranscriptCandidate['features'] } {
   const first = sentences[r.from];
   const last = sentences[r.to];
@@ -213,7 +213,7 @@ export function scoreRange(
     pace: paceFit(words, dur),
     energy: opts.energyAt ? Math.max(0, Math.min(1, opts.energyAt(start, end))) : 0.5,
   };
-  const w = MIX_WEIGHTS[opts.mixMode];
+  const w = opts.weights ?? MIX_WEIGHTS[opts.mixMode];
   let score =
     features.hook * w.hook +
     features.payoff * w.payoff +
@@ -515,14 +515,8 @@ Return:
   };
 }
 
-const RUBRIC_WEIGHTS: Record<ViralMixMode, ViralClipRubric> = {
-  balanced: { hook: 0.3, standalone: 0.2, payoff: 0.25, emotion: 0.15, share: 0.1 },
-  dialogue: { hook: 0.28, standalone: 0.22, payoff: 0.28, emotion: 0.12, share: 0.1 },
-  action: { hook: 0.3, standalone: 0.12, payoff: 0.2, emotion: 0.26, share: 0.12 },
-};
-
-export function rubricScore(r: ViralClipRubric, mixMode: ViralMixMode): number {
-  const w = RUBRIC_WEIGHTS[mixMode];
+export function rubricScore(r: ViralClipRubric, mixMode: ViralMixMode, weights?: RubricWeights): number {
+  const w = weights ?? BASE_RUBRIC_WEIGHTS[mixMode];
   return Math.round(
     (r.hook * w.hook + r.standalone * w.standalone + r.payoff * w.payoff + r.emotion * w.emotion + r.share * w.share) * 10
   );
@@ -573,7 +567,7 @@ export function applyEvaluations(
       hookHeadline: str(r.hookHeadline, 40) || c.hookHeadline,
       reason: str(r.reason, 240) || c.reason,
       rubric,
-      evaluatedScore: rubricScore(rubric, opts.mixMode),
+      evaluatedScore: rubricScore(rubric, opts.mixMode, opts.rubricWeights),
       verdict: r.verdict === 'drop' ? 'drop' : 'keep',
     };
   });
@@ -651,6 +645,8 @@ export async function selectTranscriptFirst(params: {
   energyAt?: (start: number, end: number) => number;
   model?: ViralModelCaller;
   maxProposeChunks?: number;
+  /** Weights learned from the user's own clip performance. */
+  weights?: { local?: LocalWeights; rubric?: RubricWeights };
   onProgress?: (fraction: number, stage: 'local' | 'propose' | 'evaluate') => void;
 }): Promise<TranscriptSelectionResult> {
   const { limits, mixMode, maxClips, language, energyAt, model, onProgress } = params;
@@ -660,7 +656,14 @@ export async function selectTranscriptFirst(params: {
     return { sentences, clips: [], proposedCount: 0, evaluatedCount: 0, errors };
   }
   const poolSize = Math.min(16, Math.max(8, maxClips * 2));
-  const opts: LocalCandidateOptions = { ...limits, mixMode, maxCandidates: poolSize, energyAt };
+  const opts: LocalCandidateOptions = {
+    ...limits,
+    mixMode,
+    maxCandidates: poolSize,
+    energyAt,
+    weights: params.weights?.local,
+    rubricWeights: params.weights?.rubric,
+  };
 
   onProgress?.(0.05, 'local');
   const local = buildLocalCandidates(sentences, opts);
@@ -825,5 +828,6 @@ export function toViralClipCandidate(
     scoredBy: args.scoredBy,
     selection: 'transcript',
     rubric: c.rubric,
+    features: { ...c.features },
   };
 }
