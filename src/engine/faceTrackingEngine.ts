@@ -46,6 +46,7 @@ import { solveL1CameraPathWithCuts } from './tracking/cameraPathL1';
 import { buildAudioEnvelope, envelopeAt, mouthOpenness, talkingFaceScores, type AudioEnvelope } from './tracking/talkingFace';
 import { SequentialFrameSource } from './scan/sequentialFrameClient';
 import { createScanPacer } from './scan/scanPacer';
+import { searchCouldHelp, shouldRunFaceSearch } from './tracking/faceSearchSchedule';
 
 export interface EvaluatedCropFocal {
   focalX: number;
@@ -1615,6 +1616,10 @@ export interface FaceTrackingScanResult {
   scanFps: number;
   /** True when frames were decoded in order (WebCodecs) rather than by seeking. */
   sequentialDecode: boolean;
+  /** Frames on which the extra face search (BlazeFace + tiles) ran. */
+  extraSearchFrames: number;
+  /** Wall-clock seconds the whole scan took. */
+  scanSeconds: number;
 }
 
 export async function scanVideoForFaceAndSpeakerTracking(
@@ -1639,6 +1644,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     isPreviewPlaying,
   } = params;
   const pacer = createScanPacer({ isBusy: isPreviewPlaying });
+  const scanStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   const resolvedSmooth = resolveCameraSmoothingParams(smoothing, smoothingParams);
   const isVerticalFormat = aspectRatio === '9:16' || aspectRatio === '4:5';
@@ -1862,6 +1868,10 @@ export async function scanVideoForFaceAndSpeakerTracking(
   }
   let sequentialFrames = 0;
   let lastProgressAt = 0;
+  // Extra face search schedule (see faceSearchSchedule.ts).
+  let framesSinceSearch = Number.POSITIVE_INFINITY;
+  let lastSearchAdded = 0;
+  let searchRuns = 0;
 
   try {
     for (let i = 0; i < plan.length; i++) {
@@ -1926,6 +1936,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
 
       const imgData = ctx.getImageData(0, 0, scanW, scanH);
       const curRgba = imgData.data;
+      const frameCutDelta = computeFrameCutDelta(curRgba, prevRgba, scanW, scanH);
       await pacer.checkpoint();
 
       let rawFaces: RawFaceRect[] = [];
@@ -1946,7 +1957,22 @@ export async function scanVideoForFaceAndSpeakerTracking(
       // 2. Supplement / Fallback: BlazeFace full frame + aspect-safe tiles for wide/distant speakers,
       //    then refine any BlazeFace-only face with FaceLandmarker on a padded crop so ALL speakers
       //    get equal-scale lip blendshapes & exact eye coordinates!
-      if (mp && (rawFaces.length === 0 || (trackingMode === 'active_speaker' && rawFaces.length < 2))) {
+      const searchInput = {
+        trackingMode,
+        landmarkerFaces: rawFaces.length,
+        landmarkerAvailable: Boolean(landmarkerObj),
+        clipChanged,
+        frameDelta: frameCutDelta,
+        framesSinceSearch,
+        lastSearchAdded,
+      };
+      const runSearch = Boolean(mp) && shouldRunFaceSearch(searchInput);
+      if (mp && searchCouldHelp(searchInput) && !runSearch) framesSinceSearch++;
+      if (!searchCouldHelp(searchInput)) lastSearchAdded = 0;
+      if (mp && runSearch) {
+        searchRuns++;
+        framesSinceSearch = 0;
+        const facesBeforeSearch = rawFaces.length;
         try {
           const mapDetections = (
             dets: ReturnType<FaceDetector['detect']>['detections'],
@@ -2066,6 +2092,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
         } catch {
           // Ignore single-frame GPU context hiccup
         }
+        lastSearchAdded = Math.max(0, rawFaces.length - facesBeforeSearch);
       }
 
       await pacer.checkpoint();
@@ -2109,7 +2136,6 @@ export async function scanVideoForFaceAndSpeakerTracking(
         }
       }
 
-      const frameCutDelta = computeFrameCutDelta(curRgba, prevRgba, scanW, scanH);
       // Prevent false visual cuts during brisk camera pans or hand waves when an existing face still overlaps!
       const hasContinuityFaceOverlap =
         !clipChanged &&
@@ -2323,7 +2349,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
         observations,
       });
 
-      prevRgba = new Uint8ClampedArray(curRgba);
+      // getImageData hands back a fresh buffer each frame, so no copy is needed.
+      prevRgba = curRgba;
 
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
       if (onProgress && (now - lastProgressAt > pacer.progressIntervalMs() || i === plan.length - 1)) {
@@ -3019,5 +3046,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     usedHiddenScanVideo,
     scanFps: plan.length > 0 ? scanFps : 0,
     sequentialDecode: sequentialFrames > 0,
+    extraSearchFrames: searchRuns,
+    scanSeconds: Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - scanStartedAt) / 100) / 10,
   };
 }

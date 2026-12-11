@@ -5579,8 +5579,8 @@ export default function App() {
           result.autoSplitFrames > 0 ? ` · ${result.autoSplitFrames} auto 2-Up Split keyframes` : '';
         const peopleTr = ` · ${result.faceIndex.people.length} kişi${linkedCount ? `, ${linkedCount} ses eşleşti` : ''}`;
         const peopleEn = ` · ${result.faceIndex.people.length} people${linkedCount ? `, ${linkedCount} voices matched` : ''}`;
-        const fpsTr = result.scanFps ? ` · saniyede ${Math.round(result.scanFps)} kare${result.sequentialDecode ? '' : ' (yavaş yol)'}` : '';
-        const fpsEn = result.scanFps ? ` · ${Math.round(result.scanFps)} frames/s${result.sequentialDecode ? '' : ' (slow path)'}` : '';
+        const fpsTr = result.scanFps ? ` · saniyede ${Math.round(result.scanFps)} kare${result.sequentialDecode ? '' : ' (yavaş yol)'} · ${result.scanSeconds} sn` : '';
+        const fpsEn = result.scanFps ? ` · ${Math.round(result.scanFps)} frames/s${result.sequentialDecode ? '' : ' (slow path)'} · ${result.scanSeconds} s` : '';
         showToast(
           lang === 'tr'
             ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}${fpsTr}).`
