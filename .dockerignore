@@ -1,0 +1,15 @@
+node_modules
+dist
+build
+coverage
+server.js
+server.js.map
+src-tauri/target
+src-tauri/sidecar
+.git
+.github
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

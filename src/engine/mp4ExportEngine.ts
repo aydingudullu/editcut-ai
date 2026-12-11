@@ -7,6 +7,7 @@ import {
 } from '../types/studio';
 import { computeSpeedRampTime, renderStudioFrame } from './compositor';
 import { mixTimelineAudioToStereoPcm } from './audioAnalysisEngine';
+import { collectProjectFontFamilies, ensureFontsReady } from './fontLoader';
 
 export function getExportPixelDimensions(
   aspectRatio: AspectRatio,
@@ -92,6 +93,10 @@ export async function exportVideoWithWebCodecsMp4(params: {
     }
   };
 
+  checkAborted();
+
+  onProgress(0.02, 'Fontlar yükleniyor...');
+  await ensureFontsReady(collectProjectFontFamilies(project));
   checkAborted();
 
   const { width, height } = getExportPixelDimensions(

@@ -24,6 +24,7 @@ import {
   TimelineTrack,
 } from '../types/studio';
 import { formatCensoredText, groupWordsIntoLines } from './harfiyenEngine';
+import { detectCaptionLocale, toCaptionCase } from './captionLocale';
 import { applyCubeLutToContext } from './cubeLutEngine';
 import { evaluateCropFocalAtTime } from './faceTrackingEngine';
 import { getScoreboardRoiBox } from './directorOcrEngine';
@@ -2422,11 +2423,14 @@ function renderKineticTypography(
     activeLine.find((w) => currentTime >= w.startTime && currentTime <= w.endTime + 0.05) ??
     activeLine[activeLine.length - 1];
   const basePx = Math.round(Math.min(width, height) * 0.105);
+  const captionLocale = detectCaptionLocale(words);
   const formatWord = (w: CaptionWord) => {
     const txt = w.censored ? formatCensoredText(w.text, 'stars') : w.text;
-    return style.textTransform === 'lowercase'
-      ? txt.toLocaleLowerCase('tr-TR')
-      : txt.toLocaleUpperCase('tr-TR');
+    return toCaptionCase(
+      txt,
+      style.textTransform === 'lowercase' ? 'lowercase' : 'uppercase',
+      captionLocale
+    );
   };
 
   ctx.textBaseline = 'middle';
@@ -2534,13 +2538,10 @@ function renderHarfiyenCaptions(
 
   if (visibleWords.length === 0) return null;
 
+  const captionLocale = detectCaptionLocale(captions);
   const renderedItems = visibleWords.flatMap((w) => {
     let displayText = w.censored ? formatCensoredText(w.text, style.censorMode) : w.text;
-    if (style.textTransform === 'uppercase') {
-      displayText = displayText.toLocaleUpperCase('tr-TR');
-    } else if (style.textTransform === 'lowercase') {
-      displayText = displayText.toLocaleLowerCase('tr-TR');
-    }
+    displayText = toCaptionCase(displayText, style.textTransform, captionLocale);
     return displayText
       .trim()
       .split(/\s+/)

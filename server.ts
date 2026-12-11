@@ -18,6 +18,8 @@ import {
   isSafeOutboundHostResolved,
   isSafeOutboundOllamaHost,
   securityHeadersMiddleware,
+  createCspMiddleware,
+  resolveCspMode,
 } from './server/securityMiddleware';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1354,6 +1356,8 @@ async function startServer() {
   // Reject requests whose Host header is not a loopback name while bound to loopback (DNS rebinding).
   app.use(createHostHeaderGuard(HOST));
   app.use(securityHeadersMiddleware);
+  // Vite's dev server injects inline scripts, so the CSP only applies to the built app.
+  if (isProd) app.use(createCspMiddleware(resolveCspMode(process.env.CSP_MODE)));
   // Browsers mark requests from other sites (or other localhost ports); refuse them on the API.
   app.use('/api', createCrossSiteGuard());
 

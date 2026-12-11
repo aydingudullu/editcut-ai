@@ -75,6 +75,55 @@ export function securityHeadersMiddleware(_req: Request, res: Response, next: Ne
   next();
 }
 
+export type CspMode = 'off' | 'report' | 'enforce';
+
+export function resolveCspMode(raw: string | undefined): CspMode {
+  const v = (raw ?? '').trim().toLowerCase();
+  if (v === 'off' || v === 'enforce') return v;
+  return 'report';
+}
+
+/**
+ * Content Security Policy for the studio page (web and the Tauri desktop
+ * window, which loads this same server).
+ *
+ * - Scripts: own bundle, WebAssembly (MediaPipe, ONNX) and the ONNX runtime
+ *   files transformers.js fetches from jsDelivr. No inline scripts.
+ * - Network: the browser talks to user-configured Ollama / OpenAI-compatible
+ *   servers on any host, so connect-src stays broad (http/https).
+ * - frame-ancestors is left out on purpose: the app is embedded in AI Studio.
+ */
+export function buildContentSecurityPolicy(): string {
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' data: blob:",
+    "font-src 'self' data: blob:",
+    "connect-src 'self' data: blob: http: https: ipc: http://ipc.localhost",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
+/**
+ * Sends the CSP header. Defaults to report-only so a missing source shows up
+ * as a console warning instead of breaking the studio; set CSP_MODE=enforce
+ * once the console stays clean, or CSP_MODE=off to drop it.
+ */
+export function createCspMiddleware(mode: CspMode) {
+  const policy = buildContentSecurityPolicy();
+  const header =
+    mode === 'enforce' ? 'Content-Security-Policy' : 'Content-Security-Policy-Report-Only';
+  return function cspMiddleware(_req: Request, res: Response, next: NextFunction) {
+    if (mode !== 'off') res.setHeader(header, policy);
+    next();
+  };
+}
+
 function isIpv4PrivateOrLinkLocal(host: string): boolean {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!m) return false;
