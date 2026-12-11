@@ -17,12 +17,15 @@ import {
   OPENAI_VOICE_PRESETS,
   resolveDubSegmentConfig,
   TtsVoiceName,
+  buildCloudTtsFields,
+  orderGenericVoicePool,
+  providerDisplayName,
 } from './dubbingCatalog';
 
 export * from './dubbingCatalog';
 
 
-const VOICE_POOL: TtsVoiceName[] = ['Kore', 'Charon', 'Puck', 'Fenrir', 'Zephyr'];
+const VOICE_POOL: TtsVoiceName[] = ['Kore', 'Charon', 'Puck', 'Fenrir', 'Zephyr', 'Leda', 'Orus', 'Aoede'];
 
 export function isLocalEndpointUrl(rawUrl?: string): boolean {
   if (!rawUrl) return false;
@@ -264,11 +267,7 @@ export async function synthesizeDubSegment(params: {
           voxcpm2BaseUrl: options.voxcpm2BaseUrl,
           refAudioBase64: options.refAudioBase64,
           refText: options.refText,
-          elevenVoiceId: options.elevenVoiceId,
-          stability: options.stability,
-          similarityBoost: options.similarityBoost,
-          styleExaggeration: options.styleExaggeration,
-          fishReferenceId: options.fishReferenceId,
+          ...buildCloudTtsFields(options),
         }),
       });
       const data = (await resp.json()) as {
@@ -338,7 +337,9 @@ export async function synthesizeTimeAlignedTranscriptDub(
   const speakerElevenMap = new Map<string, string>();
   const speakerEdgeMap = new Map<string, string>();
   const speakerOpenAiMap = new Map<string, string>();
+  const speakerGenericMap = new Map<string, string>();
   const speakerIndexMap = new Map<string, number>();
+  const orderedGenericPool = orderGenericVoicePool(params.voiceId, params.genericVoicePool);
 
   const orderedPool: TtsVoiceName[] = [
     voiceName,
@@ -378,6 +379,9 @@ export async function synthesizeTimeAlignedTranscriptDub(
     speakerElevenMap.set(id, orderedElevenPool[idx % orderedElevenPool.length]);
     speakerEdgeMap.set(id, orderedEdgePool[idx % orderedEdgePool.length]);
     speakerOpenAiMap.set(id, orderedOpenAiPool[idx % orderedOpenAiPool.length]);
+    if (orderedGenericPool.length > 0) {
+      speakerGenericMap.set(id, orderedGenericPool[idx % orderedGenericPool.length]);
+    }
   });
 
   const TARGET_SR = 24000;
@@ -416,6 +420,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
           edge: speakerEdgeMap,
           openai: speakerOpenAiMap,
           eleven: speakerElevenMap,
+          generic: speakerGenericMap,
         },
       });
 
@@ -430,6 +435,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
         openaiVoiceId: segOpenAiVoice,
         elevenVoiceId: segElevenVoice,
         fishReferenceId: segFishRef,
+        voiceId: segVoiceId,
         refAudioBase64: segRefAudio,
       } = resolved;
 
@@ -451,7 +457,9 @@ export async function synthesizeTimeAlignedTranscriptDub(
                     : segProvider === 'elevenlabs'
                       ? ELEVENLABS_VOICE_PRESETS.find((v) => v.id === segElevenVoice)?.tr.split(' · ')[0] ||
                         'ElevenLabs'
-                      : 'Fish Audio';
+                      : segProvider === 'fishaudio'
+                        ? 'Fish Audio'
+                        : `${providerDisplayName(segProvider)}${segVoiceId ? ` · ${segVoiceId}` : ''}`;
       usedVoices.add(labelVoice);
 
       const toneSpeedOffset = segTone === 'bright' ? 0.05 : segTone === 'deep' ? -0.05 : 0;
@@ -482,6 +490,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
           openaiVoiceId: segOpenAiVoice,
           elevenVoiceId: segElevenVoice,
           fishReferenceId: segFishRef,
+          voiceId: segVoiceId,
           refAudioBase64: segRefAudio,
           localSeed: 42 + spIdx * 97,
           localSpeed: Math.max(0.82, Math.min(1.22, baseLocalSpeed + toneSpeedOffset)),

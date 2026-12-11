@@ -38,7 +38,19 @@ export interface SpeakerProfile {
   id: string;
   name: string;
   color: string;
-  dubProvider?: 'harfiyen_local' | 'edge' | 'gemini' | 'voxcpm2' | 'openai' | 'elevenlabs' | 'fishaudio';
+  dubProvider?:
+    | 'harfiyen_local'
+    | 'edge'
+    | 'gemini'
+    | 'voxcpm2'
+    | 'openai'
+    | 'elevenlabs'
+    | 'fishaudio'
+    | 'minimax'
+    | 'cartesia'
+    | 'qwen'
+    | 'inworld'
+    | 'speechify';
   dubVoiceId?: string;
   dubEmotion?: string;
   dubTone?: 'deep' | 'normal' | 'bright';
