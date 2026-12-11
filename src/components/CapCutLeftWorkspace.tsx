@@ -880,8 +880,8 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                   </div>
                   <p className="text-[11px] text-cc-secondary leading-relaxed">
                     {lang === 'tr'
-                      ? 'Harfiyen yerel Türkçe TTS, Edge, Gemini, VoxCPM2 klonlama ve konuşmacı bazlı dublaj.'
-                      : 'Turkish local TTS, Edge, Gemini, VoxCPM2 voice cloning and speaker-level dubbing.'}
+                      ? 'ClipCut yerel Türkçe TTS, Edge, Gemini, VoxCPM2 klonlama ve konuşmacı bazlı dublaj.'
+                      : 'ClipCut local Turkish TTS, Edge, Gemini, VoxCPM2 voice cloning and speaker-level dubbing.'}
                   </p>
                   <button
                     type="button"

@@ -1,8 +1,11 @@
+import { resolveIdbName } from './legacyIdb';
 import { ProjectState, RuntimeCapabilities, StudioSettings } from '../types/studio';
 
-const DB_NAME = 'editroom_harfiyen_local_db';
+const DB_NAME = 'clipcut_local_db';
+const LEGACY_DB_NAME = 'editroom_harfiyen_local_db';
 const STORE_NAME = 'projects';
-const SETTINGS_KEY = 'editroom_harfiyen_settings_v2';
+const SETTINGS_KEY = 'clipcut_settings_v2';
+const LEGACY_SETTINGS_KEY = 'editroom_harfiyen_settings_v2';
 
 interface TauriInvokeApi {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -146,7 +149,8 @@ const THEME_MIGRATION_KEY = 'clipcut_capcut_light_default_v1';
 
 export function loadStudioSettings(fallback: StudioSettings): StudioSettings {
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
+    const raw =
+      localStorage.getItem(SETTINGS_KEY) ?? localStorage.getItem(LEGACY_SETTINGS_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<StudioSettings>;
     const migrated = localStorage.getItem(THEME_MIGRATION_KEY);
@@ -177,9 +181,10 @@ export function saveStudioSettings(settings: StudioSettings): void {
   }
 }
 
-function openProjectDb(): Promise<IDBDatabase> {
+async function openProjectDb(): Promise<IDBDatabase> {
+  const dbName = await resolveIdbName(DB_NAME, LEGACY_DB_NAME);
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(dbName, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -352,5 +357,5 @@ export function buildFfmpegExportCommand(project: ProjectState): string {
   if (project.inOut.inPoint != null) trimFlags.push(`-ss ${project.inOut.inPoint.toFixed(2)}`);
   if (project.inOut.outPoint != null) trimFlags.push(`-to ${project.inOut.outPoint.toFixed(2)}`);
 
-  return `ffmpeg -y ${trimFlags.join(' ')} -i ${inputName} -vf "${vfParts.join(',')}" -af "${afParts.join(',')}" -c:v libx264 -preset fast -crf 18 -r ${project.fps} -c:a aac -b:a 192k "${project.name.replace(/\s+/g, '_')}_editroom.mp4"`.replace(/\s+/g, ' ');
+  return `ffmpeg -y ${trimFlags.join(' ')} -i ${inputName} -vf "${vfParts.join(',')}" -af "${afParts.join(',')}" -c:v libx264 -preset fast -crf 18 -r ${project.fps} -c:a aac -b:a 192k "${project.name.replace(/\s+/g, '_')}_clipcut.mp4"`.replace(/\s+/g, ' ');
 }

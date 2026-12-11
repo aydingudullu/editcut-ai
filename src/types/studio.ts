@@ -39,7 +39,7 @@ export interface SpeakerProfile {
   name: string;
   color: string;
   dubProvider?:
-    | 'harfiyen_local'
+    | 'clipcut_local'
     | 'edge'
     | 'gemini'
     | 'voxcpm2'

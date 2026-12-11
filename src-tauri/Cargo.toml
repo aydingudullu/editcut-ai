@@ -1,8 +1,8 @@
 [package]
-name = "editroom-harfiyen-pc"
+name = "clipcut-ai-desktop"
 version = "0.1.0"
-description = "Editroom PC x Harfiyen — Lightweight Desktop Video Editor & Caption Studio"
-authors = ["Editroom PC"]
+description = "ClipCut AI — Lightweight Desktop Video Editor & Caption Studio"
+authors = ["ClipCut AI"]
 edition = "2021"
 
 [build-dependencies]
