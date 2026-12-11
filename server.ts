@@ -826,6 +826,7 @@ const ALLOWED_MCP_ACTION_TYPES = new Set([
   'set_crop_fit',
   'transcribe_media',
   'translate_captions',
+  'dub_project',
   'toggle_captions',
   'detect_speakers',
   'scan_viral_clips',

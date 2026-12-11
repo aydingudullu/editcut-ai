@@ -930,6 +930,8 @@ export interface MagicAction {
   durationSec?: number;
   transcriptionLang?: TranscriptionLangCode;
   targetLang?: TargetLangCode;
+  originalAudioHandling?: 'mute' | 'duck' | 'keep';
+  voiceGender?: 'male' | 'female';
   showCaptions?: boolean;
   displayMode?: CaptionDisplayMode;
   showSpeakerNames?: boolean;

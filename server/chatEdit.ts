@@ -146,6 +146,8 @@ function buildActionItemSchema(actionTypes: string[]): Record<string, unknown> {
       includeCaptions: bool, startFaceTracking: bool,
       resolution: strEnum(['720p', '1080p', '4k']),
       format: strEnum(['mp4', 'webm']),
+      originalAudioHandling: strEnum(['mute', 'duck', 'keep']),
+      voiceGender: strEnum(['male', 'female']),
     },
     required: ['type'],
   };
@@ -285,6 +287,7 @@ const COMPACT_OLLAMA_ACTION_CATALOG = `Actions ("type" + fields):
 - assemble_auto_edit: {templateId: "trailer"|"teaser"|"movie_summary"|"video_summary"|"reels"|"music_montage"|"documentary"|"product_promo"|"match_highlights", targetDurationSec?, pacing?, includeTitleCards?, prompt?}
 - transcribe_media: {transcriptionLang?: "auto"|"tr"|"en"|"de"|"fr"|"es"|"ar"|"ru"|"ja"|"ko"|"zh"|"pt"|"it", showCaptions?} (built-in STT on loaded media; NEVER ask user to paste text)
 - translate_captions: {targetLang?, displayMode?: "original"|"translation"|"dual"} (if captionsCount=0, pair with transcribe_media first)
+- dub_project: {targetLang?, originalAudioHandling?: "mute"|"duck"|"keep", voiceGender?: "male"|"female"} (time-aligned voice dub of the whole transcript into targetLang on A1; translates/transcribes itself when needed)
 - toggle_captions: {showCaptions?, displayMode?, showSpeakerNames?}
 - detect_speakers: {speakerCount?}
 - scan_viral_clips: {}
@@ -561,6 +564,38 @@ async function callOllama(
 //    match highlights) fire when media exists even if a model forgets the tool call.
 // 2) Blocks impossible media/clip/caption actions when the project or timeline is empty so
 //    the assistant never pretends to create a trailer or edit when no video is loaded.
+const DUB_LANG_STEMS: Array<[string, RegExp]> = [
+  ['tr', /(türkçe|turkce|turkish)/],
+  ['en', /(ingilizce|english)/],
+  ['de', /(almanca|german)/],
+  ['fr', /(fransızca|fransizca|french)/],
+  ['es', /(ispanyolca|spanish)/],
+  ['ar', /(arapça|arapca|arabic)/],
+  ['ru', /(rusça|rusca|russian)/],
+  ['ja', /(japonca|japanese)/],
+  ['ko', /(korece|korean)/],
+  ['zh', /(çince|cince|chinese)/],
+  ['pt', /(portekizce|portuguese)/],
+  ['it', /(italyanca|italian)/],
+];
+
+/**
+ * Target language of a dub request. Prefers the direction-marked language
+ * ("İngilizceye", "Almancaya", "into German", "İngilizce dublaj") so that
+ * "Türkçe videoyu İngilizceye dublajla" picks English, not Turkish.
+ */
+export function detectDubTargetLang(text: string): string | undefined {
+  const norm = text.toLocaleLowerCase('tr');
+  for (const [code, re] of DUB_LANG_STEMS) {
+    const src = re.source.slice(1, -1);
+    if (new RegExp(`(${src})(ye|ya|e|a)\\b`).test(norm)) return code;
+    if (new RegExp(`(into|to|in)\\s+(${src})`).test(norm)) return code;
+    if (new RegExp(`(${src})\\s+(dublaj|dub|seslendirme)`).test(norm)) return code;
+  }
+  const hits = DUB_LANG_STEMS.filter(([, re]) => re.test(norm));
+  return hits.length === 1 ? hits[0][0] : undefined;
+}
+
 export function applyIntentGuard(
   deps: Pick<ChatEditDeps, 'allowedActionTypes'>,
   out: { reply: string; actions: Array<Record<string, unknown>> },
@@ -602,6 +637,8 @@ export function applyIntentGuard(
   const wantsSpeakers =
     /(konuşmacı|konusmaci|speaker).*(ayır|ayir|bul|tespit|diariz)/.test(norm);
 
+  const wantsDub = /(dublaj|dublajla|dublajı|dublaji|\bdubla\b|\bdub\b|dubbing|dubbed)/.test(norm);
+
   const wantsViral =
     /(viral|shorts|reels).*(tara|bul|çıkar|cikar|scan|find|analiz)/.test(norm);
 
@@ -621,6 +658,7 @@ export function applyIntentGuard(
   }
   if (
     wantsTranslate &&
+    !wantsDub &&
     (existingCaptionsCount > 0 || hasAudioOrVideoMedia) &&
     !out.actions.some((a) => a.type === 'translate_captions')
   ) {
@@ -631,6 +669,19 @@ export function applyIntentGuard(
       type: 'translate_captions',
       targetLang: requestedLang ?? (params.language === 'tr' ? 'tr' : 'en'),
       displayMode: /(çift|cift|dual)/.test(norm) ? 'dual' : 'translation',
+    });
+  }
+  if (wantsDub && (existingCaptionsCount > 0 || hasAudioOrVideoMedia) && !out.actions.some((a) => a.type === 'dub_project')) {
+    const dubTarget = detectDubTargetLang(norm);
+    rescued.push({
+      type: 'dub_project',
+      ...(dubTarget ? { targetLang: dubTarget } : {}),
+      originalAudioHandling: /(sustur|kapat|sessiz|\bmute\b)/.test(norm)
+        ? 'mute'
+        : /(orijinal|original|asıl|asil).{0,20}(aynen|olduğu gibi|oldugu gibi|keep|as is)/.test(norm)
+          ? 'keep'
+          : 'duck',
+      ...(/(kadın|kadin|female|bayan)/.test(norm) ? { voiceGender: 'female' } : {}),
     });
   }
   if (wantsSpeakers && (existingCaptionsCount > 0 || hasAudioOrVideoMedia) && !out.actions.some((a) => a.type === 'detect_speakers')) {
@@ -815,7 +866,14 @@ export function applyIntentGuard(
         const hasTr = validRescued.some((a) => a.type === 'transcribe_media');
         const hasTrans = validRescued.some((a) => a.type === 'translate_captions');
         const hasMatch = validRescued.some((a) => a.type === 'assemble_match_highlights');
-        if (hasTr && hasTrans) {
+        const dubAct = validRescued.find((a) => a.type === 'dub_project');
+        if (dubAct) {
+          const tl = typeof dubAct.targetLang === 'string' ? dubAct.targetLang.toUpperCase() : '';
+          out.reply =
+            params.language === 'tr'
+              ? `${tl ? `${tl} ` : ''}dublajı başlattım; gerekirse önce transkript ve çeviri hazırlanacak.`
+              : `Started the ${tl ? `${tl} ` : ''}dub; transcription and translation run first if needed.`;
+        } else if (hasTr && hasTrans) {
           out.reply =
             params.language === 'tr'
               ? 'Yerleşik konuşma tanıma ve altyazı çeviri motorunu başlattım.'
@@ -883,7 +941,7 @@ export function applyIntentGuard(
     'convert_to_shorts',
     'open_export',
   ]);
-  const CAPTIONS_OR_MEDIA_REQUIRED = new Set(['translate_captions', 'detect_speakers']);
+  const CAPTIONS_OR_MEDIA_REQUIRED = new Set(['translate_captions', 'detect_speakers', 'dub_project']);
   const CAPTIONS_REQUIRED = new Set(['bleep_words', 'remove_filler_words', 'cut_by_transcript']);
 
   const blockedReasons: Array<'no_visual_media' | 'no_audio_video' | 'no_clips' | 'no_captions'> = [];

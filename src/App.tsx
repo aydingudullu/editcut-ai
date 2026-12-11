@@ -226,6 +226,7 @@ import { ComputeDeviceMenu } from './components/header/ComputeDeviceMenu';
 import { AsrModelMenu } from './components/header/AsrModelMenu';
 import { AiProviderMenu } from './components/header/AiProviderMenu';
 import { ProjectsMenu } from './components/header/ProjectsMenu';
+import { buildAutoDubOptions, planProjectDub } from './engine/projectDub';
 import type {
   DubbingProgress,
   DubProviderStatusInfo,
@@ -3974,6 +3975,11 @@ export default function App() {
     scanViral?: () => Promise<void>;
     runFaceTracking?: (mode?: Exclude<CameraTrackMode, 'off'>) => Promise<void>;
     openExport?: () => void;
+    dubProject?: (opts: {
+      targetLang?: TargetLangCode;
+      originalAudioHandling?: OriginalAudioHandling;
+      voiceGender?: 'male' | 'female';
+    }) => Promise<string | null>;
   }>({});
 
   // Apply Structured Magic Actions (used by Gemini AI, Local Parser, AND MCP Bridge)
@@ -4061,6 +4067,7 @@ export default function App() {
         'assemble_auto_edit',
         'transcribe_media',
         'translate_captions',
+        'dub_project',
         'detect_speakers',
         'scan_viral_clips',
         'run_face_tracking',
@@ -4811,6 +4818,13 @@ export default function App() {
           const resMsg = await studioToolRefs.current.translate?.({
             targetLang: act.targetLang,
             displayMode: act.displayMode,
+          });
+          if (resMsg) asyncSummaries.push(resMsg);
+        } else if (act.type === 'dub_project') {
+          const resMsg = await studioToolRefs.current.dubProject?.({
+            targetLang: act.targetLang,
+            originalAudioHandling: act.originalAudioHandling,
+            voiceGender: act.voiceGender,
           });
           if (resMsg) asyncSummaries.push(resMsg);
         } else if (act.type === 'detect_speakers') {
@@ -6493,7 +6507,7 @@ export default function App() {
         originalAudioHandling: OriginalAudioHandling;
         segmentOverrides?: Record<number, DubSegmentOverride>;
       }
-    ) => {
+    ): Promise<string | null> => {
       const words =
         opts.source === 'translation'
           ? projectRef.current.translatedCaptions
@@ -6509,7 +6523,7 @@ export default function App() {
               ? 'No translated captions found. Translate captions first.'
               : 'No transcript found. Transcribe the video first.'
         );
-        return;
+        return lang === 'tr' ? 'Dublajlanacak metin bulunamadı.' : 'Nothing to dub.';
       }
 
       dubAbortRef.current?.abort();
@@ -6560,23 +6574,26 @@ export default function App() {
           replacePreviousDub: true,
         });
 
-        showToast(
+        const okMsg =
           lang === 'tr'
             ? `Tüm transkript zaman hizalı dublajlandı (${result.segmentsCount} cümle · ${result.modelUsed}) ve A1 kanalına eklendi.`
-            : `Full transcript dubbed (${result.segmentsCount} lines · ${result.modelUsed}) and synced to Track A1.`
-        );
+            : `Full transcript dubbed (${result.segmentsCount} lines · ${result.modelUsed}) and synced to Track A1.`;
+        showToast(okMsg);
+        return okMsg;
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
-          showToast(lang === 'tr' ? 'Transkript dublajı iptal edildi.' : 'Transcript dubbing cancelled.');
-        } else {
-          setDubbingError(
-            err instanceof Error
-              ? err.message
-              : lang === 'tr'
-                ? 'Tüm transkript dublajlanırken hata oluştu.'
-                : 'Failed to dub full transcript.'
-          );
+          const msg = lang === 'tr' ? 'Transkript dublajı iptal edildi.' : 'Transcript dubbing cancelled.';
+          showToast(msg);
+          return msg;
         }
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : lang === 'tr'
+              ? 'Tüm transkript dublajlanırken hata oluştu.'
+              : 'Failed to dub full transcript.';
+        setDubbingError(errMsg);
+        return errMsg;
       } finally {
         dubAbortRef.current = null;
         setIsDubbingTranscript(false);
@@ -7921,6 +7938,51 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       }),
     runFaceTracking: (mode) => handleRunFaceTracking(mode ?? 'active_speaker', false),
     openExport: () => setExportOpen(true),
+    dubProject: async (opts) => {
+      const hasLiveWords = (ws?: CaptionWord[]) => !!ws && ws.some((w) => !w.cut && w.text.trim());
+      // 1) Transcribe first when the project has media but no transcript yet.
+      if (!hasLiveWords(projectRef.current.captions)) {
+        const hasAv = assets.some((a) => a.type === 'video' || a.type === 'audio');
+        if (!hasAv) {
+          return lang === 'tr'
+            ? 'Dublaj için önce bir video ya da ses yükleyin.'
+            : 'Load a video or audio file before dubbing.';
+        }
+        await handleRunLocalModelTranscribe(undefined, { language: 'auto', showCaptions: true });
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+      const plan = planProjectDub({
+        targetLang: opts.targetLang,
+        captions: projectRef.current.captions,
+        translatedCaptions: projectRef.current.translatedCaptions,
+        transcriptionLang: settings.transcriptionLang,
+        translationLang: settings.targetTranslationLang,
+        originalAudioHandling: opts.originalAudioHandling,
+      });
+      if (plan.kind === 'error') {
+        return lang === 'tr'
+          ? 'Dublaj için transkript çıkarılamadı.'
+          : 'Could not get a transcript to dub.';
+      }
+      // 2) Translate when the target language has no translation yet.
+      if (plan.translateFirst && plan.targetLang) {
+        const before = projectRef.current.translatedCaptions;
+        const transMsg = await handleTranslateCaptions({ targetLang: plan.targetLang, displayMode: 'translation' });
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        const after = projectRef.current.translatedCaptions;
+        if (after === before || !hasLiveWords(after)) {
+          return transMsg || (lang === 'tr' ? 'Çeviri üretilemediği için dublaj başlamadı.' : 'Translation failed, so the dub did not start.');
+        }
+      }
+      // 3) Time-aligned dub on A1 with free Edge Neural voices.
+      const voiceLang: TargetLangCode = plan.voiceLang ?? (lang === 'tr' ? 'tr' : 'en');
+      return handleDubFullTranscript({
+        ...buildAutoDubOptions(voiceLang, opts.voiceGender),
+        source: plan.source,
+        autoMultiSpeaker: (projectRef.current.speakers?.length ?? 0) > 1,
+        originalAudioHandling: plan.originalAudioHandling,
+      });
+    },
   };
 
   const handleRenameSpeaker = useCallback(
@@ -8281,7 +8343,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         if (visualReq.has(act.type) && !hasVisual) { blocked = 'media'; return false; }
         if (avReq.has(act.type) && !hasAv) { blocked = 'media'; return false; }
         if (clipReq.has(act.type) && !hasClips) { blocked = 'clips'; return false; }
-        if ((act.type === 'translate_captions' || act.type === 'detect_speakers') && !hasCaptions && !hasAv) {
+        if ((act.type === 'translate_captions' || act.type === 'detect_speakers' || act.type === 'dub_project') && !hasCaptions && !hasAv) {
           blocked = 'captions'; return false;
         }
         if ((act.type === 'bleep_words' || act.type === 'remove_filler_words' || act.type === 'cut_by_transcript') && !hasCaptions) {
