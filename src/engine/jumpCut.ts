@@ -2,6 +2,7 @@
 // the timeline. Pure functions so the slicing can be tested without the app.
 import type { CaptionWord, ProjectState, TimelineClip, TimelineMarker } from '../types/studio';
 import type { EnergyEnvelope } from './speechEnergy';
+import { isDubClip } from './dubMix';
 
 export interface KeepRange {
   start: number;
@@ -217,6 +218,9 @@ export function clipsToSlice(project: Pick<ProjectState, 'clips' | 'tracks'>): S
   for (const c of project.clips) {
     if (c.type !== 'audio' || lockedTracks.has(c.trackId)) continue;
     if (videoAssets.has(c.assetId) || (c.linkGroupId && videoGroups.has(c.linkGroupId))) ids.add(c.id);
+    // A dub is timed to the captions on the timeline, so it is cut along with
+    // the video; left whole it would keep talking over the removed silences.
+    else if (isDubClip(c)) ids.add(c.id);
   }
   return ids;
 }
@@ -299,7 +303,8 @@ export function applyJumpCut(
 
   const sliceIds = clipsToSlice(project);
   if (sliceIds.size === 0) return null;
-  const sliced = project.clips.filter((c) => sliceIds.has(c.id));
+  const sliced = project.clips.filter((c) => sliceIds.has(c.id) && !isDubClip(c));
+  if (sliced.length === 0) return null;
   const contentStart = Math.min(...sliced.map((c) => c.startTime));
   const contentEnd = Math.max(...sliced.map((c) => c.startTime + c.duration));
   // Silence before the first word and after the last one counts too, but only

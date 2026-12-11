@@ -129,6 +129,27 @@ describe('applyJumpCut', () => {
     expect(t!.startTime).toBeCloseTo(1.16, 2);
   });
 
+  it('cuts a dub along with the video so it keeps matching the captions', () => {
+    const dub = clip('dub', {
+      type: 'audio',
+      trackId: 'A2',
+      assetId: 'a_dub',
+      name: 'ClipCut_Dublaj_x.wav',
+      dubRole: 'dub',
+      startTime: 0,
+      duration: 10,
+    });
+    const res = applyJumpCut(project([dub]), { makeId, pad: 0.08 })!;
+    const video = res.project.clips.filter((c) => c.type === 'video').sort((x, y) => x.startTime - y.startTime);
+    const dubs = res.project.clips.filter((c) => c.assetId === 'a_dub').sort((x, y) => x.startTime - y.startTime);
+    expect(dubs).toHaveLength(video.length);
+    dubs.forEach((d, i) => {
+      expect(d.startTime).toBeCloseTo(video[i].startTime, 3);
+      expect(d.sourceOffset).toBeCloseTo(video[i].sourceOffset, 3);
+      expect(d.duration).toBeCloseTo(video[i].duration, 3);
+    });
+  });
+
   it('leaves clips on locked tracks alone', () => {
     const p = project();
     p.tracks = p.tracks.map((t) => (t.id === 'A1' ? { ...t, locked: true } : t));

@@ -263,6 +263,16 @@ import { playheadStore } from './app/playheadStore';
 import { applyJumpCut, clipsToSlice } from './engine/jumpCut';
 import { decodeAssetEnvelope, timelineEnergyEnvelope, type AssetEnvelope } from './engine/speechEnergy';
 import {
+  clipEditList,
+  editListForAsset,
+  isSingleStretch,
+  sourceSpan,
+  subtitleWordsOnTimeline,
+  wordsSourceToTimeline,
+  wordsTimelineToSource,
+  type EditSegment,
+} from './engine/editList';
+import {
   followVideoClock,
   needsPlaybackSeek,
   videoClipsByAssetAt,
@@ -315,7 +325,9 @@ const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -30
 /** Loudness of the audio a silence cut will slice, laid out on the timeline. */
 async function jumpCutEnergyEnvelope(project: ProjectState, assets: Map<string, MediaAsset>) {
   try {
-    const sliced = project.clips.filter((c) => clipsToSlice(project).has(c.id) && !c.audioMuted);
+    const toSlice = clipsToSlice(project);
+    // The dub follows the captions; the cut is measured on the original voice.
+    const sliced = project.clips.filter((c) => toSlice.has(c.id) && !c.audioMuted && !isDubClip(c));
     const envelopes = new Map<string, AssetEnvelope>();
     for (const assetId of new Set(sliced.map((c) => c.assetId))) {
       const asset = assets.get(assetId);
@@ -326,6 +338,43 @@ async function jumpCutEnergyEnvelope(project: ProjectState, assets: Map<string, 
   } catch {
     return null;
   }
+}
+
+/**
+ * Lays words that speech-to-text timed on the transcribed audio onto the
+ * timeline, and gives the same words on the file's own clock so a subtitle
+ * can be laid again after a later cut. When the file plays in cut pieces the
+ * audio was read from `sourceOffset` at speed 1 and the words go through the
+ * edit list; otherwise they are already on the timeline.
+ */
+function placeTranscriptWords(
+  words: CaptionWord[],
+  target: { editList: EditSegment[] | null; sourceOffset: number; speed: number },
+  timelineStart: number
+): { timeline: CaptionWord[]; source: CaptionWord[] } {
+  const r3 = (n: number) => Number(n.toFixed(3));
+  if (target.editList && target.editList.length > 0) {
+    const source = words.map((w) => ({
+      ...w,
+      startTime: r3(w.startTime + target.sourceOffset),
+      endTime: r3(w.endTime + target.sourceOffset),
+    }));
+    return { timeline: wordsSourceToTimeline(source, target.editList), source };
+  }
+  const speed = Math.max(0.25, target.speed || 1);
+  const source = words.map((w) => ({
+    ...w,
+    startTime: r3(target.sourceOffset + (w.startTime - timelineStart) * speed),
+    endTime: r3(target.sourceOffset + (w.endTime - timelineStart) * speed),
+  }));
+  return { timeline: words, source };
+}
+
+/** Caption words on the clock of the file `assetId`, when that file is on the timeline. */
+function captionsOnFileClock(captions: CaptionWord[], clips: TimelineClip[], assetId: string | undefined): CaptionWord[] {
+  if (!assetId) return captions;
+  const segs = editListForAsset(clips, assetId);
+  return segs.length > 0 ? wordsTimelineToSource(captions, segs) : captions;
 }
 
 /** Matches diarized voices to on-screen people by lip movement and writes the links both ways. */
@@ -1666,6 +1715,8 @@ export default function App() {
       speakers?: SpeakerProfile[];
       format?: 'srt' | 'vtt';
       existingFile?: File;
+      /** The words on the clock of the media file they transcribe. */
+      source?: { assetId: string; words: CaptionWord[] };
     }) => {
       if (params.words.length === 0) return;
       const lastEnd = params.words.reduce((max, w) => Math.max(max, w.endTime), 0);
@@ -1714,6 +1765,7 @@ export default function App() {
         subtitleLang: params.langCode,
         subtitleWords: params.words,
         subtitleSpeakers: params.speakers,
+        ...(params.source && params.source.words.length > 0 ? { subtitleSource: params.source } : {}),
         file,
       };
       setAssets((prev) => [subAsset, ...prev]);
@@ -1761,7 +1813,7 @@ export default function App() {
   const handleAddAssetToTimeline = useCallback(
     (asset: MediaAsset) => {
       if (asset.type === 'subtitle') {
-        const words = asset.subtitleWords ?? [];
+        const words = subtitleWordsOnTimeline(asset, projectRef.current.clips);
         if (words.length === 0) {
           showToast(
             lang === 'tr'
@@ -2027,7 +2079,7 @@ export default function App() {
       const safeDropTime = Math.max(0, Number(dropTimeSec.toFixed(2)));
 
       if (asset.type === 'subtitle') {
-        const rawWords = asset.subtitleWords ?? [];
+        const rawWords = subtitleWordsOnTimeline(asset, projectRef.current.clips);
         if (rawWords.length === 0) {
           showToast(
             lang === 'tr'
@@ -2045,7 +2097,8 @@ export default function App() {
               : (asset.subtitleTrack ?? 'T1');
 
         const firstStart = rawWords[0]?.startTime ?? 0;
-        const shouldShift = safeDropTime > 0.35;
+        // A subtitle tied to its video lands on that video wherever it is dropped.
+        const shouldShift = safeDropTime > 0.35 && !asset.subtitleSource;
         const delta = shouldShift ? safeDropTime - firstStart : 0;
         const placedWords: CaptionWord[] = rawWords.map((w, idx) => ({
           ...w,
@@ -5145,13 +5198,36 @@ export default function App() {
     speed: number;
     label: string;
     inTimeline: boolean;
+    /** Set when the file plays in several cut pieces: the target then covers
+     *  the whole stretch of the file (from time 0, at speed 1) and the words
+     *  are laid onto the timeline through this list. */
+    editList: EditSegment[] | null;
   } => {
     const applyInOutRange = (clip: TimelineClip, asset: MediaAsset) => {
+      const inPt = project.inOut.inPoint;
+      const outPt = project.inOut.outPoint;
+      let segs = editListForAsset(project.clips, asset.id);
+      if (!isSingleStretch(segs)) {
+        if (inPt != null && outPt != null && outPt > inPt + 0.25) {
+          const inRange = clipEditList(segs, inPt, outPt);
+          if (inRange.length > 0) segs = inRange;
+        }
+        const span = sourceSpan(segs)!;
+        return {
+          file: asset.file!,
+          asset,
+          startTime: 0,
+          sourceOffset: Number(span.start.toFixed(3)),
+          duration: Number(Math.max(0.3, span.end - span.start).toFixed(3)),
+          speed: 1,
+          label: asset.name,
+          inTimeline: true,
+          editList: segs,
+        };
+      }
       const clipSpeed = Math.max(0.25, clip.speed || 1);
       let tStart = clip.startTime;
       let tEnd = clip.startTime + clip.duration;
-      const inPt = project.inOut.inPoint;
-      const outPt = project.inOut.outPoint;
       if (inPt != null && outPt != null && outPt > inPt + 0.25) {
         const clampedStart = Math.max(tStart, inPt);
         const clampedEnd = Math.min(tEnd, outPt);
@@ -5170,6 +5246,7 @@ export default function App() {
         speed: clipSpeed,
         label: asset.name,
         inTimeline: true,
+        editList: null,
       };
     };
 
@@ -5197,6 +5274,7 @@ export default function App() {
         speed: 1,
         label: uploadedBinAsset.name,
         inTimeline: false,
+        editList: null,
       };
     }
     const fallbackClip = project.clips.find((c) => assetsMap.get(c.assetId)?.file);
@@ -5212,6 +5290,7 @@ export default function App() {
       speed: 1,
       label: '',
       inTimeline: false,
+      editList: null,
     };
   }, [assets, assetsMap, project.clips, project.inOut.inPoint, project.inOut.outPoint, selectedClip, totalDuration]);
 
@@ -5419,6 +5498,7 @@ export default function App() {
               speed: overrideTarget.speed ?? 1,
               label: overrideTarget.file.name,
               inTimeline: true,
+              editList: null,
             }
           : resolveTranscriptionTarget();
 
@@ -5542,8 +5622,10 @@ export default function App() {
         }
 
         setTranscribeProgress(100);
-        if (newWords.length > 0) {
-          commitProject((prev) => ({ ...prev, captions: newWords }));
+        const placed = placeTranscriptWords(newWords, resolved, timelineStart);
+        if (placed.timeline.length > 0) {
+          const placedWords = placed.timeline;
+          commitProject((prev) => ({ ...prev, captions: placedWords }));
           const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
           registerSubtitleAsset({
             name:
@@ -5553,16 +5635,17 @@ export default function App() {
             track: 'T1',
             origin: 'generated',
             langCode: settings.transcriptionLang,
-            words: newWords,
+            words: placedWords,
+            source: resolved.asset ? { assetId: resolved.asset.id, words: placed.source } : undefined,
           });
           showToast(
             estimatedChunks > 0
               ? lang === 'tr'
-                ? `${newWords.length} kelime eklendi. Kelime zamanlama modeli yüklenemediği için zamanlar ses seviyesine göre tahmin edildi; internet bağlantısını kontrol edip tekrar deneyebilirsiniz.`
-                : `${newWords.length} words added. The word timing model could not load, so times were estimated from loudness; check your connection and try again.`
+                ? `${placedWords.length} kelime eklendi. Kelime zamanlama modeli yüklenemediği için zamanlar ses seviyesine göre tahmin edildi; internet bağlantısını kontrol edip tekrar deneyebilirsiniz.`
+                : `${placedWords.length} words added. The word timing model could not load, so times were estimated from loudness; check your connection and try again.`
               : lang === 'tr'
-                ? `ClipCut + Gemini ${newWords.length} kelimeyi sesten ölçülen zamanlarla işledi ve Medya alanına ekledi.`
-                : `ClipCut + Gemini added ${newWords.length} words with timings measured from the audio, saved to Media.`
+                ? `ClipCut + Gemini ${placedWords.length} kelimeyi sesten ölçülen zamanlarla işledi ve Medya alanına ekledi.`
+                : `ClipCut + Gemini added ${placedWords.length} words with timings measured from the audio, saved to Media.`
           );
         }
       } catch (err: unknown) {
@@ -5652,7 +5735,7 @@ export default function App() {
           else say(`GPU: ${j.stage ?? 'çalışıyor'}`, `GPU: ${j.stage ?? 'working'}`);
         },
       });
-      const { words, speakers } = gpuTranscriptToCaptions(result, {
+      const gpuCaptions = gpuTranscriptToCaptions(result, {
         timelineStart,
         clipSpeed,
         lang,
@@ -5660,6 +5743,9 @@ export default function App() {
         isCensored: (t) =>
           isProfaneWord(t, project.captionStyle.customProfanity, settings.profanitySensitivity),
       });
+      const { speakers } = gpuCaptions;
+      const placed = placeTranscriptWords(gpuCaptions.words, resolved, timelineStart);
+      const words = placed.timeline;
       if (words.length === 0) {
         throw new Error(lang === 'tr' ? 'GPU deşifresi konuşma bulamadı.' : 'The GPU transcript found no speech.');
       }
@@ -5680,6 +5766,7 @@ export default function App() {
         langCode: settings.transcriptionLang,
         words,
         speakers,
+        source: resolved.asset ? { assetId: resolved.asset.id, words: placed.source } : undefined,
       });
       const warn = result.warnings?.length ? ` ${result.warnings.join(' ')}` : '';
       showToast(
@@ -5750,6 +5837,7 @@ export default function App() {
             speed: overrideTarget.speed ?? 1,
             label: overrideTarget.file.name,
             inTimeline: true,
+            editList: null,
           }
         : resolveTranscriptionTarget();
 
@@ -5777,7 +5865,7 @@ export default function App() {
       );
 
       try {
-        const words = await (await loadLocalModelEngine()).transcribeWithLocalOnnxModel({
+        const rawWords = await (await loadLocalModelEngine()).transcribeWithLocalOnnxModel({
           modelId: settings.selectedModel,
           audioBlob: resolved.file,
           cacheKey: resolved.asset?.id,
@@ -5798,6 +5886,8 @@ export default function App() {
             setTranscribeStage(statusText);
           },
         });
+        const placed = placeTranscriptWords(rawWords, resolved, timelineStart);
+        const words = placed.timeline;
 
         if (words.length > 0) {
           commitProject((prev) => ({
@@ -5818,6 +5908,7 @@ export default function App() {
             origin: 'generated',
             langCode: effectiveLang,
             words,
+            source: resolved.asset ? { assetId: resolved.asset.id, words: placed.source } : undefined,
           });
           const okMsg =
             lang === 'tr'
@@ -8015,8 +8106,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       }
       setIsDiarizing(true);
       try {
+        // The voices are read from the file, so the words go on the file's clock.
+        const fileCaptions = captionsOnFileClock(projectRef.current.captions, projectRef.current.clips, target.asset?.id);
         const res = await diarizeCaptionsFromAudio(
-          projectRef.current.captions,
+          fileCaptions,
           target.file,
           speakerCount,
           lang,
@@ -8026,11 +8119,16 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           }
         );
         let linkedCount = 0;
+        const speakerOf = new Map(res.words.map((w) => [w.id, w.speakerId]));
         commitProject((prev) => {
-          if (!prev.faceIndex) return { ...prev, captions: res.words, speakers: res.speakers };
-          const linked = linkVoicesAndFaces(res.words, res.speakers, prev.faceIndex);
+          // Speakers go back onto the timeline words; their times stay as they are.
+          const captions = prev.captions.map((w) =>
+            speakerOf.has(w.id) ? { ...w, speakerId: speakerOf.get(w.id) } : w
+          );
+          if (!prev.faceIndex) return { ...prev, captions, speakers: res.speakers };
+          const linked = linkVoicesAndFaces(captions, res.speakers, prev.faceIndex);
           linkedCount = linked.links;
-          return { ...prev, captions: res.words, speakers: linked.speakers, faceIndex: linked.faceIndex };
+          return { ...prev, captions, speakers: linked.speakers, faceIndex: linked.faceIndex };
         });
         const conf = typeof res.confidence === 'number' ? Math.round(res.confidence * 100) : null;
         const lowConf = conf !== null && conf < 25 && res.speakers.length > 1;
@@ -8157,7 +8255,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       try {
         const sample = await extractSpeakerReferenceSampleWav(
           target.file,
-          projectRef.current.captions,
+          captionsOnFileClock(projectRef.current.captions, projectRef.current.clips, target.asset?.id),
           speakerId,
           {
             cacheKey: target.asset?.id,
