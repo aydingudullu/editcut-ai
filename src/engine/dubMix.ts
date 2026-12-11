@@ -36,6 +36,21 @@ export function restorePreDubAudio(clips: TimelineClip[]): TimelineClip[] {
 }
 
 /**
+ * When every dub on the timeline has lost its audio file (an offline dub after
+ * a reload or a restored project), the clips it ducked or muted play at their
+ * earlier level, so the video is not left silent. A dub that can still play
+ * leaves the mix as it is.
+ */
+export function withOfflineDubsRestored(
+  clips: TimelineClip[],
+  canPlay: (assetId: string) => boolean
+): TimelineClip[] {
+  const dubs = clips.filter(isDubClip);
+  if (dubs.length === 0 || dubs.some((c) => canPlay(c.assetId))) return clips;
+  return restorePreDubAudio(clips.filter((c) => !isDubClip(c)));
+}
+
+/**
  * Ducks or mutes every non-dub clip that carries sound, remembering the earlier
  * volume and mute state the first time, so a second dub doesn't lose them.
  */
