@@ -652,6 +652,10 @@ export interface CaptionWord {
   startTime: number;
   endTime: number;
   censored: boolean;
+  /** Caption emphasis override: true forces, false suppresses the auto keyword pick. */
+  emphasis?: boolean;
+  /** Optional emoji drawn after this word when emphasis emoji are on. */
+  emoji?: string;
   cut?: boolean; // Harfiyen text-based editing (skip during playback & export)
   speakerId?: string; // Harfiyen speaker diarization link
   /**
@@ -660,6 +664,54 @@ export interface CaptionWord {
    * neighbours, or 'estimated' from speech loudness only (no word timing model was available).
    */
   timing?: 'asr' | 'aligned' | 'interpolated' | 'estimated';
+}
+
+/** Caption style schema v2 layers (see engine/captionStyleV2.ts). */
+export type CaptionFill =
+  | { type: 'solid'; color: string }
+  | { type: 'gradient'; angle: number; stops: Array<{ offset: number; color: string }> };
+
+export interface CaptionStrokeLayer {
+  color: string;
+  width: number; // style px at a 54px caption
+}
+
+export interface CaptionShadowLayer {
+  color: string;
+  blur: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+export type CaptionWordBoxMode = 'none' | 'active' | 'all';
+export type CaptionEntryAnimation = 'none' | 'spring' | 'fade' | 'slide';
+
+export interface CaptionEffectsV2 {
+  fill?: CaptionFill;
+  /** Drawn outermost first, under the base stroke and fill. */
+  strokes?: CaptionStrokeLayer[];
+  /** Drawn in order under the text; offset 0 with blur reads as a glow. */
+  shadows?: CaptionShadowLayer[];
+  wordBox?: {
+    mode: CaptionWordBoxMode;
+    color: string;
+    opacity: number;
+    padding: number;
+    radius: number;
+    activeTextColor?: string;
+  };
+  active?: { color?: string; scale: number; lift: number };
+  /** Opacity of words not spoken yet (1 = same as spoken). */
+  inactiveOpacity?: number;
+  entry?: { type: CaptionEntryAnimation; duration: number; stagger: number; bounce: number };
+  emphasis?: {
+    enabled: boolean;
+    color?: string;
+    scale: number;
+    emoji: boolean;
+    maxPerLine: number;
+  };
+  layout?: { lineBreak: 'semantic' | 'words'; maxCharsPerLine?: number; maxLines: number };
 }
 
 export interface CaptionStyle {
@@ -700,6 +752,8 @@ export interface CaptionStyle {
   kineticPalette?: KineticPaletteId;
   bgMode?: SceneBgMode;
   auraPalette?: AuraPaletteId;
+  /** Schema v2 layers on top of the flat fields; undefined = classic look. */
+  effects?: CaptionEffectsV2;
 }
 
 export type ShortcutAction =
