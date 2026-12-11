@@ -38,8 +38,22 @@ export interface SpeakerProfile {
   id: string;
   name: string;
   color: string;
-  dubProvider?: 'clipcut_local' | 'edge' | 'gemini' | 'voxcpm2' | 'openai' | 'elevenlabs' | 'fishaudio';
+  dubProvider?:
+    | 'clipcut_local'
+    | 'edge'
+    | 'gemini'
+    | 'voxcpm2'
+    | 'openai'
+    | 'elevenlabs'
+    | 'fishaudio'
+    | 'minimax'
+    | 'cartesia'
+    | 'qwen'
+    | 'inworld'
+    | 'speechify';
   dubVoiceId?: string;
+  /** Display name of dubVoiceId (e.g. a cloned voice), so the card reads well before voices load. */
+  dubVoiceName?: string;
   dubEmotion?: string;
   dubTone?: 'deep' | 'normal' | 'bright';
   cloneRefAudioBase64?: string;

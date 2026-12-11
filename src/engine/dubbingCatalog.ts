@@ -11,8 +11,44 @@ export type DubProviderId =
   | 'voxcpm2'
   | 'openai'
   | 'elevenlabs'
-  | 'fishaudio';
-export type TtsVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+  | 'fishaudio'
+  | 'minimax'
+  | 'cartesia'
+  | 'qwen'
+  | 'inworld'
+  | 'speechify';
+
+/** Cloud providers whose voices are listed by the server (GET /api/tts/voices). */
+export const CLOUD_VOICE_PROVIDERS: DubProviderId[] = [
+  'elevenlabs',
+  'fishaudio',
+  'gemini',
+  'minimax',
+  'cartesia',
+  'qwen',
+  'inworld',
+  'speechify',
+];
+
+/** Providers that take a plain voice id in `voiceId` (no legacy field of their own). */
+export const GENERIC_VOICE_PROVIDERS: DubProviderId[] = ['minimax', 'cartesia', 'qwen', 'inworld', 'speechify'];
+
+export function isGenericVoiceProvider(provider: DubProviderId): boolean {
+  return GENERIC_VOICE_PROVIDERS.includes(provider);
+}
+
+/** All prebuilt Gemini TTS voices (Google AI docs, speech generation). */
+export const GEMINI_TTS_VOICES = [
+  'Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede', 'Callirrhoe', 'Autonoe',
+  'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina', 'Erinome', 'Algenib', 'Rasalgethi',
+  'Laomedeia', 'Achernar', 'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird',
+  'Zubenelgenubi', 'Sadachbia', 'Sadaltager', 'Sulafat', 'Vindemiatrix',
+] as const;
+export type TtsVoiceName = (typeof GEMINI_TTS_VOICES)[number];
+
+export function isGeminiVoiceName(value: string | undefined): value is TtsVoiceName {
+  return Boolean(value) && (GEMINI_TTS_VOICES as readonly string[]).includes(value as string);
+}
 export type DubTonePreset = 'deep' | 'normal' | 'bright';
 export type OriginalAudioHandling = 'mute' | 'duck' | 'keep';
 
@@ -122,14 +158,14 @@ export const DUB_PROVIDER_MODELS: Record<DubProviderId, DubProviderModelSpec[]> 
   ],
   gemini: [
     {
+      id: 'gemini-3.8-flash-tts',
+      labelTr: 'Gemini 3.8 Flash TTS (Önerilen · Duygusal & Çoklu Konuşmacı)',
+      labelEn: 'Gemini 3.8 Flash TTS (Recommended · Expressive & Dual Speaker)',
+    },
+    {
       id: 'gemini-3.8-flash-lite-tts',
       labelTr: 'Gemini 3.8 Flash Lite TTS (Hızlı Dublaj)',
       labelEn: 'Gemini 3.8 Flash Lite TTS (Fast Dubbing)',
-    },
-    {
-      id: 'gemini-3.8-flash-tts',
-      labelTr: 'Gemini 3.8 Flash TTS (Duygusal & Çoklu Konuşmacı)',
-      labelEn: 'Gemini 3.8 Flash TTS (Expressive & Dual Speaker)',
     },
   ],
   voxcpm2: [
@@ -157,6 +193,16 @@ export const DUB_PROVIDER_MODELS: Record<DubProviderId, DubProviderModelSpec[]> 
     },
   ],
   elevenlabs: [
+    {
+      id: 'eleven_v4',
+      labelTr: 'Eleven v4 (Önerilen · En Doğal · Ses Etiketleri)',
+      labelEn: 'Eleven v4 (Recommended · Most Natural · Audio Tags)',
+    },
+    {
+      id: 'eleven_v4_turbo',
+      labelTr: 'Eleven v4 Turbo (Hızlı · Ses Etiketleri)',
+      labelEn: 'Eleven v4 Turbo (Fast · Audio Tags)',
+    },
     {
       id: 'eleven_v3',
       labelTr: 'Eleven v3 (En Duygusal · [excited] / [whispers])',
@@ -194,6 +240,25 @@ export const DUB_PROVIDER_MODELS: Record<DubProviderId, DubProviderModelSpec[]> 
       labelTr: 'Fish S2.1 Pro (Stüdyo)',
       labelEn: 'Fish S2.1 Pro (Studio)',
     },
+  ],
+  minimax: [
+    { id: 'speech-2.8-hd', labelTr: 'MiniMax Speech 2.8 HD (Önerilen · Stüdyo)', labelEn: 'MiniMax Speech 2.8 HD (Recommended · Studio)' },
+    { id: 'speech-2.8-turbo', labelTr: 'MiniMax Speech 2.8 Turbo (Hızlı)', labelEn: 'MiniMax Speech 2.8 Turbo (Fast)' },
+  ],
+  cartesia: [
+    { id: 'sonic-3.6', labelTr: 'Cartesia Sonic 3.6 (Önerilen · Gerçek Zamanlı)', labelEn: 'Cartesia Sonic 3.6 (Recommended · Realtime)' },
+    { id: 'sonic-3.5', labelTr: 'Cartesia Sonic 3.5', labelEn: 'Cartesia Sonic 3.5' },
+  ],
+  qwen: [
+    { id: 'qwen-audio-3.0-tts-plus', labelTr: 'Qwen Audio 3.0 TTS Plus (Önerilen)', labelEn: 'Qwen Audio 3.0 TTS Plus (Recommended)' },
+    { id: 'qwen3-tts-flash', labelTr: 'Qwen3 TTS Flash (Hızlı · 600 karakter)', labelEn: 'Qwen3 TTS Flash (Fast · 600 chars)' },
+  ],
+  inworld: [
+    { id: 'inworld-tts-2', labelTr: 'Inworld Realtime TTS-2 (Önerilen)', labelEn: 'Inworld Realtime TTS-2 (Recommended)' },
+  ],
+  speechify: [
+    { id: 'simba-3.0', labelTr: 'Speechify Simba 3.0 (Çok Dilli)', labelEn: 'Speechify Simba 3.0 (Multilingual)' },
+    { id: 'simba-3.2', labelTr: 'Speechify Simba 3.2 (Yalnız İngilizce)', labelEn: 'Speechify Simba 3.2 (English only)' },
   ],
 };
 
@@ -235,6 +300,30 @@ export const ELEVENLABS_VOICE_PRESETS: ElevenLabsVoicePreset[] = [
   { id: 'onwK4e9ZLuTAKqWW03F9', tr: 'Daniel · Haber & Belgesel (Erkek)', en: 'Daniel · News & Doc (M)' },
 ];
 
+/** One model as the server catalog describes it (GET /api/tts-providers). */
+export interface DubModelDetail {
+  id: string;
+  label: string;
+  description?: string;
+  tier?: string;
+  languages?: string[];
+  supportsAudioTags?: boolean;
+  maxChars?: number;
+  recommended?: boolean;
+  verified?: boolean;
+  source?: 'registry' | 'live' | 'env';
+}
+
+export interface DubProviderCapabilities {
+  voiceList?: boolean;
+  voiceClone?: boolean;
+  voiceDesign?: boolean;
+  voiceChanger?: boolean;
+  emotion?: boolean;
+  voiceSettings?: boolean;
+  multiSpeaker?: boolean;
+}
+
 export interface DubProviderStatusInfo {
   id: DubProviderId;
   label: string;
@@ -244,6 +333,57 @@ export interface DubProviderStatusInfo {
   isLocal?: boolean;
   defaultBaseUrl?: string;
   models: string[];
+  envKey?: string;
+  capabilities?: DubProviderCapabilities;
+  defaultModel?: string;
+  defaultVoiceId?: string;
+  modelDetails?: DubModelDetail[];
+}
+
+/** A voice as GET /api/tts/voices returns it. */
+export interface DubVoiceInfo {
+  id: string;
+  name: string;
+  description?: string;
+  gender?: string;
+  language?: string;
+  category?: string;
+  previewUrl?: string;
+  isCustom?: boolean;
+}
+
+/**
+ * Model choices for a provider: the server catalog when it has one (live list,
+ * registry and TTS_EXTRA_MODELS), otherwise the built-in list.
+ */
+export function modelOptionsFor(
+  provider: DubProviderId,
+  status?: DubProviderStatusInfo,
+  lang: 'tr' | 'en' = 'tr'
+): Array<{ id: string; label: string; recommended?: boolean; verified?: boolean; supportsAudioTags?: boolean }> {
+  const details = status?.modelDetails;
+  if (details && details.length > 0) {
+    return details.map((m) => ({
+      id: m.id,
+      label: m.label || m.id,
+      recommended: m.recommended,
+      verified: m.verified,
+      supportsAudioTags: m.supportsAudioTags,
+    }));
+  }
+  return (DUB_PROVIDER_MODELS[provider] ?? []).map((m, i) => ({
+    id: m.id,
+    label: lang === 'tr' ? m.labelTr : m.labelEn,
+    recommended: i === 0,
+    verified: true,
+  }));
+}
+
+/** The model a provider should start on: server default, else first recommended, else first. */
+export function defaultModelFor(provider: DubProviderId, status?: DubProviderStatusInfo): string {
+  const options = modelOptionsFor(provider, status);
+  if (status?.defaultModel && options.some((m) => m.id === status.defaultModel)) return status.defaultModel;
+  return options.find((m) => m.recommended)?.id ?? options[0]?.id ?? '';
 }
 
 export interface DubSynthesisOptions {
@@ -268,8 +408,17 @@ export interface DubSynthesisOptions {
   stability?: number;
   similarityBoost?: number;
   styleExaggeration?: number;
+  useSpeakerBoost?: boolean;
+  /** ElevenLabs v4+ only: how closely a cloned voice follows its samples (0..1). */
+  cloneStrength?: number;
   // Fish Audio
   fishReferenceId?: string;
+  // Generic cloud voice (MiniMax, Cartesia, Qwen, Inworld, Speechify)
+  voiceId?: string;
+  /** BCP-47 / ISO language of the spoken text, e.g. "tr". */
+  language?: string;
+  /** Speaking rate multiplier (1 = normal). */
+  speed?: number;
 }
 
 export interface DubbingSegment {
@@ -300,6 +449,11 @@ export interface DubFullTranscriptParams extends DubSynthesisOptions {
   speakers: SpeakerProfile[];
   autoMultiSpeaker: boolean;
   segmentOverrides?: Record<number, DubSegmentOverride>;
+  /**
+   * Voice ids loaded for a MiniMax, Cartesia, Qwen, Inworld or Speechify
+   * provider. With auto multi-speaker on, each speaker gets the next one.
+   */
+  genericVoicePool?: string[];
   lang: Language;
   signal?: AbortSignal;
   onProgress?: (progress: DubbingProgress) => void;
@@ -378,7 +532,6 @@ export function groupCaptionWordsForDubbing(words: CaptionWord[]): DubbingSegmen
   return segments;
 }
 
-const GEMINI_VOICE_POOL: TtsVoiceName[] = ['Kore', 'Charon', 'Puck', 'Fenrir', 'Zephyr'];
 
 export interface ResolvedSegmentDubConfig {
   provider: DubProviderId;
@@ -391,6 +544,8 @@ export interface ResolvedSegmentDubConfig {
   openaiVoiceId: string;
   elevenVoiceId?: string;
   fishReferenceId?: string;
+  /** Plain voice id for MiniMax, Cartesia, Qwen, Inworld and Speechify. */
+  voiceId?: string;
   refAudioBase64?: string;
 }
 
@@ -409,6 +564,8 @@ export function resolveDubSegmentConfig(args: {
     edge: Map<string, string>;
     openai: Map<string, string>;
     eleven: Map<string, string>;
+    /** Per-speaker voice ids for the default generic provider. */
+    generic?: Map<string, string>;
   };
 }): ResolvedSegmentDubConfig {
   const { segment, segmentOverride, speaker, autoMultiSpeaker, defaults, pools } = args;
@@ -418,7 +575,7 @@ export function resolveDubSegmentConfig(args: {
 
   const model =
     provider !== defaults.provider
-      ? DUB_PROVIDER_MODELS[provider]?.[0]?.id || defaults.model
+      ? defaultModelFor(provider) || defaults.model
       : defaults.model;
 
   const emotion: DubEmotionId =
@@ -451,10 +608,21 @@ export function resolveDubSegmentConfig(args: {
       ? pools.openai.get(segment.speakerId)!
       : defaults.openaiVoiceId || 'coral';
   let fishReferenceId = defaults.fishReferenceId;
+  // A generic voice id only carries over when the provider is the default one,
+  // because a MiniMax id means nothing to Cartesia.
+  let voiceId = provider === defaults.provider ? defaults.voiceId : undefined;
+  if (
+    provider === defaults.provider &&
+    autoMultiSpeaker &&
+    segment.speakerId &&
+    pools.generic?.has(segment.speakerId)
+  ) {
+    voiceId = pools.generic.get(segment.speakerId);
+  }
 
   const applyVoiceId = (vid?: string) => {
     if (!vid) return;
-    if (provider === 'gemini' && GEMINI_VOICE_POOL.includes(vid as TtsVoiceName)) {
+    if (provider === 'gemini' && isGeminiVoiceName(vid)) {
       voiceName = vid as TtsVoiceName;
     } else if (provider === 'edge') {
       edgeVoiceId = vid;
@@ -464,6 +632,8 @@ export function resolveDubSegmentConfig(args: {
       elevenVoiceId = vid;
     } else if (provider === 'fishaudio') {
       fishReferenceId = vid;
+    } else if (isGenericVoiceProvider(provider)) {
+      voiceId = vid;
     }
   };
 
@@ -485,7 +655,139 @@ export function resolveDubSegmentConfig(args: {
     openaiVoiceId,
     elevenVoiceId,
     fishReferenceId,
+    voiceId,
     refAudioBase64,
   };
 }
 
+
+const PROVIDER_DISPLAY_NAMES: Record<DubProviderId, string> = {
+  clipcut_local: 'Türkçe Yerel',
+  edge: 'Edge',
+  gemini: 'Gemini',
+  voxcpm2: 'VoxCPM2',
+  openai: 'OpenAI',
+  elevenlabs: 'ElevenLabs',
+  fishaudio: 'Fish Audio',
+  minimax: 'MiniMax',
+  cartesia: 'Cartesia',
+  qwen: 'Qwen',
+  inworld: 'Inworld',
+  speechify: 'Speechify',
+};
+
+export function providerDisplayName(provider: DubProviderId): string {
+  return PROVIDER_DISPLAY_NAMES[provider] ?? provider;
+}
+
+/** Puts the chosen voice first and drops duplicates and blanks. */
+export function orderGenericVoicePool(first: string | undefined, pool: string[] | undefined): string[] {
+  const out: string[] = [];
+  for (const id of [first, ...(pool ?? [])]) {
+    const v = id?.trim();
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
+/**
+ * The cloud-provider fields of a POST /api/tts body. Keys stay on the server;
+ * this only carries voice and delivery choices.
+ */
+export function buildCloudTtsFields(options: DubSynthesisOptions): Record<string, unknown> {
+  const fields: Record<string, unknown> = {
+    elevenVoiceId: options.elevenVoiceId,
+    stability: options.stability,
+    similarityBoost: options.similarityBoost,
+    styleExaggeration: options.styleExaggeration,
+    useSpeakerBoost: options.useSpeakerBoost,
+    cloneStrength: options.cloneStrength,
+    fishReferenceId: options.fishReferenceId,
+    language: options.language?.trim() || undefined,
+    speed:
+      typeof options.speed === 'number' && Number.isFinite(options.speed) && options.speed !== 1
+        ? options.speed
+        : undefined,
+  };
+  // The server takes `voiceId` before any legacy field, so only send it when
+  // it belongs to this provider.
+  if (isGenericVoiceProvider(options.provider) && options.voiceId?.trim()) {
+    fields.voiceId = options.voiceId.trim();
+  }
+  return fields;
+}
+
+
+/** Synthesis options for one segment: the panel defaults with the segment's resolved voice on top. */
+export function resolvedToSynthesisOptions(
+  defaults: DubSynthesisOptions,
+  resolved: ResolvedSegmentDubConfig
+): DubSynthesisOptions {
+  return {
+    ...defaults,
+    provider: resolved.provider,
+    model: resolved.model,
+    emotion: resolved.emotion,
+    tone: resolved.tone,
+    customStyle: resolved.customStyle,
+    voiceName: resolved.voiceName,
+    edgeVoiceId: resolved.edgeVoiceId,
+    openaiVoiceId: resolved.openaiVoiceId,
+    elevenVoiceId: resolved.elevenVoiceId,
+    fishReferenceId: resolved.fishReferenceId,
+    voiceId: resolved.voiceId,
+    refAudioBase64: resolved.refAudioBase64,
+  };
+}
+
+export interface VoicePickerGroup {
+  key: string;
+  provider: DubProviderId;
+  label: string;
+  voices: DubVoiceInfo[];
+}
+
+/**
+ * Account voices grouped for a voice menu: each provider's own clones and
+ * designed voices first, then the rest of the account, in a stable order.
+ */
+export function groupVoicesForPicker(
+  voices: Partial<Record<DubProviderId, DubVoiceInfo[]>>,
+  lang: 'tr' | 'en' = 'tr'
+): VoicePickerGroup[] {
+  const groups: VoicePickerGroup[] = [];
+  for (const provider of CLOUD_VOICE_PROVIDERS) {
+    const list = voices[provider];
+    if (!list || list.length === 0 || provider === 'gemini') continue;
+    const name = providerDisplayName(provider);
+    const custom = list.filter((v) => v.isCustom);
+    const rest = list.filter((v) => !v.isCustom);
+    if (custom.length > 0) {
+      groups.push({
+        key: `${provider}_custom`,
+        provider,
+        label: `${name} · ${lang === 'tr' ? 'klonların ve tasarladıkların' : 'your clones and designs'}`,
+        voices: custom,
+      });
+    }
+    if (rest.length > 0) {
+      groups.push({
+        key: `${provider}_account`,
+        provider,
+        label: `${name} · ${lang === 'tr' ? 'hesaptaki sesler' : 'account voices'}`,
+        voices: rest,
+      });
+    }
+  }
+  return groups;
+}
+
+/** Finds a loaded voice by provider and id. */
+export function findLoadedVoice(
+  voices: Partial<Record<DubProviderId, DubVoiceInfo[]>>,
+  provider: DubProviderId | undefined,
+  id: string | undefined
+): DubVoiceInfo | undefined {
+  if (!provider || !id) return undefined;
+  return (voices[provider] ?? []).find((v) => v.id === id);
+}

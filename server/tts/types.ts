@@ -80,6 +80,30 @@ export interface TtsSynthesisInput {
   /** 1 = natural pace. Each adapter clamps it to the vendor's range. */
   speed?: number;
   voiceSettings?: TtsVoiceSettings;
+  /**
+   * Context for one utterance in a longer dub, so consecutive requests in the same voice
+   * sound like one continuous take. Each adapter uses only what its vendor documents.
+   */
+  continuity?: TtsContinuity;
+  /** Ask for character timing when the vendor offers it (ElevenLabs with-timestamps). */
+  wantAlignment?: boolean;
+}
+
+export interface TtsContinuity {
+  /** The same speaker's text right before this request. */
+  previousText?: string;
+  /** The same speaker's text right after this request. */
+  nextText?: string;
+  /** Vendor request ids of the same voice's previous generations, oldest first. */
+  previousRequestIds?: string[];
+  /** Same seed for every request of one speaker, where the vendor supports one. */
+  seed?: number;
+}
+
+export interface TtsAlignment {
+  characters: string[];
+  startTimes: number[];
+  endTimes: number[];
 }
 
 export interface TtsAudioResult {
@@ -87,6 +111,9 @@ export interface TtsAudioResult {
   mimeType: string;
   modelUsed: string;
   voiceUsed: string;
+  /** Vendor request id, for request stitching on the next call. */
+  requestId?: string;
+  alignment?: TtsAlignment;
 }
 
 export interface TtsCloneFile {

@@ -6506,6 +6506,7 @@ export default function App() {
         autoMultiSpeaker: boolean;
         originalAudioHandling: OriginalAudioHandling;
         segmentOverrides?: Record<number, DubSegmentOverride>;
+        genericVoicePool?: string[];
       }
     ): Promise<string | null> => {
       const words =
