@@ -1,6 +1,7 @@
 import { BrandKitPanel } from './BrandKitPanel';
 import type { BrandKit } from '../engine/brandKit';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useAudioPeak } from '../app/playheadStore';
 import {
   Activity,
   AudioLines,
@@ -5965,30 +5966,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {/* ==================== TAB 5: SES (VU METER, BEAT CUT, AUTO BALANCE, MIXER) ==================== */}
         {activeTab === 'audio' && (
           <div className="space-y-4">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-cc-secondary font-medium">Master Output</span>
-                <span className="font-mono tabular-nums text-cc-muted">
-                  {audioLevel > 0.01 ? `${(20 * Math.log10(audioLevel)).toFixed(1)} dB` : '-∞ dB'}
-                </span>
-              </div>
-              <div className="space-y-1 bg-cc-canvas p-2 rounded border border-cc-border">
-                {[0, 1].map((ch) => {
-                  const pct = Math.min(100, Math.round(audioLevel * (ch === 0 ? 100 : 94)));
-                  return (
-                    <div key={ch} className="h-1.5 w-full bg-cc-subtle rounded-sm overflow-hidden">
-                      <div
-                        className="h-full transition-all duration-75"
-                        style={{
-                          width: `${pct}%`,
-                          background: pct > 88 ? '#E5484D' : pct > 68 ? '#E5A93C' : '#2FB37E',
-                        }}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+            <MasterAudioMeter fallbackLevel={audioLevel} />
 
             <div className="space-y-1.5 pt-2 border-t border-cc-border">
               <button
@@ -6171,6 +6149,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           );
         })}
       </nav>
+    </div>
+  );
+};
+
+const MasterAudioMeter: React.FC<{ fallbackLevel: number }> = ({ fallbackLevel }) => {
+  const livePeak = useAudioPeak();
+  const level = livePeak > 0 ? livePeak : fallbackLevel;
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-cc-secondary font-medium">Master Output</span>
+        <span className="font-mono tabular-nums text-cc-muted">
+          {level > 0.01 ? `${(20 * Math.log10(level)).toFixed(1)} dB` : '-∞ dB'}
+        </span>
+      </div>
+      <div className="space-y-1 bg-cc-canvas p-2 rounded border border-cc-border">
+        {[0, 1].map((ch) => {
+          const pct = Math.min(100, Math.round(level * (ch === 0 ? 100 : 94)));
+          return (
+            <div key={ch} className="h-1.5 w-full bg-cc-subtle rounded-sm overflow-hidden">
+              <div
+                className="h-full transition-all duration-75"
+                style={{
+                  width: `${pct}%`,
+                  background: pct > 88 ? '#E5484D' : pct > 68 ? '#E5A93C' : '#2FB37E',
+                }}
+              />
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 };

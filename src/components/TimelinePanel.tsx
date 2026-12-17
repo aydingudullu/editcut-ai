@@ -75,6 +75,11 @@ import { t } from '../i18n/translations';
 import { AudioPeaksLayer } from './AudioPeaksLayer';
 import { PlayheadTimecode } from './PlayheadTimecode';
 import { playheadStore, usePlayheadEffect } from '../app/playheadStore';
+import {
+  clampTrimLeftStart,
+  clampTrimRightEnd,
+  type ClipPlacementMove,
+} from '../engine/timelineLayout';
 
 interface TimelinePanelProps {
   lang: Language;
@@ -133,6 +138,11 @@ interface TimelinePanelProps {
     patches: Array<{ clipId: string; patch: Partial<TimelineClip> }>,
     commitHistory?: boolean
   ) => void;
+  onPlaceClips?: (
+    moves: ClipPlacementMove[],
+    allowCreateTrack?: boolean,
+    commitHistory?: boolean
+  ) => void;
   onToggleLinkClip: (clipId: string) => void;
   onAddTextLayerAtTime: (timeSec?: number) => void;
   onAddSolidLayerAtTime: (timeSec?: number) => void;
@@ -172,6 +182,7 @@ interface TimelinePanelProps {
 
 interface LinkedDragMember {
   clipId: string;
+  initialTrackId: string;
   initialStart: number;
   initialDuration: number;
   initialOffset: number;
@@ -438,6 +449,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onClearClipEffect,
   onUpdateClip,
   onUpdateClipsBatch,
+  onPlaceClips,
   onToggleLinkClip,
   onAddTextLayerAtTime,
   onAddSolidLayerAtTime,
@@ -582,6 +594,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     initEndRatio: number;
   } | null>(null);
   const scrollRafRef = useRef<number | null>(null);
+  const lastMoveIntentRef = useRef<ClipPlacementMove[] | null>(null);
+  const dragHistoryRecordedRef = useRef(false);
 
   const selectedClip = useMemo(
     () => clips.find((c) => c.id === selectedClipId) ?? null,
@@ -865,6 +879,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       return [
         {
           clipId: clip.id,
+          initialTrackId: clip.trackId,
           initialStart: clip.startTime,
           initialDuration: clip.duration,
           initialOffset: clip.sourceOffset,
@@ -880,6 +895,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     const list = members.length > 0 ? members : [clip];
     return list.map((c) => ({
       clipId: c.id,
+      initialTrackId: c.trackId,
       initialStart: c.startTime,
       initialDuration: c.duration,
       initialOffset: c.sourceOffset,
@@ -1510,9 +1526,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       }
 
       if (drag.kind === 'move') {
-        // Compute target track first so magnetic snapping prioritizes edges on the active track
+        // Use all compatible unlocked tracks (including hidden-when-empty V2/A2) so dragging
+        // upward from V1 or overlapping an existing clip can smoothly promote onto overlay tracks.
         const compatibleType = drag.clipType === 'audio' ? 'audio' : 'video';
-        const compatibleTracks = visibleTracks.filter(
+        const compatibleTracks = tracks.filter(
           (tr) => tr.type === compatibleType && !tr.locked
         );
         const avgRowH =
@@ -1524,17 +1541,17 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             : 54;
         const deltaRows = Math.round((e.clientY - drag.initialY) / Math.max(36, avgRowH));
         const origIdx = compatibleTracks.findIndex((tr) => tr.id === drag.initialTrackId);
-        let nextTrackId = drag.initialTrackId;
+        let desiredTrackId = drag.initialTrackId;
         if (origIdx !== -1 && deltaRows !== 0) {
           const targetIdx = Math.max(0, Math.min(compatibleTracks.length - 1, origIdx + deltaRows));
-          nextTrackId = compatibleTracks[targetIdx].id;
+          desiredTrackId = compatibleTracks[targetIdx].id;
         }
 
         const excludeSet = new Set(drag.linkedMembers.map((m) => m.clipId));
         const { snappedTime, guide } = computeMagneticSnap({
           rawTime: drag.initialStart + deltaSec,
           duration: drag.duration,
-          trackId: nextTrackId,
+          trackId: desiredTrackId,
           excludeClipIds: excludeSet,
         });
         setSnapGuide(guide);
@@ -1542,22 +1559,30 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         const minMemberStart = Math.min(...drag.linkedMembers.map((m) => m.initialStart));
         const appliedDelta = Math.max(-minMemberStart, snappedTime - drag.initialStart);
 
-        if (drag.linkedMembers.length > 1) {
+        const moves: ClipPlacementMove[] = drag.linkedMembers.map((m) => ({
+          clipId: m.clipId,
+          startTime: Math.max(0, m.initialStart + appliedDelta),
+          trackId: m.clipId === drag.clipId ? desiredTrackId : m.initialTrackId,
+        }));
+        lastMoveIntentRef.current = moves;
+        const shouldRecordHistory = !dragHistoryRecordedRef.current;
+        dragHistoryRecordedRef.current = true;
+
+        if (onPlaceClips) {
+          onPlaceClips(moves, false, shouldRecordHistory);
+        } else if (drag.linkedMembers.length > 1) {
           onUpdateClipsBatch(
-            drag.linkedMembers.map((m) => ({
-              clipId: m.clipId,
-              patch:
-                m.clipId === drag.clipId
-                  ? { startTime: Math.max(0, m.initialStart + appliedDelta), trackId: nextTrackId }
-                  : { startTime: Math.max(0, m.initialStart + appliedDelta) },
+            moves.map((mv) => ({
+              clipId: mv.clipId,
+              patch: { startTime: mv.startTime, trackId: mv.trackId },
             })),
-            false
+            shouldRecordHistory
           );
         } else {
           onUpdateClip(
-            drag.clipId,
-            { startTime: Math.max(0, drag.initialStart + appliedDelta), trackId: nextTrackId },
-            false
+            moves[0].clipId,
+            { startTime: moves[0].startTime, trackId: moves[0].trackId },
+            shouldRecordHistory
           );
         }
       } else if (drag.kind === 'trim-left') {
@@ -1570,11 +1595,29 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           trackId: drag.trackId,
           excludeClipIds: excludeSet,
         });
-        const clampedDelta = Math.max(
+        let clampedDelta = Math.max(
           minNegative,
           Math.min(maxPositive, snappedTime - drag.initialStart)
         );
+        // Prevent left-edge trim from sliding underneath a preceding clip on the same track.
+        for (const m of drag.linkedMembers) {
+          const desiredStart = Math.max(0, m.initialStart + clampedDelta);
+          const safeStart = clampTrimLeftStart({
+            clips,
+            trackId: m.initialTrackId,
+            currentStart: m.initialStart,
+            desiredStart,
+            excludeClipIds: excludeSet,
+          });
+          const memberMinDelta = safeStart - m.initialStart;
+          if (clampedDelta < memberMinDelta) {
+            clampedDelta = Math.min(maxPositive, memberMinDelta);
+          }
+        }
         setSnapGuide(guide);
+
+        const shouldRecordHistory = !dragHistoryRecordedRef.current;
+        dragHistoryRecordedRef.current = true;
 
         if (drag.linkedMembers.length > 1) {
           onUpdateClipsBatch(
@@ -1586,7 +1629,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 sourceOffset: Math.max(0, m.initialOffset + clampedDelta),
               },
             })),
-            false
+            shouldRecordHistory
           );
         } else {
           onUpdateClip(
@@ -1596,7 +1639,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               duration: drag.initialDuration - clampedDelta,
               sourceOffset: Math.max(0, drag.initialOffset + clampedDelta),
             },
-            false
+            shouldRecordHistory
           );
         }
       } else if (drag.kind === 'trim-right') {
@@ -1610,31 +1653,68 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         const snappedDeltaSec = snappedTime - (drag.initialStart + drag.initialDuration);
         setSnapGuide(guide);
 
+        const shouldRecordHistory = !dragHistoryRecordedRef.current;
+        dragHistoryRecordedRef.current = true;
+
         if (drag.linkedMembers.length > 1) {
           const minDelta = Math.max(...drag.linkedMembers.map((m) => 0.25 - m.initialDuration));
           const maxDelta = Math.min(
             ...drag.linkedMembers.map((m) => m.maxDuration - m.initialDuration)
           );
-          const clampedDelta = Math.max(minDelta, Math.min(maxDelta, snappedDeltaSec));
+          let clampedDelta = Math.max(minDelta, Math.min(maxDelta, snappedDeltaSec));
+          // Prevent right-edge trim from extending underneath a following clip on the same track.
+          for (const m of drag.linkedMembers) {
+            const currentEnd = m.initialStart + m.initialDuration;
+            const desiredEnd = currentEnd + clampedDelta;
+            const safeEnd = clampTrimRightEnd({
+              clips,
+              trackId: m.initialTrackId,
+              currentEnd,
+              desiredEnd,
+              excludeClipIds: excludeSet,
+            });
+            const memberMaxDelta = safeEnd - currentEnd;
+            if (clampedDelta > memberMaxDelta) {
+              clampedDelta = Math.max(minDelta, memberMaxDelta);
+            }
+          }
           onUpdateClipsBatch(
             drag.linkedMembers.map((m) => ({
               clipId: m.clipId,
               patch: { duration: Math.max(0.25, m.initialDuration + clampedDelta) },
             })),
-            false
+            shouldRecordHistory
           );
         } else {
-          const nextDur = Math.max(
+          const currentEnd = drag.initialStart + drag.initialDuration;
+          const desiredDur = Math.max(
             0.25,
             Math.min(drag.maxDuration, drag.initialDuration + snappedDeltaSec)
           );
-          onUpdateClip(drag.clipId, { duration: nextDur }, false);
+          const safeEnd = clampTrimRightEnd({
+            clips,
+            trackId: drag.trackId,
+            currentEnd,
+            desiredEnd: drag.initialStart + desiredDur,
+            excludeClipIds: excludeSet,
+          });
+          const nextDur = Math.max(0.25, safeEnd - drag.initialStart);
+          onUpdateClip(drag.clipId, { duration: nextDur }, shouldRecordHistory);
         }
       }
     };
 
     const handleMouseUp = () => {
-      if (drag.kind === 'move-transition') {
+      if (drag.kind === 'move') {
+        if (onPlaceClips && lastMoveIntentRef.current) {
+          // Finalize drop with track creation enabled if all existing tracks were occupied.
+          onPlaceClips(lastMoveIntentRef.current, true, false);
+        }
+        lastMoveIntentRef.current = null;
+        dragHistoryRecordedRef.current = false;
+      } else if (drag.kind === 'trim-left' || drag.kind === 'trim-right') {
+        dragHistoryRecordedRef.current = false;
+      } else if (drag.kind === 'move-transition') {
         const preview = transitionMovePreviewRef.current;
         if (preview?.hasMoved && preview.targetAnchor) {
           const target = preview.targetAnchor;
@@ -1707,6 +1787,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     pxPerSec,
     snapEnabled,
     clips,
+    tracks,
     visibleTracks,
     trackHeights,
     currentTime,
@@ -1721,6 +1802,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     onSelectClip,
     onUpdateClip,
     onUpdateClipsBatch,
+    onPlaceClips,
   ]);
 
   const handleRulerMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -3682,7 +3764,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 timeSec: clientXToTimeSec(e.clientX),
                               });
                             }}
-                            className={`absolute top-0.5 bottom-0.5 rounded border overflow-hidden group z-10 transition-shadow ${
+                            className={`absolute top-0.5 bottom-0.5 rounded border overflow-hidden group transition-shadow ${
+                              drag?.kind === 'move' && drag.clipId === clip.id
+                                ? 'z-30 shadow-lg'
+                                : 'z-10'
+                            } ${
                               tr.locked
                                 ? 'cursor-not-allowed'
                                 : toolMode === 'blade'

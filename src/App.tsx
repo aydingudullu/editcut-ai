@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountMenu } from './auth/AccountMenu';
 import {
   AlertTriangle,
@@ -263,6 +263,12 @@ import { createEmptyProject, normalizeLoadedProject } from './app/projectFactory
 import { formatKeyEventCombo } from './app/keyboard';
 import { playheadStore } from './app/playheadStore';
 import { applyJumpCut, clipsToSlice } from './engine/jumpCut';
+import {
+  insertTrackInOrder,
+  resolveClipBatchPlacement,
+  resolveNonOverlappingTrack,
+  type ClipPlacementMove,
+} from './engine/timelineLayout';
 import { decodeAssetEnvelope, timelineEnergyEnvelope, type AssetEnvelope } from './engine/speechEnergy';
 import {
   clipEditList,
@@ -275,8 +281,8 @@ import {
   type EditSegment,
 } from './engine/editList';
 import {
-  followVideoClock,
   needsPlaybackSeek,
+  smoothVideoClock,
   videoClipsByAssetAt,
   videoFrameReady,
 } from './engine/playbackSync';
@@ -318,8 +324,8 @@ import {
 } from './engine/mediaVault';
 
 // Helpers for AI-driven text / solid layer actions
-/** How often the playback loop pushes the playhead into React state while playing. */
-const PLAYBACK_UI_SYNC_MS = 250;
+/** How often the playback loop pushes the playhead into React state while playing (non-blocking transition). */
+const PLAYBACK_UI_SYNC_MS = 450;
 /** Longest the preview keeps showing the last frame while a video seeks. */
 const MAX_HOLD_FRAME_MS = 250;
 
@@ -610,6 +616,8 @@ export default function App() {
 
   // Refs for real-time compositor, canvas overlays, & Web Audio engine
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const canvasCtxRef = useRef<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null>(null);
+  const videoSinkRef = useRef<HTMLDivElement>(null);
   const stageWrapperRef = useRef<HTMLDivElement>(null);
   const stageBoxRef = useRef<HTMLDivElement>(null);
   // Where text and solid layers sit on the frame, as the last paint drew them.
@@ -1148,6 +1156,7 @@ export default function App() {
         if (el instanceof HTMLVideoElement) {
           el.pause();
           el.src = '';
+          el.remove();
         }
       });
       audioElementsRef.current.forEach((aud) => {
@@ -1224,6 +1233,9 @@ export default function App() {
         video.preload = 'auto';
         video.muted = false;
         video.playsInline = true;
+        video.disablePictureInPicture = true;
+        video.className = 'w-px h-px block';
+        videoSinkRef.current?.appendChild(video);
         await new Promise<void>((resolve) => {
           video.onloadedmetadata = () => resolve();
           video.onerror = () => resolve();
@@ -1465,6 +1477,9 @@ export default function App() {
           video.preload = 'auto';
           video.muted = false;
           video.playsInline = true;
+          video.disablePictureInPicture = true;
+          video.className = 'w-px h-px block';
+          videoSinkRef.current?.appendChild(video);
 
           await new Promise<void>((resolve) => {
             video.onloadedmetadata = () => resolve();
@@ -2180,7 +2195,8 @@ export default function App() {
       const hoveredTrack = projectRef.current.tracks.find(
         (tr) => tr.id === targetTrackId && tr.type === desiredTrackType && !tr.locked
       );
-      const resolvedTrackId = hoveredTrack?.id ?? (desiredTrackType === 'audio' ? 'A1' : 'V1');
+      const desiredTrackId = hoveredTrack?.id ?? (desiredTrackType === 'audio' ? 'A1' : 'V1');
+      let finalTrackId = desiredTrackId;
 
       commitProject((prev) => {
         const isUserAsset = !asset.id.startsWith('asset_demo_');
@@ -2188,6 +2204,21 @@ export default function App() {
           prev.clips.length > 0 &&
           prev.clips.every((c) => !c.assetId || c.assetId.startsWith('asset_demo_'));
         const baseClips = isUserAsset && hasOnlyDemoClips ? [] : prev.clips;
+        let nextTracks = prev.tracks;
+
+        const mainPlacement = resolveNonOverlappingTrack({
+          tracks: nextTracks,
+          clips: baseClips,
+          desiredTrackId,
+          clipType: clipKind,
+          startTime: safeDropTime,
+          duration: asset.duration,
+          allowCreateTrack: true,
+        });
+        if (mainPlacement.createdTrack) {
+          nextTracks = insertTrackInOrder(nextTracks, mainPlacement.createdTrack);
+        }
+        finalTrackId = mainPlacement.trackId;
 
         const hasEmbeddedAudio =
           clipKind === 'video' && asset.waveform.some((p) => p > 0.004);
@@ -2198,7 +2229,7 @@ export default function App() {
         const newClip: TimelineClip = {
           id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           assetId: asset.id,
-          trackId: resolvedTrackId,
+          trackId: finalTrackId,
           linkGroupId,
           name: asset.name,
           type: clipKind,
@@ -2227,10 +2258,22 @@ export default function App() {
             linkedAudio.preload = 'auto';
             audioElementsRef.current.set(asset.id, linkedAudio);
           }
+          const audioPlacement = resolveNonOverlappingTrack({
+            tracks: nextTracks,
+            clips: [...baseClips, newClip],
+            desiredTrackId: 'A1',
+            clipType: 'audio',
+            startTime: safeDropTime,
+            duration: asset.duration,
+            allowCreateTrack: true,
+          });
+          if (audioPlacement.createdTrack) {
+            nextTracks = insertTrackInOrder(nextTracks, audioPlacement.createdTrack);
+          }
           appendedClips.push({
             id: `clip_aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             assetId: asset.id,
-            trackId: 'A1',
+            trackId: audioPlacement.trackId,
             linkGroupId,
             name: `${asset.name} (${lang === 'tr' ? 'Ses' : 'Audio'})`,
             type: 'audio',
@@ -2255,14 +2298,15 @@ export default function App() {
         setSelectedClipId(newClip.id);
         return {
           ...prev,
+          tracks: nextTracks,
           clips: [...baseClips, ...appendedClips],
         };
       });
 
       showToast(
         lang === 'tr'
-          ? `"${asset.name}" ${resolvedTrackId} katmanına (${safeDropTime.toFixed(1)}s) bırakıldı.`
-          : `Dropped "${asset.name}" onto ${resolvedTrackId} at ${safeDropTime.toFixed(1)}s.`
+          ? `"${asset.name}" ${finalTrackId} katmanına (${safeDropTime.toFixed(1)}s) bırakıldı.`
+          : `Dropped "${asset.name}" onto ${finalTrackId} at ${safeDropTime.toFixed(1)}s.`
       );
     },
     [assets, commitProject, lang, showToast]
@@ -2272,7 +2316,18 @@ export default function App() {
     (assetId: string) => {
       const target = assets.find((a) => a.id === assetId);
       setAssets((prev) => prev.filter((a) => a.id !== assetId));
+      const existingEl = mediaElementsRef.current.get(assetId);
+      if (existingEl instanceof HTMLVideoElement) {
+        existingEl.pause();
+        existingEl.src = '';
+        existingEl.remove();
+      }
       mediaElementsRef.current.delete(assetId);
+      const existingAud = audioElementsRef.current.get(assetId);
+      if (existingAud) {
+        existingAud.pause();
+        existingAud.src = '';
+      }
       audioElementsRef.current.delete(assetId);
       clearDynamicFilmstripCache(assetId);
       void deleteMediaFromVault(assetId);
@@ -2827,6 +2882,26 @@ export default function App() {
     [commitProject]
   );
 
+  const handlePlaceClips = useCallback(
+    (moves: ClipPlacementMove[], allowCreateTrack = false, recordHistory = false) => {
+      if (moves.length === 0) return;
+      commitProject((prev) => {
+        const resolved = resolveClipBatchPlacement(
+          prev.tracks,
+          prev.clips,
+          moves,
+          allowCreateTrack
+        );
+        return {
+          ...prev,
+          tracks: resolved.tracks,
+          clips: resolved.clips,
+        };
+      }, recordHistory);
+    },
+    [commitProject]
+  );
+
   const handleToggleLinkClip = useCallback(
     (clipId: string) => {
       const target = projectRef.current.clips.find((c) => c.id === clipId);
@@ -3081,7 +3156,13 @@ export default function App() {
         canvas.width = res.width;
         canvas.height = res.height;
       }
-      const ctx = canvas.getContext('2d');
+      let ctx: CanvasRenderingContext2D | null;
+      if (canvasCtxRef.current?.canvas === canvas) {
+        ctx = canvasCtxRef.current.ctx;
+      } else {
+        ctx = canvas.getContext('2d', { alpha: false });
+        if (ctx) canvasCtxRef.current = { canvas, ctx };
+      }
       if (!ctx) return;
       const layerBoxes: LayerBox[] = [];
       renderStudioFrame({
@@ -3222,18 +3303,43 @@ export default function App() {
     const lastAudioClipByAsset = new Map<string, string>();
     let lastPaintTs = 0;
 
+    // Lightweight per-reference caches so 60Hz ticks don't scan full captions/tracks arrays every frame
+    let cachedCaptionsRef: CaptionWord[] | null = null;
+    let cachedHasCutWords = false;
+    let cachedHasCensoredWords = false;
+    let cachedTracksRef: TimelineTrack[] | null = null;
+    let cachedTrackById = new Map<string, TimelineTrack>();
+    let cachedHasSoloTrack = false;
+    const activeVideoByAsset = new Map<
+      string,
+      { clip: TimelineClip; local: number; finalVol: number }
+    >();
+    const activeAudioByAsset = new Map<
+      string,
+      { clip: TimelineClip; local: number; finalVol: number }
+    >();
+
     const tick = (now: number) => {
       const dt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
 
       const proj = projectRef.current;
-      let shouldSyncUi = false;
+      if (proj.captions !== cachedCaptionsRef) {
+        cachedCaptionsRef = proj.captions;
+        cachedHasCutWords = proj.captions.some((w) => w.cut);
+        cachedHasCensoredWords = proj.captions.some((w) => !w.cut && w.censored);
+      }
+      if (proj.tracks !== cachedTracksRef) {
+        cachedTracksRef = proj.tracks;
+        cachedTrackById = new Map(proj.tracks.map((tr) => [tr.id, tr]));
+        cachedHasSoloTrack = proj.tracks.some((tr) => tr.solo);
+      }
 
       if (isPlaying) {
         let nextTime = currentTimeRef.current + dt * playbackRate;
 
-        // Smooth video-clock lock: when playing forward on a steady V1 video clip, follow the
-        // decoded HTMLVideoElement clock to avoid drift-induced keyframe re-seeks (zero stutter!)
+        // Smooth phase-locked video clock: advances smoothly at 60Hz+ between 24/30fps decoder steps
+        // while staying locked to the active HTMLVideoElement and holding if the decoder stalls.
         if (playbackRate > 0) {
           const curClip = proj.clips.find(
             (c) =>
@@ -3260,7 +3366,7 @@ export default function App() {
                 videoTimelinePos <= curClip.startTime + curClip.duration + 0.08 &&
                 Math.abs(videoTimelinePos - nextTime) < 0.65
               ) {
-                nextTime = followVideoClock(currentTimeRef.current, nextTime, videoTimelinePos);
+                nextTime = smoothVideoClock(currentTimeRef.current, nextTime, videoTimelinePos);
               }
             }
           }
@@ -3270,7 +3376,7 @@ export default function App() {
         }
 
         // Harfiyen Text-Based Editing: seamlessly skip cut word intervals during forward playback
-        if (playbackRate > 0 && proj.captions.some((w) => w.cut)) {
+        if (playbackRate > 0 && cachedHasCutWords) {
           const hitCut = proj.captions.find(
             (w) => w.cut && nextTime >= w.startTime && nextTime < w.endTime - 0.02
           );
@@ -3300,19 +3406,15 @@ export default function App() {
         currentTimeRef.current = nextTime;
         playheadStore.setTime(nextTime);
 
-        // Root React re-renders are throttled to ~4 Hz while playing: every one
-        // re-renders the whole studio (timeline, transcript, inspector) on the
-        // main thread that also feeds the video decoder, which showed up as
-        // stutter. The timeline needle and timecodes follow playheadStore at
-        // full frame rate instead, and the canvas paints every frame below.
+        // Root React re-renders are throttled and wrapped in startTransition so React yields
+        // between frames instead of stalling the 60fps video compositor and decoder loop.
         if (reachedBoundary) {
-          shouldSyncUi = true;
           setCurrentTime(nextTime);
           setIsPlaying(false);
         } else if (now - lastUiSyncTs >= PLAYBACK_UI_SYNC_MS) {
           lastUiSyncTs = now;
-          shouldSyncUi = true;
-          setCurrentTime(nextTime);
+          const syncedTime = nextTime;
+          startTransition(() => setCurrentTime(syncedTime));
         }
       }
 
@@ -3321,6 +3423,7 @@ export default function App() {
       // Harfiyen Censored Word Check
       const isCensoredNow =
         isPlaying &&
+        cachedHasCensoredWords &&
         proj.captionStyle.bleepAudioEnabled &&
         proj.captions.some((w) => !w.cut && w.censored && tNow >= w.startTime && tNow <= w.endTime);
 
@@ -3347,15 +3450,8 @@ export default function App() {
 
       // Aggregate active clips per assetId FIRST so split/reused assets don't pause themselves!
       let activePeak = isCensoredNow && proj.captionStyle.bleepSoundType !== 'mute' ? 0.72 : 0;
-      const soloTracks = proj.tracks.filter((tr) => tr.solo);
-      const activeVideoByAsset = new Map<
-        string,
-        { clip: TimelineClip; local: number; finalVol: number }
-      >();
-      const activeAudioByAsset = new Map<
-        string,
-        { clip: TimelineClip; local: number; finalVol: number }
-      >();
+      activeVideoByAsset.clear();
+      activeAudioByAsset.clear();
 
       if (isPlaying) {
         // A dub whose file went offline must not leave the original muted.
@@ -3364,9 +3460,9 @@ export default function App() {
           const local = tNow - clip.startTime;
           if (local < 0 || local >= clip.duration) continue;
 
-          const track = proj.tracks.find((tr) => tr.id === clip.trackId);
+          const track = cachedTrackById.get(clip.trackId);
           if (track?.hidden && track.type === 'video') continue;
-          const trackMuted = !track || track.muted || (soloTracks.length > 0 && !track.solo);
+          const trackMuted = !track || track.muted || (cachedHasSoloTrack && !track.solo);
           const remaining = clip.duration - local;
 
           let envVol = (track?.volume ?? 1) * clip.volume * masterVolumeRef.current;
@@ -3404,12 +3500,21 @@ export default function App() {
       }
 
       // Sync every HTMLVideoElement once per assetId
+      const sinkEl = videoSinkRef.current;
       mediaElementsRef.current.forEach((el, assetId) => {
         if (!(el instanceof HTMLVideoElement)) return;
         const active = activeVideoByAsset.get(assetId);
         if (isPlaying && active) {
+          // Keep active <video> attached in the compositor-active DOM sink so Chromium
+          // never applies background/off-DOM video frame-rate throttling!
+          if (sinkEl && !el.isConnected) {
+            el.className = 'w-px h-px block';
+            sinkEl.appendChild(el);
+          }
           const { clip, local, finalVol } = active;
-          if (Math.abs(el.volume - finalVol) > 0.005) el.volume = finalVol;
+          const shouldMute = finalVol <= 0.001;
+          if (el.muted !== shouldMute) el.muted = shouldMute;
+          if (!shouldMute && Math.abs(el.volume - finalVol) > 0.005) el.volume = finalVol;
           const desiredRate = Math.max(0.25, Math.min(4, clip.speed * Math.abs(playbackRate)));
           if (Math.abs(el.playbackRate - desiredRate) > 0.005) el.playbackRate = desiredRate;
 
@@ -3518,19 +3623,20 @@ export default function App() {
       });
 
       playheadStore.setAudioPeak(activePeak);
-      if (shouldSyncUi) {
-        setAudioLevel(activePeak);
-      }
 
       // While a playing video is seeking (a cut seam) it has no frame to draw
       // and the canvas would flash black; hold the last painted frame instead,
       // but never for long.
-      const videoWaiting =
-        isPlaying &&
-        [...activeVideoByAsset.keys()].some((id) => {
+      let videoWaiting = false;
+      if (isPlaying && activeVideoByAsset.size > 0) {
+        for (const id of activeVideoByAsset.keys()) {
           const el = mediaElementsRef.current.get(id);
-          return el instanceof HTMLVideoElement && !videoFrameReady(el);
-        });
+          if (el instanceof HTMLVideoElement && !videoFrameReady(el)) {
+            videoWaiting = true;
+            break;
+          }
+        }
+      }
       if (!videoWaiting || now - lastPaintTs > MAX_HOLD_FRAME_MS) {
         lastPaintTs = now;
         paintCurrentCanvasFrame(tNow, isPlaying ? activePeak : 0.15);
@@ -11484,6 +11590,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         }}
         onUpdateClip={handleUpdateClip}
         onUpdateClipsBatch={handleUpdateClipsBatch}
+        onPlaceClips={handlePlaceClips}
         onToggleLinkClip={handleToggleLinkClip}
         onAddTextLayerAtTime={(timeSec) => handleAddTextLayer(undefined, timeSec)}
         onAddSolidLayerAtTime={(timeSec) => handleAddSolidLayer(undefined, timeSec)}
@@ -11944,6 +12051,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         />
         </Suspense>
       )}
+
+      {/* Compositor-active hidden DOM sink for HTMLVideoElement decoders (prevents Chromium off-DOM frame throttling) */}
+      <div
+        ref={videoSinkRef}
+        aria-hidden="true"
+        className="fixed left-0 top-0 w-px h-px opacity-[0.001] pointer-events-none overflow-hidden -z-10"
+      />
     </div>
   );
 }

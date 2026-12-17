@@ -655,10 +655,11 @@ function drawVisualLayersPass(
       glitchIntensity > 0.05
         ? ` hue-rotate(${Math.round(Math.sin(currentTime * 140) * glitchIntensity * 75)}deg) contrast(${(1 + glitchIntensity * 0.45).toFixed(2)})`
         : '';
-    ctx.filter =
+    const nextClipFilter =
       baseFilter === 'none'
         ? (blurPart + glitchPart + fxCssFilterExtra).trim() || 'none'
         : `${baseFilter}${blurPart}${glitchPart}${fxCssFilterExtra}`;
+    setCanvasFilter(ctx, nextClipFilter);
 
     if (applyColorGrade && clip.color.lut === 'custom' && clip.color.customLutId && customLuts) {
       activeCustomLut = customLuts.get(clip.color.customLutId);
@@ -681,7 +682,7 @@ function drawVisualLayersPass(
       const maxBoxW = width * 0.82;
       let scaledSize = Math.max(18, Math.min(78, Math.round((cfg.fontSize / 1080) * baseDim * 1.08)));
 
-      ctx.filter = blurPart.trim() || 'none';
+      setCanvasFilter(ctx, blurPart.trim() || 'none');
       ctx.textAlign = cfg.align;
       ctx.textBaseline = 'middle';
 
@@ -860,14 +861,20 @@ function drawVisualLayersPass(
       };
 
       const drawBlurredAmbientBg = (brightness = 0.56, blurPx = 26) => {
-        ctx.save();
         const bgScale = Math.max(width / mediaW, height / mediaH) * 1.1;
         const bgW = mediaW * bgScale;
         const bgH = mediaH * bgScale;
-        ctx.filter =
-          `${ctx.filter === 'none' ? '' : `${ctx.filter} `}blur(${blurPx}px) brightness(${brightness})`.trim();
-        ctx.drawImage(clipMediaEl, (width - bgW) / 2, (height - bgH) / 2, bgW, bgH);
-        ctx.restore();
+        drawFastBlurredBackdrop(
+          ctx,
+          clipMediaEl,
+          (width - bgW) / 2,
+          (height - bgH) / 2,
+          bgW,
+          bgH,
+          blurPx,
+          brightness,
+          ctx.filter === 'none' ? '' : ctx.filter
+        );
       };
 
       try {
@@ -1067,8 +1074,16 @@ function drawVisualLayersPass(
             const bgScale = Math.max(width / mediaW, height / mediaH) * 1.06;
             const bgW = mediaW * bgScale;
             const bgH = mediaH * bgScale;
-            ctx.filter = 'blur(22px) brightness(0.48)';
-            ctx.drawImage(clipMediaEl, (width - bgW) / 2, (height - bgH) / 2, bgW, bgH);
+            drawFastBlurredBackdrop(
+              ctx,
+              clipMediaEl,
+              (width - bgW) / 2,
+              (height - bgH) / 2,
+              bgW,
+              bgH,
+              22,
+              0.48
+            );
             ctx.restore();
           }
           ctx.drawImage(clipMediaEl, drawX, drawY, drawW, drawH);
@@ -1127,7 +1142,7 @@ function drawVisualLayersPass(
       }
     }
 
-    ctx.filter = 'none';
+    setCanvasFilter(ctx, 'none');
 
     // Post-frame Video Effect Overlays (Glow, Light Leak, CRT Scanlines, VHS, Vignette, Cinema Bars)
     if (fxId === 'dreamy_glow') {
@@ -2195,7 +2210,7 @@ function renderTranslatedSubtitleLine(
   style: CaptionStyle,
   originalBounds: RenderedCaptionBounds | null
 ) {
-  const lines = groupWordsIntoLines(translatedCaptions, Math.max(4, style.wordsPerLine + 2));
+  const lines = translatedLinesFor(translatedCaptions, Math.max(4, style.wordsPerLine + 2));
   const activeLine = pickActiveCaptionCard(lines, currentTime);
   if (!activeLine || activeLine.length === 0) return;
 
@@ -2604,7 +2619,7 @@ function renderHarfiyenCaptions(
   hasTranslationBelow = false
 ): RenderedCaptionBounds | null {
   const fx = style.effects;
-  const captionLocale = detectCaptionLocale(captions);
+  const captionLocale = cachedCaptionLocale(captions);
   const { cards: lines, emphasis } = captionCardsFor(captions, style, width, height, captionLocale);
   const activeLine = pickActiveCaptionCard(lines, currentTime);
 
@@ -2991,6 +3006,86 @@ function uncutWords(words: CaptionWord[]): CaptionWord[] {
     uncutCache.set(words, out);
   }
   return out;
+}
+
+const captionLocaleCache = new WeakMap<CaptionWord[], CaptionCaseLocale>();
+function cachedCaptionLocale(words: CaptionWord[]): CaptionCaseLocale {
+  let loc = captionLocaleCache.get(words);
+  if (loc === undefined) {
+    loc = detectCaptionLocale(words);
+    captionLocaleCache.set(words, loc);
+  }
+  return loc;
+}
+
+const translatedLinesCache = new WeakMap<CaptionWord[], { maxWords: number; lines: CaptionWord[][] }>();
+function translatedLinesFor(words: CaptionWord[], maxWords: number): CaptionWord[][] {
+  const hit = translatedLinesCache.get(words);
+  if (hit && hit.maxWords === maxWords) return hit.lines;
+  const lines = groupWordsIntoLines(words, maxWords);
+  translatedLinesCache.set(words, { maxWords, lines });
+  return lines;
+}
+
+/** Avoid redundant Skia/Canvas2D filter flushes when the filter value has not changed. */
+function setCanvasFilter(ctx: CanvasRenderingContext2D, value: string): void {
+  if (ctx.filter !== value) ctx.filter = value;
+}
+
+let blurScratchCanvas: HTMLCanvasElement | null = null;
+let blurScratchCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Renders a blurred ambient backdrop via a 1/8-scale reusable scratch canvas (~64x fewer pixels
+ * than running a 22-26px Gaussian blur directly on a full 720p/1080p frame every rAF tick).
+ */
+function drawFastBlurredBackdrop(
+  ctx: CanvasRenderingContext2D,
+  mediaEl: HTMLVideoElement | HTMLImageElement,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+  blurPx: number,
+  brightness: number,
+  extraFilter = ''
+): void {
+  if (typeof document === 'undefined') {
+    ctx.save();
+    setCanvasFilter(ctx, `${extraFilter} blur(${blurPx}px) brightness(${brightness})`.trim());
+    ctx.drawImage(mediaEl, dx, dy, dw, dh);
+    ctx.restore();
+    return;
+  }
+  const scale = 8;
+  const sw = Math.max(32, Math.min(220, Math.round(dw / scale)));
+  const sh = Math.max(32, Math.min(220, Math.round(dh / scale)));
+  if (!blurScratchCanvas) {
+    blurScratchCanvas = document.createElement('canvas');
+    blurScratchCtx = blurScratchCanvas.getContext('2d', { alpha: false });
+  }
+  if (!blurScratchCtx) {
+    ctx.save();
+    setCanvasFilter(ctx, `${extraFilter} blur(${blurPx}px) brightness(${brightness})`.trim());
+    ctx.drawImage(mediaEl, dx, dy, dw, dh);
+    ctx.restore();
+    return;
+  }
+  if (blurScratchCanvas.width !== sw || blurScratchCanvas.height !== sh) {
+    blurScratchCanvas.width = sw;
+    blurScratchCanvas.height = sh;
+  }
+  const smallBlur = Math.max(1.5, blurPx / scale);
+  const f = `${extraFilter} blur(${smallBlur.toFixed(1)}px) brightness(${brightness})`.trim();
+  setCanvasFilter(blurScratchCtx, f);
+  blurScratchCtx.drawImage(mediaEl, 0, 0, sw, sh);
+  setCanvasFilter(blurScratchCtx, 'none');
+
+  ctx.save();
+  setCanvasFilter(ctx, 'none');
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(blurScratchCanvas, dx, dy, dw, dh);
+  ctx.restore();
 }
 
 interface CaptionCards {

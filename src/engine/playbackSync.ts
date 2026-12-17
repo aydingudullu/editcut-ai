@@ -95,3 +95,24 @@ export function followVideoClock(previous: number, wallClockNext: number, videoP
   if (Math.abs(videoPos - wallClockNext) >= 0.65) return wallClockNext;
   return Math.max(previous, videoPos);
 }
+
+/**
+ * Phase-locked playback clock for 60Hz+ preview loops playing 24/30fps video.
+ * Instead of freezing on every rAF tick where `video.currentTime` has not yet
+ * stepped (which causes freeze-jump stutter on captions, reframing and zoom),
+ * this advances smoothly by the wall clock while gently pulling toward the
+ * decoder clock and holding back if the video genuinely stalls.
+ */
+export function smoothVideoClock(previous: number, wallClockNext: number, videoPos: number): number {
+  const drift = videoPos - wallClockNext;
+  if (Math.abs(drift) >= 0.65) return wallClockNext;
+  // Normal 24/30fps decoder step quantization (±60ms): advance smoothly at 60Hz+ with gentle phase pull
+  if (Math.abs(drift) <= 0.06) {
+    return Math.max(previous, wallClockNext + drift * 0.18);
+  }
+  // Video genuinely lagging/buffering (>140ms behind wall clock): cap lead so playhead waits for decoder
+  if (drift < -0.14) {
+    return Math.max(previous, videoPos + 0.04);
+  }
+  return Math.max(previous, wallClockNext + drift * 0.45);
+}

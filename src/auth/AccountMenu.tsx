@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, KeyRound, LogOut, Trash2, UserCircle2, Users, X } from 'lucide-react';
+import { Check, Copy, KeyRound, LogOut, Trash2, UserCircle2, Users, X } from 'lucide-react';
 import { useAuth } from './AuthGate';
 import { AuthRequestError, authApi, type AuthUserInfo, type RegistrationInfo } from './authClient';
 
@@ -174,7 +174,48 @@ function AccountsDialog({ lang, me, onClose }: { lang: Lang; me: AuthUserInfo; o
   const [users, setUsers] = useState<AuthUserInfo[]>([]);
   const [registration, setRegistration] = useState<RegistrationInfo | null>(null);
   const [invite, setInvite] = useState<{ code: string; expiresAt: number } | null>(null);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const copyInvite = useCallback(async (code: string) => {
+    let ok = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = code;
+        ta.setAttribute('readonly', '');
+        ta.className = 'fixed opacity-0 pointer-events-none';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 2000);
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -228,6 +269,7 @@ function AccountsDialog({ lang, me, onClose }: { lang: Lang; me: AuthUserInfo; o
               className={primaryButton}
               onClick={() =>
                 void run(async () => {
+                  setCopied(false);
                   setInvite(await authApi.createInvite());
                 })
               }
@@ -237,15 +279,42 @@ function AccountsDialog({ lang, me, onClose }: { lang: Lang; me: AuthUserInfo; o
             <span className="text-[11px] text-cc-muted">{L(lang, 'Tek kullanımlık, 7 gün geçerli.', 'Single use, valid 7 days.')}</span>
           </div>
           {invite && (
-            <div className="flex items-center gap-2 rounded-md border border-cc-border bg-cc-subtle px-2.5 py-2">
-              <code className="flex-1 text-xs text-cc-text break-all">{invite.code}</code>
+            <div
+              className={`flex items-center gap-2 rounded-md border px-2.5 py-2 transition-colors duration-150 ${
+                copied
+                  ? 'border-cc-success/50 bg-cc-success-soft/40'
+                  : 'border-cc-border bg-cc-subtle'
+              }`}
+            >
+              <code
+                onClick={() => void copyInvite(invite.code)}
+                title={L(lang, 'Kopyalamak için tıklayın', 'Click to copy')}
+                className="flex-1 text-xs font-mono text-cc-text break-all cursor-pointer select-all"
+              >
+                {invite.code}
+              </code>
               <button
                 type="button"
-                title={L(lang, 'Kopyala', 'Copy')}
-                className="p-1 rounded-md text-cc-muted hover:bg-cc-hover"
-                onClick={() => void navigator.clipboard?.writeText(invite.code)}
+                aria-label={copied ? L(lang, 'Kopyalandı', 'Copied') : L(lang, 'Kopyala', 'Copy')}
+                title={copied ? L(lang, 'Kopyalandı', 'Copied') : L(lang, 'Kopyala', 'Copy')}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-all duration-150 active:scale-95 cursor-pointer shrink-0 ${
+                  copied
+                    ? 'border-cc-success/40 bg-cc-success-soft text-cc-success'
+                    : 'border-transparent text-cc-muted hover:text-cc-text hover:bg-cc-hover'
+                }`}
+                onClick={() => void copyInvite(invite.code)}
               >
-                <Copy className="w-3.5 h-3.5" />
+                {copied ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{L(lang, 'Kopyalandı', 'Copied')}</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>{L(lang, 'Kopyala', 'Copy')}</span>
+                  </>
+                )}
               </button>
             </div>
           )}

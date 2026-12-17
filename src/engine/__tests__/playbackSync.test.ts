@@ -5,6 +5,7 @@ import {
   followVideoClock,
   needsPlaybackSeek,
   seekVideoAndWait,
+  smoothVideoClock,
   videoClipsByAssetAt,
 } from '../playbackSync';
 
@@ -78,6 +79,19 @@ describe('playhead following the video clock (picture and captions jittered)', (
 
   it('ignores a video clock that is far off', () => {
     expect(followVideoClock(5.0, 5.016, 3)).toBe(5.016);
+  });
+
+  it('advances smoothly between quantized video.currentTime steps without freezing or stepping back', () => {
+    const stepped = smoothVideoClock(5.0, 5.016, 5.0);
+    expect(stepped).toBeGreaterThan(5.01);
+    expect(stepped).toBeLessThan(5.016);
+    // Genuine buffer stall holds playhead near decoder without running away
+    const stalled = smoothVideoClock(5.0, 5.2, 5.01);
+    expect(stalled).toBeCloseTo(5.05, 5);
+    // Never steps backwards even when videoPos lags previous
+    expect(smoothVideoClock(5.0, 5.016, 4.8)).toBeGreaterThanOrEqual(5.0);
+    // Far-off decoder clock is ignored
+    expect(smoothVideoClock(5.0, 5.016, 3.0)).toBe(5.016);
   });
 });
 
