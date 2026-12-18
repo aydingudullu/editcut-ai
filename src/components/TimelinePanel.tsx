@@ -61,8 +61,11 @@ import {
 } from '../types/studio';
 import {
   TRANSITIONS_CATALOG,
+  VISUAL_FILTER_PRESETS,
+  VisualFilterPresetId,
   getTransitionLabel,
   getVideoEffectLabel,
+  matchVisualFilterPreset,
 } from '../engine/effectsCatalog';
 import { formatTimecode } from '../engine/harfiyenEngine';
 import {
@@ -116,6 +119,8 @@ interface TimelinePanelProps {
   onDuplicateSelectedClip: () => void;
   onToggleFreezeFrame: () => void;
   onAddMarkerAtPlayhead: () => void;
+  onGenerateChaptersFromScenes?: () => void;
+  onApplyCrossDissolveAllV1?: () => void;
   onDeleteMarker: (id: string) => void;
   onSetInPoint: () => void;
   onSetOutPoint: () => void;
@@ -178,6 +183,7 @@ interface TimelinePanelProps {
   onAddFocalKeyframeAtTime?: (timeSec: number) => void;
   onMoveFocalKeyframe?: (index: number, nextTimeSec: number) => void;
   onDeleteFocalKeyframe?: (index: number) => void;
+  onApplyVisualFilterPresetToClip?: (clipId: string, presetId: VisualFilterPresetId) => void;
 }
 
 interface LinkedDragMember {
@@ -435,6 +441,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onDuplicateSelectedClip,
   onToggleFreezeFrame,
   onAddMarkerAtPlayhead,
+  onGenerateChaptersFromScenes,
+  onApplyCrossDissolveAllV1,
   onDeleteMarker,
   onSetInPoint,
   onSetOutPoint,
@@ -485,6 +493,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onAddFocalKeyframeAtTime,
   onMoveFocalKeyframe,
   onDeleteFocalKeyframe,
+  onApplyVisualFilterPresetToClip,
 }) => {
   const [pxPerSec, setPxPerSec] = useState(64);
   const [timelineHeight, setTimelineHeight] = useState(276);
@@ -2152,6 +2161,34 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   </span>
                   <span className="text-[9px] font-mono text-cc-muted">M</span>
                 </button>
+                {onGenerateChaptersFromScenes && (
+                  <button
+                    type="button"
+                    onClick={onGenerateChaptersFromScenes}
+                    className="w-full flex items-center justify-between px-2 py-1.5 text-[11px] text-sky-700 dark:text-sky-300 hover:bg-cc-subtle rounded transition-colors"
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <Clapperboard className="w-3 h-3 shrink-0" />
+                      <span className="truncate">
+                        {lang === 'tr' ? 'Sahneden Bölümler' : 'Chapters from Scenes'}
+                      </span>
+                    </span>
+                  </button>
+                )}
+                {onApplyCrossDissolveAllV1 && (
+                  <button
+                    type="button"
+                    onClick={onApplyCrossDissolveAllV1}
+                    className="w-full flex items-center justify-between px-2 py-1.5 text-[11px] text-cc-accent-ink hover:bg-cc-subtle rounded transition-colors"
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <Sparkles className="w-3 h-3 shrink-0" />
+                      <span className="truncate">
+                        {lang === 'tr' ? 'Tüm V1: Çapraz Erime' : 'Cross Dissolve All V1'}
+                      </span>
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onSetInPoint}
@@ -3764,10 +3801,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 timeSec: clientXToTimeSec(e.clientX),
                               });
                             }}
-                            className={`absolute top-0.5 bottom-0.5 rounded border overflow-hidden group transition-shadow ${
+                            className={`absolute top-0.5 bottom-0.5 rounded border overflow-hidden group ${
                               drag?.kind === 'move' && drag.clipId === clip.id
-                                ? 'z-30 shadow-lg'
-                                : 'z-10'
+                                ? 'z-30 shadow-lg transition-shadow'
+                                : 'z-10 cc-clip-hover'
                             } ${
                               tr.locked
                                 ? 'cursor-not-allowed'
@@ -4838,6 +4875,43 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     {clip.linkGroupId ? ' · A/V' : ''}
                   </span>
                 </div>
+
+                {isVideoLike && onApplyVisualFilterPresetToClip && (
+                  <div className="px-2 py-1.5 border-b border-cc-border mb-1 space-y-1">
+                    <div className="text-[9.5px] font-semibold text-cc-muted">
+                      {lang === 'tr' ? 'Anlık Hazır Filtre' : 'Instant Preset Filter'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {VISUAL_FILTER_PRESETS.slice(0, 6).map((preset) => {
+                        const isActive = matchVisualFilterPreset(clip.color) === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() =>
+                              runAndClose(() =>
+                                onApplyVisualFilterPresetToClip(clip.id, preset.id)
+                              )
+                            }
+                            className={`cc-hover-lift flex items-center gap-1.5 px-1.5 py-1 rounded border text-[10px] font-medium truncate ${
+                              isActive
+                                ? 'border-cc-accent bg-cc-accent-soft text-cc-accent-ink'
+                                : 'border-cc-border bg-cc-subtle text-cc-secondary hover:text-cc-text'
+                            }`}
+                          >
+                            <span
+                              style={{ background: preset.swatch }}
+                              className="w-2.5 h-2.5 rounded-full border border-white/60 shrink-0"
+                            />
+                            <span className="truncate">
+                              {lang === 'tr' ? preset.labelTr : preset.labelEn}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {canSplitHere && (
                   <button

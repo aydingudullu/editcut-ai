@@ -250,8 +250,12 @@ export interface CompositorInput {
   splitCompareX?: number; // 0..1
 }
 
+export const CAPTION_LAYER_ID = '__clipcut_captions__';
+
 export interface LayerBox {
   clipId: string;
+  /** Distinguishes clip overlays (text/solid) from the live caption overlay. */
+  kind?: 'clip' | 'caption';
   /** Centre and size in canvas pixels. */
   cx: number;
   cy: number;
@@ -1349,11 +1353,30 @@ export function renderStudioFrame(input: CompositorInput): void {
   const displayMode = captionStyle.displayMode ?? 'dual';
   const speakers = input.speakers ?? [];
 
+  const mergeBounds = (
+    a: RenderedCaptionBounds | null,
+    b: RenderedCaptionBounds | null
+  ): RenderedCaptionBounds | null => {
+    if (!a) return b;
+    if (!b) return a;
+    const leftX = Math.min(a.leftX, b.leftX);
+    const rightX = Math.max(a.rightX, b.rightX);
+    return {
+      leftX,
+      rightX,
+      centerX: (leftX + rightX) / 2,
+      topY: Math.min(a.topY, b.topY),
+      bottomY: Math.max(a.bottomY, b.bottomY),
+      fontSizePx: a.fontSizePx,
+    };
+  };
+
+  let renderedCaptionBounds: RenderedCaptionBounds | null = null;
   if (captionsGloballyVisible && captionStyle.sceneMode === 'kinetic') {
-    const kineticWords =
-      displayMode === 'translation' && transVisible ? activeTranslatedWords : activeOriginalWords;
+    const kineticIsTranslation = displayMode === 'translation' && transVisible;
+    const kineticWords = kineticIsTranslation ? activeTranslatedWords : activeOriginalWords;
     if (kineticWords.length > 0) {
-      renderKineticTypography(
+      renderedCaptionBounds = renderKineticTypography(
         ctx,
         width,
         height,
@@ -1361,29 +1384,35 @@ export function renderStudioFrame(input: CompositorInput): void {
         kineticWords,
         captionStyle,
         speakers,
-        input.audioEnergy ?? 0.35
+        input.audioEnergy ?? 0.35,
+        kineticIsTranslation ? activeOriginalWords : undefined
       );
     }
   } else if (captionsGloballyVisible) {
     if (displayMode === 'translation' && transVisible) {
-      renderHarfiyenCaptions(
+      renderedCaptionBounds = renderHarfiyenCaptions(
         ctx,
         width,
         height,
         currentTime,
         activeTranslatedWords,
         captionStyle,
-        speakers
+        speakers,
+        false,
+        input.audioEnergy ?? 0.35,
+        activeOriginalWords
       );
     } else if (displayMode === 'original' && origVisible) {
-      renderHarfiyenCaptions(
+      renderedCaptionBounds = renderHarfiyenCaptions(
         ctx,
         width,
         height,
         currentTime,
         activeOriginalWords,
         captionStyle,
-        speakers
+        speakers,
+        false,
+        input.audioEnergy ?? 0.35
       );
     } else {
       // Dual mode (Original + Translated simultaneous display!)
@@ -1396,21 +1425,41 @@ export function renderStudioFrame(input: CompositorInput): void {
             activeOriginalWords,
             captionStyle,
             speakers,
-            transVisible
+            transVisible,
+            input.audioEnergy ?? 0.35
           )
         : null;
-      if (transVisible) {
-        renderTranslatedSubtitleLine(
-          ctx,
-          width,
-          height,
-          currentTime,
-          activeTranslatedWords,
-          captionStyle,
-          origBounds
-        );
-      }
+      const transBounds = transVisible
+        ? renderTranslatedSubtitleLine(
+            ctx,
+            width,
+            height,
+            currentTime,
+            activeTranslatedWords,
+            captionStyle,
+            origBounds,
+            speakers,
+            activeOriginalWords,
+            input.audioEnergy ?? 0.35
+          )
+        : null;
+      renderedCaptionBounds = mergeBounds(origBounds, transBounds);
     }
+  }
+
+  if (renderedCaptionBounds && input.layerBoxes) {
+    const padHit = 12;
+    const rawW = Math.max(80, renderedCaptionBounds.rightX - renderedCaptionBounds.leftX + padHit * 2);
+    const rawH = Math.max(36, renderedCaptionBounds.bottomY - renderedCaptionBounds.topY + padHit);
+    input.layerBoxes.push({
+      clipId: CAPTION_LAYER_ID,
+      kind: 'caption',
+      cx: (renderedCaptionBounds.leftX + renderedCaptionBounds.rightX) / 2,
+      cy: (renderedCaptionBounds.topY + renderedCaptionBounds.bottomY) / 2,
+      w: Math.min(width, rawW),
+      h: Math.min(height, rawH),
+      rotation: 0,
+    });
   }
 
   // Preview-only Pixel-Accurate Face & Active Speaker Tracking Overlay (never baked into exports)
@@ -2044,6 +2093,7 @@ export interface SmartSubtitleFrame {
   safeMarginX: number;
   maxTextWidth: number;
   centerX: number;
+  anchorX: number;
   safeTopY: number;
   safeBottomY: number;
   anchorY: number;
@@ -2053,9 +2103,48 @@ export interface SmartSubtitleFrame {
 }
 
 /**
+ * Strictly monotonic mapping from stored CaptionStyle.positionY (5..95) to
+ * visual canvas Y% (5..95). Gently lifts the landscape default (80%) into the
+ * TikTok/Reels sweet spot (~77%) on 9:16 portrait while still letting users
+ * move subtitles freely all the way to the top (5%) or bottom (95%).
+ */
+export function mapCaptionYPercent(positionY: number, width: number, height: number): number {
+  const pct = Math.max(5, Math.min(95, Number.isFinite(positionY) ? positionY : 80));
+  const aspect = width / Math.max(1, height);
+  if (aspect <= 0.68) {
+    if (pct <= 74) return pct;
+    if (pct <= 80) return 74 + (pct - 74) * 0.5; // 80 -> 77
+    return 77 + ((pct - 80) * (95 - 77)) / (95 - 80);
+  }
+  if (aspect <= 0.85) {
+    if (pct <= 78) return pct;
+    if (pct <= 82) return 78 + (pct - 78) * 0.65; // 80 -> 79.3, 82 -> 80.6
+    return 80.6 + ((pct - 82) * (95 - 80.6)) / (95 - 82);
+  }
+  return pct;
+}
+
+/** Exact inverse of mapCaptionYPercent so dragging on the stage tracks the pointer 1:1. */
+export function invertCaptionYPercent(visualPctY: number, width: number, height: number): number {
+  const v = Math.max(5, Math.min(95, Number.isFinite(visualPctY) ? visualPctY : 80));
+  const aspect = width / Math.max(1, height);
+  if (aspect <= 0.68) {
+    if (v <= 74) return v;
+    if (v <= 77) return 74 + (v - 74) / 0.5;
+    return 80 + ((v - 77) * (95 - 80)) / (95 - 77);
+  }
+  if (aspect <= 0.85) {
+    if (v <= 78) return v;
+    if (v <= 80.6) return 78 + (v - 78) / 0.65;
+    return 82 + ((v - 80.6) * (95 - 82)) / (95 - 80.6);
+  }
+  return v;
+}
+
+/**
  * Computes screen-dimension-aware subtitle safe zones, responsive font sizing,
- * and vertical anchor so subtitles stay cleanly centered and legible across
- * 9:16 portrait, 4:5 vertical, 1:1 square, and 16:9 landscape canvases.
+ * and X/Y anchor so subtitles stay legible across 9:16 portrait, 4:5 vertical,
+ * 1:1 square, and 16:9 landscape canvases while honoring user placement.
  */
 export function computeSmartSubtitleFrame(
   width: number,
@@ -2080,19 +2169,16 @@ export function computeSmartSubtitleFrame(
     Math.round((style.fontSize / 1080) * Math.min(width, height) * 1.25 * aspectFontScale)
   );
 
-  // Vertical safe bounds (protects TikTok/Reels/Shorts UI bars on vertical canvases)
-  const safeTopY = Math.round(height * (isNarrowPortrait ? 0.11 : isPortrait ? 0.085 : 0.07));
-  const safeBottomY = Math.round(height * (isNarrowPortrait ? 0.85 : isPortrait ? 0.88 : 0.92));
+  // Vertical canvas bounds (generous 5%..95% so users can place subtitles anywhere on screen)
+  const safeTopY = Math.round(height * 0.05);
+  const safeBottomY = Math.round(height * 0.95);
 
-  // Smart vertical anchor: gently lifts default landscape lower-third (78-86%) into the vertical sweet spot
-  let pctY = Math.max(10, Math.min(92, style.positionY ?? 80));
-  if (isNarrowPortrait && pctY > 74) {
-    pctY = 74 + (pctY - 74) * 0.48;
-  } else if (isPortrait && pctY > 78) {
-    pctY = 78 + (pctY - 78) * 0.65;
-  }
+  const pctX = Math.max(5, Math.min(95, style.positionX ?? 50));
+  const anchorX = Math.round((pctX / 100) * width);
+
+  let pctY = mapCaptionYPercent(style.positionY ?? 80, width, height);
   if (hasTranslationBelow) {
-    pctY = Math.min(pctY, isNarrowPortrait ? 75 : isPortrait ? 79 : 81);
+    pctY = Math.min(pctY, isNarrowPortrait ? 83 : isPortrait ? 85 : 86);
   }
   const anchorY = Math.max(safeTopY, Math.min(safeBottomY, Math.round((pctY / 100) * height)));
 
@@ -2102,6 +2188,7 @@ export function computeSmartSubtitleFrame(
     safeMarginX,
     maxTextWidth,
     centerX: width / 2,
+    anchorX,
     safeTopY,
     safeBottomY,
     anchorY,
@@ -2196,9 +2283,168 @@ function hexToRgba(hex: string, alpha: number): string {
 }
 
 interface RenderedCaptionBounds {
+  leftX: number;
+  rightX: number;
+  centerX: number;
   topY: number;
   bottomY: number;
   fontSizePx: number;
+}
+
+interface SpeakerBadgeBounds {
+  leftX: number;
+  rightX: number;
+  topY: number;
+  bottomY: number;
+}
+
+/**
+ * Resolves the active speaker profile for a rendered caption segment.
+ * Prefers the speaker of the currently spoken word, then the dominant speaker
+ * in the active line, then an optional fallback word list (e.g. original
+ * captions when rendering translated subtitles).
+ */
+export function resolveCaptionSpeaker(
+  activeLine: CaptionWord[],
+  currentTime: number,
+  speakers: SpeakerProfile[],
+  fallbackWords?: CaptionWord[]
+): SpeakerProfile | null {
+  if (!speakers || speakers.length === 0 || activeLine.length === 0) return null;
+  const byId = new Map(speakers.map((s) => [s.id, s]));
+
+  const activeWord = activeLine.find(
+    (w) => currentTime >= w.startTime - 0.04 && currentTime <= w.endTime + 0.08 && w.speakerId && byId.has(w.speakerId)
+  );
+  if (activeWord?.speakerId) return byId.get(activeWord.speakerId) ?? null;
+
+  const pickDominant = (list: CaptionWord[]): SpeakerProfile | null => {
+    const counts = new Map<string, number>();
+    let bestId: string | null = null;
+    let bestCount = 0;
+    for (const w of list) {
+      if (!w.speakerId || !byId.has(w.speakerId)) continue;
+      const next = (counts.get(w.speakerId) ?? 0) + 1;
+      counts.set(w.speakerId, next);
+      if (next > bestCount) {
+        bestCount = next;
+        bestId = w.speakerId;
+      }
+    }
+    return bestId ? (byId.get(bestId) ?? null) : null;
+  };
+
+  const fromLine = pickDominant(activeLine);
+  if (fromLine) return fromLine;
+
+  if (fallbackWords && fallbackWords.length > 0) {
+    const fbActive = fallbackWords.find(
+      (w) =>
+        !w.cut &&
+        currentTime >= w.startTime - 0.05 &&
+        currentTime <= w.endTime + 0.12 &&
+        w.speakerId &&
+        byId.has(w.speakerId)
+    );
+    if (fbActive?.speakerId) return byId.get(fbActive.speakerId) ?? null;
+
+    const lineStart = activeLine[0].startTime - 0.1;
+    const lineEnd = activeLine[activeLine.length - 1].endTime + 0.1;
+    const overlapping = fallbackWords.filter(
+      (w) => !w.cut && w.endTime >= lineStart && w.startTime <= lineEnd
+    );
+    return pickDominant(overlapping);
+  }
+
+  return null;
+}
+
+function renderCaptionSpeakerBadge(
+  ctx: CanvasRenderingContext2D,
+  opts: {
+    speaker: SpeakerProfile;
+    width: number;
+    height: number;
+    currentTime: number;
+    audioEnergy: number;
+    fontSizePx: number;
+    fontFamily: string;
+    bgHex?: string;
+    bgOpacity?: number;
+    align: 'left' | 'center' | 'right';
+    anchorLeftX: number;
+    anchorRightX: number;
+    anchorCenterX: number;
+    captionTopY: number;
+    safeTopY: number;
+    edgePadX: number;
+    maxWidth: number;
+  }
+): SpeakerBadgeBounds {
+  const tagPx = Math.max(12, Math.min(28, Math.round(opts.fontSizePx * 0.42)));
+  ctx.save();
+  ctx.font = `700 ${tagPx}px "${opts.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+  const tw = ctx.measureText(opts.speaker.name).width;
+  const badgeW = Math.min(opts.maxWidth, Math.max(tagPx * 3.2, tw + tagPx * 2.05));
+  const badgeH = Math.round(tagPx * 1.72);
+  const gap = Math.max(8, Math.round(tagPx * 0.55));
+  const minTopY = Math.max(8, Math.round(opts.safeTopY * 0.35));
+  const badgeTopY = Math.max(minTopY, opts.captionTopY - gap - badgeH);
+  const badgeCenterY = badgeTopY + badgeH / 2;
+
+  const rawBx =
+    opts.align === 'left'
+      ? opts.anchorLeftX
+      : opts.align === 'right'
+        ? opts.anchorRightX - badgeW
+        : opts.anchorCenterX - badgeW / 2;
+  const bx = Math.max(opts.edgePadX, Math.min(opts.width - badgeW - opts.edgePadX, rawBx));
+  const badgeRadius = Math.min(badgeH / 2, Math.max(8, Math.round(tagPx * 0.58)));
+
+  // Soft breathing glow + crisp speaker-colored outline around the badge
+  const glowWave = 0.5 + 0.5 * Math.sin(opts.currentTime * Math.PI * 2 * 0.85);
+  ctx.save();
+  ctx.shadowColor = hexToRgba(opts.speaker.color, 0.55 + glowWave * 0.25);
+  ctx.shadowBlur = Math.round(tagPx * (0.45 + glowWave * 0.35 + Math.min(0.3, opts.audioEnergy * 0.3)));
+  ctx.fillStyle = hexToRgba(opts.bgHex || '#09090B', Math.max(0.8, opts.bgOpacity ?? 0.86));
+  roundRect(ctx, bx, badgeTopY, badgeW, badgeH, badgeRadius);
+  ctx.fill();
+  ctx.strokeStyle = hexToRgba(opts.speaker.color, 0.8 + glowWave * 0.18);
+  ctx.lineWidth = Math.max(1.5, tagPx * 0.085);
+  ctx.stroke();
+  ctx.restore();
+
+  // Animated pulse ring + solid speaker indicator dot
+  const dotX = bx + tagPx * 0.72;
+  const dotR = Math.max(3.5, tagPx * 0.22);
+  const pulsePhase = (opts.currentTime * 1.8) % 1;
+  const pulseR = dotR * (1.2 + pulsePhase * (0.95 + Math.min(0.6, opts.audioEnergy * 0.6)));
+  ctx.save();
+  ctx.globalAlpha *= (1 - pulsePhase) * 0.65;
+  ctx.strokeStyle = opts.speaker.color;
+  ctx.lineWidth = Math.max(1.5, tagPx * 0.09);
+  ctx.beginPath();
+  ctx.arc(dotX, badgeCenterY, pulseR, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.fillStyle = opts.speaker.color;
+  ctx.beginPath();
+  ctx.arc(dotX, badgeCenterY, dotR, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#F8FAFC';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillText(opts.speaker.name, bx + tagPx * 1.26, badgeCenterY, badgeW - tagPx * 1.55);
+  ctx.restore();
+
+  return {
+    leftX: bx,
+    rightX: bx + badgeW,
+    topY: badgeTopY,
+    bottomY: badgeTopY + badgeH,
+  };
 }
 
 function renderTranslatedSubtitleLine(
@@ -2208,14 +2454,17 @@ function renderTranslatedSubtitleLine(
   currentTime: number,
   translatedCaptions: CaptionWord[],
   style: CaptionStyle,
-  originalBounds: RenderedCaptionBounds | null
-) {
+  originalBounds: RenderedCaptionBounds | null,
+  speakers: SpeakerProfile[] = [],
+  fallbackSpeakerWords?: CaptionWord[],
+  audioEnergy = 0.35
+): RenderedCaptionBounds | null {
   const lines = translatedLinesFor(translatedCaptions, Math.max(4, style.wordsPerLine + 2));
   const activeLine = pickActiveCaptionCard(lines, currentTime);
-  if (!activeLine || activeLine.length === 0) return;
+  if (!activeLine || activeLine.length === 0) return null;
 
   const words = activeLine.map((w) => w.text.trim()).filter(Boolean);
-  if (words.length === 0) return;
+  if (words.length === 0) return null;
 
   const frame = computeSmartSubtitleFrame(width, height, style, false);
   const origFontPx = originalBounds?.fontSizePx ?? frame.baseFontPx;
@@ -2246,13 +2495,13 @@ function renderTranslatedSubtitleLine(
   const padY = Math.round(subFontPx * 0.28);
   const blockH = rowTexts.length * lineH;
   const boxH = blockH + padY * 2;
-  const boxW = Math.min(width - frame.safeMarginX, layout.maxW + padX * 2);
+  const boxW = Math.min(width - Math.max(16, frame.safeMarginX * 0.5), layout.maxW + padX * 2);
 
   let centerY: number;
   if (originalBounds) {
     const gap = Math.max(8, Math.round(subFontPx * 0.42));
     centerY = originalBounds.bottomY + gap + boxH / 2;
-    centerY = Math.min(height - boxH / 2 - Math.round(height * 0.04), centerY);
+    centerY = Math.min(height - boxH / 2 - Math.round(height * 0.03), centerY);
   } else {
     centerY = Math.max(
       frame.safeTopY + boxH / 2,
@@ -2260,12 +2509,19 @@ function renderTranslatedSubtitleLine(
     );
   }
 
-  const boxX =
-    frame.effectiveAlign === 'left'
-      ? Math.max(frame.safeMarginX * 0.5, frame.safeMarginX - padX)
-      : frame.effectiveAlign === 'right'
-        ? Math.min(width - frame.safeMarginX * 0.5 - boxW, width - frame.safeMarginX - boxW + padX)
-        : (width - boxW) / 2;
+  const hasCustomX = Math.abs((style.positionX ?? 50) - 50) >= 0.5;
+  const edgePad = Math.max(8, Math.round(frame.safeMarginX * 0.35));
+  const rawBoxX =
+    originalBounds
+      ? originalBounds.centerX - boxW / 2
+      : hasCustomX
+        ? frame.anchorX - boxW / 2
+        : frame.effectiveAlign === 'left'
+          ? Math.max(frame.safeMarginX * 0.5, frame.safeMarginX - padX)
+          : frame.effectiveAlign === 'right'
+            ? Math.min(width - frame.safeMarginX * 0.5 - boxW, width - frame.safeMarginX - boxW + padX)
+            : (width - boxW) / 2;
+  const boxX = Math.max(edgePad, Math.min(width - boxW - edgePad, rawBoxX));
 
   ctx.fillStyle = 'rgba(9, 9, 11, 0.78)';
   roundRect(ctx, boxX, centerY - boxH / 2, boxW, boxH, 8);
@@ -2283,13 +2539,53 @@ function renderTranslatedSubtitleLine(
       ? boxX + padX
       : frame.effectiveAlign === 'right'
         ? boxX + boxW - padX
-        : width / 2;
+        : boxX + boxW / 2;
 
   const firstRowY = centerY - blockH / 2 + lineH / 2;
   rowTexts.forEach((lineText, idx) => {
     ctx.fillText(lineText, textAnchorX, firstRowY + idx * lineH, frame.maxTextWidth);
   });
+
+  let finalTopY = centerY - boxH / 2;
+  let finalLeftX = boxX;
+  let finalRightX = boxX + boxW;
+  if (!originalBounds && style.showSpeakerNames !== false && speakers.length > 0) {
+    const spk = resolveCaptionSpeaker(activeLine, currentTime, speakers, fallbackSpeakerWords);
+    if (spk) {
+      const badge = renderCaptionSpeakerBadge(ctx, {
+        speaker: spk,
+        width,
+        height,
+        currentTime,
+        audioEnergy,
+        fontSizePx: origFontPx,
+        fontFamily: style.fontFamily,
+        bgHex: style.bgHex,
+        bgOpacity: style.bgOpacity,
+        align: frame.effectiveAlign,
+        anchorLeftX: boxX,
+        anchorRightX: boxX + boxW,
+        anchorCenterX: boxX + boxW / 2,
+        captionTopY: finalTopY,
+        safeTopY: frame.safeTopY,
+        edgePadX: edgePad,
+        maxWidth: frame.maxTextWidth,
+      });
+      finalTopY = Math.min(finalTopY, badge.topY);
+      finalLeftX = Math.min(finalLeftX, badge.leftX);
+      finalRightX = Math.max(finalRightX, badge.rightX);
+    }
+  }
   ctx.restore();
+
+  return {
+    leftX: finalLeftX,
+    rightX: finalRightX,
+    centerX: boxX + boxW / 2,
+    topY: finalTopY,
+    bottomY: centerY + boxH / 2,
+    fontSizePx: subFontPx,
+  };
 }
 
 const logoImageCache = new Map<string, HTMLImageElement>();
@@ -2472,10 +2768,14 @@ function renderKineticTypography(
   words: CaptionWord[],
   style: CaptionStyle,
   speakers: SpeakerProfile[],
-  audioEnergy: number
-) {
+  audioEnergy: number,
+  fallbackSpeakerWords?: CaptionWord[]
+): RenderedCaptionBounds | null {
   const pal = KINETIC_PALETTES[style.kineticPalette ?? 'night_gold'] ?? KINETIC_PALETTES.night_gold;
   const kStyle = style.kineticStyle ?? 'poster';
+  const frame = computeSmartSubtitleFrame(width, height, style, false);
+  const anchorX = Math.max(width * 0.12, Math.min(width * 0.88, frame.anchorX));
+  const anchorY = Math.max(height * 0.14, Math.min(height * 0.86, frame.anchorY));
 
   // If video is behind kinetic typography, apply a subtle contrast scrim; otherwise fill palette bg
   ctx.save();
@@ -2490,35 +2790,13 @@ function renderKineticTypography(
   const activeLine = pickActiveCaptionCard(lines, currentTime, 0.08, 0.25);
   if (!activeLine || activeLine.length === 0) {
     ctx.restore();
-    return;
-  }
-
-  // Speaker badge in top-left for kinetic typography
-  if (style.showSpeakerNames && speakers.length > 1) {
-    const spkId = activeLine[0].speakerId;
-    const spk = speakers.find((s) => s.id === spkId);
-    if (spk) {
-      const pad = Math.round(Math.min(width, height) * 0.045);
-      ctx.font = `700 ${Math.round(Math.min(width, height) * 0.026)}px "${style.fontFamily}", sans-serif`;
-      const tw = ctx.measureText(spk.name).width;
-      ctx.fillStyle = 'rgba(0,0,0,0.55)';
-      roundRect(ctx, pad, pad, tw + 34, 34, 8);
-      ctx.fill();
-      ctx.fillStyle = spk.color;
-      ctx.beginPath();
-      ctx.arc(pad + 14, pad + 17, 5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = pal.text;
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'left';
-      ctx.fillText(spk.name, pad + 26, pad + 17);
-    }
+    return null;
   }
 
   const activeWord =
     activeLine.find((w) => currentTime >= w.startTime && currentTime <= w.endTime + 0.05) ??
     activeLine[activeLine.length - 1];
-  const basePx = Math.round(Math.min(width, height) * 0.105);
+  const basePx = Math.round(Math.min(width, height) * 0.105 * (style.fontSize / 54));
   const captionLocale = detectCaptionLocale(words);
   const formatWord = (w: CaptionWord) => {
     const txt = w.censored ? formatCensoredText(w.text, 'stars') : w.text;
@@ -2532,13 +2810,18 @@ function renderKineticTypography(
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'center';
 
+  let boxW = width * 0.65;
+  let boxH = basePx * 1.6;
+
   if (kStyle === 'pulse') {
     const wordText = formatWord(activeWord);
     const elapsed = Math.max(0, currentTime - activeWord.startTime);
     const sc = 1 + 0.25 * Math.exp(-elapsed * 8) + audioEnergy * 0.14;
-    ctx.translate(width / 2, height / 2);
+    ctx.translate(anchorX, anchorY);
     ctx.scale(sc, sc);
     ctx.font = `900 ${Math.round(basePx * 1.35)}px "${style.fontFamily}", sans-serif`;
+    boxW = Math.min(width * 0.85, Math.max(120, ctx.measureText(wordText).width + 32));
+    boxH = basePx * 1.6;
     ctx.fillStyle = pal.accent;
     ctx.fillText(wordText, 0, 0, width * 0.85);
   } else if (kStyle === 'tunnel') {
@@ -2547,14 +2830,19 @@ function renderKineticTypography(
     const p = Math.max(0, Math.min(1, (currentTime - activeWord.startTime) / dur));
     const zScale = 0.4 + p * 0.95;
     ctx.globalAlpha = p < 0.15 ? p / 0.15 : p > 0.85 ? (1 - p) / 0.15 : 1;
-    ctx.translate(width / 2, height / 2);
+    ctx.translate(anchorX, anchorY);
     ctx.scale(zScale, zScale);
     ctx.font = `900 ${Math.round(basePx * 1.4)}px "${style.fontFamily}", sans-serif`;
+    boxW = Math.min(width * 0.88, Math.max(120, ctx.measureText(wordText).width + 32));
+    boxH = basePx * 1.6;
     ctx.fillStyle = pal.text;
     ctx.fillText(wordText, 0, 0, width * 0.88);
   } else if (kStyle === 'board') {
     const lineH = basePx * 1.1;
-    const startY = height / 2 - ((activeLine.length - 1) * lineH) / 2;
+    boxH = activeLine.length * lineH;
+    const clampedY = Math.max(boxH / 2 + 16, Math.min(height - boxH / 2 - 16, anchorY));
+    const startY = clampedY - ((activeLine.length - 1) * lineH) / 2;
+    let maxBoxW = 0;
     activeLine.forEach((w, idx) => {
       const y = startY + idx * lineH;
       const isSpoken = currentTime >= w.startTime;
@@ -2562,50 +2850,104 @@ function renderKineticTypography(
       const txt = formatWord(w);
       const flipP = Math.max(0, Math.min(1, (currentTime - w.startTime) / 0.16));
       ctx.save();
-      ctx.translate(width / 2, y);
+      ctx.translate(anchorX, y);
       ctx.scale(1, isSpoken ? 0.15 + 0.85 * flipP : 0.15);
       ctx.fillStyle = isNow ? pal.accent : 'rgba(255,255,255,0.08)';
-      const boxW = Math.min(width * 0.82, Math.max(width * 0.4, txt.length * basePx * 0.62));
-      roundRect(ctx, -boxW / 2, -lineH * 0.42, boxW, lineH * 0.84, 10);
+      const rowBoxW = Math.min(width * 0.82, Math.max(width * 0.4, txt.length * basePx * 0.62));
+      maxBoxW = Math.max(maxBoxW, rowBoxW);
+      roundRect(ctx, -rowBoxW / 2, -lineH * 0.42, rowBoxW, lineH * 0.84, 10);
       ctx.fill();
       ctx.font = `800 ${Math.round(basePx * 0.72)}px "JetBrains Mono", "${style.fontFamily}", monospace`;
       ctx.fillStyle = isNow ? pal.bg : isSpoken ? pal.text : pal.muted;
-      ctx.fillText(txt, 0, 2, boxW - 24);
+      ctx.fillText(txt, 0, 2, rowBoxW - 24);
       ctx.restore();
     });
+    boxW = maxBoxW || width * 0.5;
   } else if (kStyle === 'mask') {
     const text = activeLine.map(formatWord).join(' ');
     const elapsed = Math.max(0, currentTime - activeLine[0].startTime);
     const reveal = Math.max(0, Math.min(1, elapsed / 0.28));
-    const y = height * 0.5;
+    const y = anchorY;
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, y - basePx, width, basePx * 1.4);
     ctx.clip();
     ctx.font = `900 ${basePx}px "${style.fontFamily}", sans-serif`;
+    boxW = Math.min(width * 0.88, Math.max(160, ctx.measureText(text).width + 32));
+    boxH = basePx * 1.4;
     ctx.fillStyle = pal.text;
-    ctx.fillText(text, width / 2, y + (1 - reveal) * basePx * 1.1, width * 0.88);
+    ctx.fillText(text, anchorX, y + (1 - reveal) * basePx * 1.1, width * 0.88);
     ctx.restore();
     // Progress underline
     const lineDur = Math.max(0.2, activeLine[activeLine.length - 1].endTime - activeLine[0].startTime);
     const prog = Math.max(0, Math.min(1, (currentTime - activeLine[0].startTime) / lineDur));
+    const barW = Math.min(width * 0.76, boxW);
     ctx.fillStyle = pal.accent;
-    ctx.fillRect(width * 0.12, y + basePx * 0.52, width * 0.76 * prog, 6);
+    ctx.fillRect(anchorX - barW / 2, y + basePx * 0.52, barW * prog, 6);
   } else {
     // poster: stacked varying-scale editorial poster block
     const lineH = basePx * 1.05;
-    const startY = height / 2 - ((activeLine.length - 1) * lineH) / 2;
+    boxH = activeLine.length * lineH;
+    const clampedY = Math.max(boxH / 2 + 16, Math.min(height - boxH / 2 - 16, anchorY));
+    const startY = clampedY - ((activeLine.length - 1) * lineH) / 2;
+    let maxW = 0;
     activeLine.forEach((w, idx) => {
       const isNow = w.id === activeWord.id;
       const isPast = currentTime > w.endTime;
       const sz = isNow ? Math.round(basePx * 1.18) : Math.round(basePx * 0.86);
       ctx.font = `900 ${sz}px "${style.fontFamily}", sans-serif`;
+      const formatted = formatWord(w);
+      maxW = Math.max(maxW, Math.min(width * 0.88, ctx.measureText(formatted).width));
       ctx.fillStyle = isNow ? pal.accent : isPast ? pal.text : pal.muted;
-      ctx.fillText(formatWord(w), width / 2, startY + idx * lineH, width * 0.88);
+      ctx.fillText(formatted, anchorX, startY + idx * lineH, width * 0.88);
     });
+    boxW = Math.max(140, maxW + 24);
   }
 
   ctx.restore();
+
+  let leftX = Math.max(0, anchorX - boxW / 2);
+  let rightX = Math.min(width, anchorX + boxW / 2);
+  let topY = Math.max(0, anchorY - boxH / 2);
+  const bottomY = Math.min(height, anchorY + boxH / 2);
+
+  // Speaker name badge anchored directly above the active kinetic caption segment
+  if (style.showSpeakerNames !== false && speakers.length > 0) {
+    const spk = resolveCaptionSpeaker(activeLine, currentTime, speakers, fallbackSpeakerWords);
+    if (spk) {
+      const badge = renderCaptionSpeakerBadge(ctx, {
+        speaker: spk,
+        width,
+        height,
+        currentTime,
+        audioEnergy,
+        fontSizePx: Math.max(36, Math.round(basePx * 0.68)),
+        fontFamily: style.fontFamily,
+        bgHex: pal.bg,
+        bgOpacity: 0.88,
+        align: 'center',
+        anchorLeftX: leftX,
+        anchorRightX: rightX,
+        anchorCenterX: anchorX,
+        captionTopY: topY,
+        safeTopY: frame.safeTopY,
+        edgePadX: Math.max(10, Math.round(frame.safeMarginX * 0.35)),
+        maxWidth: frame.maxTextWidth,
+      });
+      topY = Math.min(topY, badge.topY);
+      leftX = Math.min(leftX, badge.leftX);
+      rightX = Math.max(rightX, badge.rightX);
+    }
+  }
+
+  return {
+    leftX,
+    rightX,
+    centerX: anchorX,
+    topY,
+    bottomY,
+    fontSizePx: basePx,
+  };
 }
 
 function renderHarfiyenCaptions(
@@ -2616,7 +2958,9 @@ function renderHarfiyenCaptions(
   captions: CaptionWord[],
   style: CaptionStyle,
   speakers: SpeakerProfile[] = [],
-  hasTranslationBelow = false
+  hasTranslationBelow = false,
+  audioEnergy = 0.35,
+  fallbackSpeakerWords?: CaptionWord[]
 ): RenderedCaptionBounds | null {
   const fx = style.effects;
   const captionLocale = cachedCaptionLocale(captions);
@@ -2709,19 +3053,32 @@ function renderHarfiyenCaptions(
     ctx.globalAlpha = Math.max(0.15, Math.min(1, elapsed / 0.22));
   }
 
-  // Unified centered (or safe-aligned) backdrop behind all wrapped rows
-  if (style.bgEnabled && style.bgOpacity > 0.01) {
-    const boxW = Math.min(width - frame.safeMarginX, maxRowWidth + padX * 2);
-    const boxX =
-      frame.effectiveAlign === 'left'
-        ? Math.max(frame.safeMarginX * 0.5, frame.safeMarginX - padX)
-        : frame.effectiveAlign === 'right'
-          ? Math.min(width - frame.safeMarginX * 0.5 - boxW, width - frame.safeMarginX - boxW + padX)
-          : (width - boxW) / 2;
+  const hasCustomX = Math.abs((style.positionX ?? 50) - 50) >= 0.5;
+  const edgePadX = Math.max(8, Math.round(frame.safeMarginX * 0.35));
+  const hasBackdrop = style.bgEnabled && style.bgOpacity > 0.01;
+  const boxW = Math.min(width - edgePadX * 2, maxRowWidth + (hasBackdrop ? padX * 2 : 0));
+  const halfSpanX = boxW / 2;
+  const minCenterX = Math.min(width / 2, edgePadX + halfSpanX);
+  const maxCenterX = Math.max(width / 2, width - edgePadX - halfSpanX);
+  const desiredCenterX = hasCustomX
+    ? frame.anchorX
+    : frame.effectiveAlign === 'left'
+      ? frame.safeMarginX + maxRowWidth / 2
+      : frame.effectiveAlign === 'right'
+        ? width - frame.safeMarginX - maxRowWidth / 2
+        : width / 2;
+  const clampedCenterX = Math.max(minCenterX, Math.min(maxCenterX, desiredCenterX));
+  const blockLeftX = clampedCenterX - maxRowWidth / 2;
+  const blockRightX = clampedCenterX + maxRowWidth / 2;
+  const outerLeftX = clampedCenterX - halfSpanX;
+  const outerRightX = clampedCenterX + halfSpanX;
+
+  // Unified positioned backdrop behind all wrapped rows
+  if (hasBackdrop) {
     ctx.fillStyle = hexToRgba(style.bgHex || '#09090B', style.bgOpacity);
     roundRect(
       ctx,
-      boxX,
+      outerLeftX,
       blockTopY,
       boxW,
       outerBlockH,
@@ -2737,10 +3094,10 @@ function renderHarfiyenCaptions(
     const rowY = firstRowCenterY + rIdx * lineHeight;
     let cursorX =
       frame.effectiveAlign === 'left'
-        ? frame.safeMarginX
+        ? blockLeftX
         : frame.effectiveAlign === 'right'
-          ? Math.max(frame.safeMarginX, width - frame.safeMarginX - row.width)
-          : (width - row.width) / 2;
+          ? blockRightX - row.width
+          : clampedCenterX - row.width / 2;
 
     for (const itemIdx of row.indices) {
       const { word, displayText, isEmoji } = renderedItems[itemIdx];
@@ -2938,41 +3295,47 @@ function renderHarfiyenCaptions(
     }
   }
 
-  // Optional Harfiyen Speaker Name tag anchored cleanly above the actual multi-line top edge
-  if (style.showSpeakerNames && speakers.length > 1) {
-    const spkId = activeLine[0].speakerId;
-    const spk = speakers.find((s) => s.id === spkId);
+  // Speaker name badge anchored directly above the active caption segment
+  let finalTopY = blockTopY;
+  let finalLeftX = outerLeftX;
+  let finalRightX = outerRightX;
+  if (style.showSpeakerNames !== false && speakers.length > 0) {
+    const spk = resolveCaptionSpeaker(activeLine, currentTime, speakers, fallbackSpeakerWords);
     if (spk) {
-      const tagPx = Math.max(12, Math.round(fontSizePx * 0.42));
-      ctx.save();
-      ctx.font = `700 ${tagPx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
-      const tw = ctx.measureText(spk.name).width;
-      const boxW = Math.min(frame.maxTextWidth, tw + tagPx * 1.8);
-      const boxH = tagPx * 1.65;
-      const tagY = Math.max(frame.safeTopY * 0.5 + boxH / 2, blockTopY - Math.max(8, tagPx * 0.55) - boxH / 2);
-      const bx =
-        frame.effectiveAlign === 'left'
-          ? frame.safeMarginX
-          : frame.effectiveAlign === 'right'
-            ? width - frame.safeMarginX - boxW
-            : width / 2 - boxW / 2;
-      ctx.fillStyle = hexToRgba(style.bgHex || '#09090B', Math.max(0.65, style.bgOpacity));
-      roundRect(ctx, bx, tagY - boxH / 2, boxW, boxH, 6);
-      ctx.fill();
-      ctx.fillStyle = spk.color;
-      ctx.beginPath();
-      ctx.arc(bx + tagPx * 0.65, tagY, Math.max(3.5, tagPx * 0.22), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = style.textColor;
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'left';
-      ctx.fillText(spk.name, bx + tagPx * 1.15, tagY, boxW - tagPx * 1.4);
-      ctx.restore();
+      const badge = renderCaptionSpeakerBadge(ctx, {
+        speaker: spk,
+        width,
+        height,
+        currentTime,
+        audioEnergy,
+        fontSizePx,
+        fontFamily: style.fontFamily,
+        bgHex: style.bgHex,
+        bgOpacity: style.bgOpacity,
+        align: frame.effectiveAlign,
+        anchorLeftX: outerLeftX,
+        anchorRightX: outerRightX,
+        anchorCenterX: clampedCenterX,
+        captionTopY: blockTopY,
+        safeTopY: frame.safeTopY,
+        edgePadX,
+        maxWidth: frame.maxTextWidth,
+      });
+      finalTopY = Math.min(finalTopY, badge.topY);
+      finalLeftX = Math.min(finalLeftX, badge.leftX);
+      finalRightX = Math.max(finalRightX, badge.rightX);
     }
   }
 
   ctx.restore();
-  return { topY: blockTopY, bottomY: blockBottomY, fontSizePx };
+  return {
+    leftX: finalLeftX,
+    rightX: finalRightX,
+    centerX: clampedCenterX,
+    topY: finalTopY,
+    bottomY: blockBottomY,
+    fontSizePx,
+  };
 }
 
 /** Only fill or only stroke the glyphs, with the same spacing as drawTextWithLetterSpacing. */

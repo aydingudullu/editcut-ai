@@ -1,4 +1,10 @@
-import { LutPresetId, TransitionType, VideoEffectId } from '../types/studio';
+import {
+  ColorGrade,
+  DEFAULT_COLOR_GRADE,
+  LutPresetId,
+  TransitionType,
+  VideoEffectId,
+} from '../types/studio';
 
 export type EffectCategoryId = 'all' | 'trend' | 'camera' | 'light' | 'glitch' | 'retro';
 export type TransitionCategoryId = 'all' | 'trend' | 'camera' | 'light' | 'classic' | 'glitch';
@@ -410,6 +416,289 @@ export const LUT_CATALOG: LutCatalogItem[] = [
   { id: 'noir', labelTr: 'Siyah Beyaz', labelEn: 'Noir B&W', swatch: 'linear-gradient(135deg,#111827,#6b7280)' },
   { id: 'rec709', labelTr: 'Rec.709', labelEn: 'Rec.709', swatch: 'linear-gradient(135deg,#2563eb,#38bdf8)' },
 ];
+
+export type VisualFilterCategoryId = 'all' | 'cinema' | 'warm' | 'cool' | 'vivid' | 'mono';
+
+export type VisualFilterPresetId =
+  | 'natural'
+  | 'vivid_pop'
+  | 'golden_hour'
+  | 'cinematic_teal'
+  | 'nordic_cool'
+  | 'matte_vintage'
+  | 'moody_drama'
+  | 'noir_bw'
+  | 'broadcast_clean'
+  | 'sunset_glow';
+
+export interface VisualFilterPreset {
+  id: VisualFilterPresetId;
+  category: Exclude<VisualFilterCategoryId, 'all'>;
+  labelTr: string;
+  labelEn: string;
+  descTr: string;
+  descEn: string;
+  swatch: string;
+  cssFilter: string;
+  grade: ColorGrade;
+}
+
+export const VISUAL_FILTER_PRESETS: VisualFilterPreset[] = [
+  {
+    id: 'natural',
+    category: 'vivid',
+    labelTr: 'Doğal',
+    labelEn: 'Natural',
+    descTr: 'Ham kamera dengesi (sıfırla)',
+    descEn: 'Original ungraded balance',
+    swatch: 'linear-gradient(135deg,#64748b,#cbd5e1)',
+    cssFilter: 'none',
+    grade: { ...DEFAULT_COLOR_GRADE },
+  },
+  {
+    id: 'vivid_pop',
+    category: 'vivid',
+    labelTr: 'Canlı Parlak',
+    labelEn: 'Vivid Pop',
+    descTr: 'Yüksek renk canlılığı ve net parlaklık',
+    descEn: 'Punchy saturation with crisp clarity',
+    swatch: 'linear-gradient(135deg,#06b6d4,#f59e0b)',
+    cssFilter: 'brightness(1.06) contrast(1.16) saturate(1.34)',
+    grade: {
+      exposure: 6,
+      contrast: 14,
+      saturation: 26,
+      temperature: 4,
+      tint: 0,
+      highlights: 8,
+      shadows: 4,
+      vignette: 6,
+      lut: 'rec709',
+    },
+  },
+  {
+    id: 'cinematic_teal',
+    category: 'cinema',
+    labelTr: 'Sinematik Teal',
+    labelEn: 'Cinema Teal',
+    descTr: 'Film kontrastı ve teal-turuncu derinlik',
+    descEn: 'Filmic contrast with teal-amber depth',
+    swatch: 'linear-gradient(135deg,#0f766e,#ea580c)',
+    cssFilter: 'contrast(1.18) saturate(1.15) hue-rotate(-6deg)',
+    grade: {
+      exposure: 0,
+      contrast: 18,
+      saturation: 10,
+      temperature: -6,
+      tint: 2,
+      highlights: -4,
+      shadows: -6,
+      vignette: 18,
+      lut: 'teal_orange',
+    },
+  },
+  {
+    id: 'golden_hour',
+    category: 'warm',
+    labelTr: 'Altın Saat',
+    labelEn: 'Golden Hour',
+    descTr: 'Sıcak güneş ışığı ve yumuşak kehribar ton',
+    descEn: 'Warm sunlight tones and amber glow',
+    swatch: 'linear-gradient(135deg,#d97706,#fbbf24)',
+    cssFilter: 'brightness(1.05) contrast(1.08) saturate(1.2) sepia(0.24)',
+    grade: {
+      exposure: 5,
+      contrast: 8,
+      saturation: 14,
+      temperature: 28,
+      tint: 6,
+      highlights: 6,
+      shadows: 4,
+      vignette: 12,
+      lut: 'kodachrome',
+    },
+  },
+  {
+    id: 'nordic_cool',
+    category: 'cool',
+    labelTr: 'Serin Berrak',
+    labelEn: 'Cool Crisp',
+    descTr: 'Temiz mavi-gümüş tonlar ve net kontrast',
+    descEn: 'Clean slate-blue highlights and crisp midtones',
+    swatch: 'linear-gradient(135deg,#0284c7,#93c5fd)',
+    cssFilter: 'brightness(1.04) contrast(1.1) saturate(0.92) hue-rotate(8deg)',
+    grade: {
+      exposure: 4,
+      contrast: 10,
+      saturation: -8,
+      temperature: -24,
+      tint: -6,
+      highlights: 6,
+      shadows: 0,
+      vignette: 8,
+      lut: 'rec709',
+    },
+  },
+  {
+    id: 'matte_vintage',
+    category: 'cinema',
+    labelTr: 'Mat Film',
+    labelEn: 'Matte Film',
+    descTr: 'Yumuşak gölgeler ve analog soluk doku',
+    descEn: 'Lifted shadows with soft analog fade',
+    swatch: 'linear-gradient(135deg,#475569,#a8a29e)',
+    cssFilter: 'contrast(0.92) brightness(1.03) saturate(0.82) sepia(0.14)',
+    grade: {
+      exposure: -2,
+      contrast: -10,
+      saturation: -16,
+      temperature: 10,
+      tint: 4,
+      highlights: -8,
+      shadows: 14,
+      vignette: 16,
+      lut: 'matte_film',
+    },
+  },
+  {
+    id: 'moody_drama',
+    category: 'cinema',
+    labelTr: 'Dramatik',
+    labelEn: 'Moody Drama',
+    descTr: 'Koyu gölgeler, güçlü vinyet ve derin ton',
+    descEn: 'Deep shadows, rich contrast, and bold vignette',
+    swatch: 'linear-gradient(135deg,#1e293b,#0f766e)',
+    cssFilter: 'brightness(0.9) contrast(1.28) saturate(0.88)',
+    grade: {
+      exposure: -10,
+      contrast: 28,
+      saturation: -14,
+      temperature: -8,
+      tint: 0,
+      highlights: -10,
+      shadows: -14,
+      vignette: 30,
+      lut: 'teal_orange',
+    },
+  },
+  {
+    id: 'sunset_glow',
+    category: 'warm',
+    labelTr: 'Gün Batımı',
+    labelEn: 'Sunset Glow',
+    descTr: 'Zengin mercan sıcaklığı ve sinema parıltısı',
+    descEn: 'Rich coral warmth and vibrant sunset highlights',
+    swatch: 'linear-gradient(135deg,#e11d48,#f97316)',
+    cssFilter: 'brightness(1.06) contrast(1.12) saturate(1.26) sepia(0.28) hue-rotate(-10deg)',
+    grade: {
+      exposure: 6,
+      contrast: 12,
+      saturation: 20,
+      temperature: 34,
+      tint: 14,
+      highlights: 10,
+      shadows: 2,
+      vignette: 16,
+      lut: 'kodachrome',
+    },
+  },
+  {
+    id: 'broadcast_clean',
+    category: 'cool',
+    labelTr: 'Yayın Pro',
+    labelEn: 'Broadcast Pro',
+    descTr: 'Dengeli Rec.709 stüdyo ve spor yayını netliği',
+    descEn: 'Balanced Rec.709 studio clarity and true skin tones',
+    swatch: 'linear-gradient(135deg,#2563eb,#38bdf8)',
+    cssFilter: 'brightness(1.04) contrast(1.1) saturate(1.08)',
+    grade: {
+      exposure: 4,
+      contrast: 10,
+      saturation: 8,
+      temperature: -2,
+      tint: 0,
+      highlights: 4,
+      shadows: 4,
+      vignette: 4,
+      lut: 'rec709',
+    },
+  },
+  {
+    id: 'noir_bw',
+    category: 'mono',
+    labelTr: 'Noir S&B',
+    labelEn: 'Noir B&W',
+    descTr: 'Yüksek kontrastlı klasik siyah-beyaz sinema',
+    descEn: 'High-contrast monochrome cinema aesthetic',
+    swatch: 'linear-gradient(135deg,#0f172a,#64748b)',
+    cssFilter: 'grayscale(1) contrast(1.32) brightness(1.02)',
+    grade: {
+      exposure: 2,
+      contrast: 26,
+      saturation: -100,
+      temperature: 0,
+      tint: 0,
+      highlights: 6,
+      shadows: -10,
+      vignette: 22,
+      lut: 'noir',
+    },
+  },
+];
+
+/**
+ * Build a ColorGrade from a preset ID with optional strength scaling (0..1).
+ * Strength = 1 applies the full preset; lower values blend linearly toward DEFAULT_COLOR_GRADE.
+ */
+export function buildColorGradeFromPreset(
+  presetId: VisualFilterPresetId,
+  strength = 1
+): ColorGrade {
+  const preset = VISUAL_FILTER_PRESETS.find((p) => p.id === presetId) ?? VISUAL_FILTER_PRESETS[0];
+  const s = Math.max(0, Math.min(1, Number.isFinite(strength) ? strength : 1));
+  if (preset.id === 'natural' || s <= 0.01) {
+    return { ...DEFAULT_COLOR_GRADE };
+  }
+  const g = preset.grade;
+  const lerp = (target: number) => Math.round(target * s);
+  return {
+    exposure: lerp(g.exposure),
+    contrast: lerp(g.contrast),
+    saturation: lerp(g.saturation),
+    temperature: lerp(g.temperature),
+    tint: lerp(g.tint),
+    highlights: lerp(g.highlights),
+    shadows: lerp(g.shadows),
+    vignette: Math.max(0, lerp(g.vignette)),
+    lut: s >= 0.35 ? g.lut : 'none',
+    customLutId: undefined,
+  };
+}
+
+/**
+ * Identify whether a clip's current ColorGrade matches one of the built-in visual filter presets.
+ */
+export function matchVisualFilterPreset(color: ColorGrade | undefined): VisualFilterPresetId | null {
+  if (!color) return 'natural';
+  if (color.customLutId) return null;
+  for (const preset of VISUAL_FILTER_PRESETS) {
+    const g = preset.grade;
+    if (
+      color.lut === g.lut &&
+      Math.abs(color.exposure - g.exposure) <= 2 &&
+      Math.abs(color.contrast - g.contrast) <= 2 &&
+      Math.abs(color.saturation - g.saturation) <= 2 &&
+      Math.abs(color.temperature - g.temperature) <= 2 &&
+      Math.abs(color.tint - g.tint) <= 2 &&
+      Math.abs(color.highlights - g.highlights) <= 2 &&
+      Math.abs(color.shadows - g.shadows) <= 2 &&
+      Math.abs(color.vignette - g.vignette) <= 2
+    ) {
+      return preset.id;
+    }
+  }
+  return null;
+}
 
 export function getVideoEffectLabel(id: VideoEffectId | undefined, lang: 'tr' | 'en'): string {
   if (!id || id === 'none') return '';

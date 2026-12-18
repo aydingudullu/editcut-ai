@@ -55,6 +55,8 @@ export interface ChatEditMessage {
   editCount?: number;
   /** Compact duration & clip-count delta produced by this turn (e.g. "-12.4s · 4 → 2 klip"). */
   checkpointDiff?: string;
+  /** Compact summary of tool findings (found scenes, viral clips, ranges) so future AI turns remember them. */
+  toolMemory?: string;
   /** Whether this turn has already been rolled back. */
   rolledBack?: boolean;
   pending?: boolean;
@@ -123,8 +125,8 @@ interface ChatEditPanelProps {
   /** 'local' = rule-based engine only, 'hybrid' = AI with local fallback, 'gemini' = AI only */
   engineMode: 'hybrid' | 'local' | 'gemini';
   getAgentContext: () => AgentContext;
-  onApplyActions: (actions: MagicAction[]) => Promise<string | null>;
-  onRunLocal: (text: string) => Promise<{ summary: string; actions: MagicAction[] }>;
+  onApplyActions: (actions: MagicAction[], signal?: AbortSignal) => Promise<string | null>;
+  onRunLocal: (text: string, signal?: AbortSignal) => Promise<{ summary: string; actions: MagicAction[] }>;
   /** A prompt typed somewhere else in the studio, to be sent as the next chat turn */
   inbox: { id: number; text: string; local?: boolean } | null;
   onUndo: () => void;
@@ -132,6 +134,7 @@ interface ChatEditPanelProps {
   onOpenAiSettings: () => void;
   onOpenTrailerStudio: () => void;
   onOpenMcpBridge: () => void;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 function summarizeTimelineMetrics(project: ProjectState): { clipCount: number; durationSec: number } {
@@ -174,11 +177,98 @@ const PROVIDER_LABEL: Record<AiProviderId, string> = {
   ollama: 'Ollama',
 };
 
+export function sanitizeStoredMessages(raw: ChatEditMessage[]): ChatEditMessage[] {
+  return raw
+    .filter((m) => m && typeof m.id === 'string' && (m.role === 'user' || m.role === 'assistant'))
+    .map((m) => {
+      const steps = Array.isArray(m.steps)
+        ? m.steps.map((st) => (st.status === 'running' ? { ...st, status: 'warn' as const } : st))
+        : undefined;
+      if (m.pending) {
+        return {
+          ...m,
+          pending: false,
+          ...(steps ? { steps } : {}),
+        };
+      }
+      return steps ? { ...m, steps } : m;
+    });
+}
+
+export function buildAgentHistoryMessages(
+  history: ChatEditMessage[],
+  maxTurns = MAX_SENT_TURNS
+): AgentWireMessage[] {
+  const out: AgentWireMessage[] = [];
+  for (const m of history.slice(-maxTurns)) {
+    if (m.pending) continue;
+    if (m.role === 'user') {
+      const text = (m.content || '').trim();
+      if (text) out.push({ role: 'user', content: text });
+      continue;
+    }
+    const parts: string[] = [];
+    if (m.content && m.content.trim()) parts.push(m.content.trim());
+    if (m.appliedSummary && m.appliedSummary.trim() && m.appliedSummary.trim() !== (m.content || '').trim()) {
+      parts.push(`[summary] ${m.appliedSummary.trim().slice(0, 1500)}`);
+    }
+    if (m.toolMemory && m.toolMemory.trim()) {
+      parts.push(`[turn findings] ${m.toolMemory.trim().slice(0, 2000)}`);
+    }
+    if (m.actions?.length) {
+      parts.push(`[applied actions] ${JSON.stringify(m.actions).slice(0, 1500)}`);
+    }
+    if (parts.length > 0 && !m.error) {
+      out.push({ role: 'assistant', content: parts.join('\n') });
+    }
+  }
+  return out;
+}
+
+function summarizeToolFinding(name: string, result: Record<string, unknown>): string | null {
+  if (typeof result.error === 'string' && result.error) return null;
+  if (name === 'edit_timeline' && typeof result.summary === 'string' && result.summary.trim()) {
+    return result.summary.trim().slice(0, 800);
+  }
+  if (name === 'find_moments' && Array.isArray(result.moments) && result.moments.length > 0) {
+    const sample = (result.moments as Array<Record<string, unknown>>)
+      .slice(0, 8)
+      .map((item) => {
+        const s = typeof item.start === 'number' ? item.start.toFixed(1) : item.time;
+        const e = typeof item.end === 'number' ? item.end.toFixed(1) : undefined;
+        const label = item.label || item.summary || item.speaker || item.person || '';
+        return `${s}${e !== undefined ? `-${e}s` : 's'}${label ? ` (${String(label).slice(0, 40)})` : ''}`;
+      })
+      .join(', ');
+    return `find_moments(${result.count ?? result.moments.length}): ${sample}`;
+  }
+  return null;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 function loadMessages(projectId: string): ChatEditMessage[] {
   try {
     const raw = localStorage.getItem(STORAGE_PREFIX + projectId);
     const parsed = raw ? (JSON.parse(raw) as ChatEditMessage[]) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? sanitizeStoredMessages(parsed) : [];
   } catch {
     return [];
   }
@@ -229,6 +319,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   onOpenAiSettings,
   onOpenTrailerStudio,
   onOpenMcpBridge,
+  onBusyChange,
 }) => {
   const tr = lang === 'tr';
   const [messages, setMessages] = useState<ChatEditMessage[]>(() => loadMessages(projectId));
@@ -260,11 +351,17 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const turnIdRef = useRef(0);
+  const activeAssistantIdRef = useRef<string | null>(null);
   const recRef = useRef<SpeechRec | null>(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
 
   const speechSupported = useMemo(() => getSpeechRecognition() !== null, []);
+
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
 
   // The parent remounts this panel with key={projectId}, so each project keeps its own chat.
   useEffect(() => {
@@ -278,23 +375,27 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
 
   useEffect(
     () => () => {
+      turnIdRef.current += 1;
       abortRef.current?.abort();
       recRef.current?.stop();
     },
     []
   );
 
-  // Auto-grow the input like chat apps do.
+  // Auto-grow the input like chat apps do (skip when hidden so scrollHeight=0 never collapses it to 0px).
   useEffect(() => {
     const el = inputRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.max(52, Math.min(el.scrollHeight, 176))}px`;
+    }
   }, [input]);
 
   // Runs one tool call from the model: read tools locally, edit_timeline on the live timeline.
   const executeTool = useCallback(
-    async (call: AgentWireToolCall): Promise<Record<string, unknown>> => {
+    async (call: AgentWireToolCall, signal?: AbortSignal): Promise<Record<string, unknown>> => {
+      if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
       const ctx = getAgentContext();
       const args = call.args ?? {};
       try {
@@ -310,7 +411,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             const keyword = mode === 'meaning' ? null : toolSearchTranscript(ctx, args);
             if (mode === 'keyword') return keyword!;
             const query = String(args.query ?? '');
-            const meaning = await getSemanticIndex().search(query);
+            const meaning = await raceWithAbort(getSemanticIndex().search(query), signal);
             return mergeSearchResults(keyword, meaning, query);
           }
           case 'find_moments':
@@ -323,10 +424,14 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             const before = ctx.project;
             let summary: string | null = null;
             try {
-              summary = await onApplyActions(valid);
+              summary = await raceWithAbort(onApplyActions(valid, signal), signal);
             } catch (e) {
+              if ((e as { name?: string })?.name === 'AbortError' || signal?.aborted) {
+                throw new DOMException('aborted', 'AbortError');
+              }
               return { appliedCount: 0, errors: [...errors, e instanceof Error ? e.message : String(e)] };
             }
+            if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
             // Let React commit the new project before reading it back.
             await new Promise((r) => setTimeout(r, 60));
             const after = getAgentContext().project;
@@ -342,17 +447,47 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             return { error: `Unknown tool ${call.name}.` };
         }
       } catch (e) {
+        if ((e as { name?: string })?.name === 'AbortError' || signal?.aborted) {
+          throw new DOMException('aborted', 'AbortError');
+        }
         return { error: e instanceof Error ? e.message : String(e) };
       }
     },
     [getAgentContext, onApplyActions]
   );
 
+  const stopCurrentTurn = useCallback(() => {
+    turnIdRef.current += 1;
+    const ctrl = abortRef.current;
+    abortRef.current = null;
+    ctrl?.abort();
+    const pendingId = activeAssistantIdRef.current;
+    activeAssistantIdRef.current = null;
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (!m.pending && m.id !== pendingId) return m;
+        const steps = m.steps?.map((st) =>
+          st.status === 'running' ? { ...st, status: 'warn' as const } : st
+        );
+        const existingContent = (m.content || '').trim();
+        return {
+          ...m,
+          pending: false,
+          ...(steps ? { steps } : {}),
+          content: existingContent || (tr ? 'İşlem durduruldu.' : 'Stopped.'),
+        };
+      })
+    );
+    setBusy(false);
+  }, [tr]);
+
   const send = useCallback(
     async (text: string, baseHistory?: ChatEditMessage[], forceLocal = false) => {
       const content = text.trim();
       if (!content || busy) return;
       setShowRecipes(false);
+      const turnId = ++turnIdRef.current;
+      const isStale = () => turnIdRef.current !== turnId;
       const history = baseHistory ?? messagesRef.current;
       const userMsg: ChatEditMessage = { id: newId(), role: 'user', content, createdAt: Date.now() };
       const convo = [...history, userMsg];
@@ -360,11 +495,28 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
       setInput('');
       setBusy(true);
 
+      const controller = new AbortController();
+      abortRef.current = controller;
+
       const turnBeforeProject = stripHeavyDerivedFieldsForHistory(getAgentContext().project);
 
       const localLabel = tr ? 'Yerel motor' : 'Local engine';
       const runLocal = async (note?: string) => {
-        const res = await onRunLocal(content);
+        const localMsgId = newId();
+        activeAssistantIdRef.current = localMsgId;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: localMsgId,
+            role: 'assistant',
+            content: '',
+            pending: true,
+            provider: localLabel,
+            createdAt: Date.now(),
+          },
+        ]);
+        const res = await raceWithAbort(onRunLocal(content, controller.signal), controller.signal);
+        if (isStale()) return;
         const understood = res.actions.length > 0;
         const customSummary = (res.summary || '').trim();
         const body = understood
@@ -373,70 +525,81 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             (tr
               ? 'Yerel motor bu komutu anlayamadı. AI sağlayıcısını açarsan daha serbest komutlar verebilirsin.'
               : 'The local engine did not understand this. Turn on an AI provider for free-form commands.');
-        const localMsgId = newId();
         let checkpointDiff: string | undefined;
         if (understood) {
           checkpointsRef.current.set(localMsgId, turnBeforeProject);
           await new Promise((r) => setTimeout(r, 40));
+          if (isStale()) return;
           checkpointDiff = formatCheckpointDiff(turnBeforeProject, getAgentContext().project, tr);
         }
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: localMsgId,
-            role: 'assistant',
-            content: (note ? `${note}\n\n` : '') + body,
-            actions: understood ? res.actions : undefined,
-            editCount: understood ? 1 : 0,
-            checkpointDiff,
-            provider: localLabel,
-            createdAt: Date.now(),
-          },
-        ]);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === localMsgId
+              ? {
+                  ...m,
+                  pending: false,
+                  content: (note ? `${note}\n\n` : '') + body,
+                  actions: understood ? res.actions : undefined,
+                  editCount: understood ? 1 : 0,
+                  checkpointDiff,
+                  toolMemory: customSummary || undefined,
+                }
+              : m
+          )
+        );
       };
 
       if (forceLocal || engineMode === 'local') {
         try {
           await runLocal();
+        } catch (err: unknown) {
+          if (isStale()) return;
+          if ((err as { name?: string })?.name === 'AbortError') {
+            stopCurrentTurn();
+            return;
+          }
+          const errText = err instanceof Error ? err.message : String(err);
+          const pendingId = activeAssistantIdRef.current;
+          if (pendingId) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === pendingId ? { ...m, pending: false, error: errText } : m))
+            );
+          }
         } finally {
-          setBusy(false);
+          if (!isStale()) {
+            setBusy(false);
+            abortRef.current = null;
+            activeAssistantIdRef.current = null;
+          }
         }
         return;
       }
 
-      const controller = new AbortController();
-      abortRef.current = controller;
       const assistantId = newId();
-      const patch = (fields: Partial<ChatEditMessage>) =>
+      activeAssistantIdRef.current = assistantId;
+      const patch = (fields: Partial<ChatEditMessage>) => {
+        if (isStale()) return;
         setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, ...fields } : m)));
+      };
       setMessages((prev) => [
         ...prev,
         { id: assistantId, role: 'assistant', content: '', pending: true, steps: [], provider: PROVIDER_LABEL[provider], createdAt: Date.now() },
       ]);
 
-      // Earlier turns go as plain text (with an "[applied actions]" note); this turn's
-      // tool calls and results are sent in full on every step of the loop.
-      const agentMessages: AgentWireMessage[] = history
-        .filter((m) => !m.error && !m.pending)
-        .slice(-MAX_SENT_TURNS)
-        .map((m) =>
-          m.role === 'user'
-            ? { role: 'user' as const, content: m.content }
-            : {
-                role: 'assistant' as const,
-                content:
-                  (m.content || '') +
-                  (m.actions?.length ? `\n[applied actions] ${JSON.stringify(m.actions).slice(0, 1500)}` : ''),
-              }
-        );
+      // Send full prior conversation history (including past findings and applied actions)
+      // so the AI remembers everything discussed or discovered in earlier turns.
+      const agentMessages: AgentWireMessage[] = buildAgentHistoryMessages(history, MAX_SENT_TURNS);
       agentMessages.push({ role: 'user', content });
 
       const steps: ChatStep[] = [];
       const appliedActions: MagicAction[] = [];
+      const findings: string[] = [];
       let editCount = 0;
       let finalReply = '';
+      let lastAppliedSummary: string | null = null;
       try {
         for (let stepNo = 0; stepNo < MAX_AGENT_STEPS; stepNo++) {
+          if (controller.signal.aborted || isStale()) throw new DOMException('aborted', 'AbortError');
           const ctx = getAgentContext();
           const resp = await fetch('/api/chat-agent', {
             method: 'POST',
@@ -458,6 +621,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             final?: boolean;
             error?: string;
           };
+          if (isStale()) return;
           if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
           const calls = Array.isArray(data.toolCalls) ? data.toolCalls : [];
           const reply = (data.reply || '').trim();
@@ -469,21 +633,33 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           if (reply) finalReply = reply;
 
           for (const call of calls) {
-            if (controller.signal.aborted) throw new DOMException('aborted', 'AbortError');
+            if (controller.signal.aborted || isStale()) throw new DOMException('aborted', 'AbortError');
             const label = describeToolCall(call.name, call.args, tr);
             steps.push({ label, status: 'running' });
             patch({ steps: [...steps] });
-            const result = await executeTool(call);
+            const result = await executeTool(call, controller.signal);
+            if (isStale()) return;
             if (call.name === 'edit_timeline' && result.appliedCount) {
               editCount += 1;
               appliedActions.push(...(result.appliedActions as MagicAction[]));
+              if (typeof result.summary === 'string' && result.summary.trim()) {
+                lastAppliedSummary = result.summary.trim();
+              }
             }
+            const finding = summarizeToolFinding(call.name, result);
+            if (finding) findings.push(finding);
             steps[steps.length - 1] = {
               label,
               status: result.error || (result.errors as string[] | undefined)?.length ? 'warn' : 'done',
               detail: summarizeResult(call.name, result, tr),
             };
-            patch({ steps: [...steps], actions: appliedActions.length ? [...appliedActions] : undefined, editCount });
+            patch({
+              steps: [...steps],
+              actions: appliedActions.length ? [...appliedActions] : undefined,
+              editCount,
+              appliedSummary: lastAppliedSummary,
+              toolMemory: findings.length ? findings.join(' | ').slice(0, 2000) : undefined,
+            });
             const { appliedActions: _omit, ...forModel } = result;
             agentMessages.push({
               role: 'tool',
@@ -499,6 +675,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               : 'I hit the step limit. What I did is listed above; tell me to continue if needed.';
           }
         }
+        if (isStale()) return;
         let checkpointDiff: string | undefined;
         if (editCount > 0 || appliedActions.length > 0) {
           checkpointsRef.current.set(assistantId, turnBeforeProject);
@@ -507,32 +684,54 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
         patch({
           pending: false,
           checkpointDiff,
+          appliedSummary: lastAppliedSummary,
+          toolMemory: findings.length ? findings.join(' | ').slice(0, 2000) : undefined,
           content:
             finalReply ||
+            lastAppliedSummary ||
             (editCount ? (tr ? 'Değişiklikleri uyguladım.' : 'Applied the changes.') : tr ? 'Tamam.' : 'Done.'),
         });
       } catch (err: unknown) {
+        if (isStale()) return;
         if ((err as { name?: string })?.name === 'AbortError') {
-          patch({ pending: false, content: finalReply || (tr ? 'Durduruldu.' : 'Stopped.') });
+          const stoppedSteps = steps.map((st) =>
+            st.status === 'running' ? { ...st, status: 'warn' as const } : st
+          );
+          patch({
+            pending: false,
+            steps: stoppedSteps,
+            appliedSummary: lastAppliedSummary,
+            toolMemory: findings.length ? findings.join(' | ').slice(0, 2000) : undefined,
+            content: finalReply || (tr ? 'İşlem durduruldu.' : 'Stopped.'),
+          });
           return;
         }
         const errText = err instanceof Error ? err.message : String(err);
         if (engineMode === 'hybrid' && steps.length === 0) {
           setMessages((prev) => prev.filter((m) => m.id !== assistantId));
-          await runLocal(
-            tr
-              ? `AI servisine şu an ulaşılamadı (${errText}). Yerel motorla devam ediyorum:`
-              : `AI service unavailable (${errText}). Continuing with local engine:`
-          );
+          try {
+            await runLocal(
+              tr
+                ? `AI servisine şu an ulaşılamadı (${errText}). Yerel motorla devam ediyorum:`
+                : `AI service unavailable (${errText}). Continuing with local engine:`
+            );
+          } catch (localErr) {
+            if (!isStale() && (localErr as { name?: string })?.name === 'AbortError') {
+              stopCurrentTurn();
+            }
+          }
           return;
         }
         patch({ pending: false, error: errText });
       } finally {
-        setBusy(false);
-        abortRef.current = null;
+        if (!isStale()) {
+          setBusy(false);
+          abortRef.current = null;
+          activeAssistantIdRef.current = null;
+        }
       }
     },
-    [busy, engineMode, executeTool, getAgentContext, lang, ollamaBaseUrl, ollamaModel, onRunLocal, provider, tr]
+    [busy, engineMode, executeTool, getAgentContext, lang, ollamaBaseUrl, ollamaModel, onRunLocal, provider, stopCurrentTurn, tr]
   );
 
   useEffect(() => {
@@ -578,7 +777,11 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   }, [send]);
 
   const newChat = useCallback(() => {
+    turnIdRef.current += 1;
     abortRef.current?.abort();
+    abortRef.current = null;
+    activeAssistantIdRef.current = null;
+    setBusy(false);
     setMessages([]);
     setInput('');
   }, []);
@@ -615,20 +818,6 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
     setListening(true);
     rec.start();
   }, [listening, send, tr]);
-
-  const suggestions = tr
-    ? [
-        'Videoyu 9:16 dikey yap ve sessizlikleri kes',
-        'Başa büyük sarı "YAZ KAMPI 2026" başlığı ekle',
-        'İlk 3 saniyeye siyah solid koy, üstüne beyaz yazı yaz',
-        'Tüm kliplere sinematik renk ver ve geçişleri yumuşat',
-      ]
-    : [
-        'Make it 9:16 vertical and cut the silences',
-        'Add a big yellow "SUMMER CAMP 2026" title at the start',
-        'Put a black solid on the first 3 seconds with white text on it',
-        'Give all clips a cinematic grade and smooth transitions',
-      ];
 
   return (
     <div className="flex-1 min-h-0 flex flex-col" data-testid="chat-edit-panel">
@@ -866,30 +1055,15 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
 
       <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">
         {messages.length === 0 && (
-          <div className="space-y-2">
-            <p className="text-[11.5px] text-cc-muted leading-relaxed">
+          <div className="flex items-start gap-2">
+            <div className="w-6 h-6 rounded-full bg-cc-accent-soft text-cc-accent-ink flex items-center justify-center shrink-0 mt-0.5">
+              <Sparkles className="w-3.5 h-3.5" />
+            </div>
+            <div className="max-w-[88%] rounded-2xl rounded-tl-md bg-cc-subtle border border-cc-border px-3 py-2 text-[12px] text-cc-text leading-relaxed">
               {tr
-                ? 'Ne yapmak istediğini yaz ya da mikrofona söyle. Kesme, renk, geçiş, yazı, solid, altyazı ve otomatik kurguları sohbet ederek yapabilirsin. Önceki mesajları hatırlarım.'
-                : 'Type or say what you want. Cuts, color, transitions, text, solids, captions and auto edits all work through chat, and I remember earlier messages.'}
-            </p>
-            <button
-              type="button"
-              onClick={() => setShowRecipes(true)}
-              className="flex items-center gap-1 text-[11px] text-cc-accent-ink hover:underline"
-            >
-              <BookOpen className="w-3.5 h-3.5" />
-              {tr ? `Hazır kurgu tarifleri (${PROMPT_RECIPES.length})` : `Ready-made recipes (${PROMPT_RECIPES.length})`}
-            </button>
-            {suggestions.map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => void send(s)}
-                className="block w-full text-left text-[11.5px] text-cc-text bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded-lg px-2.5 py-2"
-              >
-                {s}
-              </button>
-            ))}
+                ? 'Merhaba! Videonda ne düzenlememi istersin?'
+                : 'Hi! What would you like to edit in your video?'}
+            </div>
           </div>
         )}
 
@@ -1013,14 +1187,14 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
       </div>
 
       {showRecipes && (
-        <div className="border-t border-cc-border max-h-[45%] min-h-0 flex flex-col">
-          <div className="flex items-center gap-1 overflow-x-auto px-2 pt-2 pb-1">
+        <div className="shrink-0 border-t border-cc-border max-h-[45%] min-h-0 flex flex-col">
+          <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-2 pt-2 pb-1.5">
             {PROMPT_RECIPE_CATEGORIES.map((cat) => (
               <button
                 key={cat.id}
                 type="button"
                 onClick={() => setRecipeCategory(cat.id)}
-                className={`text-[10.5px] px-2 py-0.5 rounded-md whitespace-nowrap ${
+                className={`text-[10.5px] leading-tight px-2 py-1 rounded-md whitespace-nowrap ${
                   recipeCategory === cat.id
                     ? 'bg-cc-accent-soft text-cc-accent-ink font-semibold'
                     : 'bg-cc-subtle text-cc-muted hover:text-cc-text'
@@ -1030,7 +1204,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               </button>
             ))}
           </div>
-          <div className="overflow-y-auto px-2 pb-2 space-y-1">
+          <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-2 space-y-1">
             {recipes.map((r) => {
               const text = tr ? r.promptTr : r.promptEn;
               return (
@@ -1065,69 +1239,86 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
       )}
 
       <form
-        className="border-t border-cc-border p-2"
+        className="shrink-0 border-t border-cc-border p-2.5"
         onSubmit={(e) => {
           e.preventDefault();
-          void send(input);
+          if (busy) {
+            stopCurrentTurn();
+          } else {
+            void send(input);
+          }
         }}
       >
-        <div className="flex items-end gap-1.5 bg-cc-canvas border border-cc-border focus-within:border-cc-accent rounded-xl px-2 py-1.5">
+        <div className="flex flex-col gap-2 bg-cc-canvas border border-cc-strong/80 hover:border-cc-strong focus-within:border-cc-accent focus-within:ring-2 focus-within:ring-cc-accent/15 rounded-2xl px-3 pt-2.5 pb-2 shadow-sm transition-all">
           <textarea
             ref={inputRef}
-            rows={1}
+            rows={2}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
+              if (e.key === 'Escape' && busy) {
+                e.preventDefault();
+                stopCurrentTurn();
+                return;
+              }
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                void send(input);
+                if (!busy) void send(input);
               }
             }}
             placeholder={
               listening
                 ? tr ? 'Dinliyorum…' : 'Listening…'
-                : tr ? 'Mesaj yaz… (Enter gönderir, Shift+Enter yeni satır)' : 'Message… (Enter to send, Shift+Enter for newline)'
+                : tr ? 'AI Kurgu’ya ne yapmak istediğini yaz…' : 'Describe what you want to edit…'
             }
-            className="flex-1 bg-transparent text-[12px] text-cc-text placeholder:text-cc-muted focus:outline-none resize-none leading-relaxed py-1 max-h-40"
+            className="w-full min-w-0 min-h-[52px] max-h-44 select-text bg-transparent text-[12.5px] text-cc-text placeholder:text-cc-muted focus:outline-none resize-none leading-relaxed"
           />
-          <button
-            type="button"
-            onClick={() => setShowRecipes((v) => !v)}
-            className={`p-1.5 rounded-lg ${showRecipes ? 'text-cc-accent-ink' : 'text-cc-muted hover:text-cc-text'}`}
-            title={tr ? 'Hazır kurgu tarifleri' : 'Ready-made recipes'}
-          >
-            <BookOpen className="w-4 h-4" />
-          </button>
-          {speechSupported && (
-            <button
-              type="button"
-              onClick={toggleMic}
-              disabled={busy}
-              className={`p-1.5 rounded-lg ${listening ? 'bg-cc-danger text-white animate-pulse' : 'text-cc-muted hover:text-cc-text'} disabled:opacity-40`}
-              title={tr ? 'Sesle komut ver' : 'Speak a command'}
-            >
-              {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-            </button>
-          )}
-          {busy ? (
-            <button
-              type="button"
-              onClick={() => abortRef.current?.abort()}
-              className="p-1.5 rounded-lg bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text"
-              title={tr ? 'Durdur' : 'Stop'}
-            >
-              <Square className="w-4 h-4" />
-            </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={!input.trim()}
-              className="p-1.5 rounded-lg bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text disabled:opacity-40"
-              title={tr ? 'Gönder' : 'Send'}
-            >
-              <ArrowUp className="w-4 h-4" />
-            </button>
-          )}
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setShowRecipes((v) => !v)}
+                className={`p-1.5 rounded-lg shrink-0 transition-colors ${showRecipes ? 'bg-cc-accent-soft text-cc-accent-ink' : 'text-cc-muted hover:text-cc-text hover:bg-cc-subtle'}`}
+                title={tr ? `Hazır promptlar ve kurgu tarifleri (${PROMPT_RECIPES.length})` : `Ready-made prompts & recipes (${PROMPT_RECIPES.length})`}
+              >
+                <BookOpen className="w-4 h-4" />
+              </button>
+              {speechSupported && (
+                <button
+                  type="button"
+                  onClick={toggleMic}
+                  disabled={busy}
+                  className={`p-1.5 rounded-lg shrink-0 transition-colors ${listening ? 'bg-cc-danger text-white animate-pulse' : 'text-cc-muted hover:text-cc-text hover:bg-cc-subtle'} disabled:opacity-40`}
+                  title={tr ? 'Sesle komut ver' : 'Speak a command'}
+                >
+                  {listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                </button>
+              )}
+            </div>
+            {busy ? (
+              <button
+                type="button"
+                data-testid="chat-stop-btn"
+                onClick={stopCurrentTurn}
+                aria-label={tr ? 'İşlemi durdur' : 'Stop generation'}
+                className="w-8 h-8 shrink-0 rounded-full flex items-center justify-center bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text transition-opacity"
+                title={tr ? 'İşlemi durdur / iptal et (Esc)' : 'Stop / cancel (Esc)'}
+              >
+                <Square className="w-3 h-3 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                data-testid="chat-send-btn"
+                disabled={!input.trim()}
+                aria-label={tr ? 'Gönder' : 'Send'}
+                className="w-8 h-8 shrink-0 rounded-full flex items-center justify-center bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text disabled:opacity-40 transition-opacity"
+                title={tr ? 'Gönder' : 'Send'}
+              >
+                <ArrowUp className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
       </form>
     </div>

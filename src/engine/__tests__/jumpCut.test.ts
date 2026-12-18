@@ -150,6 +150,58 @@ describe('applyJumpCut', () => {
     });
   });
 
+  it('slices unlinked or separate speech audio on A1 together with video so audio never outlasts video', () => {
+    const p = createEmptyProject('tr');
+    p.clips = [
+      clip('v', { assetId: 'a_video', trackId: 'V1', duration: 10, linkGroupId: undefined }),
+      clip('voice', { type: 'audio', assetId: 'a_external_voice', trackId: 'A1', duration: 10, linkGroupId: undefined }),
+    ];
+    p.captions = [word('w1', 1, 1.5), word('w2', 1.6, 2), word('w3', 5, 6)];
+    const res = applyJumpCut(p, { makeId, pad: 0.08 })!;
+    const video = res.project.clips.filter((c) => c.type === 'video').sort((x, y) => x.startTime - y.startTime);
+    const voice = res.project.clips.filter((c) => c.type === 'audio').sort((x, y) => x.startTime - y.startTime);
+    expect(voice).toHaveLength(video.length);
+    const videoEnd = Math.max(...video.map((c) => c.startTime + c.duration));
+    const voiceEnd = Math.max(...voice.map((c) => c.startTime + c.duration));
+    expect(voiceEnd).toBeCloseTo(videoEnd, 3);
+    voice.forEach((a, i) => {
+      expect(a.startTime).toBeCloseTo(video[i].startTime, 3);
+      expect(a.duration).toBeCloseTo(video[i].duration, 3);
+      expect(a.sourceOffset).toBeCloseTo(video[i].sourceOffset, 3);
+    });
+  });
+
+  it('slices mic and TTS voiceover clips even when placed on A2, while still keeping music on A2 whole', () => {
+    const mic = clip('mic', {
+      type: 'audio',
+      trackId: 'A2',
+      assetId: 'asset_mic_123',
+      name: 'ClipCut_Mikrofon_120000.webm',
+      duration: 10,
+    });
+    const tts = clip('tts', {
+      type: 'audio',
+      trackId: 'A2',
+      assetId: 'asset_tts_456',
+      name: 'Voiceover.wav',
+      duration: 10,
+    });
+    const res = applyJumpCut(project([mic, tts]), { makeId, pad: 0.08 })!;
+    const video = res.project.clips.filter((c) => c.type === 'video');
+    expect(res.project.clips.filter((c) => c.assetId === 'asset_mic_123')).toHaveLength(video.length);
+    expect(res.project.clips.filter((c) => c.assetId === 'asset_tts_456')).toHaveLength(video.length);
+  });
+
+  it('supports silence cutting on audio-only timelines (A1 without video)', () => {
+    const p = createEmptyProject('tr');
+    p.clips = [clip('a_only', { type: 'audio', assetId: 'a_podcast', trackId: 'A1', duration: 10 })];
+    p.captions = [word('w1', 1, 2), word('w2', 5, 6)];
+    const res = applyJumpCut(p, { makeId, pad: 0.08 })!;
+    const pieces = res.project.clips.filter((c) => c.type === 'audio');
+    expect(pieces).toHaveLength(2);
+    expect(res.removedSeconds).toBeGreaterThan(7);
+  });
+
   it('leaves clips on locked tracks alone', () => {
     const p = project();
     p.tracks = p.tracks.map((t) => (t.id === 'A1' ? { ...t, locked: true } : t));

@@ -72,7 +72,13 @@ import {
   ViralMixMode,
   SMOOTHING_PRESET_PARAMS,
 } from './types/studio';
-import { getVideoEffectLabel } from './engine/effectsCatalog';
+import {
+  VISUAL_FILTER_PRESETS,
+  VisualFilterPresetId,
+  buildColorGradeFromPreset,
+  getVideoEffectLabel,
+  matchVisualFilterPreset,
+} from './engine/effectsCatalog';
 import {
   alignTextToCaptions,
   applyTurkishNumberRules,
@@ -107,12 +113,18 @@ import {
   saveStudioSettings,
 } from './engine/storageBridge';
 import {
+  CAPTION_LAYER_ID,
   computeSpeedRampTime,
   getCanvasResolution,
   renderStudioFrame,
   type LayerBox,
 } from './engine/compositor';
-import { canvasContentRect, hitTestLayerBoxes, snapLayerMove } from './engine/stageLayers';
+import {
+  canvasContentRect,
+  captionPositionFromCanvas,
+  hitTestLayerBoxes,
+  snapLayerMove,
+} from './engine/stageLayers';
 import {
   groupCaptionWordsIntoPhrases,
   HARFIYEN_MODEL_SPECS,
@@ -335,8 +347,10 @@ const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -30
 async function jumpCutEnergyEnvelope(project: ProjectState, assets: Map<string, MediaAsset>) {
   try {
     const toSlice = clipsToSlice(project);
-    // The dub follows the captions; the cut is measured on the original voice.
-    const sliced = project.clips.filter((c) => toSlice.has(c.id) && !c.audioMuted && !isDubClip(c));
+    // The dub follows the captions; prefer measuring cut points on the original voice,
+    // falling back to any unmuted sliced speech clip when only a dub/voiceover is audible.
+    const nonDub = project.clips.filter((c) => toSlice.has(c.id) && !c.audioMuted && !isDubClip(c));
+    const sliced = nonDub.length > 0 ? nonDub : project.clips.filter((c) => toSlice.has(c.id) && !c.audioMuted);
     const envelopes = new Map<string, AssetEnvelope>();
     for (const assetId of new Set(sliced.map((c) => c.assetId))) {
       const asset = assets.get(assetId);
@@ -456,6 +470,9 @@ export default function App() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(false);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | null>(null);
+  const [stagePreviewFilterId, setStagePreviewFilterId] =
+    useState<VisualFilterPresetId>('natural');
+  const [stagePreviewFilterStrength, setStagePreviewFilterStrength] = useState<number>(1);
 
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -524,9 +541,21 @@ export default function App() {
   const [generatedPlan, setGeneratedPlan] = useState<AutoEditPlan | null>(null);
   const [directorError, setDirectorError] = useState<string | null>(null);
 
-  // NeonClipping-Inspired Viral 9:16 Clipper States
-  const [viralCandidates, setViralCandidates] = useState<ViralClipCandidate[]>([]);
+  // NeonClipping-Inspired Viral 9:16 Clipper States (persisted per project so found scenes survive menu switches & reloads)
+  const [viralCandidates, setViralCandidates] = useState<ViralClipCandidate[]>(() => {
+    try {
+      const raw = localStorage.getItem(`clipcut_viral_v1_${project.id}`);
+      const parsed = raw ? (JSON.parse(raw) as ViralClipCandidate[]) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const viralCandidatesRef = useRef<ViralClipCandidate[]>(viralCandidates);
+  viralCandidatesRef.current = viralCandidates;
+  const viralHydratedProjectIdRef = useRef<string>(project.id);
   const [isScanningViral, setIsScanningViral] = useState(false);
+  const isScanningViralRef = useRef(false);
   const [viralScanProgress, setViralScanProgress] = useState(0);
   const [viralScanStage, setViralScanStage] = useState('');
   const [viralError, setViralError] = useState<string | null>(null);
@@ -534,6 +563,30 @@ export default function App() {
   const [viralRatingsCount, setViralRatingsCount] = useState<number>(
     () => getCalibratedWeights('balanced').ratingsCount
   );
+  const [chatBusy, setChatBusy] = useState(false);
+
+  useEffect(() => {
+    if (viralHydratedProjectIdRef.current !== project.id) {
+      viralHydratedProjectIdRef.current = project.id;
+      try {
+        const raw = localStorage.getItem(`clipcut_viral_v1_${project.id}`);
+        const parsed = raw ? (JSON.parse(raw) as ViralClipCandidate[]) : [];
+        setViralCandidates(Array.isArray(parsed) ? parsed : []);
+      } catch {
+        setViralCandidates([]);
+      }
+      return;
+    }
+    try {
+      if (viralCandidates.length === 0) {
+        localStorage.removeItem(`clipcut_viral_v1_${project.id}`);
+      } else {
+        localStorage.setItem(`clipcut_viral_v1_${project.id}`, JSON.stringify(viralCandidates));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [project.id, viralCandidates]);
 
   // Harfiyen Vertical Face / Active Speaker Camera Tracking States
   const [isScanningFaceTrack, setIsScanningFaceTrack] = useState(false);
@@ -633,6 +686,7 @@ export default function App() {
     height: 0,
   });
   const layerDragRef = useRef<{
+    target: 'clip' | 'caption';
     mode: 'move' | 'scale';
     clipId: string;
     box: LayerBox;
@@ -641,11 +695,14 @@ export default function App() {
     initX: number;
     initY: number;
     initScale: number;
+    initFontSize: number;
     /** Canvas pixels per screen pixel. */
     ratio: number;
     moved: boolean;
   } | null>(null);
   const [layerDragGuides, setLayerDragGuides] = useState<null | { v: boolean; h: boolean }>(null);
+  const [captionSelectedOnStage, setCaptionSelectedOnStage] = useState(false);
+  const [hoveredStageBoxId, setHoveredStageBoxId] = useState<string | null>(null);
   const stageLayerOverlayRef = useRef<HTMLDivElement>(null);
   const mediaElementsRef = useRef<Map<string, HTMLVideoElement | HTMLImageElement>>(new Map());
   const audioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
@@ -1179,6 +1236,7 @@ export default function App() {
       setSelectedClipId(null);
       setSceneAnalyses([]);
       setGeneratedPlan(null);
+      setViralCandidates([]);
       setTranscribeError(null);
       setCropOverlayOpen(false);
       setSplitCompare(false);
@@ -1941,7 +1999,10 @@ export default function App() {
           duration: asset.duration,
           sourceOffset: 0,
           sourceDuration: asset.duration,
-          color: { ...DEFAULT_COLOR_GRADE },
+          color:
+            clipKind !== 'audio' && stagePreviewFilterId !== 'natural'
+              ? buildColorGradeFromPreset(stagePreviewFilterId, stagePreviewFilterStrength)
+              : { ...DEFAULT_COLOR_GRADE },
           speed: 1,
           speedRamp: 'constant',
           transform: { ...DEFAULT_TRANSFORM },
@@ -2728,16 +2789,16 @@ export default function App() {
     );
   }, [assetsMap, commitProject, lang, showToast]);
 
-  // ClipCut True Jump Cut Silences (removes gaps > ~0.6s from clips & captions together)
-  const handleJumpCutSilences = useCallback(async () => {
+  // ClipCut True Jump Cut Silences (removes gaps > ~0.6s from video, speech audio & captions together)
+  const handleJumpCutSilences = useCallback(async (): Promise<string> => {
     const current = projectRef.current;
     if (current.captions.filter((w) => !w.cut).length < 2) {
-      showToast(
+      const msg =
         lang === 'tr'
           ? 'Sessizlikleri kesmek için önce deşifre oluşturun veya altyazı ekleyin; kesimler konuşulan kelimelerin zamanına göre yapılır.'
-          : 'Generate captions first: silences are cut at the gaps between spoken words.'
-      );
-      return;
+          : 'Generate captions first: silences are cut at the gaps between spoken words.';
+      showToast(msg);
+      return msg;
     }
     // Where the voice really starts and stops, from the audio of the clips
     // being cut; without it the cut follows the word timings and padding only.
@@ -2745,27 +2806,28 @@ export default function App() {
     const energy = await jumpCutEnergyEnvelope(current, assetsMap);
     const result = applyJumpCut(current, { energy });
     if (!result || result.slicedClipCount === 0) {
-      showToast(
+      const msg =
         lang === 'tr'
-          ? 'Kesilecek video klip bulunamadı (kilitli kanallar atlanır).'
-          : 'No video clip to cut (locked tracks are skipped).'
-      );
-      return;
+          ? 'Kesilecek video veya ses klibi bulunamadı (kilitli kanallar atlanır).'
+          : 'No video or speech audio clip to cut (locked tracks are skipped).';
+      showToast(msg);
+      return msg;
     }
     if (result.removedSeconds < 0.25) {
-      showToast(
+      const msg =
         lang === 'tr'
           ? 'Atılacak belirgin sessizlik (0,6 sn üzeri) bulunmadı.'
-          : 'No significant silence gaps (>0.6s) detected.'
-      );
-      return;
+          : 'No significant silence gaps (>0.6s) detected.';
+      showToast(msg);
+      return msg;
     }
     commitProject((prev) => (prev === current ? result.project : (applyJumpCut(prev, { energy })?.project ?? prev)));
-    showToast(
+    const okMsg =
       lang === 'tr'
         ? `Sessizlikler kesildi: ${result.removedSeconds.toFixed(1)} sn çıkarıldı, ${result.keptRanges.length} konuşma parçası timeline'da arka arkaya dizildi.`
-        : `Silences cut: removed ${result.removedSeconds.toFixed(1)}s, ${result.keptRanges.length} speech pieces closed up on the timeline.`
-    );
+        : `Silences cut: removed ${result.removedSeconds.toFixed(1)}s, ${result.keptRanges.length} speech pieces closed up on the timeline.`;
+    showToast(okMsg);
+    return okMsg;
   }, [assetsMap, commitProject, lang, showToast]);
 
   // Harfiyen Transcript Find & Replace
@@ -2993,10 +3055,22 @@ export default function App() {
       durationSec: number,
       fadeCurve: FadeCurve
     ) => {
+      const currentV1 = projectRef.current.clips.filter((c) => c.trackId === 'V1');
+      const v1VideoClips = currentV1.filter((c) => c.type === 'video');
+      const targetClips = v1VideoClips.length > 0 ? v1VideoClips : currentV1;
+      if (targetClips.length === 0) {
+        showToast(
+          lang === 'tr'
+            ? 'V1 kanalında geçiş uygulanacak video klibi bulunamadı.'
+            : 'No video clips found on track V1.'
+        );
+        return;
+      }
+      const targetIds = new Set(targetClips.map((c) => c.id));
       commitProject((prev) => ({
         ...prev,
         clips: prev.clips.map((c) =>
-          c.trackId === 'V1'
+          targetIds.has(c.id)
             ? {
                 ...c,
                 transitionIn,
@@ -3009,11 +3083,95 @@ export default function App() {
       }));
       showToast(
         lang === 'tr'
-          ? 'Geçiş tüm V1 kliplerine uygulandı.'
-          : 'Transition applied to all V1 clips.'
+          ? `Geçiş V1 kanalındaki ${targetIds.size} video klibe uygulandı.`
+          : `Transition applied to ${targetIds.size} video clip(s) on track V1.`
       );
     },
     [commitProject, lang, showToast]
+  );
+
+  const handleApplyCrossDissolveAllV1 = useCallback(() => {
+    handleApplyTransitionToAllV1('cross_dissolve', 'cross_dissolve', 0.45, 'ease_in_out');
+  }, [handleApplyTransitionToAllV1]);
+
+  const handleApplyVisualFilterPreset = useCallback(
+    (presetId: VisualFilterPresetId, strength = 1, applyAllV1 = false) => {
+      setStagePreviewFilterId(presetId);
+      setStagePreviewFilterStrength(presetId === 'natural' ? 1 : strength);
+      const nextGrade = buildColorGradeFromPreset(presetId, strength);
+      const presetMeta = VISUAL_FILTER_PRESETS.find((p) => p.id === presetId);
+      const presetLabel = presetMeta
+        ? lang === 'tr'
+          ? presetMeta.labelTr
+          : presetMeta.labelEn
+        : presetId;
+
+      if (applyAllV1) {
+        const v1Visuals = projectRef.current.clips.filter(
+          (c) => c.trackId === 'V1' && c.type !== 'audio'
+        );
+        if (v1Visuals.length === 0) {
+          showToast(
+            lang === 'tr'
+              ? `"${presetLabel}" önizleme filtresi hazır (eklenecek kliplere uygulanacak).`
+              : `"${presetLabel}" preview filter active (will apply to new clips).`
+          );
+          return;
+        }
+        const targetIds = new Set(v1Visuals.map((c) => c.id));
+        commitProject((prev) => ({
+          ...prev,
+          clips: prev.clips.map((c) =>
+            targetIds.has(c.id) ? { ...c, color: { ...nextGrade } } : c
+          ),
+        }));
+        showToast(
+          lang === 'tr'
+            ? `"${presetLabel}" filtresi V1 kanalındaki ${targetIds.size} klibe uygulandı.`
+            : `Applied "${presetLabel}" filter to ${targetIds.size} clip(s) on track V1.`
+        );
+        return;
+      }
+
+      const proj = projectRef.current;
+      const now = currentTimeRef.current;
+      const playheadVisual =
+        proj.clips.find(
+          (c) => c.type !== 'audio' && now >= c.startTime && now < c.startTime + c.duration
+        ) ?? null;
+      const targetClip =
+        (selectedClip && selectedClip.type !== 'audio' ? selectedClip : null) ??
+        playheadVisual ??
+        proj.clips.find((c) => c.type !== 'audio') ??
+        null;
+
+      if (!targetClip) {
+        showToast(
+          presetId === 'natural'
+            ? lang === 'tr'
+              ? 'Önizleme filtresi sıfırlandı (Doğal).'
+              : 'Preview filter reset to Natural.'
+            : lang === 'tr'
+              ? `Önizleme filtresi etkin: ${presetLabel}`
+              : `Preview filter active: ${presetLabel}`
+        );
+        return;
+      }
+
+      if (targetClip.id !== selectedClipId) setSelectedClipId(targetClip.id);
+      handleUpdateClip(targetClip.id, { color: { ...nextGrade } }, true);
+      setForceRenderTick((v) => v + 1);
+      showToast(
+        presetId === 'natural'
+          ? lang === 'tr'
+            ? 'Görsel filtre sıfırlandı (Doğal).'
+            : 'Visual filter reset to Natural.'
+          : lang === 'tr'
+            ? `Filtre uygulandı: ${presetLabel}`
+            : `Filter applied: ${presetLabel}`
+      );
+    },
+    [commitProject, handleUpdateClip, lang, selectedClip, selectedClipId, showToast]
   );
 
   // Web Audio Bleep Synthesizer (supports 1kHz Sine, 440Hz Soft, and Mute)
@@ -3205,8 +3363,8 @@ export default function App() {
     [assetsMap, customLutsMap, showSafeMargins]
   );
 
-  // Text and solid layers: click on the player to select, drag to move, pull
-  // the corner to resize. Centre guides show only while dragging.
+  // Text, solid, and caption layers: click on the player to select, drag to move,
+  // pull the corner to resize. Centre guides show only while dragging.
   const handleStageLayerPointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>, scaleClipId?: string) => {
       const canvas = canvasRef.current;
@@ -3217,16 +3375,44 @@ export default function App() {
       const x = (e.clientX - view.left) * ratio;
       const y = (e.clientY - view.top) * ratio;
       const box = scaleClipId ? boxes.find((b) => b.clipId === scaleClipId) : hitTestLayerBoxes(boxes, x, y);
-      if (!box) return;
+      if (!box) {
+        setCaptionSelectedOnStage(false);
+        return;
+      }
+      if (box.kind === 'caption' || box.clipId === CAPTION_LAYER_ID) {
+        const cs = projectRef.current.captionStyle;
+        e.stopPropagation();
+        e.preventDefault();
+        stageLayerOverlayRef.current?.setPointerCapture?.(e.pointerId);
+        setCaptionSelectedOnStage(true);
+        setInspectorTab('text');
+        layerDragRef.current = {
+          target: 'caption',
+          mode: scaleClipId ? 'scale' : 'move',
+          clipId: CAPTION_LAYER_ID,
+          box,
+          startX: e.clientX,
+          startY: e.clientY,
+          initX: cs.positionX ?? 50,
+          initY: cs.positionY ?? 80,
+          initScale: 1,
+          initFontSize: cs.fontSize ?? 54,
+          ratio,
+          moved: false,
+        };
+        return;
+      }
       const clip = projectRef.current.clips.find((c) => c.id === box.clipId);
       if (!clip) return;
       e.stopPropagation();
       e.preventDefault();
       stageLayerOverlayRef.current?.setPointerCapture?.(e.pointerId);
+      setCaptionSelectedOnStage(false);
       setSelectedClipId(clip.id);
       // Its text, colours and animations are under Edit.
       setInspectorTab('edit');
       layerDragRef.current = {
+        target: 'clip',
         mode: scaleClipId ? 'scale' : 'move',
         clipId: clip.id,
         box,
@@ -3235,6 +3421,7 @@ export default function App() {
         initX: clip.transform.x,
         initY: clip.transform.y,
         initScale: clip.transform.scale || 1,
+        initFontSize: 54,
         ratio,
         moved: false,
       };
@@ -3250,6 +3437,55 @@ export default function App() {
       const rawDy = (e.clientY - drag.startY) * drag.ratio;
       if (!drag.moved && Math.hypot(rawDx, rawDy) < 2 * drag.ratio) return;
       const { width, height } = layerBoxesRef.current;
+      // One undo step for the whole drag: history is recorded on the first move only.
+      const first = !drag.moved;
+      drag.moved = true;
+
+      if (drag.target === 'caption') {
+        if (drag.mode === 'move') {
+          const snapped = snapLayerMove(drag.box, rawDx, rawDy, width, height);
+          const nextPos = captionPositionFromCanvas(
+            drag.box.cx + snapped.dx,
+            drag.box.cy + snapped.dy,
+            width,
+            height
+          );
+          setLayerDragGuides({ v: snapped.guideV, h: snapped.guideH });
+          commitProject(
+            (prev) => ({
+              ...prev,
+              captionStyle: {
+                ...prev.captionStyle,
+                positionX: nextPos.positionX,
+                positionY: nextPos.positionY,
+              },
+            }),
+            first
+          );
+        } else {
+          const startDist = Math.hypot(drag.box.w / 2, drag.box.h / 2);
+          const nowDist = Math.hypot(
+            Math.max(12, drag.box.w / 2 + rawDx),
+            Math.max(12, drag.box.h / 2 + rawDy)
+          );
+          const nextFontSize = Math.round(
+            Math.max(24, Math.min(110, drag.initFontSize * (nowDist / Math.max(1, startDist))))
+          );
+          setLayerDragGuides({ v: false, h: false });
+          commitProject(
+            (prev) => ({
+              ...prev,
+              captionStyle: {
+                ...prev.captionStyle,
+                fontSize: nextFontSize,
+              },
+            }),
+            first
+          );
+        }
+        return;
+      }
+
       let patch: Partial<TimelineClip['transform']>;
       if (drag.mode === 'move') {
         const snapped = snapLayerMove(drag.box, rawDx, rawDy, width, height);
@@ -3262,9 +3498,6 @@ export default function App() {
         patch = { scale: Number(next.toFixed(3)) };
         setLayerDragGuides({ v: false, h: false });
       }
-      // One undo step for the whole drag: history is recorded on the first move only.
-      const first = !drag.moved;
-      drag.moved = true;
       commitProject(
         (prev) => ({
           ...prev,
@@ -4150,6 +4383,107 @@ export default function App() {
     }
   }, [assetsMap, commitProject, lang, selectedClip, showToast]);
 
+  // 1-Click Chapter Marker Generation from Scene Detection Analyses (auto-detects visual scenes if needed)
+  const handleGenerateChaptersFromScenes = useCallback(async () => {
+    const proj = projectRef.current;
+    if (proj.clips.length === 0) {
+      showToast(
+        lang === 'tr'
+          ? 'Bölüm işaretçisi oluşturmak için zaman çizelgesine bir video ekleyin.'
+          : 'Add a video clip to the timeline to generate chapter markers.'
+      );
+      return;
+    }
+
+    let detectedCuts = (proj.directorSceneCuts ?? []).filter(
+      (c) => c.source === 'scene_detect' || c.source === 'edit_plan'
+    );
+
+    if (sceneAnalyses.length === 0 && detectedCuts.length === 0) {
+      const v1Videos = proj.clips
+        .filter((c) => c.trackId === 'V1' && c.type === 'video')
+        .sort((a, b) => a.startTime - b.startTime);
+      const scanTarget =
+        v1Videos[0] ?? proj.clips.find((c) => assetsMap.get(c.assetId)?.type === 'video');
+      const asset = scanTarget ? assetsMap.get(scanTarget.assetId) : undefined;
+      if (scanTarget && asset?.url) {
+        setIsScanningScenes(true);
+        setSceneScanProgress(5);
+        try {
+          const cuts = await detectVisualSceneCuts({
+            videoUrl: asset.url,
+            clipStartTime: scanTarget.startTime,
+            sourceOffset: scanTarget.sourceOffset,
+            clipDuration: scanTarget.duration,
+            clipSpeed: scanTarget.speed,
+            lang,
+            onProgress: (p) => setSceneScanProgress(p),
+          });
+          detectedCuts = cuts;
+          if (cuts.length > 0) {
+            setDirectorOverlayEnabled(true);
+          }
+        } catch {
+          // Fall back gracefully to clip/transcript chaptering if video frame decode fails
+        } finally {
+          setIsScanningScenes(false);
+          setSceneScanProgress(0);
+        }
+      }
+    }
+
+    const latestProj = projectRef.current;
+    const baseWithCuts: ProjectState =
+      detectedCuts.length > 0
+        ? { ...latestProj, directorSceneCuts: detectedCuts }
+        : latestProj;
+    const computed = applyGenerateChapters(baseWithCuts, sceneAnalyses, {
+      maxChapters: 8,
+      lang,
+      sceneCuts: detectedCuts.length > 0 ? detectedCuts : baseWithCuts.directorSceneCuts,
+      preferScenes: true,
+    });
+
+    commitProject((prev) => {
+      const withCuts: ProjectState =
+        detectedCuts.length > 0
+          ? { ...prev, directorSceneCuts: detectedCuts }
+          : prev;
+      return applyGenerateChapters(withCuts, sceneAnalyses, {
+        maxChapters: 8,
+        lang,
+        sceneCuts: detectedCuts.length > 0 ? detectedCuts : withCuts.directorSceneCuts,
+        preferScenes: true,
+      }).project;
+    });
+
+    if (computed.chapterCount > 0) {
+      const sourceText =
+        computed.source === 'scene_detection'
+          ? lang === 'tr'
+            ? 'sahne tespiti analizlerinden'
+            : 'from scene detection analyses'
+          : computed.source === 'transcript'
+            ? lang === 'tr'
+              ? 'transkriptten'
+              : 'from transcript'
+            : lang === 'tr'
+              ? 'klip sınırlarından'
+              : 'from clip boundaries';
+      showToast(
+        lang === 'tr'
+          ? `${computed.chapterCount} bölüm (chapter) işaretçisi ${sourceText} oluşturuldu.`
+          : `Generated ${computed.chapterCount} chapter marker(s) ${sourceText}.`
+      );
+    } else {
+      showToast(
+        lang === 'tr'
+          ? 'Bölüm işaretçisi oluşturmak için en az 3 saniyelik içerik gerekiyor.'
+          : 'Need at least 3 seconds of timeline content to generate chapters.'
+      );
+    }
+  }, [assetsMap, commitProject, lang, sceneAnalyses, showToast]);
+
   // Execute real multi-clip Highlight / Match Summary / Auto-Edit Cut Assembly directly onto the timeline
   const handleExecuteMagicAutoCut = useCallback(
     async (act: MagicAction): Promise<string | null> => {
@@ -4361,7 +4695,7 @@ export default function App() {
       displayMode?: CaptionDisplayMode;
     }) => Promise<string | null>;
     diarize?: (speakerCount: number) => Promise<string | null>;
-    scanViral?: () => Promise<void>;
+    scanViral?: (signal?: AbortSignal) => Promise<ViralClipCandidate[]>;
     runFaceTracking?: (mode?: Exclude<CameraTrackMode, 'off'>) => Promise<void>;
     openExport?: () => void;
     dubProject?: (opts: {
@@ -4444,7 +4778,7 @@ export default function App() {
   );
 
   const applyMagicActions = useCallback(
-    async (actions: MagicAction[]): Promise<string | null> => {
+    async (actions: MagicAction[], signal?: AbortSignal): Promise<string | null> => {
       if (actions.length === 0) return null;
 
       // Async / Side-effect actions handled outside synchronous state commit
@@ -4452,6 +4786,7 @@ export default function App() {
         'cut_to_beat',
         'auto_balance_audio',
         'jump_cut_silences',
+        'remove_silences',
         'assemble_match_highlights',
         'assemble_auto_edit',
         'transcribe_media',
@@ -5007,14 +5342,6 @@ export default function App() {
                 }
               }
               next.clips = compacted;
-            } else if (act.type === 'remove_silences') {
-              let cursor = 0;
-              next.captions = next.captions.map((w) => {
-                const dur = Math.max(0.25, w.endTime - w.startTime);
-                const updated = { ...w, startTime: cursor, endTime: cursor + dur };
-                cursor += dur + 0.06;
-                return updated;
-              });
             } else if (act.type === 'seek' && typeof act.timeSec === 'number') {
               handleSeek(act.timeSec);
             } else if (act.type === 'cut_range') {
@@ -5127,12 +5454,25 @@ export default function App() {
                 );
               }
             } else if (act.type === 'apply_transition_all') {
+              const targetTrack = act.trackId || 'V1';
+              const hasVideoOnTrack = next.clips.some(
+                (c) => c.trackId === targetTrack && c.type === 'video'
+              );
               const res = applyTransitionAll(next, {
-                transition: act.transition ?? act.transitionIn,
-                durationSec: act.durationSec ?? act.transitionDurationSec,
-                trackId: act.trackId,
+                transition: act.transition ?? act.transitionIn ?? 'cross_dissolve',
+                durationSec: act.durationSec ?? act.transitionDurationSec ?? 0.45,
+                trackId: targetTrack,
+                videoOnly: hasVideoOnTrack,
+                includeOuterEdges: true,
               });
               next = res.project;
+              if (res.updatedCount > 0) {
+                syncSummaries.add(
+                  lang === 'tr'
+                    ? `${targetTrack} kanalındaki ${res.updatedCount} video klibe geçiş uygulandı`
+                    : `Applied transition to ${res.updatedCount} video clip(s) on ${targetTrack}`
+                );
+              }
             } else if (act.type === 'split_by_interval') {
               const res = applySplitByInterval(next, sceneAnalyses, {
                 intervalSec: act.intervalSec ?? act.durationSec,
@@ -5158,6 +5498,8 @@ export default function App() {
               const res = applyGenerateChapters(next, sceneAnalyses, {
                 maxChapters: act.maxChapters,
                 lang,
+                sceneCuts: next.directorSceneCuts,
+                preferScenes: true,
               });
               next = res.project;
               if (res.chapterCount > 0) {
@@ -5194,7 +5536,10 @@ export default function App() {
       for (const act of asyncActions) {
         if (act.type === 'cut_to_beat') void handleCutToBeat();
         else if (act.type === 'auto_balance_audio') void handleAutoBalanceAudio();
-        else if (act.type === 'jump_cut_silences') handleJumpCutSilences();
+        else if (act.type === 'jump_cut_silences' || act.type === 'remove_silences') {
+          const resMsg = await handleJumpCutSilences();
+          if (resMsg) asyncSummaries.push(resMsg);
+        }
         else if (act.type === 'transcribe_media') {
           const resMsg = await studioToolRefs.current.transcribe?.({
             language: act.transcriptionLang,
@@ -5224,12 +5569,33 @@ export default function App() {
             resMsg || (lang === 'tr' ? 'Konuşmacı ayrımı yapılamadı.' : 'Speaker diarization did not run.')
           );
         } else if (act.type === 'scan_viral_clips') {
-          setLeftRailTab('viral');
-          setLeftDrawerOpen(true);
-          await studioToolRefs.current.scanViral?.();
-          asyncSummaries.push(
-            lang === 'tr' ? 'Viral klip taraması tamamlandı.' : 'Viral clip scan completed.'
-          );
+          if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
+          const found = (await studioToolRefs.current.scanViral?.(signal)) ?? viralCandidatesRef.current;
+          if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
+          if (found.length > 0) {
+            const fmtTime = (sec: number) => {
+              const s = Math.max(0, Math.round(sec));
+              return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+            };
+            const list = found
+              .slice(0, 6)
+              .map(
+                (c, i) =>
+                  `${i + 1}) "${c.title}" (${fmtTime(c.startTime)}–${fmtTime(c.endTime)}, ${Math.round(c.durationSec)}s, ${lang === 'tr' ? 'skor' : 'score'} ${c.viralScore})`
+              )
+              .join('\n');
+            asyncSummaries.push(
+              lang === 'tr'
+                ? `${found.length} viral sahne bulundu:\n${list}\n\nBulunan sahneler Viral AI sekmesinde de saklandı.`
+                : `Found ${found.length} viral scene(s):\n${list}\n\nSaved in the Viral AI tab as well.`
+            );
+          } else {
+            asyncSummaries.push(
+              lang === 'tr'
+                ? 'Viral klip taraması tamamlandı ancak uygun viral sahne bulunamadı.'
+                : 'Viral clip scan completed, but no suitable viral scenes were found.'
+            );
+          }
         } else if (act.type === 'run_face_tracking') {
           const mode: Exclude<CameraTrackMode, 'off'> =
             act.trackingMode && act.trackingMode !== 'off' ? act.trackingMode : 'active_speaker';
@@ -7527,7 +7893,15 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       maxClips: number;
       defaultLayout: VerticalLayoutPreset;
       useAiScoring: boolean;
-    }) => {
+      signal?: AbortSignal;
+    }): Promise<ViralClipCandidate[]> => {
+      if (isScanningViralRef.current) {
+        return viralCandidatesRef.current;
+      }
+      if (opts.signal?.aborted) {
+        throw new DOMException('aborted', 'AbortError');
+      }
+      isScanningViralRef.current = true;
       setIsScanningViral(true);
       setViralError(null);
       setViralScanProgress(6);
@@ -7575,6 +7949,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             const resp = await fetch('/api/viral-transcript', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              signal: opts.signal,
               body: JSON.stringify({
                 stage,
                 provider: settings.aiProvider,
@@ -7693,6 +8068,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 })
               )
               .sort((a, b) => b.viralScore - a.viralScore);
+            if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
             setViralCandidates(clips);
             setViralScanProgress(100);
             setViralScanStage(
@@ -7712,10 +8088,11 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 ? `${clips.length} viral an bulundu (${scoredBy}).`
                 : `${clips.length} viral moments found (${scoredBy}).`
             );
-            return;
+            return clips;
           }
         }
 
+        if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
         const candidates = await detectAudioViralCandidates({
           asset: primaryAsset,
           assetIndex: primaryAssetIdx,
@@ -7732,6 +8109,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           },
         });
 
+        if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
         setViralCandidates(candidates);
 
         if (!opts.useAiScoring || candidates.length === 0) {
@@ -7746,7 +8124,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               ? `${candidates.length} viral klip adayı akustik sinyalle bulundu.`
               : `Detected ${candidates.length} viral clip candidates acoustically.`
           );
-          return;
+          return candidates;
         }
 
         // Phase 2: AI Viral Judge & Opening Hook Generator
@@ -7803,10 +8181,12 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
         // Server proxy (/api/viral-score) for Gemini / OpenAI / Claude / Tunnel Ollama
         if (scoredClips.length === 0) {
+          if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
           try {
             const resp = await fetch('/api/viral-score', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              signal: opts.signal,
               body: JSON.stringify({
                 provider: settings.aiProvider,
                 ollamaModel: settings.ollamaModel,
@@ -7888,6 +8268,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               };
             })
             .sort((a, b) => b.viralScore - a.viralScore);
+          if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
           setViralCandidates(merged);
           setViralScanProgress(100);
           setViralScanStage(
@@ -7900,6 +8281,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               ? `${merged.length} viral klip (${scoredProviderLabel}) hazır.`
               : `${merged.length} viral clips scored via ${scoredProviderLabel}.`
           );
+          return merged;
         } else {
           // Keep genuine acoustic candidates clearly labeled; surface real AI error honestly
           setViralScanProgress(100);
@@ -7913,11 +8295,18 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               ? `AI Viral Jüri yanıt vermedi (${aiScoreError || 'bağlantı hatası'}). Aşağıdaki sonuçlar yalnızca gerçek Akustik Sinyal Analizi skorlarını gösterir.`
               : `AI Viral Judge failed (${aiScoreError || 'connection error'}). Showing genuine Acoustic Signal Analysis scores below.`
           );
+          return candidates;
         }
       } catch (err: unknown) {
+        if ((err as { name?: string })?.name === 'AbortError' || opts.signal?.aborted) {
+          setViralScanStage(lang === 'tr' ? 'Tarama durduruldu.' : 'Scan cancelled.');
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setViralError(msg);
+        return viralCandidatesRef.current;
       } finally {
+        isScanningViralRef.current = false;
         setIsScanningViral(false);
       }
     },
@@ -8411,7 +8800,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     transcribe: (opts) => handleRunLocalModelTranscribe(undefined, opts),
     translate: (opts) => handleTranslateCaptions(opts),
     diarize: handleDiarizeSpeakers,
-    scanViral: () =>
+    scanViral: (signal?: AbortSignal) =>
       handleScanViralClips({
         mixMode: 'balanced',
         minDurationSec: 15,
@@ -8419,6 +8808,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         maxClips: 6,
         defaultLayout: 'auto_speaker',
         useAiScoring: true,
+        signal,
       }),
     runFaceTracking: (mode) => handleRunFaceTracking(mode ?? 'active_speaker', false),
     openExport: () => setExportOpen(true),
@@ -8689,7 +9079,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
   // Instant local (rule-based) edit engine used by the chat in "local" mode or as hybrid fallback
   const runLocalChatEdit = useCallback(
-    async (text: string): Promise<{ summary: string; actions: MagicAction[] }> => {
+    async (text: string, signal?: AbortSignal): Promise<{ summary: string; actions: MagicAction[] }> => {
       const res = parseLocalMagicPrompt(text.trim(), lang, currentTimeRef.current);
       const proj = projectRef.current;
       const hasVisual =
@@ -8814,7 +9204,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       }
 
       const visualReq = new Set(['assemble_auto_edit', 'assemble_match_highlights']);
-      const avReq = new Set(['transcribe_media', 'scan_viral_clips', 'cut_to_beat', 'auto_balance_audio', 'jump_cut_silences']);
+      const avReq = new Set(['transcribe_media', 'scan_viral_clips', 'cut_to_beat', 'auto_balance_audio', 'jump_cut_silences', 'remove_silences']);
       const clipReq = new Set([
         'split_clip', 'delete_clip', 'trim_clip', 'move_clip', 'set_speed',
         'set_color_grade', 'set_lut', 'add_transition', 'set_video_effect',
@@ -8852,7 +9242,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         return { summary: msg, actions: [] };
       }
 
-      const asyncSummary = executable.length > 0 ? await applyMagicActions(executable) : null;
+      const asyncSummary = executable.length > 0 ? await applyMagicActions(executable, signal) : null;
       return { summary: asyncSummary || res.summary, actions: executable };
     },
     [applyMagicActions, assets, commitProject, handleSeek, lang]
@@ -9570,6 +9960,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       project: projectRef.current,
       assets,
       scenes: sceneAnalyses,
+      viralCandidates: viralCandidatesRef.current,
       selectedClipId,
       playhead: currentTimeRef.current,
     }),
@@ -9652,6 +10043,26 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         category: 'editing',
         keywords: ['audio', 'ses', 'lufs', 'dengele', 'normalize'],
         onSelect: () => void handleAutoBalanceAudio(),
+      },
+      {
+        id: 'generate_chapters_from_scenes',
+        title: tr ? 'Sahne Analizinden Bölüm İşaretçileri Oluştur' : 'Generate Chapter Markers from Scenes',
+        subtitle: tr
+          ? 'Sahne tespit analizlerine göre zaman çizelgesine bölüm işaretçileri ekle'
+          : 'Create timeline chapter markers from scene detection analyses',
+        category: 'editing',
+        keywords: ['chapter', 'bölüm', 'marker', 'işaretçi', 'scene', 'sahne'],
+        onSelect: () => void handleGenerateChaptersFromScenes(),
+      },
+      {
+        id: 'cross_dissolve_all_v1',
+        title: tr ? 'Tüm V1 Video Kliplerine Çapraz Erime Uygula' : 'Apply Cross Dissolve to All V1 Video Clips',
+        subtitle: tr
+          ? 'V1 kanalındaki tüm video kliplere yumuşak çapraz erime geçişi ekle'
+          : 'Add a smooth cross dissolve transition to every video clip on track V1',
+        category: 'editing',
+        keywords: ['cross', 'dissolve', 'çapraz', 'erime', 'transition', 'geçiş', 'v1'],
+        onSelect: () => handleApplyCrossDissolveAllV1(),
       },
       {
         id: 'undo',
@@ -9781,9 +10192,11 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
   }, [
     applyWorkspacePreset,
     commitProject,
+    handleApplyCrossDissolveAllV1,
     handleAutoBalanceAudio,
     handleCloseGaps,
     handleCutToBeat,
+    handleGenerateChaptersFromScenes,
     handleJumpCutSilences,
     handleRedo,
     handleRunLocalModelTranscribe,
@@ -10302,6 +10715,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onOpenTrailerStudio={() => setTrailerOpen(true)}
           onOpenMagicAi={() => setMagicOpen(true)}
           onRunMagicAiPrompt={(prompt) => sendToChat(prompt)}
+          chatBusy={chatBusy}
           chatNode={
             <ChatEditPanel
               key={project.id}
@@ -10319,6 +10733,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               onOpenMcpBridge={() => setMagicOpen(true)}
               onUndo={handleUndo}
               onRestoreCheckpoint={handleRestoreAiCheckpoint}
+              onBusyChange={setChatBusy}
               onOpenAiSettings={() => {
                 setSettingsInitialTab('local_ai');
                 setSettingsOpen(true);
@@ -10403,6 +10818,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             if (targetClip.id !== selectedClipId) setSelectedClipId(targetClip.id);
             handleUpdateClip(targetClip.id, { color: { ...targetClip.color, lut } }, true);
           }}
+          onApplyVisualFilterPreset={handleApplyVisualFilterPreset}
           onApplyTransition={(transition, target, durationSec) => {
             const targetClip =
               selectedClip && selectedClip.type !== 'audio'
@@ -10436,7 +10852,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             );
           }}
           onApplyTransitionToAllV1={(transition, durationSec) => {
-            handleApplyTransitionToAllV1(transition, 'none', durationSec, 'ease_in_out');
+            handleApplyTransitionToAllV1(transition, transition, durationSec, 'ease_in_out');
           }}
           onUpdateTransitionDuration={(durationSec) => {
             if (!selectedClip || selectedClip.type === 'audio') return;
@@ -10568,7 +10984,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               <button
                 type="button"
                 onClick={() => setStageRatioMenuOpen((v) => !v)}
-                className={`flex flex-col items-center justify-center w-11 h-11 rounded-xl border bg-cc-surface shadow-xs transition-colors ${
+                className={`cc-hover-lift flex flex-col items-center justify-center w-11 h-11 rounded-xl border bg-cc-surface shadow-xs ${
                   stageRatioMenuOpen
                     ? 'border-cc-accent text-cc-accent-ink'
                     : 'border-cc-border hover:border-cc-strong text-cc-secondary hover:text-cc-text'
@@ -10596,35 +11012,133 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             </div>
 
             {/* Floating Top-Center Contextual Action Bar — CapCut Web "Yapay zekâ ile düzenleyin" */}
-            <StageActionBar
-              assets={assets}
-              cropOverlayOpen={cropOverlayOpen}
-              directorOverlayEnabled={directorOverlayEnabled}
-              directorPanelOpen={directorPanelOpen}
-              handleCaptureFrameToLibrary={handleCaptureFrameToLibrary}
-              lang={lang}
-              setCropOverlayOpen={setCropOverlayOpen}
-              setDirectorPanelOpen={setDirectorPanelOpen}
-              setMagicOpen={setMagicOpen}
-              setSplitCompare={setSplitCompare}
-              splitCompare={splitCompare}
-            />
+            {(() => {
+              const stageVisualClip =
+                (selectedClip && selectedClip.type !== 'audio' ? selectedClip : null) ??
+                project.clips.find(
+                  (c) =>
+                    c.type !== 'audio' &&
+                    currentTime >= c.startTime &&
+                    currentTime < c.startTime + c.duration
+                ) ??
+                project.clips.find((c) => c.type !== 'audio') ??
+                null;
+              const stageThumbUrl =
+                (stageVisualClip
+                  ? assetsMap.get(stageVisualClip.assetId)?.thumbnailUrl
+                  : undefined) ||
+                assets.find((a) => a.thumbnailUrl && (a.type === 'video' || a.type === 'image'))
+                  ?.thumbnailUrl;
+              const effectiveStageColor =
+                stageVisualClip?.color ??
+                buildColorGradeFromPreset(stagePreviewFilterId, stagePreviewFilterStrength);
+              return (
+                <StageActionBar
+                  assets={assets}
+                  activeClipColor={effectiveStageColor}
+                  activeClipThumbUrl={stageThumbUrl}
+                  hasVisualClip={Boolean(stageVisualClip)}
+                  onApplyVisualFilterPreset={handleApplyVisualFilterPreset}
+                  cropOverlayOpen={cropOverlayOpen}
+                  directorOverlayEnabled={directorOverlayEnabled}
+                  directorPanelOpen={directorPanelOpen}
+                  handleCaptureFrameToLibrary={handleCaptureFrameToLibrary}
+                  lang={lang}
+                  setCropOverlayOpen={setCropOverlayOpen}
+                  setDirectorPanelOpen={setDirectorPanelOpen}
+                  setMagicOpen={setMagicOpen}
+                  setSplitCompare={setSplitCompare}
+                  splitCompare={splitCompare}
+                />
+              );
+            })()}
 
+            {(() => {
+              const stageVisualForBadge =
+                (selectedClip && selectedClip.type !== 'audio' ? selectedClip : null) ??
+                project.clips.find(
+                  (c) =>
+                    c.type !== 'audio' &&
+                    currentTime >= c.startTime &&
+                    currentTime < c.startTime + c.duration
+                ) ??
+                project.clips.find((c) => c.type !== 'audio') ??
+                null;
+              const activeBadgePresetId = stageVisualForBadge
+                ? matchVisualFilterPreset(stageVisualForBadge.color)
+                : stagePreviewFilterId;
+              const activeStagePreset =
+                activeBadgePresetId && activeBadgePresetId !== 'natural'
+                  ? VISUAL_FILTER_PRESETS.find((p) => p.id === activeBadgePresetId) ?? null
+                  : null;
+              const previewCssFilter =
+                !stageVisualForBadge && activeStagePreset && activeStagePreset.cssFilter !== 'none'
+                  ? activeStagePreset.cssFilter
+                  : undefined;
+              return (
             <div
               ref={stageBoxRef}
-              style={stageAspectStyle}
-              className={`studio-video-stage bg-cc-stage rounded-sm overflow-visible flex items-center justify-center relative select-none shrink-0 transition-shadow ${
+              style={{
+                ...stageAspectStyle,
+                filter: previewCssFilter,
+              }}
+              className={`studio-video-stage bg-cc-stage rounded-sm overflow-visible flex items-center justify-center relative select-none shrink-0 ${
+                !cropOverlayOpen && layerDragGuides === null ? 'cc-stage-hover' : 'transition-shadow'
+              } ${
                 project.clips.length > 0 ? 'shadow-md' : 'border border-cc-border shadow-xs'
               }`}
             >
               <canvas ref={canvasRef} className="w-full h-full object-contain block rounded-sm" />
 
-              {/* Text and solid layers: pick, drag and resize on the player itself */}
+              {/* Subtle live preset tint wash on empty stage so instant filter selection is immediately visible */}
+              {!stageVisualForBadge && activeStagePreset && (
+                <div
+                  aria-hidden="true"
+                  style={{ background: activeStagePreset.swatch }}
+                  className="pointer-events-none absolute inset-0 rounded-sm opacity-[0.14] mix-blend-color z-20 transition-opacity duration-200"
+                />
+              )}
+
+              {/* Active Preset Filter Badge on Stage Preview with 1-click reset */}
+              {activeStagePreset && (
+                <div className="absolute top-2 right-2 z-30 flex items-center gap-1.5 px-2 py-1 rounded-md bg-black/75 backdrop-blur-sm border border-white/15 text-[10px] font-medium text-white shadow-md">
+                  <span
+                    aria-hidden="true"
+                    style={{ background: activeStagePreset.swatch }}
+                    className="w-2.5 h-2.5 rounded-full border border-white/75 shrink-0"
+                  />
+                  <span className="whitespace-nowrap">
+                    {lang === 'tr' ? activeStagePreset.labelTr : activeStagePreset.labelEn}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleApplyVisualFilterPreset('natural', 1, false);
+                    }}
+                    title={lang === 'tr' ? 'Filtreyi sıfırla' : 'Reset filter'}
+                    className="ml-0.5 p-0.5 rounded hover:bg-white/20 text-white/80 hover:text-white transition-colors"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Text, solid, and caption layers: pick, drag and resize on the player itself */}
               {!cropOverlayOpen && stageLayers.boxes.length > 0 && (() => {
                 const { boxes, width: cw, height: ch } = stageLayers;
                 const pct = (v: number, of: number) => `${(v / of) * 100}%`;
-                const selectedBox = boxes.find((b) => b.clipId === selectedClipId);
+                const selectedBox = captionSelectedOnStage
+                  ? boxes.find((b) => b.clipId === CAPTION_LAYER_ID)
+                  : boxes.find((b) => b.clipId === selectedClipId);
+                const hoveredCaptionBox =
+                  !isPlaying &&
+                  hoveredStageBoxId === CAPTION_LAYER_ID &&
+                  selectedBox?.clipId !== CAPTION_LAYER_ID
+                    ? boxes.find((b) => b.clipId === CAPTION_LAYER_ID)
+                    : undefined;
                 const dragging = layerDragGuides !== null;
+                const isCaptionSelected = selectedBox?.clipId === CAPTION_LAYER_ID;
                 return (
                   <div
                     ref={stageLayerOverlayRef}
@@ -10636,13 +11150,20 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                         handleStageLayerPointerMove(e);
                         return;
                       }
-                      // Show a move cursor over a layer that can be dragged.
+                      // Show a move cursor over a layer or caption that can be dragged.
                       const canvas = canvasRef.current;
                       if (!canvas) return;
                       const view = canvasContentRect(canvas.getBoundingClientRect(), cw, ch);
                       const r = cw / Math.max(1, view.width);
                       const over = hitTestLayerBoxes(boxes, (e.clientX - view.left) * r, (e.clientY - view.top) * r);
                       e.currentTarget.style.cursor = over ? 'move' : '';
+                      const nextHover = over ? over.clipId : null;
+                      if (nextHover !== hoveredStageBoxId) {
+                        setHoveredStageBoxId(nextHover);
+                      }
+                    }}
+                    onPointerLeave={() => {
+                      if (hoveredStageBoxId !== null) setHoveredStageBoxId(null);
                     }}
                     onPointerUp={handleStageLayerPointerUp}
                     onPointerCancel={handleStageLayerPointerUp}
@@ -10653,10 +11174,29 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                     {dragging && layerDragGuides.h && (
                       <div className="pointer-events-none absolute left-0 right-0 top-1/2 h-px -translate-y-1/2 bg-[#00CAE0]" />
                     )}
-                    {selectedBox && !isPlaying && (
+                    {hoveredCaptionBox && !dragging && (
                       <div
-                        className={`pointer-events-none absolute ${
-                          dragging ? 'border-[1.5px] border-[#00CAE0]' : 'border border-dashed border-white/70'
+                        className="pointer-events-none absolute rounded-sm border border-dashed border-white/60 transition-opacity"
+                        style={{
+                          left: pct(hoveredCaptionBox.cx - hoveredCaptionBox.w / 2, cw),
+                          top: pct(hoveredCaptionBox.cy - hoveredCaptionBox.h / 2, ch),
+                          width: pct(hoveredCaptionBox.w, cw),
+                          height: pct(hoveredCaptionBox.h, ch),
+                        }}
+                      >
+                        <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-white whitespace-nowrap">
+                          {lang === 'tr' ? 'Altyazı · sürükle' : 'Caption · drag'}
+                        </span>
+                      </div>
+                    )}
+                    {selectedBox && (!isPlaying || dragging) && (
+                      <div
+                        className={`pointer-events-none absolute rounded-sm ${
+                          dragging
+                            ? 'border-[1.5px] border-[#00CAE0]'
+                            : isCaptionSelected
+                              ? 'border border-dashed border-[#00CAE0]'
+                              : 'border border-dashed border-white/70'
                         }`}
                         style={{
                           left: pct(selectedBox.cx - selectedBox.w / 2, cw),
@@ -10666,9 +11206,26 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                           transform: selectedBox.rotation ? `rotate(${selectedBox.rotation}deg)` : undefined,
                         }}
                       >
+                        {isCaptionSelected && (
+                          <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-black/80 border border-[#00CAE0]/50 text-[10px] font-mono tabular-nums text-white whitespace-nowrap">
+                            {dragging
+                              ? `X ${Math.round(project.captionStyle.positionX ?? 50)}% · Y ${Math.round(project.captionStyle.positionY)}%`
+                              : lang === 'tr'
+                                ? 'Altyazı — sürükle'
+                                : 'Caption — drag'}
+                          </span>
+                        )}
                         <span
                           className="pointer-events-auto absolute -right-1.5 -bottom-1.5 w-3 h-3 rounded-full bg-white border-[1.5px] border-[#00CAE0] cursor-nwse-resize"
-                          title={lang === 'tr' ? 'Boyutlandırmak için sürükleyin' : 'Drag to resize'}
+                          title={
+                            isCaptionSelected
+                              ? lang === 'tr'
+                                ? 'Altyazı boyutunu değiştirmek için sürükleyin'
+                                : 'Drag to resize caption font'
+                              : lang === 'tr'
+                                ? 'Boyutlandırmak için sürükleyin'
+                                : 'Drag to resize'
+                          }
                           onPointerDown={(e) => handleStageLayerPointerDown(e, selectedBox.clipId)}
                         />
                       </div>
@@ -10700,21 +11257,21 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                       <button
                         type="button"
                         onClick={() => headerFileInputRef.current?.click()}
-                        className="px-4 py-2 text-xs font-semibold bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text rounded-lg transition-colors"
+                        className="cc-hover-lift px-4 py-2 text-xs font-semibold bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text rounded-lg"
                       >
                         {lang === 'tr' ? 'Dosya seç' : 'Choose file'}
                       </button>
                       <button
                         type="button"
                         onClick={() => srtStageInputRef.current?.click()}
-                        className="px-3 py-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-text rounded-lg transition-colors"
+                        className="cc-hover-lift px-3 py-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-text rounded-lg"
                       >
                         {lang === 'tr' ? 'SRT / VTT aç' : 'Open SRT / VTT'}
                       </button>
                       <button
                         type="button"
                         onClick={() => openInspectorTab('voiceover')}
-                        className="px-3 py-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-text rounded-lg transition-colors"
+                        className="cc-hover-lift px-3 py-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-text rounded-lg"
                       >
                         {lang === 'tr' ? 'Dublaj' : 'Dubbing'}
                       </button>
@@ -11167,6 +11724,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 );
               })()}
             </div>
+              );
+            })()}
 
             {/* Floating Director Overlay & Scoreboard OCR Control Panel */}
             {directorPanelOpen && (
@@ -11175,6 +11734,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 directorSceneCuts={directorSceneCuts}
                 handleBuildHighlightReelFromMarkers={handleBuildHighlightReelFromMarkers}
                 handleDetectDirectorScenes={handleDetectDirectorScenes}
+                handleGenerateChaptersFromScenes={handleGenerateChaptersFromScenes}
                 handleScanFullVideoScoreboardOcr={handleScanFullVideoScoreboardOcr}
                 handleSeek={handleSeek}
                 isScanningScenes={isScanningScenes}
@@ -11460,6 +12020,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             showToast(lang === 'tr' ? 'Renk ayarı yapıştırıldı.' : 'Color grade pasted.');
           }}
           onUpdateClip={(id, patch) => handleUpdateClip(id, patch, true)}
+          onApplyVisualFilterPreset={handleApplyVisualFilterPreset}
           onApplyTransitionToAllV1={handleApplyTransitionToAllV1}
           onToggleFreezeFrame={handleToggleFreezeFrame}
           onDetachAudio={handleDetachAudio}
@@ -11486,6 +12047,19 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       <TimelinePanel
         lang={lang}
         zoomCommand={timelineZoomCmd}
+        onApplyVisualFilterPresetToClip={(clipId, presetId) => {
+          setSelectedClipId(clipId);
+          handleUpdateClip(clipId, { color: buildColorGradeFromPreset(presetId, 1) }, true);
+          const presetMeta = VISUAL_FILTER_PRESETS.find((p) => p.id === presetId);
+          const label = presetMeta
+            ? lang === 'tr'
+              ? presetMeta.labelTr
+              : presetMeta.labelEn
+            : presetId;
+          showToast(
+            lang === 'tr' ? `Filtre uygulandı: ${label}` : `Filter applied: ${label}`
+          );
+        }}
         tracks={project.tracks}
         clips={project.clips}
         assets={assetsMap}
@@ -11516,6 +12090,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         onDuplicateSelectedClip={handleDuplicateSelectedClip}
         onToggleFreezeFrame={handleToggleFreezeFrame}
         onAddMarkerAtPlayhead={() => handleAddMarkerAtPlayhead()}
+        onGenerateChaptersFromScenes={() => void handleGenerateChaptersFromScenes()}
+        onApplyCrossDissolveAllV1={handleApplyCrossDissolveAllV1}
         onDeleteMarker={handleDeleteMarker}
         onSetInPoint={handleSetInPoint}
         onSetOutPoint={handleSetOutPoint}
@@ -11822,6 +12398,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           sceneAnalyses={sceneAnalyses}
           isAnalyzingVideo={isAnalyzingVideo}
           onAnalyzeVideo={(mode) => void handleAnalyzeVideo(mode)}
+          onGenerateChaptersFromScenes={handleGenerateChaptersFromScenes}
           generatedPlan={generatedPlan}
           isGeneratingPlan={isGeneratingPlan}
           directorError={directorError}

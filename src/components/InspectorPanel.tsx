@@ -90,7 +90,14 @@ import {
   sanitizeCaptionEffects,
   serializeCaptionStyle,
 } from '../engine/captionStyleV2';
+import { PresetFilterSelector } from './PresetFilterSelector';
+import {
+  VisualFilterPresetId,
+  buildColorGradeFromPreset,
+} from '../engine/effectsCatalog';
 import { saveBlobToDisk } from '../engine/storageBridge';
+import { resolveActiveSpeakerId } from '../engine/transcriptSpeakers';
+import { SpeakerAvatar, SpeakerEqualizer } from './SpeakerAvatar';
 import {
   groupCaptionWordsIntoPhrases,
   HARFIYEN_TRANSLATION_MODELS,
@@ -270,6 +277,11 @@ interface InspectorPanelProps {
   onCopyGrade: () => void;
   onPasteGrade: () => void;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
+  onApplyVisualFilterPreset?: (
+    presetId: VisualFilterPresetId,
+    strength?: number,
+    applyAllV1?: boolean
+  ) => void;
   onApplyTransitionToAllV1: (
     transitionIn: TransitionType,
     transitionOut: TransitionType,
@@ -627,6 +639,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onCopyGrade,
   onPasteGrade,
   onUpdateClip,
+  onApplyVisualFilterPreset,
   onApplyTransitionToAllV1,
   onToggleFreezeFrame,
   onDetachAudio,
@@ -1132,25 +1145,47 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     reader.readAsDataURL(file);
   };
 
+  const activeSpeakerId = useMemo(
+    () => resolveActiveSpeakerId(captions, currentTime),
+    [captions, currentTime]
+  );
+
   const renderSpeakerVoiceCard = (spk: SpeakerProfile) => {
     const isCloning = cloningSpeakerId === spk.id;
+    const isSpeaking = activeSpeakerId === spk.id;
+    const person = spk.faceId ? faceIndex?.people.find((p) => p.id === spk.faceId) : undefined;
     return (
       <div
         key={spk.id}
-        className="bg-cc-surface border border-cc-border rounded p-2 space-y-1.5"
+        data-active-speaker={isSpeaking ? 'true' : undefined}
+        className={`bg-cc-surface border rounded p-2 space-y-1.5 transition-all duration-150 ${
+          isSpeaking ? 'cc-speaker-tag-active' : 'border-cc-border'
+        }`}
+        style={
+          isSpeaking
+            ? ({
+                borderColor: spk.color,
+                backgroundColor: `${spk.color}14`,
+                '--speaker-glow': spk.color,
+              } as React.CSSProperties)
+            : undefined
+        }
       >
         <div className="flex items-center gap-1.5">
-          <span
-            className="w-2.5 h-2.5 rounded-full shrink-0"
-            style={{ backgroundColor: spk.color }}
+          <SpeakerAvatar
+            name={spk.name}
+            color={spk.color}
+            thumbnail={person?.thumbnail}
+            active={isSpeaking}
+            size="sm"
           />
           <input
             value={spk.name}
             onChange={(e) => onRenameSpeaker(spk.id, e.target.value)}
             className="flex-1 min-w-0 bg-cc-canvas border border-cc-strong rounded px-1.5 py-0.5 text-[11px] font-medium text-cc-text focus:outline-none focus:border-[#E5A93C]"
           />
+          {isSpeaking && <SpeakerEqualizer color={spk.color} />}
           {(() => {
-            const person = spk.faceId ? faceIndex?.people.find((p) => p.id === spk.faceId) : undefined;
             if (!person) return null;
             const where =
               lang === 'tr'
@@ -1634,9 +1669,36 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
           {/* Inspector Scroll Body */}
           <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
-        {/* ==================== TAB 1: GÖRÜNÜM (KADRAJ, YÜZ TAKİBİ, ALTYAZI STİLİ) ==================== */}
+        {/* ==================== TAB 1: GÖRÜNÜM (KADRAJ, FİLTRELER, YÜZ TAKİBİ, ALTYAZI STİLİ) ==================== */}
         {activeTab === 'appearance' && (
           <div className="space-y-4">
+            {/* Instant Preset Filter Selector (Always visible on default Appearance tab) */}
+            {onApplyVisualFilterPreset && (
+              <div className="bg-cc-surface border border-cc-border rounded-md p-3">
+                <PresetFilterSelector
+                  lang={lang}
+                  compact
+                  currentColor={
+                    selectedClip && selectedClip.type !== 'audio'
+                      ? selectedClip.color
+                      : undefined
+                  }
+                  previewThumbUrl={
+                    (selectedClip
+                      ? assets.find((a) => a.id === selectedClip.assetId)?.thumbnailUrl
+                      : undefined) ||
+                    assets.find(
+                      (a) => a.thumbnailUrl && (a.type === 'video' || a.type === 'image')
+                    )?.thumbnailUrl
+                  }
+                  onSelectPreset={(presetId, strength, applyAllV1) =>
+                    onApplyVisualFilterPreset(presetId, strength, applyAllV1)
+                  }
+                  onReset={() => onApplyVisualFilterPreset('natural', 1, false)}
+                />
+              </div>
+            )}
+
             {/* Kadraj & Dikey Kırpma + MediaPipe BlazeFace Face/Speaker Tracking */}
             <div className="space-y-2.5 bg-cc-surface border border-cc-border rounded-md p-3">
               <div className="flex items-center justify-between">
@@ -2380,7 +2442,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       key={theme.id}
                       type="button"
                       onClick={() => onUpdateCaptionStyle(theme.patch)}
-                      className={`p-2 rounded border text-left transition-colors space-y-1 ${
+                      className={`cc-hover-lift p-2 rounded border text-left space-y-1 ${
                         isActive
                           ? 'bg-cc-subtle border-[#E5A93C]'
                           : 'bg-cc-surface border-cc-border hover:border-[#3A3A46]'
@@ -2629,14 +2691,61 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 step={50}
                 onChange={(v) => onUpdateCaptionStyle({ fontWeight: v })}
               />
-              <SliderRow
-                label={t(lang, 'verticalPos')}
-                value={captionStyle.positionY}
-                min={14}
-                max={90}
-                display={`${captionStyle.positionY}%`}
-                onChange={(v) => onUpdateCaptionStyle({ positionY: v })}
-              />
+              <div className="space-y-2 p-2 rounded-lg bg-cc-subtle/50 border border-cc-border">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-cc-secondary">
+                    {lang === 'tr' ? 'Altyazı Konumu' : 'Caption Position'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateCaptionStyle({ positionX: 50, positionY: 80 })}
+                    className="text-[10px] font-medium text-cc-accent-ink hover:underline"
+                  >
+                    {lang === 'tr' ? 'Ortala' : 'Center'}
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'top', tr: 'Üst', en: 'Top', y: 16 },
+                      { id: 'mid', tr: 'Orta', en: 'Middle', y: 50 },
+                      { id: 'bot', tr: 'Alt', en: 'Bottom', y: 82 },
+                    ] as const
+                  ).map((pos) => {
+                    const active = Math.abs(captionStyle.positionY - pos.y) <= 4;
+                    return (
+                      <button
+                        key={pos.id}
+                        type="button"
+                        onClick={() => onUpdateCaptionStyle({ positionY: pos.y })}
+                        className={`py-1 text-[10px] font-medium rounded border transition-colors ${
+                          active
+                            ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                            : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                        }`}
+                      >
+                        {lang === 'tr' ? pos.tr : pos.en}
+                      </button>
+                    );
+                  })}
+                </div>
+                <SliderRow
+                  label={t(lang, 'verticalPos')}
+                  value={Math.round(captionStyle.positionY)}
+                  min={5}
+                  max={95}
+                  display={`${Math.round(captionStyle.positionY)}%`}
+                  onChange={(v) => onUpdateCaptionStyle({ positionY: v })}
+                />
+                <SliderRow
+                  label={t(lang, 'horizontalPos')}
+                  value={Math.round(captionStyle.positionX ?? 50)}
+                  min={5}
+                  max={95}
+                  display={`${Math.round(captionStyle.positionX ?? 50)}%`}
+                  onChange={(v) => onUpdateCaptionStyle({ positionX: v })}
+                />
+              </div>
               <SliderRow
                 label={t(lang, 'wordsPerLine')}
                 value={captionStyle.wordsPerLine}
@@ -5416,7 +5525,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       </button>
                     </div>
 
-                    <div className="space-y-2">
+                    <div className="pt-2 border-t border-cc-border">
+                      <PresetFilterSelector
+                        lang={lang}
+                        compact
+                        currentColor={selectedClip.color}
+                        previewThumbUrl={
+                          assets.find((a) => a.id === selectedClip.assetId)?.thumbnailUrl
+                        }
+                        onSelectPreset={(presetId, strength = 1, applyAllV1 = false) => {
+                          if (onApplyVisualFilterPreset) {
+                            onApplyVisualFilterPreset(presetId, strength, applyAllV1);
+                          } else {
+                            onUpdateClip(selectedClip.id, {
+                              color: buildColorGradeFromPreset(presetId, strength),
+                            });
+                          }
+                        }}
+                        onReset={() =>
+                          onUpdateClip(selectedClip.id, { color: { ...DEFAULT_COLOR_GRADE } })
+                        }
+                      />
+                    </div>
+
+                    <div className="space-y-2 pt-2 border-t border-cc-border">
                       <div className="flex items-center justify-between">
                         <p className="text-[11px] font-medium text-cc-secondary">{t(lang, 'lutPreset')}</p>
                         <button
@@ -5447,10 +5579,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             key={lut.id}
                             type="button"
                             onClick={() => updateColor({ lut: lut.id, customLutId: undefined })}
-                            className={`py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
+                            className={`cc-hover-lift py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
                               selectedClip.color.lut === lut.id
                                 ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
-                                : 'bg-cc-surface border-cc-border text-cc-muted'
+                                : 'bg-cc-surface border-cc-border text-cc-muted hover:border-cc-strong hover:text-cc-text'
                             }`}
                           >
                             {lut.label}
@@ -5461,11 +5593,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             key={clut.id}
                             type="button"
                             onClick={() => updateColor({ lut: 'custom', customLutId: clut.id })}
-                            className={`py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
+                            className={`cc-hover-lift py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
                               selectedClip.color.lut === 'custom' &&
                               selectedClip.color.customLutId === clut.id
                                 ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
-                                : 'bg-cc-surface border-cc-border text-cc-muted'
+                                : 'bg-cc-surface border-cc-border text-cc-muted hover:border-cc-strong hover:text-cc-text'
                             }`}
                           >
                             .cube · {clut.name}

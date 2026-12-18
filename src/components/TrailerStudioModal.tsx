@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AudioWaveform,
+  Bookmark,
   Check,
   Clapperboard,
   Eye,
@@ -66,6 +67,7 @@ interface TrailerStudioModalProps {
   sceneAnalyses: VideoSceneAnalysis[];
   isAnalyzingVideo: boolean;
   onAnalyzeVideo: (mode: 'general' | 'match_highlights') => void;
+  onGenerateChaptersFromScenes?: () => Promise<void> | void;
   generatedPlan: AutoEditPlan | null;
   isGeneratingPlan: boolean;
   directorError: string | null;
@@ -224,6 +226,7 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
   sceneAnalyses,
   isAnalyzingVideo,
   onAnalyzeVideo,
+  onGenerateChaptersFromScenes,
   generatedPlan,
   isGeneratingPlan,
   directorError,
@@ -500,25 +503,37 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                           : 'Samples timestamped keyframes and combines audio transcript to understand scene mood, energy, and peak moments.'}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={isAnalyzingVideo}
-                    onClick={() => onAnalyzeVideo(isMatchMode ? 'match_highlights' : 'general')}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-cc-hover hover:bg-cc-hover disabled:opacity-40 border border-cc-strong text-cc-text rounded-md transition-colors whitespace-nowrap"
-                  >
-                    {isAnalyzingVideo ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600 dark:text-amber-400" />
-                    ) : (
-                      <Eye className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {sceneAnalyses.length > 0 && onGenerateChaptersFromScenes && (
+                      <button
+                        type="button"
+                        onClick={() => void onGenerateChaptersFromScenes()}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 dark:hover:bg-sky-950/70 border border-[#38BDF8]/50 text-sky-700 dark:text-sky-300 rounded-md transition-colors whitespace-nowrap"
+                      >
+                        <Bookmark className="w-3.5 h-3.5 text-[#38BDF8]" />
+                        {lang === 'tr' ? 'Bölüm İşaretçileri' : 'Generate Chapters'}
+                      </button>
                     )}
-                    {isAnalyzingVideo
-                      ? lang === 'tr'
-                        ? 'Kareler Analiz Ediliyor...'
-                        : 'Analyzing Frames...'
-                      : lang === 'tr'
-                        ? 'Videoyu Analiz Et'
-                        : 'Analyze Footage'}
-                  </button>
+                    <button
+                      type="button"
+                      disabled={isAnalyzingVideo}
+                      onClick={() => onAnalyzeVideo(isMatchMode ? 'match_highlights' : 'general')}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-cc-hover hover:bg-cc-hover disabled:opacity-40 border border-cc-strong text-cc-text rounded-md transition-colors whitespace-nowrap"
+                    >
+                      {isAnalyzingVideo ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600 dark:text-amber-400" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                      )}
+                      {isAnalyzingVideo
+                        ? lang === 'tr'
+                          ? 'Kareler Analiz Ediliyor...'
+                          : 'Analyzing Frames...'
+                        : lang === 'tr'
+                          ? 'Videoyu Analiz Et'
+                          : 'Analyze Footage'}
+                    </button>
+                  </div>
                 </div>
 
                 {sceneAnalyses.length > 0 && (

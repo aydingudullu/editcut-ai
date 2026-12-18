@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Bookmark,
   Clapperboard,
   ScanLine,
   Sparkles,
@@ -20,6 +21,7 @@ export interface DirectorOcrPanelProps {
   directorSceneCuts: DirectorSceneCut[];
   handleBuildHighlightReelFromMarkers: () => void;
   handleDetectDirectorScenes: () => Promise<void>;
+  handleGenerateChaptersFromScenes?: () => Promise<void> | void;
   handleScanFullVideoScoreboardOcr: () => Promise<void>;
   handleSeek: (timeSec: number) => void;
   isScanningScenes: boolean;
@@ -43,6 +45,7 @@ export function DirectorOcrPanel({
   directorSceneCuts,
   handleBuildHighlightReelFromMarkers,
   handleDetectDirectorScenes,
+  handleGenerateChaptersFromScenes,
   handleScanFullVideoScoreboardOcr,
   handleSeek,
   isScanningScenes,
@@ -119,6 +122,20 @@ export function DirectorOcrPanel({
             ? `Sahne Geçişlerini Tespit Et (${directorSceneCuts.filter((c) => c.source !== 'highlight').length})`
             : `Detect Scene Cuts (${directorSceneCuts.filter((c) => c.source !== 'highlight').length})`}
       </button>
+
+      {handleGenerateChaptersFromScenes && (
+        <button
+          type="button"
+          disabled={isScanningScenes}
+          onClick={() => void handleGenerateChaptersFromScenes()}
+          className="w-full py-1.5 px-2.5 rounded-lg bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-950/70 border border-[#38BDF8]/50 text-sky-700 dark:text-sky-300 text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+        >
+          <Bookmark className="w-3.5 h-3.5 text-[#38BDF8]" />
+          {lang === 'tr'
+            ? 'Sahne Analizinden Bölüm İşaretçileri Oluştur'
+            : 'Generate Chapter Markers from Scenes'}
+        </button>
+      )}
 
       {/* Match Highlight Analyzer (HarfiyenEngine + Periodic Scoreboard OCR) */}
       <div className="pt-1.5 border-t border-cc-border space-y-2">

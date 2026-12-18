@@ -347,4 +347,100 @@ describe('editorCommandsEngine pro commands', () => {
     expect(snapped.end).toBeGreaterThanOrEqual(4.5);
     expect(snapped.end).toBeLessThan(5.3);
   });
+
+  it('generates chapter markers from scene detection analyses and visual scene cuts while preserving manual markers', () => {
+    const proj = makeProject({
+      clips: [
+        makeClip({ id: 'v1', assetId: 'asset_a', trackId: 'V1', startTime: 0, duration: 20 }),
+        makeClip({ id: 'v2', assetId: 'asset_b', trackId: 'V1', startTime: 20, duration: 25 }),
+      ],
+      markers: [
+        { id: 'mk_manual', time: 5, label: 'Keep Me', color: '#E5A93C', kind: 'manual' },
+        { id: 'mk_old_chap', time: 2, label: 'Old Chapter', color: '#38BDF8', kind: 'chapter' },
+      ],
+      directorSceneCuts: [
+        { id: 'sc_1', timeSec: 12.5, label: 'Scene Cut 2', source: 'scene_detect', color: '#A78BFA' },
+        { id: 'sc_2', timeSec: 31.0, label: 'Scene Cut 3', source: 'scene_detect', color: '#A78BFA' },
+      ],
+      captions: [
+        { id: 'w1', text: 'Welcome', startTime: 0.2, endTime: 0.8, censored: false },
+        { id: 'w2', text: 'everyone', startTime: 0.9, endTime: 1.5, censored: false },
+        { id: 'w3', text: 'Now', startTime: 12.6, endTime: 13.0, censored: false },
+        { id: 'w4', text: 'lighting', startTime: 13.1, endTime: 13.7, censored: false },
+        { id: 'w5', text: 'setup', startTime: 13.8, endTime: 14.3, censored: false },
+        { id: 'w6', text: 'Final', startTime: 31.1, endTime: 31.6, censored: false },
+        { id: 'w7', text: 'results', startTime: 31.7, endTime: 32.3, censored: false },
+      ],
+    });
+
+    const scenes = [
+      {
+        assetId: 'asset_a',
+        assetName: 'clip_a.mp4',
+        summary: 'Studio intro shot',
+        mood: 'calm',
+        energy: 'medium' as const,
+        highlightTimeSec: 1.0,
+        tags: ['intro'],
+      },
+      {
+        assetId: 'asset_b',
+        assetName: 'clip_b.mp4',
+        summary: 'Outdoor drone reveal',
+        mood: 'epic',
+        energy: 'high' as const,
+        highlightTimeSec: 4.0,
+        tags: ['drone'],
+      },
+    ];
+
+    const res = applyGenerateChapters(proj, scenes, { maxChapters: 6, lang: 'en', preferScenes: true });
+    expect(res.source).toBe('scene_detection');
+    expect(res.chapterCount).toBe(4);
+    // Manual marker preserved, old chapter replaced
+    expect(res.project.markers.some((m) => m.id === 'mk_manual')).toBe(true);
+    expect(res.project.markers.some((m) => m.id === 'mk_old_chap')).toBe(false);
+
+    const chapters = res.project.markers.filter((m) => m.kind === 'chapter');
+    expect(chapters.map((c) => c.time)).toEqual([0, 12.5, 20, 31]);
+    expect(chapters[0].label).toContain('Studio intro shot');
+    expect(chapters[1].label).toContain('Now lighting setup');
+    expect(chapters[2].label).toContain('Outdoor drone reveal');
+  });
+
+  it('applies cross_dissolve to all video clips on track V1 without touching overlays or audio', () => {
+    const proj = makeProject({
+      clips: [
+        makeClip({ id: 'v1_a', trackId: 'V1', type: 'video', startTime: 0, duration: 10 }),
+        makeClip({ id: 'v1_b', trackId: 'V1', type: 'video', startTime: 10, duration: 10 }),
+        makeClip({ id: 'v1_img', trackId: 'V1', type: 'image', startTime: 20, duration: 5 }),
+        makeClip({ id: 'v2_ov', trackId: 'V2', type: 'video', startTime: 2, duration: 4 }),
+        makeClip({ id: 'a1_aud', trackId: 'A1', type: 'audio', startTime: 0, duration: 20 }),
+      ],
+    });
+
+    const res = applyTransitionAll(proj, {
+      transition: 'cross_dissolve',
+      durationSec: 0.45,
+      trackId: 'V1',
+      videoOnly: true,
+      includeOuterEdges: true,
+    });
+
+    expect(res.updatedCount).toBe(2);
+    const v1a = res.project.clips.find((c) => c.id === 'v1_a')!;
+    const v1b = res.project.clips.find((c) => c.id === 'v1_b')!;
+    const v1img = res.project.clips.find((c) => c.id === 'v1_img')!;
+    const v2ov = res.project.clips.find((c) => c.id === 'v2_ov')!;
+    const a1aud = res.project.clips.find((c) => c.id === 'a1_aud')!;
+
+    expect(v1a.transitionIn).toBe('cross_dissolve');
+    expect(v1a.transitionOut).toBe('cross_dissolve');
+    expect(v1b.transitionIn).toBe('cross_dissolve');
+    expect(v1b.transitionOut).toBe('cross_dissolve');
+    expect(v1a.transitionDuration).toBe(0.45);
+    expect(v1img.transitionIn).toBe('none');
+    expect(v2ov.transitionIn).toBe('none');
+    expect(a1aud.transitionIn).toBe('none');
+  });
 });

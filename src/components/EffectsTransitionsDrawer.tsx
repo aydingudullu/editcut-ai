@@ -25,9 +25,11 @@ import {
   VIDEO_EFFECTS_CATALOG,
   VideoEffectCatalogItem,
   TransitionCatalogItem,
+  VisualFilterPresetId,
   getVideoEffectLabel,
 } from '../engine/effectsCatalog';
 import { InspectorTab } from './InspectorPanel';
+import { PresetFilterSelector } from './PresetFilterSelector';
 import filmNeonPortrait from '../assets/images/film_neon_portrait_1796723599315.jpg';
 import filmGoldenFashion from '../assets/images/film_golden_fashion_1796723600827.jpg';
 import filmStreetDancer from '../assets/images/film_street_dancer_1796723601427.jpg';
@@ -43,6 +45,11 @@ interface EffectsTransitionsDrawerProps {
   onApplyVideoEffect: (effectId: VideoEffectId, intensity?: number) => void;
   onUpdateEffectIntensity: (intensity: number) => void;
   onApplyLutPreset: (lut: LutPresetId) => void;
+  onApplyVisualFilterPreset?: (
+    presetId: VisualFilterPresetId,
+    strength?: number,
+    applyAllV1?: boolean
+  ) => void;
   onApplyTransition: (
     tr: TransitionType,
     target: 'in' | 'out' | 'both',
@@ -401,6 +408,7 @@ export const EffectsTransitionsDrawer: React.FC<EffectsTransitionsDrawerProps> =
   onApplyVideoEffect,
   onUpdateEffectIntensity,
   onApplyLutPreset,
+  onApplyVisualFilterPreset,
   onApplyTransition,
   onApplyTransitionToAllV1,
   onUpdateTransitionDuration,
@@ -644,7 +652,7 @@ export const EffectsTransitionsDrawer: React.FC<EffectsTransitionsDrawerProps> =
                       title={`${lang === 'tr' ? item.descTr : item.descEn} — ${
                         lang === 'tr' ? 'Tıkla veya klibe sürükle' : 'Click or drag onto clip'
                       }`}
-                      className={`group rounded-lg border overflow-hidden text-left transition-all cursor-grab active:cursor-grabbing ${
+                      className={`group cc-hover-lift rounded-lg border overflow-hidden text-left cursor-grab active:cursor-grabbing ${
                         isActive
                           ? 'border-cc-accent ring-1 ring-cc-accent bg-cc-accent-soft/20'
                           : 'border-cc-border bg-cc-surface hover:border-cc-strong'
@@ -673,47 +681,59 @@ export const EffectsTransitionsDrawer: React.FC<EffectsTransitionsDrawerProps> =
             )}
           </div>
         ) : (
-          <div className="flex-1 overflow-y-auto p-3 space-y-3">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-cc-muted">
-              <Palette className="w-3.5 h-3.5" />
-              <span>{lang === 'tr' ? 'Sinematik Renk Profilleri (LUT)' : 'Cinematic Color Profiles (LUT)'}</span>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              {LUT_CATALOG.map((lut) => {
-                const active = selectedClip?.color.lut === lut.id;
-                const lutPreview = LUT_FILM_PREVIEWS[lut.id];
-                return (
-                  <button
-                    key={lut.id}
-                    type="button"
-                    onClick={() => onApplyLutPreset(lut.id)}
-                    className={`rounded-lg border overflow-hidden text-left transition-colors ${
-                      active
-                        ? 'border-cc-accent ring-1 ring-cc-accent'
-                        : 'border-cc-border hover:border-cc-strong'
-                    }`}
-                  >
-                    <div className="relative w-full aspect-video bg-[#0B0D12] overflow-hidden">
-                      <FilmStillImage
-                        frame={lutPreview.frame}
-                        overrideSrc={activeClipOverride}
-                        filter={lutPreview.cssFilter}
-                      />
-                      <span
-                        style={{ background: lut.swatch }}
-                        className="absolute bottom-1 right-1 w-3.5 h-3.5 rounded-full border border-white/80 shadow-xs"
-                      />
-                      <div className="absolute inset-0 ring-1 ring-inset ring-white/10 pointer-events-none" />
-                    </div>
-                    <div className="px-2 py-1.5 bg-cc-surface flex items-center justify-between gap-1">
-                      <p className="text-[11px] font-medium text-cc-text truncate">
-                        {lang === 'tr' ? lut.labelTr : lut.labelEn}
-                      </p>
-                      {active && <Check className="w-3 h-3 text-cc-accent-ink shrink-0" />}
-                    </div>
-                  </button>
-                );
-              })}
+          <div className="flex-1 overflow-y-auto p-3 space-y-4">
+            {onApplyVisualFilterPreset && (
+              <PresetFilterSelector
+                lang={lang}
+                currentColor={selectedClip?.color}
+                previewThumbUrl={activeClipOverride ?? previewThumbUrl}
+                onSelectPreset={onApplyVisualFilterPreset}
+                onReset={() => onApplyVisualFilterPreset('natural', 1, false)}
+              />
+            )}
+
+            <div className="space-y-2.5 pt-2 border-t border-cc-border">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-cc-muted">
+                <Palette className="w-3.5 h-3.5" />
+                <span>{lang === 'tr' ? 'Sinematik Renk Profilleri (LUT)' : 'Cinematic Color Profiles (LUT)'}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {LUT_CATALOG.map((lut) => {
+                  const active = selectedClip?.color.lut === lut.id;
+                  const lutPreview = LUT_FILM_PREVIEWS[lut.id];
+                  return (
+                    <button
+                      key={lut.id}
+                      type="button"
+                      onClick={() => onApplyLutPreset(lut.id)}
+                      className={`cc-hover-lift rounded-lg border overflow-hidden text-left ${
+                        active
+                          ? 'border-cc-accent ring-1 ring-cc-accent'
+                          : 'border-cc-border hover:border-cc-strong'
+                      }`}
+                    >
+                      <div className="relative w-full aspect-video bg-[#0B0D12] overflow-hidden">
+                        <FilmStillImage
+                          frame={lutPreview.frame}
+                          overrideSrc={activeClipOverride}
+                          filter={lutPreview.cssFilter}
+                        />
+                        <span
+                          style={{ background: lut.swatch }}
+                          className="absolute bottom-1 right-1 w-3.5 h-3.5 rounded-full border border-white/80 shadow-xs"
+                        />
+                        <div className="absolute inset-0 ring-1 ring-inset ring-white/10 pointer-events-none" />
+                      </div>
+                      <div className="px-2 py-1.5 bg-cc-surface flex items-center justify-between gap-1">
+                        <p className="text-[11px] font-medium text-cc-text truncate">
+                          {lang === 'tr' ? lut.labelTr : lut.labelEn}
+                        </p>
+                        {active && <Check className="w-3 h-3 text-cc-accent-ink shrink-0" />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
             <button
               type="button"
@@ -1025,7 +1045,7 @@ export const EffectsTransitionsDrawer: React.FC<EffectsTransitionsDrawerProps> =
                   title={`${lang === 'tr' ? item.descTr : item.descEn} — ${
                     lang === 'tr' ? 'Tıkla veya klibe sürükle' : 'Click or drag onto clip'
                   }`}
-                  className={`group rounded-lg border overflow-hidden text-left transition-all cursor-grab active:cursor-grabbing ${
+                  className={`group cc-hover-lift rounded-lg border overflow-hidden text-left cursor-grab active:cursor-grabbing ${
                     isActive
                       ? 'border-cc-accent ring-1 ring-cc-accent bg-cc-accent-soft/20'
                       : 'border-cc-border bg-cc-surface hover:border-cc-strong'
@@ -1054,27 +1074,36 @@ export const EffectsTransitionsDrawer: React.FC<EffectsTransitionsDrawerProps> =
         )}
 
         {/* Quick Batch & Clear Footer */}
-        <div className="pt-2 border-t border-cc-border grid grid-cols-2 gap-1.5">
+        <div className="pt-2 border-t border-cc-border space-y-1.5">
           <button
             type="button"
-            onClick={() => {
-              const activeTr =
-                selectedClip && selectedClip.transitionIn !== 'none'
-                  ? selectedClip.transitionIn
-                  : 'cross_dissolve';
-              onApplyTransitionToAllV1(activeTr, transitionDuration);
-            }}
-            className="py-1.5 px-2 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-border text-[10.5px] font-medium text-cc-text transition-colors whitespace-nowrap"
+            onClick={() => onApplyTransitionToAllV1('cross_dissolve', transitionDuration)}
+            className="w-full py-1.5 px-2.5 rounded-lg bg-cc-accent/15 hover:bg-cc-accent/25 border border-cc-accent/45 text-[10.5px] font-semibold text-cc-accent-ink transition-colors whitespace-nowrap"
           >
-            {lang === 'tr' ? 'Tüm V1’e Uygula' : 'Apply to All V1'}
+            {lang === 'tr' ? 'Tüm V1 Video Kliplerine Çapraz Erime' : 'Cross Dissolve → All V1 Video Clips'}
           </button>
-          <button
-            type="button"
-            onClick={() => onApplyTransition('none', 'both', transitionDuration)}
-            className="py-1.5 px-2 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-border text-[10.5px] font-medium text-cc-muted hover:text-cc-danger transition-colors whitespace-nowrap"
-          >
-            {lang === 'tr' ? 'Geçişi Kaldır' : 'Clear Transition'}
-          </button>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const activeTr =
+                  selectedClip && selectedClip.transitionIn !== 'none'
+                    ? selectedClip.transitionIn
+                    : 'cross_dissolve';
+                onApplyTransitionToAllV1(activeTr, transitionDuration);
+              }}
+              className="py-1.5 px-2 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-border text-[10.5px] font-medium text-cc-text transition-colors whitespace-nowrap"
+            >
+              {lang === 'tr' ? 'Seçiliyi Tüm V1’e' : 'Apply Selected to V1'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onApplyTransition('none', 'both', transitionDuration)}
+              className="py-1.5 px-2 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-border text-[10.5px] font-medium text-cc-muted hover:text-cc-danger transition-colors whitespace-nowrap"
+            >
+              {lang === 'tr' ? 'Geçişi Kaldır' : 'Clear Transition'}
+            </button>
+          </div>
         </div>
       </div>
     </div>

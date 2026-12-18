@@ -8,12 +8,14 @@ import type {
   ProjectState,
   TimelineClip,
   VideoSceneAnalysis,
+  ViralClipCandidate,
 } from '../types/studio';
 
 export interface AgentContext {
   project: ProjectState;
   assets: MediaAsset[];
   scenes: VideoSceneAnalysis[];
+  viralCandidates?: ViralClipCandidate[];
   selectedClipId: string | null;
   playhead: number;
 }
@@ -359,6 +361,19 @@ export function buildTimelineBrief(ctx: AgentContext) {
     markers: p.markers.length,
     sceneAnalyses: ctx.scenes.length,
     beats: p.beatTimes.length,
+    ...(ctx.viralCandidates && ctx.viralCandidates.length > 0
+      ? {
+          viralCandidates: ctx.viralCandidates.slice(0, 12).map((v) => ({
+            id: v.id,
+            title: v.title,
+            start: r2(v.startTime),
+            end: r2(v.endTime),
+            duration: r2(v.durationSec),
+            score: v.viralScore,
+            hook: v.hookHeadline,
+          })),
+        }
+      : {}),
     ...((p.speakers?.length || p.faceIndex?.people.length) ? { cast: describeCast(p) } : {}),
   };
 }

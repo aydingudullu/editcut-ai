@@ -204,10 +204,22 @@ function round3(n: number): number {
   return Number(n.toFixed(3));
 }
 
+/** True for generated spoken-voice clips (mic recordings / TTS / AI voiceovers). */
+function isSpokenVoiceClip(clip: TimelineClip): boolean {
+  return (
+    clip.assetId.startsWith('asset_mic_') ||
+    clip.assetId.startsWith('asset_tts_') ||
+    clip.assetId.startsWith('asset_ai_aud_') ||
+    clip.name.startsWith('ClipCut_Mikrofon_')
+  );
+}
+
 /**
- * Clips that get sliced: every video clip, plus audio clips that play the
- * same source as a sliced video clip or are linked to one. Music, voice-over,
- * text, images and solids keep their length and only move with the timeline.
+ * Clips that get sliced: every unlocked video clip, every unlocked audio clip
+ * on the primary speech track (A1), plus any unlocked audio clip that plays
+ * the same source as a sliced video, is linked to one, or is a dub / voiceover
+ * / mic recording. Background music (A2+), text, images and solids keep their
+ * length and only move with the timeline.
  */
 export function clipsToSlice(project: Pick<ProjectState, 'clips' | 'tracks'>): Set<string> {
   const lockedTracks = new Set(project.tracks.filter((t) => t.locked).map((t) => t.id));
@@ -217,10 +229,15 @@ export function clipsToSlice(project: Pick<ProjectState, 'clips' | 'tracks'>): S
   const ids = new Set(videoClips.map((c) => c.id));
   for (const c of project.clips) {
     if (c.type !== 'audio' || lockedTracks.has(c.trackId)) continue;
-    if (videoAssets.has(c.assetId) || (c.linkGroupId && videoGroups.has(c.linkGroupId))) ids.add(c.id);
-    // A dub is timed to the captions on the timeline, so it is cut along with
-    // the video; left whole it would keep talking over the removed silences.
-    else if (isDubClip(c)) ids.add(c.id);
+    if (
+      c.trackId === 'A1' ||
+      videoAssets.has(c.assetId) ||
+      (c.linkGroupId && videoGroups.has(c.linkGroupId)) ||
+      isDubClip(c) ||
+      isSpokenVoiceClip(c)
+    ) {
+      ids.add(c.id);
+    }
   }
   return ids;
 }
@@ -303,7 +320,8 @@ export function applyJumpCut(
 
   const sliceIds = clipsToSlice(project);
   if (sliceIds.size === 0) return null;
-  const sliced = project.clips.filter((c) => sliceIds.has(c.id) && !isDubClip(c));
+  const nonDubSliced = project.clips.filter((c) => sliceIds.has(c.id) && !isDubClip(c));
+  const sliced = nonDubSliced.length > 0 ? nonDubSliced : project.clips.filter((c) => sliceIds.has(c.id));
   if (sliced.length === 0) return null;
   const contentStart = Math.min(...sliced.map((c) => c.startTime));
   const contentEnd = Math.max(...sliced.map((c) => c.startTime + c.duration));

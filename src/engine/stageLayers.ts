@@ -1,7 +1,7 @@
 // Picking and dragging text and solid layers on the player. The compositor
 // reports where each layer rests (LayerBox, in canvas pixels); these helpers
 // turn a pointer on the player into a layer and a drag into a new position.
-import type { LayerBox } from './compositor';
+import { invertCaptionYPercent, type LayerBox } from './compositor';
 
 /** The part of the element that shows the canvas, as `object-fit: contain` draws it. */
 export function canvasContentRect(
@@ -68,4 +68,26 @@ export function snapLayerMove(
   if (guideV) outDx = width / 2 - box.cx;
   if (guideH) outDy = height / 2 - box.cy;
   return { dx: outDx, dy: outDy, guideV, guideH };
+}
+
+/**
+ * Converts a dragged caption center (cx, cy) in canvas pixels to CaptionStyle
+ * percentages (positionX, positionY in 5..95), inverting the portrait lower-third
+ * curve so the caption tracks the user's pointer 1:1 on every aspect ratio.
+ */
+export function captionPositionFromCanvas(
+  cx: number,
+  cy: number,
+  width: number,
+  height: number
+): { positionX: number; positionY: number } {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const rawX = Math.max(5, Math.min(95, (cx / safeW) * 100));
+  const visualY = Math.max(5, Math.min(95, (cy / safeH) * 100));
+  const rawY = invertCaptionYPercent(visualY, safeW, safeH);
+  return {
+    positionX: Math.round(rawX),
+    positionY: Math.round(rawY),
+  };
 }

@@ -50,6 +50,7 @@ import {
 } from '../types/studio';
 import { HARFIYEN_CAPTION_THEMES } from '../engine/trailerTemplateEngine';
 import { EffectsTransitionsDrawer } from './EffectsTransitionsDrawer';
+import type { VisualFilterPresetId } from '../engine/effectsCatalog';
 import { InspectorTab } from './InspectorPanel';
 
 interface CapCutLeftWorkspaceProps {
@@ -97,6 +98,11 @@ interface CapCutLeftWorkspaceProps {
   onApplyVideoEffect: (effectId: VideoEffectId, intensity?: number) => void;
   onUpdateEffectIntensity: (intensity: number) => void;
   onApplyLutPreset: (lut: LutPresetId) => void;
+  onApplyVisualFilterPreset?: (
+    presetId: VisualFilterPresetId,
+    strength?: number,
+    applyAllV1?: boolean
+  ) => void;
   onApplyTransition: (
     tr: TransitionType,
     target: 'in' | 'out' | 'both',
@@ -108,6 +114,7 @@ interface CapCutLeftWorkspaceProps {
   // Prompt Edit & Magic Prompt
   onRunMagicAiPrompt: (prompt: string) => void;
   chatNode?: React.ReactNode;
+  chatBusy?: boolean;
 }
 
 function formatDuration(sec: number): string {
@@ -157,12 +164,14 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
   onApplyVideoEffect,
   onUpdateEffectIntensity,
   onApplyLutPreset,
+  onApplyVisualFilterPreset,
   onApplyTransition,
   onApplyTransitionToAllV1,
   onUpdateTransitionDuration,
   onOpenInspectorTab,
   onRunMagicAiPrompt,
   chatNode,
+  chatBusy = false,
 }) => {
   const railItems: { id: LeftRailTab; label: string; icon: React.ReactNode; hasBadge?: boolean }[] = [
     { id: 'media', label: lang === 'tr' ? 'Medya' : 'Media', icon: <FolderOpen className="w-[18px] h-[18px]" /> },
@@ -249,6 +258,17 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                     : 'text-cc-secondary hover:bg-cc-subtle hover:text-cc-text'
                 }`}
               >
+                {item.id === 'chat' && chatBusy && (
+                  <span
+                    className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-cc-accent animate-pulse"
+                    title={lang === 'tr' ? 'AI Kurgu çalışıyor' : 'AI Edit running'}
+                  />
+                )}
+                {item.id === 'viral' && viralCandidates.length > 0 && (
+                  <span className="absolute top-1 right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-cc-accent text-cc-accent-fg text-[9px] font-mono font-bold leading-[14px] text-center">
+                    {viralCandidates.length}
+                  </span>
+                )}
                 {item.icon}
                 <span className="text-[10px] leading-tight whitespace-nowrap truncate max-w-full">
                   {item.label}
@@ -274,20 +294,38 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
         </div>
       </nav>
 
-      {/* Collapsible Left Drawer (296px) */}
-      {drawerOpen && (
-        <aside className="w-[296px] shrink-0 bg-cc-surface border-r border-cc-border flex flex-col min-h-0 overflow-hidden">
-          {/* TAB: PROMPT EDIT (Dedicated AI Prompt Video Editing Studio) */}
-          {activeTab === 'chat' && chatNode && (
-            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{chatNode}</div>
-          )}
+      {/* Collapsible Left Drawer (296px) — kept mounted so AI Kurgu & Transcript preserve live state across menu switches */}
+      <aside
+        aria-hidden={!drawerOpen}
+        className={
+          drawerOpen
+            ? 'w-[296px] shrink-0 bg-cc-surface border-r border-cc-border flex flex-col min-h-0 overflow-hidden'
+            : 'hidden'
+        }
+      >
+        {/* TAB: PROMPT EDIT (Dedicated AI Prompt Video Editing Studio — Always Mounted) */}
+        {chatNode && (
+          <div
+            className={
+              activeTab === 'chat'
+                ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+                : 'hidden'
+            }
+          >
+            {chatNode}
+          </div>
+        )}
 
-          {/* TAB: TRANSCRIPT (Full Embedded Harfiyen Panel — Zero Feature Loss) */}
-          {activeTab === 'transcript' && (
-            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-              {transcriptNode}
-            </div>
-          )}
+        {/* TAB: TRANSCRIPT (Full Embedded Harfiyen Panel — Always Mounted) */}
+        <div
+          className={
+            activeTab === 'transcript'
+              ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+              : 'hidden'
+          }
+        >
+          {transcriptNode}
+        </div>
 
           {/* TAB: MEDIA POOL */}
           {activeTab === 'media' && (
@@ -306,7 +344,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={onOpenFilePicker}
-                  className="w-full py-5 px-3 rounded-xl border border-dashed border-cc-strong bg-cc-subtle hover:border-cc-accent hover:bg-cc-accent-soft/40 transition-colors flex flex-col items-center justify-center gap-1.5 text-center"
+                  className="cc-hover-lift w-full py-5 px-3 rounded-xl border border-dashed border-cc-strong bg-cc-subtle hover:border-cc-accent hover:bg-cc-accent-soft/40 flex flex-col items-center justify-center gap-1.5 text-center"
                 >
                   <Upload className="w-5 h-5 text-cc-text" />
                   <span className="text-xs font-semibold text-cc-text">
@@ -322,7 +360,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={onMountFolder}
-                    className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-border text-[11px] font-medium text-cc-text transition-colors whitespace-nowrap"
+                    className="cc-hover-lift flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-border text-[11px] font-medium text-cc-text whitespace-nowrap"
                   >
                     <FolderPlus className="w-3.5 h-3.5 text-cc-accent-ink" />
                     <span className="truncate">
@@ -332,7 +370,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={onOpenSrtPicker}
-                    className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-border text-[11px] font-medium text-cc-text transition-colors whitespace-nowrap"
+                    className="cc-hover-lift flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg bg-cc-subtle hover:bg-cc-hover border border-cc-border text-[11px] font-medium text-cc-text whitespace-nowrap"
                   >
                     <Subtitles className="w-3.5 h-3.5 text-cc-accent-ink" />
                     {lang === 'tr' ? 'SRT / VTT Aç' : 'Open SRT/VTT'}
@@ -348,7 +386,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={onAddTextLayer}
-                      className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-cc-surface hover:bg-cc-subtle border border-cc-border text-[11px] font-medium text-cc-text transition-colors"
+                      className="cc-hover-lift flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-cc-surface hover:bg-cc-subtle border border-cc-border text-[11px] font-medium text-cc-text"
                     >
                       <Type className="w-3.5 h-3.5 text-cc-accent-ink" />
                       {lang === 'tr' ? '+ Metin' : '+ Text'}
@@ -356,7 +394,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={onAddSolidLayer}
-                      className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-cc-surface hover:bg-cc-subtle border border-cc-border text-[11px] font-medium text-cc-text transition-colors"
+                      className="cc-hover-lift flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-cc-surface hover:bg-cc-subtle border border-cc-border text-[11px] font-medium text-cc-text"
                     >
                       <Square className="w-3.5 h-3.5 text-cc-muted" />
                       {lang === 'tr' ? '+ Düz Renk' : '+ Solid'}
@@ -454,7 +492,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                               ? 'Zaman çizelgesine sürükleyin veya + ile ekleyin'
                               : 'Drag onto timeline or click + to insert'
                           }
-                          className="group relative rounded-lg overflow-hidden border border-cc-border bg-cc-surface hover:border-cc-accent transition-colors cursor-grab active:cursor-grabbing"
+                          className="group cc-hover-lift relative rounded-lg overflow-hidden border border-cc-border bg-cc-surface hover:border-cc-accent cursor-grab active:cursor-grabbing"
                         >
                           <div className="aspect-video bg-[#0B0D12] relative overflow-hidden">
                             {frame.thumbnailUrl && (
@@ -633,7 +671,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                                 ? `${asset.name} — Zaman çizelgesine sürükleyin veya + tıklayın`
                                 : `${asset.name} — Drag onto timeline or click +`
                             }
-                            className="group relative rounded-lg overflow-hidden border border-cc-border bg-cc-subtle hover:border-cc-accent transition-colors cursor-grab active:cursor-grabbing"
+                            className="group cc-hover-lift relative rounded-lg overflow-hidden border border-cc-border bg-cc-subtle hover:border-cc-accent cursor-grab active:cursor-grabbing"
                           >
                             <div className="aspect-video bg-cc-stage relative flex items-center justify-center overflow-hidden">
                               {asset.type === 'subtitle' ? (
@@ -1021,6 +1059,94 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                   </div>
                 </div>
 
+                {/* Subtitle Position (X / Y + Quick Presets + Direct Stage Drag Hint) */}
+                <div className="p-2.5 rounded-lg bg-cc-subtle/70 border border-cc-border space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold text-cc-text">
+                      {lang === 'tr' ? 'Altyazı Konumu' : 'Caption Position'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateCaptionStyle({ positionX: 50, positionY: 80 })}
+                      className="text-[10px] font-medium text-cc-accent-ink hover:underline"
+                    >
+                      {lang === 'tr' ? 'Sıfırla' : 'Reset'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'top', tr: 'Üst', en: 'Top', y: 16 },
+                        { id: 'middle', tr: 'Orta', en: 'Middle', y: 50 },
+                        { id: 'bottom', tr: 'Alt', en: 'Bottom', y: 82 },
+                      ] as const
+                    ).map((preset) => {
+                      const active = Math.abs(captionStyle.positionY - preset.y) <= 4;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => onUpdateCaptionStyle({ positionY: preset.y })}
+                          className={`py-1 text-[10px] font-semibold rounded border transition-colors ${
+                            active
+                              ? 'bg-cc-surface border-cc-accent text-cc-text'
+                              : 'bg-cc-surface/60 border-cc-border text-cc-muted hover:text-cc-text'
+                          }`}
+                        >
+                          {lang === 'tr' ? preset.tr : preset.en}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-cc-muted">
+                      <span>{lang === 'tr' ? 'Dikey Konum (Y)' : 'Vertical (Y)'}</span>
+                      <span className="font-mono tabular-nums text-cc-text">
+                        {Math.round(captionStyle.positionY)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={95}
+                      step={1}
+                      value={Math.round(captionStyle.positionY)}
+                      onChange={(e) =>
+                        onUpdateCaptionStyle({ positionY: Number(e.target.value) })
+                      }
+                      className="w-full accent-[#E5A93C] cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-cc-muted">
+                      <span>{lang === 'tr' ? 'Yatay Konum (X)' : 'Horizontal (X)'}</span>
+                      <span className="font-mono tabular-nums text-cc-text">
+                        {Math.round(captionStyle.positionX ?? 50)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={95}
+                      step={1}
+                      value={Math.round(captionStyle.positionX ?? 50)}
+                      onChange={(e) =>
+                        onUpdateCaptionStyle({ positionX: Number(e.target.value) })
+                      }
+                      className="w-full accent-[#E5A93C] cursor-pointer"
+                    />
+                  </div>
+
+                  <p className="text-[10px] text-cc-muted leading-snug">
+                    {lang === 'tr'
+                      ? 'İpucu: Önizleme ekranında altyazıyı doğrudan tutup sürükleyebilirsiniz.'
+                      : 'Tip: You can also drag captions directly on the video preview.'}
+                  </p>
+                </div>
+
                 {/* Preset Theme Cards */}
                 <div className="space-y-1.5">
                   <p className="text-[11px] font-medium text-cc-muted">
@@ -1034,7 +1160,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                           key={theme.id}
                           type="button"
                           onClick={() => onUpdateCaptionStyle(theme.patch)}
-                          className={`rounded-lg border overflow-hidden text-left transition-all ${
+                          className={`cc-hover-lift rounded-lg border overflow-hidden text-left ${
                             active
                               ? 'border-cc-accent ring-1 ring-cc-accent'
                               : 'border-cc-border hover:border-cc-strong'
@@ -1086,6 +1212,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
               onApplyVideoEffect={onApplyVideoEffect}
               onUpdateEffectIntensity={onUpdateEffectIntensity}
               onApplyLutPreset={onApplyLutPreset}
+              onApplyVisualFilterPreset={onApplyVisualFilterPreset}
               onApplyTransition={onApplyTransition}
               onApplyTransitionToAllV1={onApplyTransitionToAllV1}
               onUpdateTransitionDuration={onUpdateTransitionDuration}
@@ -1103,6 +1230,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
               onApplyVideoEffect={onApplyVideoEffect}
               onUpdateEffectIntensity={onUpdateEffectIntensity}
               onApplyLutPreset={onApplyLutPreset}
+              onApplyVisualFilterPreset={onApplyVisualFilterPreset}
               onApplyTransition={onApplyTransition}
               onApplyTransitionToAllV1={onApplyTransitionToAllV1}
               onUpdateTransitionDuration={onUpdateTransitionDuration}
@@ -1110,7 +1238,6 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
             />
           )}
         </aside>
-      )}
 
       {/* CapCut-Style Edge Collapse Handle (< / >) */}
       <button

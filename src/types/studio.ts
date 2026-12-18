@@ -794,7 +794,8 @@ export interface CaptionStyle {
   strokeColor: string;
   shadowEnabled: boolean;
   shadowBlur: number; // 0..24
-  positionY: number; // 10..90
+  positionX?: number; // 5..95 (default 50)
+  positionY: number; // 5..95
   wordsPerLine: number; // 1..8
   animation: CaptionAnimation;
   censorMode: CensorMode;
@@ -1098,6 +1099,7 @@ export const DEFAULT_CAPTION_STYLE: CaptionStyle = {
   strokeColor: '#09090B',
   shadowEnabled: true,
   shadowBlur: 10,
+  positionX: 50,
   positionY: 80,
   wordsPerLine: 4,
   animation: 'karaoke',

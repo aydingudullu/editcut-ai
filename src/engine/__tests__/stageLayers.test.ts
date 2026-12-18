@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { LayerBox } from '../compositor';
+import { CAPTION_LAYER_ID, mapCaptionYPercent, type LayerBox } from '../compositor';
 import { layerAnimationState } from '../layerAnimation';
-import { canvasContentRect, hitTestLayerBoxes, snapLayerMove } from '../stageLayers';
+import {
+  canvasContentRect,
+  captionPositionFromCanvas,
+  hitTestLayerBoxes,
+  snapLayerMove,
+} from '../stageLayers';
 
 const box = (clipId: string, cx: number, cy: number, w: number, h: number, rotation = 0): LayerBox => ({
   clipId,
@@ -26,6 +31,14 @@ describe('picking a layer on the player', () => {
     expect(hitTestLayerBoxes(boxes, 100, 100)?.clipId).toBe('solid');
   });
 
+  it('picks a caption layer drawn on top of a background layer', () => {
+    const boxes: LayerBox[] = [
+      box('solid', 960, 540, 1920, 1080),
+      { clipId: CAPTION_LAYER_ID, kind: 'caption', cx: 960, cy: 864, w: 620, h: 84, rotation: 0 },
+    ];
+    expect(hitTestLayerBoxes(boxes, 960, 864)?.clipId).toBe(CAPTION_LAYER_ID);
+  });
+
   it('follows the layer rotation', () => {
     const tilted = [box('t', 500, 500, 400, 40, 90)];
     expect(hitTestLayerBoxes(tilted, 500, 680)?.clipId).toBe('t');
@@ -47,6 +60,21 @@ describe('dragging a layer', () => {
     expect(near).toEqual({ dx: 560, dy: 240, guideV: true, guideH: true });
     const far = snapLayerMove(b, 100, 20, 1920, 1080);
     expect(far).toEqual({ dx: 100, dy: 20, guideV: false, guideH: false });
+  });
+
+  it('maps dragged caption canvas positions 1:1 on both 16:9 landscape and 9:16 portrait', () => {
+    // 16:9 landscape: direct percentage mapping with clamping to 5..95
+    expect(captionPositionFromCanvas(960, 216, 1920, 1080)).toEqual({ positionX: 50, positionY: 20 });
+    expect(captionPositionFromCanvas(10, 1075, 1920, 1080)).toEqual({ positionX: 5, positionY: 95 });
+
+    // 9:16 portrait: round-trips through mapCaptionYPercent without drift
+    for (const storedY of [16, 50, 74, 80, 88, 94]) {
+      const visualY = mapCaptionYPercent(storedY, 1080, 1920);
+      const canvasY = (visualY / 100) * 1920;
+      const recovered = captionPositionFromCanvas(540, canvasY, 1080, 1920);
+      expect(recovered.positionX).toBe(50);
+      expect(recovered.positionY).toBe(storedY);
+    }
   });
 });
 

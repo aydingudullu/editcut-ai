@@ -2,6 +2,8 @@ import {
   CameraTrackKeyframe,
   DEFAULT_COLOR_GRADE,
   DEFAULT_TRANSFORM,
+  DirectorSceneCut,
+  FadeCurve,
   Language,
   MediaAsset,
   ProjectState,
@@ -1165,18 +1167,28 @@ export function applyAddMediaToTimeline(
 }
 
 /**
- * Apply a transition uniformly to every clip boundary on a track (default V1).
+ * Apply a transition uniformly to every clip (or every video clip when videoOnly=true)
+ * on a track (default V1).
  */
 export function applyTransitionAll(
   project: ProjectState,
-  params: { transition?: TransitionType; durationSec?: number; trackId?: string }
+  params: {
+    transition?: TransitionType;
+    durationSec?: number;
+    trackId?: string;
+    videoOnly?: boolean;
+    fadeCurve?: FadeCurve;
+    includeOuterEdges?: boolean;
+  }
 ): { project: ProjectState; updatedCount: number } {
   const trackId = params.trackId || 'V1';
   const transition: TransitionType = params.transition || 'cross_dissolve';
-  const dur = clamp(Number(params.durationSec ?? 0.4) || 0.4, 0.15, 2.5);
+  const dur = clamp(Number(params.durationSec ?? 0.45) || 0.45, 0.15, 2.5);
+  const videoOnly = params.videoOnly ?? false;
+  const includeOuterEdges = params.includeOuterEdges ?? true;
 
   const trackClips = project.clips
-    .filter((c) => c.trackId === trackId)
+    .filter((c) => c.trackId === trackId && (!videoOnly || c.type === 'video'))
     .sort((a, b) => a.startTime - b.startTime);
 
   if (trackClips.length === 0) return { project, updatedCount: 0 };
@@ -1191,9 +1203,10 @@ export function applyTransitionAll(
     const isLast = idx === trackClips.length - 1;
     return {
       ...c,
-      transitionIn: isFirst && trackClips.length > 1 ? c.transitionIn : transition,
-      transitionOut: isLast && trackClips.length > 1 ? c.transitionOut : transition,
+      transitionIn: !includeOuterEdges && isFirst && trackClips.length > 1 ? c.transitionIn : transition,
+      transitionOut: !includeOuterEdges && isLast && trackClips.length > 1 ? c.transitionOut : transition,
       transitionDuration: r3(dur),
+      ...(params.fadeCurve ? { fadeCurve: params.fadeCurve } : {}),
     };
   });
 
@@ -1325,25 +1338,155 @@ export function applyReorderClip(
 }
 
 /**
- * Generate YouTube-style chapter markers across the timeline from transcript segments,
- * scene analyses, or V1 clip boundaries.
+ * Generate YouTube-style chapter markers across the timeline.
+ * Prioritizes scene detection analyses (VideoSceneAnalysis[] and DirectorSceneCut[]
+ * from visual scene-cut detection), enriching labels with scene summaries or nearby
+ * transcript snippets, and falls back to transcript segments or V1 clip boundaries.
  */
 export function applyGenerateChapters(
   project: ProjectState,
   scenes: VideoSceneAnalysis[],
-  params: { maxChapters?: number; lang: Language }
-): { project: ProjectState; chapterCount: number } {
+  params: {
+    maxChapters?: number;
+    lang: Language;
+    sceneCuts?: DirectorSceneCut[];
+    preferScenes?: boolean;
+  }
+): { project: ProjectState; chapterCount: number; source: 'scene_detection' | 'transcript' | 'clips' } {
   const maxChapters = clamp(Math.round(Number(params.maxChapters ?? 6) || 6), 2, 12);
   const maxDur = Math.max(
     project.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0),
     project.captions.reduce((m, w) => Math.max(m, w.endTime), 0)
   );
-  if (maxDur < 3) return { project, chapterCount: 0 };
+  if (maxDur < 3) return { project, chapterCount: 0, source: 'clips' };
+
+  const preferScenes = params.preferScenes !== false;
+  const activeWords = project.captions.filter((w) => !w.cut && w.text.trim());
+  const v1Clips = project.clips
+    .filter((c) => c.trackId === 'V1')
+    .sort((a, b) => a.startTime - b.startTime);
+
+  const rawSceneCuts = (params.sceneCuts ?? project.directorSceneCuts ?? []).filter(
+    (c) => (c.source === 'scene_detect' || c.source === 'edit_plan') && Number.isFinite(c.timeSec)
+  );
+
+  const snippetNear = (t: number): string => {
+    if (activeWords.length === 0) return '';
+    const nearby = activeWords.filter((w) => w.startTime >= Math.max(0, t - 0.35) && w.startTime <= t + 6);
+    if (nearby.length === 0) return '';
+    return nearby
+      .slice(0, 5)
+      .map((w) => w.text.replace(/[.,!?;:]+$/g, ''))
+      .join(' ')
+      .trim();
+  };
 
   const chapters: Array<{ time: number; label: string }> = [];
-  const activeWords = project.captions.filter((w) => !w.cut && w.text.trim());
+  let source: 'scene_detection' | 'transcript' | 'clips' = 'clips';
 
-  if (activeWords.length >= 6) {
+  // 1. Scene Detection Analyses (AI Vision Scene Analyses + Visual Scene Cuts)
+  if (preferScenes && (scenes.length > 0 || rawSceneCuts.length > 0)) {
+    source = 'scene_detection';
+    const candidates: Array<{ time: number; label: string; priority: number }> = [];
+
+    // Map VideoSceneAnalysis entries onto timeline clock using matching V1 clips
+    scenes.forEach((s, idx) => {
+      const matchingClip = v1Clips.find((c) => c.assetId === s.assetId);
+      let timeSec: number;
+      if (matchingClip) {
+        const rel = (s.highlightTimeSec - matchingClip.sourceOffset) / (matchingClip.speed || 1);
+        const insideClip = Number.isFinite(rel) && rel >= 0 && rel <= matchingClip.duration;
+        timeSec =
+          scenes.length > 1 && idx > 0
+            ? r3(matchingClip.startTime)
+            : insideClip
+              ? r3(matchingClip.startTime + rel)
+              : r3(matchingClip.startTime);
+      } else {
+        timeSec = r3(clamp(Number(s.highlightTimeSec) || 0, 0, Math.max(0, maxDur - 0.5)));
+      }
+      const rawTitle = (s.summary || s.tags?.[0] || s.mood || '').trim();
+      const label = rawTitle
+        ? rawTitle.charAt(0).toUpperCase() + rawTitle.slice(1)
+        : `${params.lang === 'tr' ? 'Sahne' : 'Scene'} ${idx + 1}`;
+      candidates.push({ time: timeSec, label, priority: 2 });
+    });
+
+    // Add visual scene-cut detections on the timeline clock
+    rawSceneCuts.forEach((cut, idx) => {
+      const t = r3(clamp(cut.timeSec, 0, Math.max(0, maxDur - 0.25)));
+      const matchingClip = v1Clips.find((c) => t >= c.startTime && t <= c.startTime + c.duration);
+      const matchingScene = matchingClip ? scenes.find((s) => s.assetId === matchingClip.assetId) : undefined;
+      const speech = snippetNear(t);
+      const baseCutLabel = cut.label?.trim();
+      const isGenericCutLabel =
+        !baseCutLabel || /^(sahne|scene)\s*(kesimi|cut)?\s*\d*$/i.test(baseCutLabel);
+      let label: string;
+      if (!isGenericCutLabel) {
+        label = baseCutLabel;
+      } else if (speech) {
+        label = speech.charAt(0).toUpperCase() + speech.slice(1);
+      } else if (matchingScene?.summary) {
+        label = `${params.lang === 'tr' ? 'Sahne' : 'Scene'} ${idx + 2} · ${matchingScene.summary}`;
+      } else {
+        label = `${params.lang === 'tr' ? 'Sahne' : 'Scene'} ${idx + 2}`;
+      }
+      candidates.push({ time: t, label, priority: 1 });
+    });
+
+    candidates.sort((a, b) => a.time - b.time || b.priority - a.priority);
+
+    // Deduplicate scene candidates that are within 1.5s of each other (prefer higher priority)
+    const deduped: Array<{ time: number; label: string }> = [];
+    for (const cand of candidates) {
+      const prev = deduped[deduped.length - 1];
+      if (!prev || cand.time - prev.time >= 1.5) {
+        deduped.push({ time: cand.time, label: cand.label });
+      }
+    }
+
+    // Ensure chapter 1 opens cleanly at 0s if first detected scene cut is later in the timeline
+    if (deduped.length > 0 && deduped[0].time >= 2.0) {
+      const introSpeech = snippetNear(0);
+      const openingScene = v1Clips[0] ? scenes.find((s) => s.assetId === v1Clips[0].assetId) : scenes[0];
+      const introDetail = introSpeech || openingScene?.summary?.trim() || '';
+      const introLabel = introDetail
+        ? `${params.lang === 'tr' ? 'Giriş' : 'Intro'}: ${introDetail}`
+        : params.lang === 'tr'
+          ? 'Giriş'
+          : 'Intro';
+      deduped.unshift({ time: 0, label: introLabel });
+    } else if (deduped.length > 0 && deduped[0].time < 2.0) {
+      deduped[0] = {
+        time: 0,
+        label: deduped[0].label.toLowerCase().startsWith(params.lang === 'tr' ? 'giriş' : 'intro')
+          ? deduped[0].label
+          : `${params.lang === 'tr' ? 'Giriş' : 'Intro'}: ${deduped[0].label}`,
+      };
+    }
+
+    // Evenly downsample if scene detection returned more chapters than maxChapters
+    let selected = deduped;
+    if (deduped.length > maxChapters) {
+      selected = [deduped[0]];
+      const remainingSlots = maxChapters - 1;
+      for (let i = 1; i <= remainingSlots; i++) {
+        const pickIdx = Math.min(
+          deduped.length - 1,
+          Math.max(1, Math.round((i * (deduped.length - 1)) / remainingSlots))
+        );
+        const item = deduped[pickIdx];
+        if (item.time !== selected[selected.length - 1].time) {
+          selected.push(item);
+        }
+      }
+    }
+
+    for (const ch of selected) {
+      chapters.push({ time: r3(ch.time), label: ch.label.slice(0, 48) });
+    }
+  } else if (activeWords.length >= 6) {
+    source = 'transcript';
     const segDur = maxDur / maxChapters;
     for (let i = 0; i < maxChapters; i++) {
       const targetT = i * segDur;
@@ -1365,41 +1508,31 @@ export function applyGenerateChapters(
           : snippet.charAt(0).toUpperCase() + snippet.slice(1);
       chapters.push({ time: startTime, label: label.slice(0, 42) });
     }
-  } else if (scenes.length > 0) {
-    scenes.slice(0, maxChapters).forEach((s, idx) => {
+  } else if (v1Clips.length >= 2) {
+    source = 'clips';
+    v1Clips.slice(0, maxChapters).forEach((c, idx) => {
       chapters.push({
-        time: idx === 0 ? 0 : r3(s.highlightTimeSec),
-        label: (s.summary || s.tags?.[0] || `${params.lang === 'tr' ? 'Bölüm' : 'Chapter'} ${idx + 1}`).slice(0, 42),
+        time: r3(c.startTime),
+        label: `${params.lang === 'tr' ? 'Bölüm' : 'Chapter'} ${idx + 1} · ${c.name.slice(0, 24)}`,
       });
     });
   } else {
-    const v1 = project.clips
-      .filter((c) => c.trackId === 'V1')
-      .sort((a, b) => a.startTime - b.startTime);
-    if (v1.length >= 2) {
-      v1.slice(0, maxChapters).forEach((c, idx) => {
-        chapters.push({
-          time: r3(c.startTime),
-          label: `${params.lang === 'tr' ? 'Bölüm' : 'Chapter'} ${idx + 1} · ${c.name.slice(0, 24)}`,
-        });
+    source = 'clips';
+    const count = Math.min(maxChapters, Math.max(2, Math.floor(maxDur / 15)));
+    for (let i = 0; i < count; i++) {
+      chapters.push({
+        time: r3((maxDur / count) * i),
+        label:
+          i === 0
+            ? params.lang === 'tr'
+              ? 'Giriş'
+              : 'Intro'
+            : `${params.lang === 'tr' ? 'Bölüm' : 'Chapter'} ${i + 1}`,
       });
-    } else {
-      const count = Math.min(maxChapters, Math.max(2, Math.floor(maxDur / 15)));
-      for (let i = 0; i < count; i++) {
-        chapters.push({
-          time: r3((maxDur / count) * i),
-          label:
-            i === 0
-              ? params.lang === 'tr'
-                ? 'Giriş'
-                : 'Intro'
-              : `${params.lang === 'tr' ? 'Bölüm' : 'Chapter'} ${i + 1}`,
-        });
-      }
     }
   }
 
-  if (chapters.length === 0) return { project, chapterCount: 0 };
+  if (chapters.length === 0) return { project, chapterCount: 0, source };
 
   const existingNonChapters = project.markers.filter((m) => m.kind !== 'chapter');
   const newMarkers: TimelineMarker[] = chapters.map((ch) => ({
@@ -1416,6 +1549,7 @@ export function applyGenerateChapters(
       markers: [...existingNonChapters, ...newMarkers].sort((a, b) => a.time - b.time),
     },
     chapterCount: newMarkers.length,
+    source,
   };
 }
 

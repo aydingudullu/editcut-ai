@@ -836,10 +836,45 @@ export function applyIntentGuard(
   }
 
   const wantsChapters =
-    /(b[öo]l[üu]m|chapter).*(olu[şs]tur|ekle|[çc][ıi]kar|haz[ıi]rla|generate|create|add)/.test(norm);
+    /(b[öo]l[üu]m|chapter).*(olu[şs]tur|ekle|[çc][ıi]kar|haz[ıi]rla|generate|create|add|mark)/.test(norm) ||
+    /(olu[şs]tur|ekle|[çc][ıi]kar|haz[ıi]rla|generate|create|add|build|make).*(b[öo]l[üu]m|chapter)/.test(norm);
   if (wantsChapters && hasAnyClips && !out.actions.some((a) => a.type === 'generate_chapters')) {
     rescued.push({ type: 'generate_chapters' });
   }
+
+  const wantsTransitionAll =
+    /(cross.?dissolve|[çc]apraz erime|dip.?black|dip.?white|ge[çc]i[şs]|transition)/.test(norm) &&
+    /(t[üu]m|hepsi|b[üu]t[üu]n|all|every)/.test(norm) &&
+    /(v1|video|klip|clip|cut|kesim)/.test(norm);
+  if (wantsTransitionAll && hasAnyClips && !out.actions.some((a) => a.type === 'apply_transition_all')) {
+    const pickedTr =
+      /dip.?black|siyaha/.test(norm)
+        ? 'dip_black'
+        : /dip.?white|beyaza/.test(norm)
+          ? 'dip_white'
+          : /whip.?pan/.test(norm)
+            ? 'whip_pan'
+            : /blur.?dissolve/.test(norm)
+              ? 'blur_dissolve'
+              : /zoom.?in/.test(norm)
+                ? 'zoom_in'
+                : /glitch/.test(norm)
+                  ? 'glitch_cut'
+                  : /slide.?left/.test(norm)
+                    ? 'slide_left'
+                    : /slide.?right/.test(norm)
+                      ? 'slide_right'
+                      : /wipe/.test(norm)
+                        ? 'wipe'
+                        : 'cross_dissolve';
+    rescued.push({
+      type: 'apply_transition_all',
+      transition: pickedTr,
+      durationSec: 0.45,
+      trackId: 'V1',
+    });
+  }
+
   const wantsBroll = /\bb[- ]?roll\b|ara [çc]ekim|cutaway/.test(norm) && /(ekle|koy|yerle[şs]tir|[öo]ner|add|insert|place|suggest|bul|find)/.test(norm);
   if (wantsBroll && hasAnyClips && !out.actions.some((a) => a.type === 'auto_broll' || a.type === 'add_media_to_timeline')) {
     rescued.push({ type: 'auto_broll' });
@@ -909,6 +944,7 @@ export function applyIntentGuard(
     'cut_to_beat',
     'auto_balance_audio',
     'jump_cut_silences',
+    'remove_silences',
     'add_media_to_timeline',
   ]);
   const CLIPS_REQUIRED = new Set([

@@ -209,6 +209,7 @@ export type CaptionLook = Pick<
   | 'strokeColor'
   | 'shadowEnabled'
   | 'shadowBlur'
+  | 'positionX'
   | 'positionY'
   | 'wordsPerLine'
   | 'animation'
@@ -241,7 +242,8 @@ export function sanitizeCaptionLook(raw: unknown): Partial<CaptionLook> {
   if (isCaptionColor(raw.strokeColor)) out.strokeColor = raw.strokeColor.trim();
   if (typeof raw.shadowEnabled === 'boolean') out.shadowEnabled = raw.shadowEnabled;
   if (raw.shadowBlur !== undefined) out.shadowBlur = num(raw.shadowBlur, 0, 24, 8);
-  if (raw.positionY !== undefined) out.positionY = num(raw.positionY, 10, 90, 80);
+  if (raw.positionX !== undefined) out.positionX = num(raw.positionX, 5, 95, 50);
+  if (raw.positionY !== undefined) out.positionY = num(raw.positionY, 5, 95, 80);
   if (raw.wordsPerLine !== undefined) out.wordsPerLine = Math.round(num(raw.wordsPerLine, 1, 8, 4));
   if (ANIMATIONS.includes(raw.animation as CaptionAnimation)) {
     out.animation = raw.animation as CaptionAnimation;
@@ -269,6 +271,7 @@ const LOOK_KEYS: (keyof CaptionLook)[] = [
   'strokeColor',
   'shadowEnabled',
   'shadowBlur',
+  'positionX',
   'positionY',
   'wordsPerLine',
   'animation',

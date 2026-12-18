@@ -19,8 +19,14 @@ import {
 } from '../captionLayout';
 import { exportToSRT } from '../harfiyenEngine';
 import { HARFIYEN_CAPTION_THEMES } from '../trailerTemplateEngine';
-import { captionCardsFor, renderStudioFrame } from '../compositor';
-import { DEFAULT_CAPTION_STYLE, DEFAULT_CROP_FRAME, type CaptionStyle, type CaptionWord } from '../../types/studio';
+import { captionCardsFor, renderStudioFrame, resolveCaptionSpeaker } from '../compositor';
+import {
+  DEFAULT_CAPTION_STYLE,
+  DEFAULT_CROP_FRAME,
+  type CaptionStyle,
+  type CaptionWord,
+  type SpeakerProfile,
+} from '../../types/studio';
 import { normalizeLoadedProject } from '../../app/projectFactory';
 
 /** Words with speech-like timing: longer words take longer, punctuation adds a pause. */
@@ -273,7 +279,7 @@ describe('subtitle export follows the caption layout', () => {
 
 /** Canvas 2D stand-in that records text draws. */
 function fakeCtx() {
-  const texts: Array<{ text: string; fill: unknown; alpha: number }> = [];
+  const texts: Array<{ text: string; fill: unknown; alpha: number; x: number; y: number }> = [];
   const gradients: number[] = [];
   let shadowOnly = 0;
   const state: Record<string, unknown> = { globalAlpha: 1, shadowOffsetX: 0 };
@@ -282,9 +288,9 @@ function fakeCtx() {
     save: () => stack.push({ ...state }),
     restore: () => Object.assign(state, stack.pop() ?? {}),
     measureText: (t: string) => ({ width: [...t].length * 20 }),
-    fillText: (t: string, x: number) => {
+    fillText: (t: string, x: number, y = 0) => {
       if (x < -1000 && Math.abs(state.shadowOffsetX as number) > 1000) shadowOnly++;
-      else texts.push({ text: t, fill: state.fillStyle, alpha: state.globalAlpha as number });
+      else texts.push({ text: t, fill: state.fillStyle, alpha: state.globalAlpha as number, x, y });
     },
     createLinearGradient: () => {
       gradients.push(1);
@@ -311,7 +317,12 @@ function fakeCtx() {
   };
 }
 
-function render(style: CaptionStyle, words: CaptionWord[], t: number) {
+function render(
+  style: CaptionStyle,
+  words: CaptionWord[],
+  t: number,
+  extra?: { speakers?: SpeakerProfile[]; translatedCaptions?: CaptionWord[] }
+) {
   const f = fakeCtx();
   renderStudioFrame({
     ctx: f.ctx,
@@ -323,6 +334,8 @@ function render(style: CaptionStyle, words: CaptionWord[], t: number) {
     assets: new Map(),
     mediaElements: new Map(),
     captions: words,
+    translatedCaptions: extra?.translatedCaptions,
+    speakers: extra?.speakers,
     captionStyle: style,
     cropFrame: DEFAULT_CROP_FRAME,
     showSafeMargins: false,
@@ -375,5 +388,62 @@ describe('caption renderer with v2 themes', () => {
     expect(f.texts.find((x) => x.text === 'need')?.fill).toBe(DEFAULT_CAPTION_STYLE.activeColor);
     expect(f.texts.find((x) => x.text === 'You')?.fill).toBe(DEFAULT_CAPTION_STYLE.textColor);
     expect(f.gradients.length).toBe(0);
+  });
+
+  it('draws a speaker name badge directly above active caption segments even with a single speaker', () => {
+    const speakers: SpeakerProfile[] = [{ id: 'spk_1', name: 'Ayşe Yılmaz', color: '#E5A93C' }];
+    const tagged = speak('Merhaba dünya bugün harika').map((w) => ({ ...w, speakerId: 'spk_1' }));
+    const f = render(DEFAULT_CAPTION_STYLE, tagged, tagged[1].startTime + 0.05, { speakers });
+    const badge = f.texts.find((x) => x.text === 'Ayşe Yılmaz');
+    const captionWord = f.texts.find((x) => x.text === 'Merhaba');
+    expect(badge).toBeDefined();
+    expect(captionWord).toBeDefined();
+    expect(badge!.y).toBeLessThan(captionWord!.y);
+    // Directly above the caption segment, not pinned to the top edge of the frame
+    expect(captionWord!.y - badge!.y).toBeLessThan(180);
+  });
+
+  it('places the speaker badge directly above kinetic captions and hides it when showSpeakerNames is false', () => {
+    const speakers: SpeakerProfile[] = [
+      { id: 'spk_1', name: 'Host', color: '#00CAE0' },
+      { id: 'spk_2', name: 'Guest', color: '#F472B6' },
+    ];
+    const tagged = speak('Welcome back everyone').map((w) => ({ ...w, speakerId: 'spk_2' }));
+    const kineticStyle: CaptionStyle = {
+      ...DEFAULT_CAPTION_STYLE,
+      sceneMode: 'kinetic',
+      kineticStyle: 'poster',
+      showSpeakerNames: true,
+    };
+    const f = render(kineticStyle, tagged, tagged[0].startTime + 0.05, { speakers });
+    const badge = f.texts.find((x) => x.text === 'Guest');
+    const captionWord = f.texts.find((x) => x.text === 'WELCOME');
+    expect(badge).toBeDefined();
+    expect(captionWord).toBeDefined();
+    expect(badge!.y).toBeLessThan(captionWord!.y);
+
+    const hidden = render({ ...DEFAULT_CAPTION_STYLE, showSpeakerNames: false }, tagged, tagged[0].startTime + 0.05, {
+      speakers,
+    });
+    expect(hidden.texts.find((x) => x.text === 'Guest')).toBeUndefined();
+  });
+
+  it('resolves speaker badges for translated captions via original speaker assignment', () => {
+    const speakers: SpeakerProfile[] = [{ id: 'spk_1', name: 'Deniz', color: '#60A5FA' }];
+    const orig = speak('Merhaba dünya').map((w) => ({ ...w, speakerId: 'spk_1' }));
+    const trans = speak('Hello world'); // no speakerId directly on translated words
+    expect(resolveCaptionSpeaker(trans, trans[0].startTime + 0.05, speakers, orig)?.name).toBe('Deniz');
+
+    const f = render(
+      { ...DEFAULT_CAPTION_STYLE, displayMode: 'translation' },
+      orig,
+      trans[0].startTime + 0.05,
+      { speakers, translatedCaptions: trans }
+    );
+    const badge = f.texts.find((x) => x.text === 'Deniz');
+    const captionWord = f.texts.find((x) => x.text === 'Hello');
+    expect(badge).toBeDefined();
+    expect(captionWord).toBeDefined();
+    expect(badge!.y).toBeLessThan(captionWord!.y);
   });
 });

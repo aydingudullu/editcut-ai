@@ -2,9 +2,12 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlignLeft,
   AudioLines,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Cpu,
   FileUp,
+  Filter,
   FolderOpen,
   Languages,
   Loader2,
@@ -33,6 +36,13 @@ import {
   HARFIYEN_MODEL_SPECS,
   SUPPORTED_LANGUAGES,
 } from '../engine/localModelCatalog';
+import {
+  groupTranscriptBySpeaker,
+  normalizeSpeakerFilter,
+  resolveActiveSpeakerId,
+  type SpeakerFilterValue,
+} from '../engine/transcriptSpeakers';
+import { SpeakerAvatar, SpeakerEqualizer } from './SpeakerAvatar';
 
 interface MediaHarfiyenPanelProps {
   lang: Language;
@@ -169,6 +179,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   const [retranslatingGroupId, setRetranslatingGroupId] = useState<string | null>(null);
   const [diarizeCount, setDiarizeCount] = useState<number>(0);
   const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
+  const [speakerFilter, setSpeakerFilter] = useState<SpeakerFilterValue>('all');
+  const [collapsedSpeakerSections, setCollapsedSpeakerSections] = useState<Record<string, boolean>>({});
 
   const sourceBadge =
     transcriptionLang === 'auto' ? (lang === 'tr' ? 'OTO' : 'AUTO') : transcriptionLang.toUpperCase();
@@ -241,6 +253,37 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
     flush();
     return groups;
   }, [captions, translatedCaptions, normQuery]);
+
+  const activeSpeakerId = useMemo(
+    () => resolveActiveSpeakerId(captions, currentTime, phraseGroups),
+    [captions, currentTime, phraseGroups]
+  );
+
+  const { speakerLineCounts, unassignedLineCount } = useMemo(() => {
+    const counts = new Map<string, number>();
+    let unassigned = 0;
+    for (const g of phraseGroups) {
+      if (g.speakerId && speakerMap.has(g.speakerId)) {
+        counts.set(g.speakerId, (counts.get(g.speakerId) ?? 0) + 1);
+      } else {
+        unassigned += 1;
+      }
+    }
+    return { speakerLineCounts: counts, unassignedLineCount: unassigned };
+  }, [phraseGroups, speakerMap]);
+
+  const effectiveSpeakerFilter = useMemo(
+    () => normalizeSpeakerFilter(speakerFilter, speakers, unassignedLineCount > 0),
+    [speakerFilter, speakers, unassignedLineCount]
+  );
+
+  const speakerSections = useMemo(
+    () =>
+      effectiveSpeakerFilter === 'all'
+        ? []
+        : groupTranscriptBySpeaker(phraseGroups, speakers, effectiveSpeakerFilter),
+    [phraseGroups, speakers, effectiveSpeakerFilter]
+  );
 
   const handlePrimaryTranscribe = () => {
     if (selectedModel === 'gemini') {
@@ -716,7 +759,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
               </div>
 
               {speakers.length > 0 && (
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5">
                   {speakers.map((spk) => {
                     const wc = speakerWordCounts.get(spk.id) ?? 0;
                     const activeTotal = Math.max(1, captions.length - cutCount);
@@ -725,15 +768,55 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                       ? faceIndex?.people.find((p) => p.id === spk.faceId)
                       : undefined;
                     const isEditingName = editingSpeakerId === spk.id && Boolean(onRenameSpeaker);
+                    const isSpeaking = activeSpeakerId === spk.id;
+                    const isFilteredToThis = effectiveSpeakerFilter === `speaker:${spk.id}`;
                     return (
                       <div
                         key={spk.id}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cc-surface border border-cc-border text-[10px] max-w-full"
+                        data-active-speaker={isSpeaking ? 'true' : undefined}
+                        className={`inline-flex items-center gap-1.5 pl-1 pr-1.5 py-0.5 rounded-md bg-cc-surface border text-[10px] max-w-full transition-all duration-150 ${
+                          isSpeaking
+                            ? 'cc-speaker-tag-active shadow-xs'
+                            : isFilteredToThis
+                              ? 'border-cc-accent'
+                              : 'border-cc-border'
+                        }`}
+                        style={
+                          isSpeaking
+                            ? ({
+                                borderColor: spk.color,
+                                backgroundColor: `${spk.color}18`,
+                                '--speaker-glow': spk.color,
+                              } as React.CSSProperties)
+                            : undefined
+                        }
                       >
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ backgroundColor: spk.color }}
-                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSpeakerFilter((prev) =>
+                              prev === `speaker:${spk.id}` ? 'all' : `speaker:${spk.id}`
+                            )
+                          }
+                          title={
+                            isFilteredToThis
+                              ? lang === 'tr'
+                                ? 'Tüm konuşmacıları göster'
+                                : 'Show all speakers'
+                              : lang === 'tr'
+                                ? `${spk.name} satırlarını filtrele`
+                                : `Filter lines by ${spk.name}`
+                          }
+                          className="inline-flex items-center justify-center rounded-full focus:outline-none cursor-pointer"
+                        >
+                          <SpeakerAvatar
+                            name={spk.name}
+                            color={spk.color}
+                            thumbnail={person?.thumbnail}
+                            active={isSpeaking}
+                            size="xs"
+                          />
+                        </button>
                         {isEditingName ? (
                           <input
                             autoFocus
@@ -756,25 +839,17 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                                 ? 'Yeniden adlandırmak için tıklayın'
                                 : 'Click to rename speaker'
                             }
-                            className="font-medium text-cc-text truncate hover:underline"
+                            className={`truncate hover:underline ${
+                              isSpeaking ? 'font-semibold text-cc-text' : 'font-medium text-cc-text'
+                            }`}
                           >
                             {spk.name}
                           </button>
                         )}
-                        <span className="font-mono text-[9px] text-cc-muted shrink-0">
+                        {isSpeaking && <SpeakerEqualizer color={spk.color} />}
+                        <span className="font-mono tabular-nums text-[9px] text-cc-muted shrink-0">
                           {pct}%
                         </span>
-                        {person && (
-                          <span className="inline-flex items-center gap-0.5 text-[9px] text-emerald-600 dark:text-emerald-400 shrink-0">
-                            {person.thumbnail && (
-                              <img
-                                src={person.thumbnail}
-                                alt=""
-                                className="w-3 h-3 rounded-sm object-cover"
-                              />
-                            )}
-                          </span>
-                        )}
                       </div>
                     );
                   })}
@@ -782,6 +857,63 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
               )}
             </div>
           )}
+
+          {/* Speaker Profile Filter & Grouping Dropdown */}
+          <div className="px-3 py-1.5 border-b border-cc-border bg-cc-surface/80 flex items-center gap-1.5 shrink-0">
+            <Filter className="w-3 h-3 text-cc-muted shrink-0" />
+            <select
+              aria-label={
+                lang === 'tr'
+                  ? 'Konuşmacı profiline göre filtrele veya grupla'
+                  : 'Filter or group transcript by speaker profile'
+              }
+              value={effectiveSpeakerFilter}
+              onChange={(e) => setSpeakerFilter(e.target.value as SpeakerFilterValue)}
+              className="flex-1 min-w-0 bg-cc-canvas border border-cc-border hover:border-cc-strong focus:border-[#3B82F6] rounded px-2 py-1 text-[11px] text-cc-text focus:outline-none transition-colors"
+            >
+              <option value="all">
+                {lang === 'tr'
+                  ? `Tüm konuşmacılar (${phraseGroups.length} satır)`
+                  : `All speakers (${phraseGroups.length} lines)`}
+              </option>
+              <option value="grouped">
+                {lang === 'tr'
+                  ? 'Konuşmacı profillerine göre grupla'
+                  : 'Group by speaker profile'}
+              </option>
+              {(speakers.length > 0 || unassignedLineCount > 0) && (
+                <optgroup
+                  label={lang === 'tr' ? 'Konuşmacı Profilleri' : 'Speaker Profiles'}
+                >
+                  {speakers.map((spk) => {
+                    const count = speakerLineCounts.get(spk.id) ?? 0;
+                    return (
+                      <option key={spk.id} value={`speaker:${spk.id}`}>
+                        {spk.name} ({count})
+                      </option>
+                    );
+                  })}
+                  {unassignedLineCount > 0 && (
+                    <option value="unassigned">
+                      {lang === 'tr'
+                        ? `Atanmamış (${unassignedLineCount})`
+                        : `Unassigned (${unassignedLineCount})`}
+                    </option>
+                  )}
+                </optgroup>
+              )}
+            </select>
+            {effectiveSpeakerFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setSpeakerFilter('all')}
+                title={lang === 'tr' ? 'Filtreyi temizle' : 'Clear speaker filter'}
+                className="p-1 text-cc-muted hover:text-cc-text hover:bg-cc-subtle rounded transition-colors shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
 
           {textEditMode && (
             <div className="px-3.5 py-1.5 bg-amber-50 dark:bg-amber-950/50 border-b border-[#8A6724]/50 text-[10px] text-amber-700 dark:text-amber-300 flex items-center justify-between shrink-0">
@@ -822,51 +954,79 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
           {/* Phrase Blocks with Speaker Assignment, Phrase Scissors, Word Timing + Simultaneous Translation */}
           <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
-            {phraseGroups.map((group) => {
-              const isGroupActive =
-                currentTime >= group.startTime - 0.05 && currentTime <= group.endTime + 0.1;
-              const spk = group.speakerId ? speakerMap.get(group.speakerId) : undefined;
-              const allCut = group.words.every((w) => w.cut);
-              const groupWordIds = group.words.map((w) => w.id);
+            {(() => {
+              const renderPhraseCard = (group: TranscriptPhraseGroup) => {
+                const isGroupActive =
+                  currentTime >= group.startTime - 0.05 && currentTime <= group.endTime + 0.1;
+                const spk = group.speakerId ? speakerMap.get(group.speakerId) : undefined;
+                const person = spk?.faceId
+                  ? faceIndex?.people.find((p) => p.id === spk.faceId)
+                  : undefined;
+                const allCut = group.words.every((w) => w.cut);
+                const groupWordIds = group.words.map((w) => w.id);
+                const isSpeakerHighlighted = Boolean(
+                  spk && isGroupActive && !allCut && activeSpeakerId === spk.id
+                );
 
-              return (
-                <div
-                  key={group.id}
-                  className={`rounded-md border p-2.5 space-y-2 transition-colors ${
-                    allCut
-                      ? 'bg-cc-surface border-cc-border opacity-65'
-                      : isGroupActive
-                        ? 'bg-indigo-50 dark:bg-indigo-950/50 border-[#3B82F6]/70'
-                        : 'bg-cc-surface border-cc-border hover:border-cc-strong'
-                  }`}
-                >
-                  {/* Group Start Timecode + Speaker + Phrase Scissors */}
-                  <div className="flex items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => onSeek(group.startTime)}
-                        className="text-[10px] font-mono tabular-nums text-cc-muted hover:text-cc-accent-ink transition-colors shrink-0"
-                      >
-                        {formatTimecode(group.startTime, 30)}
-                      </button>
-                      {spk && (
+                return (
+                  <div
+                    key={group.id}
+                    className={`rounded-md border p-2.5 space-y-2 transition-colors ${
+                      allCut
+                        ? 'bg-cc-surface border-cc-border opacity-65'
+                        : isGroupActive
+                          ? 'bg-indigo-50 dark:bg-indigo-950/50 border-[#3B82F6]/70'
+                          : 'bg-cc-surface border-cc-border hover:border-cc-strong'
+                    }`}
+                  >
+                    {/* Group Start Timecode + Animated Speaker Tag + Phrase Scissors */}
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         <button
                           type="button"
-                          onClick={() => onCyclePhraseSpeaker(groupWordIds)}
-                          title={
-                            lang === 'tr'
-                              ? 'Konuşmacıyı değiştirmek için tıklayın'
-                              : 'Click to reassign speaker'
-                          }
-                          style={{ color: spk.color }}
-                          className="inline-flex items-center gap-1 text-[10px] font-semibold truncate hover:underline"
+                          onClick={() => onSeek(group.startTime)}
+                          className="text-[10px] font-mono tabular-nums text-cc-muted hover:text-cc-accent-ink transition-colors shrink-0"
                         >
-                          <User className="w-2.5 h-2.5 shrink-0" />
-                          {spk.name}
+                          {formatTimecode(group.startTime, 30)}
                         </button>
-                      )}
-                    </div>
+                        {spk && (
+                          <button
+                            type="button"
+                            onClick={() => onCyclePhraseSpeaker(groupWordIds)}
+                            title={
+                              lang === 'tr'
+                                ? 'Konuşmacıyı değiştirmek için tıklayın'
+                                : 'Click to reassign speaker'
+                            }
+                            data-active-speaker={isSpeakerHighlighted ? 'true' : undefined}
+                            style={
+                              isSpeakerHighlighted
+                                ? ({
+                                    color: spk.color,
+                                    backgroundColor: `${spk.color}1C`,
+                                    borderColor: spk.color,
+                                    '--speaker-glow': spk.color,
+                                  } as React.CSSProperties)
+                                : { color: spk.color }
+                            }
+                            className={`inline-flex items-center gap-1.5 text-[10px] font-semibold truncate rounded-md transition-all duration-150 ${
+                              isSpeakerHighlighted
+                                ? 'cc-speaker-tag-active pl-1 pr-1.5 py-0.5 border'
+                                : 'hover:underline'
+                            }`}
+                          >
+                            <SpeakerAvatar
+                              name={spk.name}
+                              color={spk.color}
+                              thumbnail={person?.thumbnail}
+                              active={isSpeakerHighlighted}
+                              size="xs"
+                            />
+                            <span className="truncate">{spk.name}</span>
+                            {isSpeakerHighlighted && <SpeakerEqualizer color={spk.color} />}
+                          </button>
+                        )}
+                      </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
@@ -1312,7 +1472,120 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                   })()}
                 </div>
               );
-            })}
+              };
+
+              if (effectiveSpeakerFilter === 'all') {
+                return phraseGroups.map((group) => renderPhraseCard(group));
+              }
+
+              if (speakerSections.length === 0) {
+                return (
+                  <div className="p-4 text-center text-xs text-cc-muted border border-dashed border-cc-border rounded-md">
+                    {lang === 'tr'
+                      ? 'Seçili konuşmacı için eşleşen satır bulunamadı.'
+                      : 'No matching transcript lines for the selected speaker.'}
+                  </div>
+                );
+              }
+
+              return speakerSections.map((section) => {
+                const spk = section.speaker;
+                const person = spk?.faceId
+                  ? faceIndex?.people.find((p) => p.id === spk.faceId)
+                  : undefined;
+                const isSpeaking = Boolean(spk && activeSpeakerId === spk.id);
+                const isCollapsed = Boolean(collapsedSpeakerSections[section.key]);
+                const sectionTitle = spk
+                  ? spk.name
+                  : lang === 'tr'
+                    ? 'Konuşmacı atanmamış'
+                    : 'Unassigned speaker';
+
+                return (
+                  <section
+                    key={section.key}
+                    data-active-speaker={isSpeaking ? 'true' : undefined}
+                    className={`rounded-lg border bg-cc-canvas/40 overflow-hidden transition-all duration-150 ${
+                      isSpeaking && spk ? 'cc-speaker-section-active' : 'border-cc-border'
+                    }`}
+                    style={
+                      isSpeaking && spk
+                        ? ({
+                            borderColor: spk.color,
+                            '--speaker-glow': spk.color,
+                          } as React.CSSProperties)
+                        : undefined
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedSpeakerSections((prev) => ({
+                          ...prev,
+                          [section.key]: !prev[section.key],
+                        }))
+                      }
+                      aria-expanded={!isCollapsed}
+                      className="w-full px-2.5 py-2 flex items-center justify-between gap-2 text-left transition-colors hover:bg-cc-subtle/70"
+                      style={
+                        isSpeaking && spk
+                          ? { backgroundColor: `${spk.color}16` }
+                          : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-cc-muted shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-cc-muted shrink-0" />
+                        )}
+                        {spk ? (
+                          <SpeakerAvatar
+                            name={spk.name}
+                            color={spk.color}
+                            thumbnail={person?.thumbnail}
+                            active={isSpeaking}
+                            size="sm"
+                          />
+                        ) : (
+                          <span className="w-5 h-5 rounded-full bg-cc-subtle border border-cc-border inline-flex items-center justify-center shrink-0">
+                            <User className="w-3 h-3 text-cc-muted" />
+                          </span>
+                        )}
+                        <span
+                          className="text-xs font-semibold text-cc-text truncate"
+                          style={isSpeaking && spk ? { color: spk.color } : undefined}
+                        >
+                          {sectionTitle}
+                        </span>
+                        {isSpeaking && spk && <SpeakerEqualizer color={spk.color} />}
+                      </div>
+                      <span className="text-[10px] font-mono tabular-nums text-cc-muted shrink-0">
+                        {section.lineCount}{' '}
+                        {lang === 'tr' ? 'satır' : section.lineCount === 1 ? 'line' : 'lines'}
+                        {section.speakingDurationSec > 0
+                          ? ` · ${formatShortDuration(section.speakingDurationSec, lang)}`
+                          : ''}
+                      </span>
+                    </button>
+
+                    {!isCollapsed && (
+                      <div className="p-2 pt-1.5 space-y-2 border-t border-cc-border/70">
+                        {section.groups.length > 0 ? (
+                          section.groups.map((group) => renderPhraseCard(group))
+                        ) : (
+                          <p className="px-2 py-2 text-[11px] text-cc-muted">
+                            {lang === 'tr'
+                              ? 'Bu konuşmacı için eşleşen satır yok.'
+                              : 'No matching lines for this speaker.'}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                );
+              });
+            })()}
           </div>
         </div>
       )}

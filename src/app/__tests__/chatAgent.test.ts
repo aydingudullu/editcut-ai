@@ -397,5 +397,24 @@ describe('applyIntentGuard trim_clip target duration', () => {
     const noneOut = { reply: '', actions: [] as Array<Record<string, unknown>> };
     applyIntentGuard(fullDeps, noneOut, 'rolü değiştir', richSummary, 'tr');
     expect(noneOut.actions).not.toContainEqual({ type: 'auto_broll' });
+
+    const comboDeps = {
+      allowedActionTypes: new Set(['generate_chapters', 'apply_transition_all']),
+    };
+    const comboOut = { reply: '', actions: [] as Array<Record<string, unknown>> };
+    applyIntentGuard(
+      comboDeps,
+      comboOut,
+      'Generate chapter markers for the timeline based on scene detection analyses. Apply a cross dissolve transition to all video clips on track V1.',
+      richSummary,
+      'en'
+    );
+    expect(comboOut.actions).toContainEqual({ type: 'generate_chapters' });
+    expect(comboOut.actions).toContainEqual({
+      type: 'apply_transition_all',
+      transition: 'cross_dissolve',
+      durationSec: 0.45,
+      trackId: 'V1',
+    });
   });
 });
