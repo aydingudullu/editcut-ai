@@ -23,6 +23,7 @@ import {
   TimelineClip,
   TimelineTrack,
 } from '../types/studio';
+import { evaluateClipTransformAt } from './transformKeyframes';
 import { formatCensoredText, groupWordsIntoLines } from './harfiyenEngine';
 import { detectCaptionLocale, toCaptionCase, type CaptionCaseLocale } from './captionLocale';
 import {
@@ -370,7 +371,8 @@ function drawVisualLayersPass(
     const transDur = Math.max(0.15, Math.min(clip.duration * 0.48, clip.transitionDuration ?? 0.55));
     const curve: FadeCurve = clip.fadeCurve ?? 'ease_in_out';
 
-    let alpha = clip.transform.opacity;
+    const animatedTransform = evaluateClipTransformAt(clip, localTime);
+    let alpha = animatedTransform.opacity;
     let slideOffsetX = 0;
     let slideOffsetY = 0;
     let wipeProgressX = 1;
@@ -642,13 +644,13 @@ function drawVisualLayersPass(
     const outerZoom = isCustomVerticalLayout ? 1 : effZoom;
 
     ctx.translate(
-      width / 2 + clip.transform.x + slideOffsetX + fxOffsetX + glitchJitterX + panX,
-      height / 2 + clip.transform.y + slideOffsetY + fxOffsetY + panY
+      width / 2 + animatedTransform.x + slideOffsetX + fxOffsetX + glitchJitterX + panX,
+      height / 2 + animatedTransform.y + slideOffsetY + fxOffsetY + panY
     );
-    ctx.rotate(((clip.transform.rotation + transRotationDeg + fxRotDeg) * Math.PI) / 180);
+    ctx.rotate(((animatedTransform.rotation + transRotationDeg + fxRotDeg) * Math.PI) / 180);
     ctx.scale(
-      clip.transform.scale * outerZoom * transScale * fxScale * (clip.transform.flipH ? -1 : 1),
-      clip.transform.scale * outerZoom * transScale * fxScale * (clip.transform.flipV ? -1 : 1)
+      animatedTransform.scale * outerZoom * transScale * fxScale * (animatedTransform.flipH ? -1 : 1),
+      animatedTransform.scale * outerZoom * transScale * fxScale * (animatedTransform.flipV ? -1 : 1)
     );
     ctx.translate(-width / 2, -height / 2);
 

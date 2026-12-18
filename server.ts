@@ -2009,6 +2009,10 @@ async function startServer() {
 
       if (audioBase64 && audioBase64.length > 0) {
         const langHint = SERVER_LANG_LABELS[language] || SERVER_LANG_LABELS.auto;
+        const transcribePrompt =
+          language === 'auto'
+            ? 'Detect the exact spoken language in this audio and transcribe it verbatim in that ORIGINAL spoken language (e.g. if the audio is Turkish dubbing, write Turkish). NEVER translate into English or any other language. Preserve every spoken word clearly. Output only the spoken transcript text without timestamps or commentary.'
+            : `Transcribe this audio verbatim in ${langHint}. Do not translate into another language. Preserve every spoken word clearly. Output only the spoken transcript text without timestamps or commentary.`;
         const audioParts = [
           {
             inlineData: {
@@ -2017,7 +2021,7 @@ async function startServer() {
             },
           },
           {
-            text: `Transcribe this audio verbatim in ${langHint}. Preserve every spoken word clearly. Output only the spoken transcript text without timestamps or commentary.`,
+            text: transcribePrompt,
           },
         ];
 

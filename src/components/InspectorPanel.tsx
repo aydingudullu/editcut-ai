@@ -91,6 +91,9 @@ import {
   serializeCaptionStyle,
 } from '../engine/captionStyleV2';
 import { PresetFilterSelector } from './PresetFilterSelector';
+import { TransformKeyframeEditor } from './TransformKeyframeEditor';
+import { CustomPresetsPanel } from './CustomPresetsPanel';
+import type { CustomClipPreset } from '../engine/customPresets';
 import {
   VisualFilterPresetId,
   buildColorGradeFromPreset,
@@ -282,6 +285,7 @@ interface InspectorPanelProps {
     strength?: number,
     applyAllV1?: boolean
   ) => void;
+  onApplyCustomPresetToAllV1?: (preset: CustomClipPreset) => void;
   onApplyTransitionToAllV1: (
     transitionIn: TransitionType,
     transitionOut: TransitionType,
@@ -640,6 +644,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onPasteGrade,
   onUpdateClip,
   onApplyVisualFilterPreset,
+  onApplyCustomPresetToAllV1,
   onApplyTransitionToAllV1,
   onToggleFreezeFrame,
   onDetachAudio,
@@ -671,6 +676,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [retranslatingSegKey, setRetranslatingSegKey] = useState<string | null>(null);
   const segDebounceRef = useRef<Record<string, number>>({});
   const [editSubSection, setEditSubSection] = useState<'color' | 'speed' | 'media'>('color');
+  const [fineColorOpen, setFineColorOpen] = useState(false);
   // A text or solid layer's own settings (content, colours, animation) live
   // under this part of Edit, so open it when one is picked.
   const pickedLayerId =
@@ -5548,122 +5554,151 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       />
                     </div>
 
-                    <div className="space-y-2 pt-2 border-t border-cc-border">
-                      <div className="flex items-center justify-between">
-                        <p className="text-[11px] font-medium text-cc-secondary">{t(lang, 'lutPreset')}</p>
-                        <button
-                          type="button"
-                          onClick={() => lutInputRef.current?.click()}
-                          className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
-                        >
-                          <Upload className="w-3 h-3" />
-                          {t(lang, 'importCubeLut')}
-                        </button>
-                        <input
-                          ref={lutInputRef}
-                          type="file"
-                          accept=".cube"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) {
-                              onImportCubeLut(f);
-                              e.target.value = '';
-                            }
-                          }}
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {LUT_OPTIONS.map((lut) => (
-                          <button
-                            key={lut.id}
-                            type="button"
-                            onClick={() => updateColor({ lut: lut.id, customLutId: undefined })}
-                            className={`cc-hover-lift py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
-                              selectedClip.color.lut === lut.id
-                                ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
-                                : 'bg-cc-surface border-cc-border text-cc-muted hover:border-cc-strong hover:text-cc-text'
-                            }`}
-                          >
-                            {lut.label}
-                          </button>
-                        ))}
-                        {customLuts.map((clut) => (
-                          <button
-                            key={clut.id}
-                            type="button"
-                            onClick={() => updateColor({ lut: 'custom', customLutId: clut.id })}
-                            className={`cc-hover-lift py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
-                              selectedClip.color.lut === 'custom' &&
-                              selectedClip.color.customLutId === clut.id
-                                ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
-                                : 'bg-cc-surface border-cc-border text-cc-muted hover:border-cc-strong hover:text-cc-text'
-                            }`}
-                          >
-                            .cube · {clut.name}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                    <CustomPresetsPanel
+                      lang={lang}
+                      selectedClip={selectedClip}
+                      onApplyToSelected={onUpdateClip}
+                      onApplyToAllV1={onApplyCustomPresetToAllV1}
+                    />
 
-                    <div className="space-y-3 pt-2 border-t border-cc-border">
-                      <SliderRow
-                        label={t(lang, 'exposure')}
-                        value={selectedClip.color.exposure}
-                        min={-100}
-                        max={100}
-                        onChange={(v) => updateColor({ exposure: v })}
-                      />
-                      <SliderRow
-                        label={t(lang, 'contrast')}
-                        value={selectedClip.color.contrast}
-                        min={-100}
-                        max={100}
-                        onChange={(v) => updateColor({ contrast: v })}
-                      />
-                      <SliderRow
-                        label={t(lang, 'saturation')}
-                        value={selectedClip.color.saturation}
-                        min={-100}
-                        max={100}
-                        onChange={(v) => updateColor({ saturation: v })}
-                      />
-                      <SliderRow
-                        label={t(lang, 'temperature')}
-                        value={selectedClip.color.temperature}
-                        min={-100}
-                        max={100}
-                        onChange={(v) => updateColor({ temperature: v })}
-                      />
-                      <SliderRow
-                        label={t(lang, 'tint')}
-                        value={selectedClip.color.tint}
-                        min={-100}
-                        max={100}
-                        onChange={(v) => updateColor({ tint: v })}
-                      />
-                      <SliderRow
-                        label={t(lang, 'highlights')}
-                        value={selectedClip.color.highlights}
-                        min={-100}
-                        max={100}
-                        onChange={(v) => updateColor({ highlights: v })}
-                      />
-                      <SliderRow
-                        label={t(lang, 'shadows')}
-                        value={selectedClip.color.shadows}
-                        min={-100}
-                        max={100}
-                        onChange={(v) => updateColor({ shadows: v })}
-                      />
-                      <SliderRow
-                        label={t(lang, 'vignette')}
-                        value={selectedClip.color.vignette}
-                        min={0}
-                        max={100}
-                        display={`${selectedClip.color.vignette}%`}
-                        onChange={(v) => updateColor({ vignette: v })}
-                      />
+                    <div className="pt-2 border-t border-cc-border space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => setFineColorOpen((v) => !v)}
+                        className="w-full flex items-center justify-between py-1 text-[11px] font-medium text-cc-secondary hover:text-cc-text transition-colors"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <SlidersHorizontal className="w-3 h-3 text-cc-accent-ink" />
+                          {lang === 'tr' ? 'İnce Renk & LUT Ayarları' : 'Fine Color & LUT Controls'}
+                        </span>
+                        <ChevronRight
+                          className={`w-3.5 h-3.5 text-cc-muted transition-transform ${
+                            fineColorOpen ? 'rotate-90' : ''
+                          }`}
+                        />
+                      </button>
+
+                      {fineColorOpen && (
+                        <div className="space-y-3 pt-1">
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between">
+                              <p className="text-[11px] font-medium text-cc-secondary">{t(lang, 'lutPreset')}</p>
+                              <button
+                                type="button"
+                                onClick={() => lutInputRef.current?.click()}
+                                className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
+                              >
+                                <Upload className="w-3 h-3" />
+                                {t(lang, 'importCubeLut')}
+                              </button>
+                              <input
+                                ref={lutInputRef}
+                                type="file"
+                                accept=".cube"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (f) {
+                                    onImportCubeLut(f);
+                                    e.target.value = '';
+                                  }
+                                }}
+                              />
+                            </div>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {LUT_OPTIONS.map((lut) => (
+                                <button
+                                  key={lut.id}
+                                  type="button"
+                                  onClick={() => updateColor({ lut: lut.id, customLutId: undefined })}
+                                  className={`cc-hover-lift py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
+                                    selectedClip.color.lut === lut.id
+                                      ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                                      : 'bg-cc-surface border-cc-border text-cc-muted hover:border-cc-strong hover:text-cc-text'
+                                  }`}
+                                >
+                                  {lut.label}
+                                </button>
+                              ))}
+                              {customLuts.map((clut) => (
+                                <button
+                                  key={clut.id}
+                                  type="button"
+                                  onClick={() => updateColor({ lut: 'custom', customLutId: clut.id })}
+                                  className={`cc-hover-lift py-1.5 px-2 text-[11px] font-medium rounded border text-left truncate ${
+                                    selectedClip.color.lut === 'custom' &&
+                                    selectedClip.color.customLutId === clut.id
+                                      ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                                      : 'bg-cc-surface border-cc-border text-cc-muted hover:border-cc-strong hover:text-cc-text'
+                                  }`}
+                                >
+                                  .cube · {clut.name}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="space-y-2.5 pt-2 border-t border-cc-border">
+                            <SliderRow
+                              label={t(lang, 'exposure')}
+                              value={selectedClip.color.exposure}
+                              min={-100}
+                              max={100}
+                              onChange={(v) => updateColor({ exposure: v })}
+                            />
+                            <SliderRow
+                              label={t(lang, 'contrast')}
+                              value={selectedClip.color.contrast}
+                              min={-100}
+                              max={100}
+                              onChange={(v) => updateColor({ contrast: v })}
+                            />
+                            <SliderRow
+                              label={t(lang, 'saturation')}
+                              value={selectedClip.color.saturation}
+                              min={-100}
+                              max={100}
+                              onChange={(v) => updateColor({ saturation: v })}
+                            />
+                            <SliderRow
+                              label={t(lang, 'temperature')}
+                              value={selectedClip.color.temperature}
+                              min={-100}
+                              max={100}
+                              onChange={(v) => updateColor({ temperature: v })}
+                            />
+                            <SliderRow
+                              label={t(lang, 'tint')}
+                              value={selectedClip.color.tint}
+                              min={-100}
+                              max={100}
+                              onChange={(v) => updateColor({ tint: v })}
+                            />
+                            <SliderRow
+                              label={t(lang, 'highlights')}
+                              value={selectedClip.color.highlights}
+                              min={-100}
+                              max={100}
+                              onChange={(v) => updateColor({ highlights: v })}
+                            />
+                            <SliderRow
+                              label={t(lang, 'shadows')}
+                              value={selectedClip.color.shadows}
+                              min={-100}
+                              max={100}
+                              onChange={(v) => updateColor({ shadows: v })}
+                            />
+                            <SliderRow
+                              label={t(lang, 'vignette')}
+                              value={selectedClip.color.vignette}
+                              min={0}
+                              max={100}
+                              display={`${selectedClip.color.vignette}%`}
+                              onChange={(v) => updateColor({ vignette: v })}
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -5957,6 +5992,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               transform: { ...selectedClip.transform, opacity: v },
                             })
                           }
+                        />
+                        <TransformKeyframeEditor
+                          lang={lang}
+                          clip={selectedClip}
+                          currentTime={currentTime ?? selectedClip.startTime}
+                          onSeek={(sec) => onSeek?.(sec)}
+                          onUpdateClip={onUpdateClip}
                         />
                       </div>
                     )}

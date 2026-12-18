@@ -562,6 +562,20 @@ export interface ColorGrade {
   customLutId?: string;
 }
 
+export type TransformKeyframeEasing = 'smooth' | 'linear' | 'ease_in' | 'ease_out';
+
+export interface TransformKeyframe {
+  id: string;
+  /** Clip-local offset in seconds (0 .. clip.duration), so moving the clip preserves animation timing. */
+  timeSec: number;
+  scale: number; // 0.2 to 3.0
+  x: number; // -500 to 500
+  y: number; // -500 to 500
+  rotation?: number; // -180 to 180
+  opacity?: number; // 0 to 1
+  easing?: TransformKeyframeEasing;
+}
+
 export interface TransformSettings {
   scale: number; // 0.2 to 3.0
   x: number; // -500 to 500
@@ -647,6 +661,8 @@ export interface TimelineClip {
   audioMuted?: boolean; // set true after Detach Audio or when linked A1 clip handles audio
   linkGroupId?: string; // shared ID linking Video (V1) and Audio (A1) clips to move/trim/split together until unlinked
   transform: TransformSettings;
+  /** Optional clip-local scale/position animation keyframes interpolated in live preview & export. */
+  transformKeyframes?: TransformKeyframe[];
   videoEffect?: VideoEffectId;
   videoEffectIntensity?: number; // 0.1..1.0 (default 0.7)
   transitionIn: TransitionType;

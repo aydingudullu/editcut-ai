@@ -40,13 +40,25 @@ export interface CachedTranslationModelStatus {
   cachedBytes: number;
 }
 
-type AsrPipeline = (
+interface WhisperModelLike {
+  generation_config?: {
+    is_multilingual?: boolean;
+    decoder_start_token_id?: number;
+    lang_to_id?: Record<string, number>;
+  };
+  generate: (options: Record<string, unknown>) => Promise<unknown>;
+}
+
+type AsrPipeline = ((
   audio: Float32Array,
   options?: Record<string, unknown>
 ) => Promise<{
   text?: string;
   chunks?: Array<{ text: string; timestamp?: [number | null, number | null] }>;
-}>;
+}>) & {
+  model?: WhisperModelLike;
+  processor?: (audio: Float32Array) => Promise<{ input_features: unknown }>;
+};
 
 type TranslationPipeline = (
   text: string,
@@ -1081,6 +1093,228 @@ function distributeTokensIntoSpan(params: {
   return words;
 }
 
+/** Extracts a normalized 2-3 letter ISO code from a Whisper language token like "<|tr|>". */
+export function extractWhisperLangCodeFromToken(token: string): string | null {
+  const m = /^<\|([a-z]{2,3})\|>$/i.exec(token.trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+/**
+ * Selects up to 3 representative spoken audio windows (early, middle, later) for robust
+ * spoken-language identification, avoiding silent intros or brief sound effects.
+ */
+export function selectLanguageDetectionSamples(
+  pcm: Float32Array,
+  speechSegments: Array<{ startSec: number; endSec: number }>,
+  sampleRate = 16000
+): Float32Array[] {
+  const maxWindowSamples = Math.round(14 * sampleRate);
+  const minWindowSamples = Math.round(0.6 * sampleRate);
+
+  if (!speechSegments || speechSegments.length === 0) {
+    if (pcm.length < minWindowSamples) return [];
+    return [pcm.subarray(0, Math.min(pcm.length, maxWindowSamples))];
+  }
+
+  // Prefer segments with meaningful speech length (>= 1.2s); fall back to all segments.
+  const substantial = speechSegments.filter((s) => s.endSec - s.startSec >= 1.2);
+  const pool = substantial.length > 0 ? substantial : speechSegments;
+
+  const pickedIndices: number[] = [];
+  if (pool.length <= 3) {
+    for (let i = 0; i < pool.length; i++) pickedIndices.push(i);
+  } else {
+    pickedIndices.push(
+      Math.floor(pool.length * 0.12),
+      Math.floor(pool.length * 0.5),
+      Math.min(pool.length - 1, Math.floor(pool.length * 0.82))
+    );
+  }
+
+  const uniqueIndices = Array.from(new Set(pickedIndices)).sort((a, b) => a - b);
+  const samples: Float32Array[] = [];
+  for (const idx of uniqueIndices) {
+    const seg = pool[idx];
+    const startSample = Math.max(0, Math.floor(seg.startSec * sampleRate));
+    // Include up to 14s starting from this spoken segment (can span adjacent speech cleanly)
+    const endSample = Math.min(
+      pcm.length,
+      Math.max(Math.ceil(seg.endSec * sampleRate), Math.min(pcm.length, startSample + maxWindowSamples))
+    );
+    const cappedEnd = Math.min(endSample, startSample + maxWindowSamples);
+    if (cappedEnd - startSample >= minWindowSamples) {
+      samples.push(pcm.subarray(startSample, cappedEnd));
+    }
+  }
+
+  if (samples.length === 0 && pcm.length >= minWindowSamples) {
+    samples.push(pcm.subarray(0, Math.min(pcm.length, maxWindowSamples)));
+  }
+  return samples;
+}
+
+/**
+ * Computes softmax probabilities strictly over Whisper language token logits
+ * (equivalent to OpenAI Whisper's official `detect_language` step).
+ */
+export function pickBestWhisperLanguageFromLogits(
+  logitsData: ArrayLike<number>,
+  langTokenEntries: Array<{ code: string; tokenId: number }>
+): { code: string; prob: number; scores: Record<string, number> } | null {
+  if (!logitsData || logitsData.length === 0 || langTokenEntries.length === 0) return null;
+
+  let maxLogit = -Infinity;
+  const validEntries: Array<{ code: string; logit: number }> = [];
+  for (const entry of langTokenEntries) {
+    if (entry.tokenId >= 0 && entry.tokenId < logitsData.length) {
+      const val = Number(logitsData[entry.tokenId]);
+      if (Number.isFinite(val)) {
+        validEntries.push({ code: entry.code, logit: val });
+        if (val > maxLogit) maxLogit = val;
+      }
+    }
+  }
+  if (validEntries.length === 0 || !Number.isFinite(maxLogit)) return null;
+
+  let sumExp = 0;
+  const exps = validEntries.map((e) => {
+    const v = Math.exp(e.logit - maxLogit);
+    sumExp += v;
+    return v;
+  });
+  if (sumExp <= 0) return null;
+
+  const scores: Record<string, number> = {};
+  let bestCode = validEntries[0].code;
+  let bestProb = -1;
+  for (let i = 0; i < validEntries.length; i++) {
+    const prob = exps[i] / sumExp;
+    const code = validEntries[i].code;
+    scores[code] = prob;
+    if (prob > bestProb) {
+      bestProb = prob;
+      bestCode = code;
+    }
+  }
+
+  return { code: bestCode, prob: bestProb, scores };
+}
+
+/**
+ * Runs Whisper's single-step language identification on representative speech windows
+ * so `language: 'auto'` detects the actual spoken language instead of Transformers.js
+ * silently defaulting to English (`en`).
+ */
+async function detectSpokenLanguageWithWhisper(
+  asr: AsrPipeline,
+  pcm: Float32Array,
+  speechSegments: Array<{ startSec: number; endSec: number }>
+): Promise<{ code: string; whisperName: string; confidence: number } | null> {
+  const model = asr.model;
+  const processor = asr.processor;
+  const genConfig = model?.generation_config;
+  if (!model || !processor || !genConfig) return null;
+  if (genConfig.is_multilingual === false) {
+    return { code: 'en', whisperName: 'english', confidence: 1 };
+  }
+
+  const decoderStartId = genConfig.decoder_start_token_id;
+  const langToId = genConfig.lang_to_id;
+  if (typeof decoderStartId !== 'number' || !langToId) return null;
+
+  const langEntries: Array<{ code: string; tokenId: number }> = [];
+  const validTokenIds = new Set<number>();
+  const idToCode = new Map<number, string>();
+  for (const [tok, id] of Object.entries(langToId)) {
+    const code = extractWhisperLangCodeFromToken(tok);
+    if (code && typeof id === 'number') {
+      langEntries.push({ code, tokenId: id });
+      validTokenIds.add(id);
+      idToCode.set(id, code);
+    }
+  }
+  if (langEntries.length === 0) return null;
+
+  const samples = selectLanguageDetectionSamples(pcm, speechSegments, 16000);
+  if (samples.length === 0) return null;
+
+  try {
+    const transformers = await import('@huggingface/transformers');
+    const aggregateScores: Record<string, number> = {};
+    let windowsScored = 0;
+
+    for (const sample of samples) {
+      const processed = await processor(sample);
+      const inputFeatures = processed?.input_features;
+      if (!inputFeatures) continue;
+
+      let capturedScores: Record<string, number> | null = null;
+      const procList = new transformers.LogitsProcessorList();
+      class WhisperLangCaptureProcessor extends transformers.LogitsProcessor {
+        _call(_input_ids: bigint[][], logits: { data?: ArrayLike<number> & Record<number, number> }) {
+          const data = logits?.data;
+          if (data && data.length > 0) {
+            const best = pickBestWhisperLanguageFromLogits(data, langEntries);
+            if (best) capturedScores = best.scores;
+            // Mask non-language tokens so generate() picks strictly among language tokens
+            for (let i = 0; i < data.length; i++) {
+              if (!validTokenIds.has(i)) {
+                data[i] = -Infinity;
+              }
+            }
+          }
+          return logits;
+        }
+      }
+      procList.push(new WhisperLangCaptureProcessor());
+
+      const seq = (await model.generate({
+        inputs: inputFeatures,
+        decoder_input_ids: [decoderStartId],
+        max_new_tokens: 1,
+        return_timestamps: false,
+        logits_processor: procList,
+      })) as { tolist?: () => Array<Array<number | bigint>> } | null;
+
+      const scoredWindow = capturedScores as Record<string, number> | null;
+      if (scoredWindow) {
+        for (const [code, prob] of Object.entries(scoredWindow)) {
+          aggregateScores[code] = (aggregateScores[code] ?? 0) + prob;
+        }
+        windowsScored += 1;
+      } else if (seq?.tolist) {
+        const rows = seq.tolist();
+        const predictedId = Number(rows?.[0]?.[1]);
+        const code = idToCode.get(predictedId);
+        if (code) {
+          aggregateScores[code] = (aggregateScores[code] ?? 0) + 1;
+          windowsScored += 1;
+        }
+      }
+    }
+
+    if (windowsScored === 0) return null;
+    let winnerCode = '';
+    let winnerSum = -1;
+    for (const [code, sum] of Object.entries(aggregateScores)) {
+      if (sum > winnerSum) {
+        winnerSum = sum;
+        winnerCode = code;
+      }
+    }
+    if (!winnerCode) return null;
+    const spec = getLanguageSpec(winnerCode);
+    return {
+      code: winnerCode,
+      whisperName: spec?.whisperName ?? winnerCode,
+      confidence: Math.max(0, Math.min(1, winnerSum / windowsScored)),
+    };
+  } catch (err) {
+    console.warn('[whisper] automatic language detection failed:', err);
+    return null;
+  }
+}
+
 export async function transcribePcmWithLocalOnnxModel(params: {
   modelId: LocalModelId;
   pcm: Float32Array;
@@ -1096,6 +1330,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   timeOffsetSec: number;
   speed?: number;
   onProgress?: (pct: number, statusText: string) => void;
+  onLanguageDetected?: (langCode: string) => void;
   /**
    * When the model gives no word timestamps, a small word-timestamp Whisper model listens again
    * and the text is aligned onto its words. Set false to skip that pass (used by the pass itself).
@@ -1117,6 +1352,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     timeOffsetSec,
     speed = 1,
     onProgress,
+    onLanguageDetected,
   } = params;
 
   const safeSpeed = Math.max(0.25, speed || 1);
@@ -1162,10 +1398,26 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     task: 'transcribe',
     num_beams: numBeams,
   };
+  let resolvedDetectedCode: string | null = null;
   if (language !== 'auto') {
     const langSpec = getLanguageSpec(language);
     if (langSpec) {
       baseOptions.language = langSpec.whisperName;
+    }
+  } else {
+    // Transformers.js silently forces English ('en') whenever `language` is omitted.
+    // Detect the video's actual spoken language from the audio before transcribing.
+    onProgress?.(56, 'Videonun konuşma dili tespit ediliyor...');
+    const detected = await detectSpokenLanguageWithWhisper(asr, pcm, speechSegments);
+    if (detected) {
+      resolvedDetectedCode = detected.code;
+      baseOptions.language = detected.whisperName;
+      onLanguageDetected?.(detected.code);
+      const spec = getLanguageSpec(detected.code);
+      onProgress?.(
+        57,
+        `Konuşma dili tespit edildi: ${spec ? `${spec.labelTr} (${spec.badge})` : detected.code.toUpperCase()}`
+      );
     }
   }
 
@@ -1314,13 +1566,21 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     if (timingModelId && timingModelId !== modelId) {
       try {
         onProgress?.(97, 'Kelime zamanları ses üzerinden ölçülüyor...');
+        const timingLang: TranscriptionLangCode =
+          language !== 'auto'
+            ? language
+            : resolvedDetectedCode && getLanguageSpec(resolvedDetectedCode)
+              ? (resolvedDetectedCode as TranscriptionLangCode)
+              : 'auto';
         const timed = await transcribePcmWithLocalOnnxModel({
           ...params,
           modelId: timingModelId,
+          language: timingLang,
           accuracyMode: 'fast',
           autoPunctuate: false,
           wordTimingPass: false,
           onProgress: undefined,
+          onLanguageDetected: undefined,
         });
         const asrTimed = timed.filter((w) => w.timing === 'asr');
         if (asrTimed.length >= Math.max(2, timed.length * 0.5)) {
@@ -1471,6 +1731,7 @@ export async function transcribeWithLocalOnnxModel(params: {
   clipDurationSec?: number;
   speed?: number;
   onProgress?: (pct: number, statusText: string) => void;
+  onLanguageDetected?: (langCode: string) => void;
 }): Promise<CaptionWord[]> {
   const {
     modelId,
@@ -1489,6 +1750,7 @@ export async function transcribeWithLocalOnnxModel(params: {
     clipDurationSec,
     speed = 1,
     onProgress,
+    onLanguageDetected,
   } = params;
 
   const safeSpeed = Math.max(0.25, speed || 1);
@@ -1519,6 +1781,7 @@ export async function transcribeWithLocalOnnxModel(params: {
     timeOffsetSec,
     speed: safeSpeed,
     onProgress,
+    onLanguageDetected,
   });
 }
 

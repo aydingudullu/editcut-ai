@@ -5,6 +5,9 @@ import {
   BookOpen,
   Brain,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Flame,
   Square,
   Clapperboard,
   Play,
@@ -18,7 +21,7 @@ import {
   SquarePen,
   Undo2,
 } from 'lucide-react';
-import { AiProviderId, Language, MagicAction, ProjectState } from '../types/studio';
+import { AiProviderId, Language, MagicAction, ProjectState, ViralClipCandidate } from '../types/studio';
 import { stripHeavyDerivedFieldsForHistory } from '../engine/mediaVault';
 import { PROMPT_RECIPES, PROMPT_RECIPE_CATEGORIES } from '../engine/promptRecipes';
 import {
@@ -135,6 +138,11 @@ interface ChatEditPanelProps {
   onOpenTrailerStudio: () => void;
   onOpenMcpBridge: () => void;
   onBusyChange?: (busy: boolean) => void;
+  /** Detected viral scenes shown as interactive preview & 1-click 9:16 cards inside chat. */
+  viralCandidates?: ViralClipCandidate[];
+  onPreviewViralClip?: (clip: ViralClipCandidate) => void;
+  onApplyViralClip?: (clip: ViralClipCandidate) => void;
+  onBuildViralReel?: (clips: ViralClipCandidate[]) => void;
 }
 
 function summarizeTimelineMetrics(project: ProjectState): { clipCount: number; durationSec: number } {
@@ -320,6 +328,10 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   onOpenTrailerStudio,
   onOpenMcpBridge,
   onBusyChange,
+  viralCandidates = [],
+  onPreviewViralClip,
+  onApplyViralClip,
+  onBuildViralReel,
 }) => {
   const tr = lang === 'tr';
   const [messages, setMessages] = useState<ChatEditMessage[]>(() => loadMessages(projectId));
@@ -328,6 +340,21 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [showRecipes, setShowRecipes] = useState(false);
+  const [viralTrayExpanded, setViralTrayExpanded] = useState(true);
+  const [selectedViralIds, setSelectedViralIds] = useState<string[]>([]);
+  const prevViralCountRef = useRef(viralCandidates.length);
+  useEffect(() => {
+    setSelectedViralIds((prev) => {
+      const valid = new Set(viralCandidates.map((c) => c.id));
+      const kept = prev.filter((id) => valid.has(id));
+      if (kept.length > 0) return kept;
+      return viralCandidates.slice(0, Math.min(3, viralCandidates.length)).map((c) => c.id);
+    });
+    if (viralCandidates.length > prevViralCountRef.current) {
+      setViralTrayExpanded(true);
+    }
+    prevViralCountRef.current = viralCandidates.length;
+  }, [viralCandidates]);
   const [showSemanticMenu, setShowSemanticMenu] = useState(false);
   const [transcribingFromMenu, setTranscribingFromMenu] = useState(false);
   const semanticMenuRef = useRef<HTMLDivElement>(null);
@@ -1185,6 +1212,134 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           </div>
         )}
       </div>
+
+      {viralCandidates.length > 0 && (onPreviewViralClip || onApplyViralClip) && (
+        <div
+          className="shrink-0 border-t border-cc-border bg-cc-subtle/50"
+          data-testid="chat-viral-cards"
+        >
+          <button
+            type="button"
+            onClick={() => setViralTrayExpanded((v) => !v)}
+            className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-cc-subtle transition-colors"
+          >
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-cc-text">
+              <Flame className="w-3.5 h-3.5 text-cc-accent-ink shrink-0" />
+              <span>
+                {tr
+                  ? `Bulunan Viral Sahneler (${viralCandidates.length})`
+                  : `Found Viral Scenes (${viralCandidates.length})`}
+              </span>
+            </span>
+            {viralTrayExpanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-cc-muted" />
+            ) : (
+              <ChevronUp className="w-3.5 h-3.5 text-cc-muted" />
+            )}
+          </button>
+
+          {viralTrayExpanded && (
+            <div className="px-2.5 pb-2 space-y-1.5 max-h-52 overflow-y-auto">
+              {viralCandidates.slice(0, 6).map((cand, idx) => {
+                const checked = selectedViralIds.includes(cand.id);
+                const fmt = (sec: number) => {
+                  const s = Math.max(0, Math.round(sec));
+                  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+                };
+                return (
+                  <div
+                    key={cand.id}
+                    className={`rounded-xl border p-2 transition-colors space-y-1.5 ${
+                      checked
+                        ? 'border-cc-accent/60 bg-cc-surface'
+                        : 'border-cc-border bg-cc-surface/80'
+                    }`}
+                  >
+                    <div className="flex items-start gap-1.5">
+                      {onBuildViralReel && viralCandidates.length > 1 && (
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedViralIds((prev) =>
+                              prev.includes(cand.id)
+                                ? prev.filter((id) => id !== cand.id)
+                                : [...prev, cand.id]
+                            )
+                          }
+                          aria-label={cand.title}
+                          className="mt-0.5 accent-cc-accent shrink-0 cursor-pointer"
+                        />
+                      )}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-[11px] font-semibold text-cc-text truncate">
+                            {idx + 1}. {cand.title}
+                          </span>
+                          <span className="text-[10px] font-mono tabular-nums font-semibold text-cc-accent-ink shrink-0">
+                            {cand.viralScore}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[10px] font-mono tabular-nums text-cc-muted">
+                          <span>
+                            {fmt(cand.startTime)}–{fmt(cand.endTime)}
+                          </span>
+                          <span>·</span>
+                          <span>{Math.round(cand.durationSec)}s</span>
+                        </div>
+                        {cand.hookHeadline && (
+                          <p className="text-[10px] text-cc-secondary truncate mt-0.5">
+                            “{cand.hookHeadline}”
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {onPreviewViralClip && (
+                        <button
+                          type="button"
+                          onClick={() => onPreviewViralClip(cand)}
+                          className="flex-1 py-1 px-2 rounded-lg border border-cc-border bg-cc-subtle hover:bg-cc-hover text-[10.5px] font-medium text-cc-text flex items-center justify-center gap-1 transition-colors"
+                        >
+                          <Play className="w-3 h-3" />
+                          {tr ? 'Önizle' : 'Preview'}
+                        </button>
+                      )}
+                      {onApplyViralClip && (
+                        <button
+                          type="button"
+                          onClick={() => onApplyViralClip(cand)}
+                          className="flex-1 py-1 px-2 rounded-lg bg-cc-cta hover:bg-cc-cta-hover text-cc-cta-text text-[10.5px] font-semibold flex items-center justify-center gap-1 transition-colors"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          {tr ? '9:16 Uygula' : 'Apply 9:16'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {onBuildViralReel && selectedViralIds.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const picked = viralCandidates.filter((c) => selectedViralIds.includes(c.id));
+                    if (picked.length >= 2) onBuildViralReel(picked);
+                  }}
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-cc-accent text-cc-accent-fg hover:opacity-90 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-opacity"
+                >
+                  <Clapperboard className="w-3.5 h-3.5" />
+                  {tr
+                    ? `Seçili ${selectedViralIds.length} Sahneden 9:16 Reel Yap`
+                    : `Build 9:16 Reel from ${selectedViralIds.length} Scenes`}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {showRecipes && (
         <div className="shrink-0 border-t border-cc-border max-h-[45%] min-h-0 flex flex-col">

@@ -285,6 +285,7 @@ interface ExportModalProps {
   onExportPremiereXml: () => void;
   onExportProjectJson: () => void;
   onImportProjectJson: (file: File) => void;
+  onChangeAspectRatio?: (ar: ProjectState['aspectRatio']) => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -309,6 +310,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onExportPremiereXml,
   onExportProjectJson,
   onImportProjectJson,
+  onChangeAspectRatio,
 }) => {
   const [format, setFormat] = useState<ExportFormat>(capabilities.hasWebCodecs ? 'mp4' : 'webm');
   const [resolution, setResolution] = useState<ExportResolution>('1080p');
@@ -392,6 +394,71 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <span>{project.fps} fps</span>
             <span aria-hidden="true">·</span>
             <span>{project.targetLufs} LUFS</span>
+          </div>
+
+          {/* 1-Click Social Export Presets (Reels / TikTok / Shorts / YouTube) */}
+          <div className="space-y-1.5" data-testid="social-export-presets">
+            <p className="text-[11px] font-medium text-cc-secondary">
+              {lang === 'tr' ? 'Tek Tık Sosyal Medya Şablonları' : 'One-Click Social Export Presets'}
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {(
+                [
+                  {
+                    id: 'reels_shorts',
+                    label: lang === 'tr' ? 'Reels / Shorts' : 'Reels / Shorts',
+                    sub: '9:16 · 1080p',
+                    ar: '9:16' as const,
+                    res: '1080p' as ExportResolution,
+                  },
+                  {
+                    id: 'youtube_hd',
+                    label: 'YouTube HD',
+                    sub: '16:9 · 1080p',
+                    ar: '16:9' as const,
+                    res: '1080p' as ExportResolution,
+                  },
+                  {
+                    id: 'youtube_4k',
+                    label: 'YouTube 4K',
+                    sub: '16:9 · 4K',
+                    ar: '16:9' as const,
+                    res: '4k' as ExportResolution,
+                  },
+                  {
+                    id: 'square_feed',
+                    label: lang === 'tr' ? 'Kare Akış' : 'Square Feed',
+                    sub: '1:1 · 1080p',
+                    ar: '1:1' as const,
+                    res: '1080p' as ExportResolution,
+                  },
+                ]
+              ).map((preset) => {
+                const isActive = project.aspectRatio === preset.ar && resolution === preset.res;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={isRendering}
+                    onClick={() => {
+                      if (onChangeAspectRatio && project.aspectRatio !== preset.ar) {
+                        onChangeAspectRatio(preset.ar);
+                      }
+                      setResolution(preset.res);
+                      setFormat(capabilities.hasWebCodecs ? 'mp4' : 'webm');
+                    }}
+                    className={`p-2 rounded-lg border text-left transition-colors disabled:opacity-40 ${
+                      isActive
+                        ? 'bg-cc-accent-soft border-cc-accent text-cc-text'
+                        : 'bg-cc-subtle/70 border-cc-border hover:border-cc-strong text-cc-secondary hover:text-cc-text'
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold truncate">{preset.label}</div>
+                    <div className="text-[10px] font-mono text-cc-muted">{preset.sub}</div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* Primary Video Render Card */}

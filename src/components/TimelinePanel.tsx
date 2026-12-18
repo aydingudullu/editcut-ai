@@ -83,6 +83,10 @@ import {
   clampTrimRightEnd,
   type ClipPlacementMove,
 } from '../engine/timelineLayout';
+import {
+  computeMarqueeSelection,
+  type TrackRowBounds,
+} from '../engine/timelineMarquee';
 
 interface TimelinePanelProps {
   lang: Language;
@@ -102,11 +106,21 @@ interface TimelinePanelProps {
   zoomCommand?: { mode: 'fit' | 'in' | 'out'; pxPerSec?: number; rev: number } | null;
   totalDuration: number;
   selectedClipId: string | null;
+  selectedClipIds?: string[];
   toolMode: ToolMode;
   snapEnabled: boolean;
   canUndo: boolean;
   canRedo: boolean;
   onSelectClip: (id: string | null) => void;
+  onSetSelectedClipIds?: (ids: string[]) => void;
+  onToggleSelectClip?: (id: string) => void;
+  onClearMultiSelect?: () => void;
+  onBatchDeleteClips?: (ids: string[], ripple?: boolean) => void;
+  onBatchSetTransition?: (ids: string[], transition: TransitionType, durationSec: number) => void;
+  onBatchSetSpeed?: (ids: string[], speed: number) => void;
+  onBatchToggleMute?: (ids: string[]) => void;
+  onBatchDeleteCaptionWords?: (captionIds: string[], translatedIds: string[]) => void;
+  onBatchToggleCaptionCensor?: (captionIds: string[]) => void;
   onSetToolMode: (mode: ToolMode) => void;
   onToggleSnap: () => void;
   onUndo: () => void;
@@ -424,11 +438,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   zoomCommand = null,
   totalDuration,
   selectedClipId,
+  selectedClipIds = [],
   toolMode,
   snapEnabled,
   canUndo,
   canRedo,
   onSelectClip,
+  onSetSelectedClipIds,
+  onToggleSelectClip,
+  onClearMultiSelect,
+  onBatchDeleteClips,
+  onBatchSetTransition,
+  onBatchSetSpeed,
+  onBatchToggleMute,
+  onBatchDeleteCaptionWords,
+  onBatchToggleCaptionCensor,
   onSetToolMode,
   onToggleSnap,
   onUndo,
@@ -554,6 +578,213 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   }, [draggingFocalKf !== null, totalDuration, onMoveFocalKeyframe, onSeek]);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [contextMenu, setContextMenu] = useState<TimelineContextMenu | null>(null);
+  const [selectedCaptionIds, setSelectedCaptionIds] = useState<string[]>([]);
+  const [selectedTranslatedIds, setSelectedTranslatedIds] = useState<string[]>([]);
+  const tracksCanvasRef = useRef<HTMLDivElement | null>(null);
+  const suppressClickAfterMarqueeRef = useRef(false);
+  const [marquee, setMarquee] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+    additive: boolean;
+    initialClipIds: string[];
+    initialCaptionIds: string[];
+    initialTranslatedIds: string[];
+    moved: boolean;
+  } | null>(null);
+  const marqueeRef = useRef(marquee);
+  marqueeRef.current = marquee;
+
+  // Keep subtitle selections pruned when captions change
+  useEffect(() => {
+    setSelectedCaptionIds((prev) => {
+      if (prev.length === 0) return prev;
+      const valid = new Set(captions.map((w) => w.id));
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [captions]);
+
+  useEffect(() => {
+    setSelectedTranslatedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const valid = new Set(translatedCaptions.map((w) => w.id));
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [translatedCaptions]);
+
+  const selectedCaptionSet = useMemo(() => new Set(selectedCaptionIds), [selectedCaptionIds]);
+  const selectedTranslatedSet = useMemo(() => new Set(selectedTranslatedIds), [selectedTranslatedIds]);
+  const totalSelectedSubtitles = selectedCaptionIds.length + selectedTranslatedIds.length;
+
+  const clearAllSelections = useCallback(() => {
+    setSelectedCaptionIds([]);
+    setSelectedTranslatedIds([]);
+    if (onClearMultiSelect) onClearMultiSelect();
+    onSelectClip(null);
+  }, [onClearMultiSelect, onSelectClip]);
+
+  // Allow Delete / Backspace to remove marquee-selected subtitle blocks directly
+  useEffect(() => {
+    if (totalSelectedSubtitles === 0 || !onBatchDeleteCaptionWords) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement | null)?.isContentEditable) {
+        return;
+      }
+      e.preventDefault();
+      if (selectedClipIds.length >= 2 && onBatchDeleteClips) {
+        onBatchDeleteClips(selectedClipIds, true);
+      } else if (selectedClipIds.length === 1 && onBatchDeleteClips) {
+        onBatchDeleteClips(selectedClipIds, true);
+      }
+      onBatchDeleteCaptionWords(selectedCaptionIds, selectedTranslatedIds);
+      setSelectedCaptionIds([]);
+      setSelectedTranslatedIds([]);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    onBatchDeleteCaptionWords,
+    onBatchDeleteClips,
+    selectedCaptionIds,
+    selectedClipIds,
+    selectedTranslatedIds,
+    totalSelectedSubtitles,
+  ]);
+
+  const tracksRefForMarquee = useRef(tracks);
+  tracksRefForMarquee.current = tracks;
+  const clipsRefForMarquee = useRef(clips);
+  clipsRefForMarquee.current = clips;
+  const captionsRefForMarquee = useRef(captions);
+  captionsRefForMarquee.current = captions;
+  const translatedRefForMarquee = useRef(translatedCaptions);
+  translatedRefForMarquee.current = translatedCaptions;
+
+  const applyMarqueeHitTest = useCallback(
+    (m: NonNullable<typeof marquee>) => {
+      const canvas = tracksCanvasRef.current;
+      if (!canvas) return;
+      const trackById = new Map(tracksRefForMarquee.current.map((tr) => [tr.id, tr]));
+      const rows: TrackRowBounds[] = [];
+      const rowEls = canvas.querySelectorAll<HTMLElement>('[data-tl-track-id]');
+      rowEls.forEach((el) => {
+        const tid = el.dataset.tlTrackId;
+        if (!tid) return;
+        const tr = trackById.get(tid);
+        if (!tr) return;
+        rows.push({
+          trackId: tid,
+          type: tr.type,
+          top: el.offsetTop,
+          bottom: el.offsetTop + el.offsetHeight,
+          locked: tr.locked,
+          hidden: tr.hidden,
+        });
+      });
+
+      const hit = computeMarqueeSelection({
+        box: {
+          left: Math.min(m.startX, m.currentX),
+          right: Math.max(m.startX, m.currentX),
+          top: Math.min(m.startY, m.currentY),
+          bottom: Math.max(m.startY, m.currentY),
+        },
+        rows,
+        clips: clipsRefForMarquee.current,
+        captions: captionsRefForMarquee.current,
+        translatedCaptions: translatedRefForMarquee.current,
+        pxPerSec: pxPerSecRef.current,
+      });
+
+      const nextClips = m.additive
+        ? Array.from(new Set([...m.initialClipIds, ...hit.clipIds]))
+        : hit.clipIds;
+      const nextCaps = m.additive
+        ? Array.from(new Set([...m.initialCaptionIds, ...hit.captionIds]))
+        : hit.captionIds;
+      const nextTrans = m.additive
+        ? Array.from(new Set([...m.initialTranslatedIds, ...hit.translatedIds]))
+        : hit.translatedIds;
+
+      if (onSetSelectedClipIds) {
+        onSetSelectedClipIds(nextClips);
+      } else {
+        onSelectClip(nextClips.length > 0 ? nextClips[nextClips.length - 1] : null);
+      }
+      setSelectedCaptionIds(nextCaps);
+      setSelectedTranslatedIds(nextTrans);
+    },
+    [onSelectClip, onSetSelectedClipIds]
+  );
+
+  useEffect(() => {
+    if (!marquee) return;
+    const handleMove = (e: MouseEvent) => {
+      const cur = marqueeRef.current;
+      const canvas = tracksCanvasRef.current;
+      if (!cur || !canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const currentX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      const currentY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+      const moved =
+        cur.moved ||
+        Math.abs(currentX - cur.startX) > 4 ||
+        Math.abs(currentY - cur.startY) > 4;
+      const next = { ...cur, currentX, currentY, moved };
+      setMarquee(next);
+      if (moved) {
+        applyMarqueeHitTest(next);
+      }
+    };
+    const handleUp = () => {
+      const cur = marqueeRef.current;
+      if (cur?.moved) {
+        suppressClickAfterMarqueeRef.current = true;
+        window.setTimeout(() => {
+          suppressClickAfterMarqueeRef.current = false;
+        }, 60);
+      }
+      setMarquee(null);
+    };
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+    };
+  }, [marquee !== null, applyMarqueeHitTest]);
+
+  const handleTracksMarqueeMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || toolMode === 'blade') return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest('button')) return;
+      const canvas = tracksCanvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const startX = Math.max(0, e.clientX - rect.left);
+      const startY = Math.max(0, e.clientY - rect.top);
+      setSelectedTransition(null);
+      setMarquee({
+        startX,
+        startY,
+        currentX: startX,
+        currentY: startY,
+        additive: e.shiftKey || e.metaKey || e.ctrlKey,
+        initialClipIds: selectedClipIds.length > 0 ? selectedClipIds : selectedClipId ? [selectedClipId] : [],
+        initialCaptionIds: selectedCaptionIds,
+        initialTranslatedIds: selectedTranslatedIds,
+        moved: false,
+      });
+    },
+    [selectedCaptionIds, selectedClipId, selectedClipIds, selectedTranslatedIds, toolMode]
+  );
+
   const [scrollLeftPx, setScrollLeftPx] = useState(0);
   const [viewportWidthPx, setViewportWidthPx] = useState(1200);
   const [filmstripRevision, setFilmstripRevision] = useState(0);
@@ -2036,14 +2267,123 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
           <button
             type="button"
-            disabled={!selectedClipId}
-            onClick={() => onDeleteSelectedClip(true)}
+            disabled={!selectedClipId && selectedClipIds.length === 0 && totalSelectedSubtitles === 0}
+            onClick={() => {
+              if (selectedClipIds.length >= 2 && onBatchDeleteClips) {
+                onBatchDeleteClips(selectedClipIds, true);
+              } else if (selectedClipId) {
+                onDeleteSelectedClip(true);
+              }
+              if (totalSelectedSubtitles > 0 && onBatchDeleteCaptionWords) {
+                onBatchDeleteCaptionWords(selectedCaptionIds, selectedTranslatedIds);
+                setSelectedCaptionIds([]);
+                setSelectedTranslatedIds([]);
+              }
+            }}
             title={t(lang, 'rippleDelete')}
             className="flex items-center gap-1 px-2 py-1 text-[11px] text-cc-secondary hover:text-rose-700 dark:text-rose-300 hover:bg-cc-subtle disabled:opacity-35 rounded transition-colors whitespace-nowrap"
           >
             <Trash2 className="w-3 h-3" />
-            {lang === 'tr' ? 'Sil' : 'Delete'}
+            {selectedClipIds.length + totalSelectedSubtitles >= 2 || totalSelectedSubtitles > 0
+              ? lang === 'tr'
+                ? `Sil (${selectedClipIds.length + totalSelectedSubtitles})`
+                : `Delete (${selectedClipIds.length + totalSelectedSubtitles})`
+              : lang === 'tr'
+                ? 'Sil'
+                : 'Delete'}
           </button>
+
+          {(selectedClipIds.length >= 2 || totalSelectedSubtitles > 0) && (
+            <div
+              className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-cc-accent-soft border border-cc-accent/40 text-[10.5px] whitespace-nowrap"
+              data-testid="timeline-batch-bar"
+            >
+              <span className="font-semibold text-cc-accent-ink">
+                {[
+                  selectedClipIds.length > 0
+                    ? lang === 'tr'
+                      ? `${selectedClipIds.length} klip`
+                      : `${selectedClipIds.length} clips`
+                    : '',
+                  totalSelectedSubtitles > 0
+                    ? lang === 'tr'
+                      ? `${totalSelectedSubtitles} altyazı`
+                      : `${totalSelectedSubtitles} subs`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+              {selectedClipIds.length > 0 && onBatchSetTransition && (
+                <button
+                  type="button"
+                  onClick={() => onBatchSetTransition(selectedClipIds, 'cross_dissolve', 0.5)}
+                  className="px-1.5 py-0.5 rounded bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-text transition-colors"
+                  title={lang === 'tr' ? 'Seçili kliplere 0.5s Cross Dissolve uygula' : 'Apply 0.5s Cross Dissolve to selected'}
+                >
+                  {lang === 'tr' ? 'Dissolve' : 'Dissolve'}
+                </button>
+              )}
+              {selectedClipIds.length > 0 && onBatchSetSpeed && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onBatchSetSpeed(selectedClipIds, 1.25)}
+                    className="px-1.5 py-0.5 rounded bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-text font-mono transition-colors"
+                  >
+                    1.25×
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBatchSetSpeed(selectedClipIds, 1.5)}
+                    className="px-1.5 py-0.5 rounded bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-text font-mono transition-colors"
+                  >
+                    1.5×
+                  </button>
+                </>
+              )}
+              {selectedClipIds.length > 0 && onBatchToggleMute && (
+                <button
+                  type="button"
+                  onClick={() => onBatchToggleMute(selectedClipIds)}
+                  className="px-1.5 py-0.5 rounded bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-text transition-colors"
+                >
+                  {lang === 'tr' ? 'Sessiz' : 'Mute'}
+                </button>
+              )}
+              {selectedCaptionIds.length > 0 && onBatchToggleCaptionCensor && (
+                <button
+                  type="button"
+                  onClick={() => onBatchToggleCaptionCensor(selectedCaptionIds)}
+                  className="px-1.5 py-0.5 rounded bg-cc-surface hover:bg-cc-hover border border-cc-border text-cc-text transition-colors"
+                  title={lang === 'tr' ? 'Seçili altyazıları bip/sansürle' : 'Toggle bleep/censor on selected subtitles'}
+                >
+                  {lang === 'tr' ? 'Bip' : 'Bleep'}
+                </button>
+              )}
+              {totalSelectedSubtitles > 0 && onBatchDeleteCaptionWords && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBatchDeleteCaptionWords(selectedCaptionIds, selectedTranslatedIds);
+                    setSelectedCaptionIds([]);
+                    setSelectedTranslatedIds([]);
+                  }}
+                  className="px-1.5 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-700 dark:text-rose-300 transition-colors"
+                >
+                  {lang === 'tr' ? 'Altyazı Sil' : 'Del Subs'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={clearAllSelections}
+                title={lang === 'tr' ? 'Seçimi temizle' : 'Clear selection'}
+                className="px-1 py-0.5 text-cc-muted hover:text-cc-text"
+              >
+                ×
+              </button>
+            </div>
+          )}
 
           {/* Hover-Upward Secondary Clip Actions (Close Gaps, Duplicate, Freeze Frame) */}
           <div className="relative group/tl-clipops">
@@ -3174,7 +3514,31 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             </div>
 
             {/* Track Lanes + Beat Grid + Highlight (-5s/+15s) Spans + Director Colored Vertical Scene Transition Lines */}
-            <div className="flex-1 relative">
+            <div
+              ref={tracksCanvasRef}
+              onMouseDown={handleTracksMarqueeMouseDown}
+              onClick={(e) => {
+                if (suppressClickAfterMarqueeRef.current) return;
+                if (e.target === e.currentTarget) {
+                  clearAllSelections();
+                  setSelectedTransition(null);
+                }
+              }}
+              className="flex-1 relative pb-10 select-none"
+            >
+              {/* Live Mouse Marquee / Rubber-Band Selection Box */}
+              {marquee && marquee.moved && (
+                <div
+                  data-testid="timeline-marquee-box"
+                  style={{
+                    left: `${Math.min(marquee.startX, marquee.currentX)}px`,
+                    top: `${Math.min(marquee.startY, marquee.currentY)}px`,
+                    width: `${Math.max(2, Math.abs(marquee.currentX - marquee.startX))}px`,
+                    height: `${Math.max(2, Math.abs(marquee.currentY - marquee.startY))}px`,
+                  }}
+                  className="absolute border border-[#00CAE0] bg-[#00CAE0]/18 rounded-[2px] pointer-events-none z-50 shadow-[0_0_0_1px_rgba(0,202,224,0.25)]"
+                />
+              )}
               {beatTimes.map((bt, idx) => (
                 <div
                   key={idx}
@@ -3386,6 +3750,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 return (
                   <React.Fragment key={tr.id}>
                   <div
+                    data-tl-track-id={tr.id}
                     style={{ height: `${rowH}px` }}
                     className={`group/lane border-b border-cc-border relative shrink-0 transition-colors ${
                       tr.locked || tr.hidden ? 'opacity-65' : ''
@@ -3494,8 +3859,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       onDropAssetAtTimeline?.(assetId, dropSec, tr.id);
                     }}
                     onClick={(e) => {
+                      if (suppressClickAfterMarqueeRef.current) return;
                       if (e.target === e.currentTarget) {
-                        onSelectClip(null);
+                        clearAllSelections();
                         setSelectedTransition(null);
                       }
                     }}
@@ -3524,10 +3890,26 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             const left = w.startTime * pxPerSec;
                             const width = Math.max(24, (w.endTime - w.startTime) * pxPerSec);
                             const spkColor = w.speakerId ? speakerColorMap.get(w.speakerId) : undefined;
+                            const isCapSelected = selectedCaptionSet.has(w.id);
                             return (
                               <div
                                 key={w.id}
-                                onClick={() => onSeek(w.startTime)}
+                                data-tl-caption-id={w.id}
+                                onClick={(e) => {
+                                  if (suppressClickAfterMarqueeRef.current) return;
+                                  e.stopPropagation();
+                                  if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                                    setSelectedCaptionIds((prev) =>
+                                      prev.includes(w.id)
+                                        ? prev.filter((id) => id !== w.id)
+                                        : [...prev, w.id]
+                                    );
+                                    return;
+                                  }
+                                  setSelectedCaptionIds([w.id]);
+                                  setSelectedTranslatedIds([]);
+                                  onSeek(w.startTime);
+                                }}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
                                   e.stopPropagation();
@@ -3543,16 +3925,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 style={{
                                   left: `${left}px`,
                                   width: `${width}px`,
-                                  borderTopColor: spkColor ?? undefined,
-                                  borderTopWidth: spkColor ? '2px' : undefined,
+                                  borderTopColor: isCapSelected ? undefined : spkColor ?? undefined,
+                                  borderTopWidth: !isCapSelected && spkColor ? '2px' : undefined,
                                 }}
                                 title={`${w.text} (${w.startTime.toFixed(2)}s - ${w.endTime.toFixed(2)}s)${w.cut ? ' [KESİLDİ]' : ''}`}
                                 className={`group/cap absolute top-1 bottom-1 rounded px-1.5 pr-4 flex items-center text-[10px] font-medium border cursor-pointer transition-colors ${
-                                  w.cut
-                                    ? 'bg-cc-surface border-cc-strong text-cc-muted line-through opacity-50'
-                                    : w.censored
-                                      ? 'bg-rose-50 dark:bg-rose-950/50 border-[#E5484D] text-rose-700 dark:text-rose-300'
-                                      : 'bg-amber-50 dark:bg-amber-950/50 border-[#8A6724] text-amber-700 dark:text-amber-300 hover:border-[#E5A93C]'
+                                  isCapSelected
+                                    ? 'bg-amber-200 dark:bg-amber-500/40 border-[#00CAE0] ring-2 ring-[#00CAE0] text-amber-950 dark:text-amber-50 z-20 shadow-xs'
+                                    : w.cut
+                                      ? 'bg-cc-surface border-cc-strong text-cc-muted line-through opacity-50'
+                                      : w.censored
+                                        ? 'bg-rose-50 dark:bg-rose-950/50 border-[#E5484D] text-rose-700 dark:text-rose-300'
+                                        : 'bg-amber-50 dark:bg-amber-950/50 border-[#8A6724] text-amber-700 dark:text-amber-300 hover:border-[#E5A93C]'
                                 }`}
                               >
                                 <span className="truncate flex-1">
@@ -3561,6 +3945,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 {!tr.locked && (
                                   <button
                                     type="button"
+                                    onMouseDown={(e) => e.stopPropagation()}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       onDeleteCaptionWord(w.id);
@@ -3588,10 +3973,26 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           translatedCaptions.map((w) => {
                             const left = w.startTime * pxPerSec;
                             const width = Math.max(24, (w.endTime - w.startTime) * pxPerSec);
+                            const isTrSelected = selectedTranslatedSet.has(w.id);
                             return (
                               <div
                                 key={w.id}
-                                onClick={() => onSeek(w.startTime)}
+                                data-tl-trans-id={w.id}
+                                onClick={(e) => {
+                                  if (suppressClickAfterMarqueeRef.current) return;
+                                  e.stopPropagation();
+                                  if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                                    setSelectedTranslatedIds((prev) =>
+                                      prev.includes(w.id)
+                                        ? prev.filter((id) => id !== w.id)
+                                        : [...prev, w.id]
+                                    );
+                                    return;
+                                  }
+                                  setSelectedTranslatedIds([w.id]);
+                                  setSelectedCaptionIds([]);
+                                  onSeek(w.startTime);
+                                }}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
                                   e.stopPropagation();
@@ -3606,12 +4007,17 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 }}
                                 style={{ left: `${left}px`, width: `${width}px` }}
                                 title={`${translationLangBadge}: ${w.text} (${w.startTime.toFixed(2)}s - ${w.endTime.toFixed(2)}s)`}
-                                className="group/trcap absolute top-1 bottom-1 rounded px-1.5 pr-4 flex items-center text-[10px] font-medium border bg-sky-50 dark:bg-sky-950/50 border-[#3B82F6] text-sky-700 dark:text-sky-300 hover:border-[#60A5FA] cursor-pointer transition-colors"
+                                className={`group/trcap absolute top-1 bottom-1 rounded px-1.5 pr-4 flex items-center text-[10px] font-medium border cursor-pointer transition-colors ${
+                                  isTrSelected
+                                    ? 'bg-sky-200 dark:bg-sky-500/40 border-[#00CAE0] ring-2 ring-[#00CAE0] text-sky-950 dark:text-sky-50 z-20 shadow-xs'
+                                    : 'bg-sky-50 dark:bg-sky-950/50 border-[#3B82F6] text-sky-700 dark:text-sky-300 hover:border-[#60A5FA]'
+                                }`}
                               >
                                 <span className="truncate flex-1">{w.text}</span>
                                 {!tr.locked && (
                                   <button
                                     type="button"
+                                    onMouseDown={(e) => e.stopPropagation()}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       onDeleteTranslatedWord(w.id);
@@ -3632,6 +4038,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         const left = clip.startTime * pxPerSec;
                         const width = Math.max(pxPerSec < 4 ? 4 : 18, clip.duration * pxPerSec);
                         const isSelected = clip.id === selectedClipId;
+                        const isMultiSelected = selectedClipIds.includes(clip.id);
                         const asset = assets.get(clip.assetId);
                         const hasAudioTrack =
                           (clip.type === 'audio' || clip.type === 'video') && !clip.audioMuted;
@@ -3768,6 +4175,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               if (e.button === 2) return;
                               e.stopPropagation();
                               setSelectedTransition(null);
+                              if ((e.shiftKey || e.metaKey || e.ctrlKey) && onToggleSelectClip) {
+                                onToggleSelectClip(clip.id);
+                                return;
+                              }
                               onSelectClip(clip.id);
                               if (tr.locked) return;
                               if (toolMode === 'blade') {
@@ -3816,9 +4227,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 ? 'ring-2 ring-[#A855F7] border-[#A855F7] shadow-[0_0_12px_rgba(168,85,247,0.45)]'
                                 : isClipTrDropHover
                                   ? 'ring-2 ring-[#00CAE0] border-[#00CAE0] shadow-[0_0_12px_rgba(0,202,224,0.45)]'
-                                  : isSelected
-                                    ? 'ring-[1.5px] ring-[#00CAE0] border-[#00CAE0]'
-                                    : ''
+                                  : isMultiSelected && selectedClipIds.length >= 2
+                                    ? 'ring-2 ring-amber-400 border-amber-400'
+                                    : isSelected
+                                      ? 'ring-[1.5px] ring-[#00CAE0] border-[#00CAE0]'
+                                      : ''
                             }`}
                           >
                             {/* Zoom-Dynamic Viewport-Aware Multi-Frame Filmstrip Tiling */}

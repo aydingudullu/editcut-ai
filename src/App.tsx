@@ -80,6 +80,10 @@ import {
   matchVisualFilterPreset,
 } from './engine/effectsCatalog';
 import {
+  buildClipPatchFromCustomPreset,
+  type CustomClipPreset,
+} from './engine/customPresets';
+import {
   alignTextToCaptions,
   applyTurkishNumberRules,
   diarizeCaptionsFromAudio,
@@ -469,6 +473,7 @@ export default function App() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('appearance');
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(false);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
   const [copiedGrade, setCopiedGrade] = useState<ColorGrade | null>(null);
   const [stagePreviewFilterId, setStagePreviewFilterId] =
     useState<VisualFilterPresetId>('natural');
@@ -2534,11 +2539,277 @@ export default function App() {
         return { ...prev, clips: shifted };
       });
       setSelectedClipId(null);
+      setSelectedClipIds([]);
       if (ripple) {
         showToast(lang === 'tr' ? 'Klip boşluksuz silindi (Ripple).' : 'Clip ripple-deleted.');
       }
     },
     [commitProject, lang, selectedClipId, showToast]
+  );
+
+  // Keep multi-selection pruned to existing clips
+  useEffect(() => {
+    setSelectedClipIds((prev) => {
+      if (prev.length === 0) return prev;
+      const existingIds = new Set(project.clips.map((c) => c.id));
+      const filtered = prev.filter((id) => existingIds.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [project.clips]);
+
+  const handleSelectSingleClip = useCallback((id: string | null) => {
+    setSelectedClipId(id);
+    setSelectedClipIds(id ? [id] : []);
+  }, []);
+
+  const handleSetSelectedClipIds = useCallback((ids: string[]) => {
+    const unique = Array.from(new Set(ids));
+    setSelectedClipIds(unique);
+    setSelectedClipId(unique.length > 0 ? unique[unique.length - 1] : null);
+  }, []);
+
+  const handleBatchDeleteCaptionWords = useCallback(
+    (captionIds: string[], translatedIds: string[]) => {
+      if (captionIds.length === 0 && translatedIds.length === 0) return;
+      const capSet = new Set(captionIds);
+      const trSet = new Set(translatedIds);
+      commitProject((prev) => ({
+        ...prev,
+        captions:
+          capSet.size > 0
+            ? prev.captions.filter((w) => !capSet.has(w.id))
+            : prev.captions,
+        translatedCaptions:
+          trSet.size > 0
+            ? prev.translatedCaptions.filter((w) => !trSet.has(w.id))
+            : prev.translatedCaptions,
+      }));
+      const total = capSet.size + trSet.size;
+      showToast(
+        lang === 'tr'
+          ? `${total} altyazı segmenti silindi.`
+          : `Deleted ${total} subtitle segment(s).`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleBatchToggleCaptionCensor = useCallback(
+    (captionIds: string[]) => {
+      if (captionIds.length === 0) return;
+      const capSet = new Set(captionIds);
+      commitProject((prev) => {
+        const targets = prev.captions.filter((w) => capSet.has(w.id));
+        const allCensored = targets.length > 0 && targets.every((w) => w.censored);
+        return {
+          ...prev,
+          captions: prev.captions.map((w) =>
+            capSet.has(w.id) ? { ...w, censored: !allCensored } : w
+          ),
+        };
+      });
+      showToast(
+        lang === 'tr'
+          ? `${captionIds.length} altyazı kelimesinin sansür durumu güncellendi.`
+          : `Updated censor state for ${captionIds.length} subtitle word(s).`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleToggleSelectClip = useCallback(
+    (id: string) => {
+      setSelectedClipIds((prev) => {
+        const base = prev.length > 0 ? prev : selectedClipId ? [selectedClipId] : [];
+        const exists = base.includes(id);
+        const next = exists ? base.filter((x) => x !== id) : [...base, id];
+        setSelectedClipId(next.length > 0 ? next[next.length - 1] : null);
+        return next;
+      });
+    },
+    [selectedClipId]
+  );
+
+  const handleBatchDeleteClips = useCallback(
+    (ids: string[], ripple = true) => {
+      if (ids.length === 0) return;
+      const requested = new Set(ids);
+      commitProject((prev) => {
+        const deletedList: TimelineClip[] = [];
+        const deletedIds = new Set<string>();
+        for (const c of prev.clips) {
+          if (requested.has(c.id)) {
+            const members = c.linkGroupId
+              ? prev.clips.filter((m) => m.linkGroupId === c.linkGroupId)
+              : [c];
+            for (const m of members) {
+              if (!deletedIds.has(m.id)) {
+                deletedIds.add(m.id);
+                deletedList.push(m);
+              }
+            }
+          }
+        }
+        if (deletedList.length === 0) return prev;
+        const remaining = prev.clips.filter((c) => !deletedIds.has(c.id));
+        if (!ripple) {
+          return { ...prev, clips: remaining };
+        }
+        const shifted = remaining.map((c) => {
+          const shiftSum = deletedList
+            .filter((d) => d.trackId === c.trackId && c.startTime >= d.startTime + d.duration - 0.02)
+            .reduce((acc, d) => acc + d.duration, 0);
+          if (shiftSum > 0) {
+            return {
+              ...c,
+              startTime: Math.max(0, Number((c.startTime - shiftSum).toFixed(3))),
+            };
+          }
+          return c;
+        });
+        return { ...prev, clips: shifted };
+      });
+      setSelectedClipId(null);
+      setSelectedClipIds([]);
+      showToast(
+        lang === 'tr'
+          ? `${ids.length} klip toplu silindi${ripple ? ' (Ripple)' : ''}.`
+          : `Batch deleted ${ids.length} clips${ripple ? ' (Ripple)' : ''}.`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleBatchSetTransition = useCallback(
+    (ids: string[], transition: TransitionType, durationSec: number) => {
+      if (ids.length === 0) return;
+      const targetSet = new Set(ids);
+      commitProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          targetSet.has(c.id) && c.type !== 'audio'
+            ? {
+                ...c,
+                transitionIn: transition,
+                transitionOut: transition,
+                transitionDuration: durationSec,
+              }
+            : c
+        ),
+      }));
+      showToast(
+        lang === 'tr'
+          ? `${ids.length} klibe geçiş uygulandı.`
+          : `Transition applied to ${ids.length} clips.`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleBatchSetSpeed = useCallback(
+    (ids: string[], speed: number) => {
+      if (ids.length === 0) return;
+      const safeSpeed = Math.max(0.25, Math.min(4, speed));
+      const targetSet = new Set(ids);
+      commitProject((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) => {
+          if (!targetSet.has(c.id) || (c.type !== 'video' && c.type !== 'audio')) return c;
+          const oldSpeed = Math.max(0.1, c.speed || 1);
+          const sourceSpan = c.duration * oldSpeed;
+          const nextDuration = Math.max(0.25, Number((sourceSpan / safeSpeed).toFixed(3)));
+          return {
+            ...c,
+            speed: safeSpeed,
+            duration: nextDuration,
+          };
+        }),
+      }));
+      showToast(
+        lang === 'tr'
+          ? `${ids.length} klibin hızı ${safeSpeed}x yapıldı.`
+          : `Set speed of ${ids.length} clips to ${safeSpeed}x.`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleBatchToggleMute = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const targetSet = new Set(ids);
+      commitProject((prev) => {
+        const targets = prev.clips.filter((c) => targetSet.has(c.id));
+        const allMuted = targets.length > 0 && targets.every((c) => c.audioMuted);
+        return {
+          ...prev,
+          clips: prev.clips.map((c) =>
+            targetSet.has(c.id) ? { ...c, audioMuted: !allMuted } : c
+          ),
+        };
+      });
+      showToast(
+        lang === 'tr'
+          ? `${ids.length} klibin ses durumu güncellendi.`
+          : `Updated mute state for ${ids.length} clips.`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleApplyCustomPresetToAllV1 = useCallback(
+    (preset: CustomClipPreset) => {
+      commitProject((prev) => {
+        const v1TrackId = prev.tracks.find((tr) => tr.type === 'video')?.id ?? 'V1';
+        return {
+          ...prev,
+          clips: prev.clips.map((c) =>
+            c.trackId === v1TrackId && c.type !== 'audio'
+              ? { ...c, ...buildClipPatchFromCustomPreset(preset, c.duration) }
+              : c
+          ),
+        };
+      });
+      showToast(
+        lang === 'tr'
+          ? `"${preset.name}" önayarı tüm V1 kliplerine uygulandı.`
+          : `Applied "${preset.name}" preset to all V1 clips.`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleChangeAspectRatio = useCallback(
+    (ar: AspectRatio) => {
+      commitProject((prev) => {
+        const rawSource =
+          prev.cropFrame.rawFocalTrack && prev.cropFrame.rawFocalTrack.length > 0
+            ? prev.cropFrame.rawFocalTrack
+            : prev.cropFrame.focalTrack;
+        const updatedTrack =
+          rawSource.length > 0
+            ? thinFocalTrackToEditableKeyframes(
+                resmoothFocalTrack(
+                  rawSource,
+                  prev.cropFrame.trackingSmoothing,
+                  prev.cropFrame.smoothingParams,
+                  ar
+                )
+              )
+            : prev.cropFrame.focalTrack;
+        return {
+          ...prev,
+          aspectRatio: ar,
+          cropFrame: {
+            ...prev.cropFrame,
+            fitMode:
+              ar === '9:16' || ar === '4:5' || ar === '1:1' ? 'fill' : prev.cropFrame.fitMode,
+            focalTrack: updatedTrack,
+          },
+        };
+      });
+    },
+    [commitProject]
   );
 
   // Close Gaps across every track
@@ -5541,8 +5812,9 @@ export default function App() {
           if (resMsg) asyncSummaries.push(resMsg);
         }
         else if (act.type === 'transcribe_media') {
+          // Always auto-detect the video's spoken language unless the user explicitly specified one
           const resMsg = await studioToolRefs.current.transcribe?.({
-            language: act.transcriptionLang,
+            language: act.transcriptionLang ?? 'auto',
             showCaptions: act.showCaptions,
           });
           if (resMsg) asyncSummaries.push(resMsg);
@@ -6093,13 +6365,17 @@ export default function App() {
 
   // Harfiyen Hybrid Speech-to-Text: Gemini AI Server Route (VAD-Locked Exact Clip Audio Slicing)
   const handleRunGeminiTranscribe = useCallback(
-    async (overrideTarget?: {
-      file: File;
-      startTime: number;
-      duration: number;
-      sourceOffset?: number;
-      speed?: number;
-    }) => {
+    async (
+      overrideTarget?: {
+        file: File;
+        startTime: number;
+        duration: number;
+        sourceOffset?: number;
+        speed?: number;
+      },
+      languageOverride?: TranscriptionLangCode
+    ) => {
+      const effectiveGeminiLang = languageOverride ?? settings.transcriptionLang;
       setIsTranscribing(true);
       setTranscribeProgress(15);
       setTranscribeStage(lang === 'tr' ? 'Ses aralığı ve konuşma pencereleri ölçülüyor...' : 'Measuring speech intervals...');
@@ -6168,7 +6444,7 @@ export default function App() {
                   audioBase64: encoded.base64,
                   mimeType: 'audio/wav',
                   durationSec: encoded.encodedDurationSec,
-                  language: settings.transcriptionLang,
+                  language: effectiveGeminiLang,
                   autoPunctuate: project.captionStyle.autoPunctuate,
                   detectProfanity: true,
                 }),
@@ -6432,7 +6708,7 @@ export default function App() {
       }
 
       if (settings.selectedModel === 'gemini') {
-        await handleRunGeminiTranscribe(overrideTarget);
+        await handleRunGeminiTranscribe(overrideTarget, effectiveLang);
         if (options?.showCaptions) {
           commitProject((prev) => ({
             ...prev,
@@ -6482,6 +6758,7 @@ export default function App() {
       );
 
       try {
+        let detectedSpokenCode: string | null = null;
         const rawWords = await (await loadLocalModelEngine()).transcribeWithLocalOnnxModel({
           modelId: settings.selectedModel,
           audioBlob: resolved.file,
@@ -6502,11 +6779,15 @@ export default function App() {
             setTranscribeProgress(pct);
             setTranscribeStage(statusText);
           },
+          onLanguageDetected: (code) => {
+            detectedSpokenCode = code;
+          },
         });
         const placed = placeTranscriptWords(rawWords, resolved, timelineStart);
         const words = placed.timeline;
 
         if (words.length > 0) {
+          const finalLangBadge = (detectedSpokenCode ?? effectiveLang).toUpperCase();
           commitProject((prev) => ({
             ...prev,
             captions: words,
@@ -6519,18 +6800,20 @@ export default function App() {
           registerSubtitleAsset({
             name:
               lang === 'tr'
-                ? `Altyazı T1 (${effectiveLang.toUpperCase()}) · ${stamp}`
-                : `Subtitle T1 (${effectiveLang.toUpperCase()}) · ${stamp}`,
+                ? `Altyazı T1 (${finalLangBadge}) · ${stamp}`
+                : `Subtitle T1 (${finalLangBadge}) · ${stamp}`,
             track: 'T1',
             origin: 'generated',
-            langCode: effectiveLang,
+            langCode: (detectedSpokenCode ?? effectiveLang) as TranscriptionLangCode,
             words,
             source: resolved.asset ? { assetId: resolved.asset.id, words: placed.source } : undefined,
           });
+          const langNoteTr = detectedSpokenCode ? ` (tespit edilen dil: ${finalLangBadge})` : '';
+          const langNoteEn = detectedSpokenCode ? ` (detected language: ${finalLangBadge})` : '';
           const okMsg =
             lang === 'tr'
-              ? `Yerel model (${settings.selectedModel}) ${words.length} kelimeyi çözümledi ve T1 altyazı olarak ekledi.`
-              : `Local model (${settings.selectedModel}) synced ${words.length} words and added T1 subtitles.`;
+              ? `Yerel model (${settings.selectedModel})${langNoteTr} ${words.length} kelimeyi çözümledi ve T1 altyazı olarak ekledi.`
+              : `Local model (${settings.selectedModel})${langNoteEn} synced ${words.length} words and added T1 subtitles.`;
           showToast(okMsg);
           return okMsg;
         } else {
@@ -10734,6 +11017,32 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               onUndo={handleUndo}
               onRestoreCheckpoint={handleRestoreAiCheckpoint}
               onBusyChange={setChatBusy}
+              viralCandidates={viralCandidates}
+              onPreviewViralClip={(clip) => {
+                handleSeek(clip.startTime);
+                setIsPlaying(true);
+              }}
+              onApplyViralClip={(clip) =>
+                handleApplyViralClip(clip, {
+                  layout: clip.suggestedLayout || 'auto_speaker',
+                  includeHookCard: false,
+                  showSafeZones: true,
+                  autoFaceTrack: true,
+                })
+              }
+              onBuildViralReel={(clips) =>
+                handleBuildViralReel(clips, {
+                  layout: 'auto_speaker',
+                  includeHookCard: false,
+                  showSafeZones: true,
+                  autoFaceTrack: true,
+                  targetTotalSec: Math.min(
+                    60,
+                    Math.max(20, Math.round(clips.reduce((s, c) => s + c.durationSec, 0)))
+                  ),
+                  hookFirst: true,
+                })
+              }
               onOpenAiSettings={() => {
                 setSettingsInitialTab('local_ai');
                 setSettingsOpen(true);
@@ -11802,35 +12111,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           isOpen={rightDrawerOpen}
           onToggleOpen={setRightDrawerOpen}
           aspectRatio={project.aspectRatio}
-          onChangeAspectRatio={(ar) => {
-            commitProject((prev) => {
-              const rawSource =
-                prev.cropFrame.rawFocalTrack && prev.cropFrame.rawFocalTrack.length > 0
-                  ? prev.cropFrame.rawFocalTrack
-                  : prev.cropFrame.focalTrack;
-              const updatedTrack =
-                rawSource.length > 0
-                  ? thinFocalTrackToEditableKeyframes(
-                      resmoothFocalTrack(
-                        rawSource,
-                        prev.cropFrame.trackingSmoothing,
-                        prev.cropFrame.smoothingParams,
-                        ar
-                      )
-                    )
-                  : prev.cropFrame.focalTrack;
-              return {
-                ...prev,
-                aspectRatio: ar,
-                cropFrame: {
-                  ...prev.cropFrame,
-                  fitMode:
-                    ar === '9:16' || ar === '4:5' || ar === '1:1' ? 'fill' : prev.cropFrame.fitMode,
-                  focalTrack: updatedTrack,
-                },
-              };
-            });
-          }}
+          onChangeAspectRatio={handleChangeAspectRatio}
           cropFrame={project.cropFrame}
           cropOverlayOpen={cropOverlayOpen}
           onToggleCropOverlay={() => setCropOverlayOpen((v) => !v)}
@@ -12021,6 +12302,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           }}
           onUpdateClip={(id, patch) => handleUpdateClip(id, patch, true)}
           onApplyVisualFilterPreset={handleApplyVisualFilterPreset}
+          onApplyCustomPresetToAllV1={handleApplyCustomPresetToAllV1}
           onApplyTransitionToAllV1={handleApplyTransitionToAllV1}
           onToggleFreezeFrame={handleToggleFreezeFrame}
           onDetachAudio={handleDetachAudio}
@@ -12073,11 +12355,21 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         currentTime={currentTime}
         totalDuration={totalDuration}
         selectedClipId={selectedClipId}
+        selectedClipIds={selectedClipIds}
         toolMode={toolMode}
         snapEnabled={snapEnabled}
         canUndo={historyPast.length > 0}
         canRedo={historyFuture.length > 0}
-        onSelectClip={setSelectedClipId}
+        onSelectClip={handleSelectSingleClip}
+        onSetSelectedClipIds={handleSetSelectedClipIds}
+        onToggleSelectClip={handleToggleSelectClip}
+        onClearMultiSelect={() => setSelectedClipIds([])}
+        onBatchDeleteClips={handleBatchDeleteClips}
+        onBatchSetTransition={handleBatchSetTransition}
+        onBatchSetSpeed={handleBatchSetSpeed}
+        onBatchToggleMute={handleBatchToggleMute}
+        onBatchDeleteCaptionWords={handleBatchDeleteCaptionWords}
+        onBatchToggleCaptionCensor={handleBatchToggleCaptionCensor}
         onSetToolMode={setToolMode}
         onToggleSnap={() => setSnapEnabled((s) => !s)}
         onUndo={handleUndo}
@@ -12445,6 +12737,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           translationLangCode={settings.targetTranslationLang}
           onExportVideo={handleExportVideo}
           onCancelExport={handleCancelExport}
+          onChangeAspectRatio={handleChangeAspectRatio}
           onExportAudioWav={handleExportAudioWav}
           onExportFramePng={handleExportFramePng}
           onExportSrt={async (channel) => {
