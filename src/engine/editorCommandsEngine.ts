@@ -873,10 +873,11 @@ export function applyAutoDuckMusic(
     0.85
   );
 
-  // Target background audio clips: prefer specified trackId, else A2/A3, else unlinked audio clips
+  // Target background music clips: prefer specified trackId, else A2 / unlinked audio clips (excluding A3 SFX track)
   const musicClips = project.clips.filter((c) => {
     if (c.type !== 'audio') return false;
     if (params?.trackId) return c.trackId === params.trackId;
+    if (c.trackId === 'A3') return false;
     return c.trackId !== 'A1' || !c.linkGroupId;
   });
 
@@ -1638,3 +1639,211 @@ export function applyAddLowerThird(
     clips: [...project.clips, clip],
   };
 }
+
+/**
+ * Apply J-Cut (next audio leads into current picture) or L-Cut (current audio trails over next picture)
+ * on sequential primary video cuts (adapted from ffmpeg-skill join.py --audio-lead / --audio-lag).
+ */
+export function applyJLCut(
+  project: ProjectState,
+  params: {
+    mode: 'j_cut' | 'l_cut';
+    overlapSec?: number;
+    seamIndex?: number;
+  }
+): { project: ProjectState; appliedSeams: number } {
+  const overlap = clamp(Number(params.overlapSec ?? 0.4) || 0.4, 0.1, 1.5);
+  const videoTracks = project.tracks.filter((t) => t.type === 'video');
+  const primaryVideoTrack =
+    videoTracks
+      .slice()
+      .sort((a, b) => {
+        const countA = project.clips.filter((c) => c.type === 'video' && c.trackId === a.id).length;
+        const countB = project.clips.filter((c) => c.type === 'video' && c.trackId === b.id).length;
+        if (countB !== countA) return countB - countA;
+        if (a.id === 'V1') return -1;
+        if (b.id === 'V1') return 1;
+        return 0;
+      })[0]?.id;
+  if (!primaryVideoTrack) return { project, appliedSeams: 0 };
+
+  const v1 = project.clips
+    .filter((c) => c.type === 'video' && c.trackId === primaryVideoTrack && c.duration > overlap * 1.5)
+    .sort((a, b) => a.startTime - b.startTime);
+
+  if (v1.length < 2) return { project, appliedSeams: 0 };
+
+  const tracks = [...project.tracks];
+  let jlAudioTrack = tracks.find((t) => t.type === 'audio' && !t.locked)?.id;
+  if (!jlAudioTrack) {
+    jlAudioTrack = 'A1';
+    tracks.push({
+      id: 'A1',
+      name: 'Audio A1',
+      type: 'audio',
+      muted: false,
+      solo: false,
+      locked: false,
+      volume: 1,
+      pan: 0,
+    });
+  }
+
+  const nextClips = [...project.clips];
+  let appliedSeams = 0;
+
+  for (let i = 0; i < v1.length - 1; i++) {
+    if (params.seamIndex != null && params.seamIndex !== i) continue;
+    const prev = v1[i];
+    const next = v1[i + 1];
+    const seamGap = Math.abs(next.startTime - (prev.startTime + prev.duration));
+    if (seamGap > 0.15) continue;
+
+    if (params.mode === 'j_cut') {
+      // Incoming clip's audio starts `overlap` seconds before visual cut
+      const leadStart = Math.max(0, next.startTime - overlap);
+      const leadSourceOffset = Math.max(0, next.sourceOffset - overlap * (next.speed || 1));
+      const actualLead = next.startTime - leadStart;
+      if (actualLead < 0.08) continue;
+
+      nextClips.push({
+        id: uid('clip_jcut'),
+        assetId: next.assetId,
+        trackId: jlAudioTrack,
+        name: `J-Cut: ${next.name}`,
+        type: 'audio',
+        startTime: r3(leadStart),
+        duration: r3(actualLead + 0.06),
+        sourceOffset: r3(leadSourceOffset),
+        sourceDuration: next.sourceDuration,
+        color: { ...DEFAULT_COLOR_GRADE },
+        speed: next.speed,
+        speedRamp: 'constant',
+        transform: { ...DEFAULT_TRANSFORM },
+        transitionIn: 'none',
+        transitionOut: 'none',
+        transitionDuration: 0,
+        fadeIn: 0,
+        fadeOut: 0,
+        volume: next.volume,
+        audioFadeIn: r3(Math.min(0.18, actualLead * 0.45)),
+        audioFadeOut: 0.05,
+      });
+      appliedSeams++;
+    } else {
+      // Outgoing clip's audio trails `overlap` seconds past visual cut
+      const tailStart = prev.startTime + prev.duration;
+      const tailSourceOffset = prev.sourceOffset + prev.duration * (prev.speed || 1);
+      const maxRemaining = Math.max(0, prev.sourceDuration - tailSourceOffset);
+      const actualTail = Math.min(overlap, next.duration * 0.6, maxRemaining > 0 ? maxRemaining : overlap);
+      if (actualTail < 0.08) continue;
+
+      nextClips.push({
+        id: uid('clip_lcut'),
+        assetId: prev.assetId,
+        trackId: jlAudioTrack,
+        name: `L-Cut: ${prev.name}`,
+        type: 'audio',
+        startTime: r3(tailStart - 0.04),
+        duration: r3(actualTail + 0.04),
+        sourceOffset: r3(Math.max(0, tailSourceOffset - 0.04 * (prev.speed || 1))),
+        sourceDuration: prev.sourceDuration,
+        color: { ...DEFAULT_COLOR_GRADE },
+        speed: prev.speed,
+        speedRamp: 'constant',
+        transform: { ...DEFAULT_TRANSFORM },
+        transitionIn: 'none',
+        transitionOut: 'none',
+        transitionDuration: 0,
+        fadeIn: 0,
+        fadeOut: 0,
+        volume: prev.volume,
+        audioFadeIn: 0.04,
+        audioFadeOut: r3(Math.min(0.22, actualTail * 0.5)),
+      });
+      appliedSeams++;
+    }
+  }
+
+  return {
+    project: appliedSeams > 0 ? { ...project, tracks, clips: nextClips } : project,
+    appliedSeams,
+  };
+}
+
+/**
+ * Snap sequential V1 cut boundaries to the nearest music beat timestamps
+ * (adapted from ffmpeg-skill cut.py --snap beats).
+ */
+export function applyBeatSnapCuts(
+  project: ProjectState,
+  params: {
+    beatTimesSec: number[];
+    maxSnapWindowSec?: number;
+  }
+): { project: ProjectState; snappedCuts: number } {
+  const beats = [...params.beatTimesSec].filter((t) => Number.isFinite(t) && t >= 0).sort((a, b) => a - b);
+  if (beats.length === 0) return { project, snappedCuts: 0 };
+  const maxWin = clamp(Number(params.maxSnapWindowSec ?? 0.28) || 0.28, 0.04, 0.8);
+  const videoTracks = project.tracks.filter((t) => t.type === 'video');
+  const primaryVideoTrack =
+    videoTracks
+      .slice()
+      .sort((a, b) => {
+        const countA = project.clips.filter((c) => c.type === 'video' && c.trackId === a.id).length;
+        const countB = project.clips.filter((c) => c.type === 'video' && c.trackId === b.id).length;
+        if (countB !== countA) return countB - countA;
+        if (a.id === 'V1') return -1;
+        if (b.id === 'V1') return 1;
+        return 0;
+      })[0]?.id;
+  if (!primaryVideoTrack) return { project, snappedCuts: 0 };
+
+  const v1 = project.clips
+    .filter((c) => c.type === 'video' && c.trackId === primaryVideoTrack)
+    .sort((a, b) => a.startTime - b.startTime);
+  if (v1.length < 2) return { project, snappedCuts: 0 };
+
+  const updatedById = new Map<string, TimelineClip>(v1.map((c) => [c.id, { ...c }]));
+  let snappedCuts = 0;
+
+  for (let i = 0; i < v1.length - 1; i++) {
+    const prev = updatedById.get(v1[i].id)!;
+    const next = updatedById.get(v1[i + 1].id)!;
+    const cutTime = prev.startTime + prev.duration;
+    if (Math.abs(next.startTime - cutTime) > 0.12) continue;
+
+    let nearestBeat: number | null = null;
+    let bestDist = Infinity;
+    for (const bt of beats) {
+      const d = Math.abs(bt - cutTime);
+      if (d <= maxWin && d < bestDist) {
+        bestDist = d;
+        nearestBeat = bt;
+      }
+    }
+    if (nearestBeat === null || bestDist < 0.01) continue;
+
+    const delta = nearestBeat - cutTime;
+    const newPrevDur = prev.duration + delta;
+    const newNextDur = next.duration - delta;
+    if (newPrevDur < 0.35 || newNextDur < 0.35) continue;
+
+    prev.duration = r3(newPrevDur);
+    next.startTime = r3(nearestBeat);
+    next.duration = r3(newNextDur);
+    next.sourceOffset = r3(Math.max(0, next.sourceOffset + delta * (next.speed || 1)));
+    snappedCuts++;
+  }
+
+  if (snappedCuts === 0) return { project, snappedCuts: 0 };
+
+  return {
+    project: {
+      ...project,
+      clips: project.clips.map((c) => updatedById.get(c.id) ?? c),
+    },
+    snappedCuts,
+  };
+}
+

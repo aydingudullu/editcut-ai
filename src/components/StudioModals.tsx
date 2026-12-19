@@ -27,9 +27,29 @@ import {
   RuntimeCapabilities,
 } from '../types/studio';
 import { buildFfmpegExportCommand } from '../engine/storageBridge';
-import { getExportPixelDimensions } from '../engine/mp4ExportEngine';
+import {
+  getExportPixelDimensions,
+  type ExportTelemetry,
+  type HardwareMode,
+} from '../engine/mp4ExportEngine';
 import { OllamaModelPicker } from './OllamaModelPicker';
 import { t } from '../i18n/translations';
+
+function formatExportEta(etaSec: number | null, lang: Language): string {
+  if (etaSec === null || !Number.isFinite(etaSec) || etaSec < 0) {
+    return lang === 'tr' ? 'Hesaplanıyor...' : 'Calculating...';
+  }
+  const total = Math.max(0, Math.ceil(etaSec));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatHardwareMode(mode: HardwareMode, lang: Language): string {
+  if (mode === 'gpu') return 'GPU';
+  if (mode === 'cpu') return 'CPU';
+  return lang === 'tr' ? 'Otomatik' : 'Auto';
+}
 
 /* ==================== MAGIC AI & MCP MODAL ==================== */
 interface MagicModalProps {
@@ -267,6 +287,10 @@ interface ExportModalProps {
   isRendering: boolean;
   renderProgress: number;
   renderStage: string;
+  exportTelemetry?: ExportTelemetry | null;
+  exportError?: string | null;
+  exportSuccess?: string | null;
+  onClearExportStatus?: () => void;
   sourceLangCode?: string;
   translationLangCode?: string;
   onExportVideo: (
@@ -297,6 +321,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   isRendering,
   renderProgress,
   renderStage,
+  exportTelemetry,
+  exportError,
+  exportSuccess,
+  onClearExportStatus,
   sourceLangCode,
   translationLangCode,
   onExportVideo,
@@ -375,7 +403,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <button
             type="button"
             disabled={isRendering}
-            onClick={onClose}
+            onClick={() => {
+              onClearExportStatus?.();
+              onClose();
+            }}
             className="p-1 text-cc-muted hover:text-cc-text rounded transition-colors disabled:opacity-40"
           >
             <X className="w-4 h-4" />
@@ -446,6 +477,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       }
                       setResolution(preset.res);
                       setFormat(capabilities.hasWebCodecs ? 'mp4' : 'webm');
+                      onClearExportStatus?.();
                     }}
                     className={`p-2 rounded-lg border text-left transition-colors disabled:opacity-40 ${
                       isActive
@@ -473,7 +505,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <button
                     type="button"
                     disabled={!capabilities.hasWebCodecs}
-                    onClick={() => setFormat('mp4')}
+                    onClick={() => {
+                      setFormat('mp4');
+                      onClearExportStatus?.();
+                    }}
                     className={`py-1.5 px-2 text-xs font-medium rounded border transition-colors ${
                       format === 'mp4'
                         ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
@@ -484,14 +519,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setFormat('webm')}
+                    onClick={() => {
+                      setFormat('webm');
+                      onClearExportStatus?.();
+                    }}
                     className={`py-1.5 px-2 text-xs font-medium rounded border transition-colors ${
                       format === 'webm'
                         ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
                         : 'bg-cc-surface border-cc-border text-cc-muted'
                     }`}
                   >
-                    WebM (VP9)
+                    WebM
                   </button>
                 </div>
               </div>
@@ -624,7 +662,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
 
             {isRendering && (
-              <div className="space-y-1">
+              <div className="space-y-2 pt-1">
                 <div className="h-1.5 bg-cc-canvas rounded-full overflow-hidden">
                   <div
                     className="h-full bg-[#E5A93C] transition-all duration-150"
@@ -635,6 +673,96 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <span className="truncate">{renderStage}</span>
                   <span>{Math.round(renderProgress * 100)}%</span>
                 </div>
+                {exportTelemetry && (
+                  <div
+                    className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1.5 border-t border-cc-border/70 text-[11px]"
+                    data-testid="export-telemetry-panel"
+                  >
+                    <div>
+                      <div className="text-[10px] text-cc-muted">
+                        {lang === 'tr' ? 'Donanım Modu' : 'Hardware'}
+                      </div>
+                      <div className="font-mono tabular-nums font-medium text-cc-text">
+                        {lang === 'tr'
+                          ? `${formatHardwareMode(exportTelemetry.decoderMode, lang)} / ${formatHardwareMode(exportTelemetry.encoderMode, lang)}`
+                          : `${formatHardwareMode(exportTelemetry.decoderMode, lang)} / ${formatHardwareMode(exportTelemetry.encoderMode, lang)}`}
+                      </div>
+                      <div className="text-[10px] text-cc-muted truncate">
+                        {exportTelemetry.engine === 'mediabunny_webcodecs'
+                          ? 'Mediabunny + WebCodecs'
+                          : exportTelemetry.engine === 'hybrid'
+                            ? lang === 'tr'
+                              ? 'Hibrit (Hızlı + Yedek)'
+                              : 'Hybrid (Fast + Fallback)'
+                            : lang === 'tr'
+                              ? 'Klasik <video> Yedek'
+                              : 'Legacy <video> Fallback'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-cc-muted">
+                        {lang === 'tr' ? 'Anlık Hız' : 'Speed'}
+                      </div>
+                      <div className="font-mono tabular-nums font-medium text-cc-text">
+                        {exportTelemetry.fps > 0
+                          ? `${exportTelemetry.fps.toFixed(1)} FPS`
+                          : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-cc-muted">
+                        {lang === 'tr' ? 'Kareler' : 'Frames'}
+                      </div>
+                      <div className="font-mono tabular-nums font-medium text-cc-text">
+                        {exportTelemetry.currentFrame} / {exportTelemetry.totalFrames}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-cc-muted">
+                        {lang === 'tr' ? 'Tahmini Kalan' : 'ETA'}
+                      </div>
+                      <div className="font-mono tabular-nums font-medium text-cc-text">
+                        {formatExportEta(exportTelemetry.etaSec, lang)}
+                      </div>
+                    </div>
+                    {exportTelemetry.fallbackReason && (
+                      <div className="col-span-2 sm:col-span-4 text-[10px] text-amber-600 dark:text-amber-400 leading-snug">
+                        {exportTelemetry.fallbackReason}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {!isRendering && exportError && (
+              <div
+                role="alert"
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3 py-2.5 rounded-md border border-red-500/40 bg-red-500/10 text-xs text-red-700 dark:text-red-300"
+              >
+                <span className="leading-snug">{exportError}</span>
+                {format === 'mp4' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormat('webm');
+                      onClearExportStatus?.();
+                      onExportVideo('webm', resolution, useInOut && hasInOut, audioVersion);
+                    }}
+                    className="px-2.5 py-1.5 text-[11px] font-semibold bg-red-600 hover:bg-red-500 text-white rounded shrink-0 transition-colors whitespace-nowrap"
+                  >
+                    {lang === 'tr' ? 'WebM ile Dışa Aktar' : 'Export as WebM'}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!isRendering && !exportError && exportSuccess && (
+              <div
+                role="status"
+                className="px-3 py-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 text-xs text-emerald-700 dark:text-emerald-300"
+              >
+                {exportSuccess}
               </div>
             )}
           </div>

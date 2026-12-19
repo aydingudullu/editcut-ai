@@ -117,35 +117,62 @@ export function StageActionBar({
     return VISUAL_FILTER_PRESETS.find((p) => p.id === id) ?? null;
   }, [activeClipColor]);
 
+  const capturedFrameCount = useMemo(
+    () => assets.filter((a) => a.capturedKind === 'frame_capture').length,
+    [assets]
+  );
+
+  const tooltipClass =
+    'pointer-events-none absolute top-full left-1/2 -translate-x-1/2 mt-2 px-2 py-1 rounded-md bg-cc-surface border border-cc-strong text-[10.5px] font-medium text-cc-text shadow-lg whitespace-nowrap opacity-0 translate-y-0.5 group-hover:opacity-100 group-hover:translate-y-0 group-focus-within:opacity-100 transition-all duration-150 z-40';
+
+  const aiLabel = lang === 'tr' ? 'Yapay zekâ ile düzenleyin' : 'Edit with AI';
+  const filterLabel = activePreset
+    ? `${lang === 'tr' ? 'Filtreler' : 'Filters'}: ${lang === 'tr' ? activePreset.labelTr : activePreset.labelEn}`
+    : lang === 'tr'
+      ? 'Hazır Filtreler'
+      : 'Preset Filters';
+  const cropLabel = lang === 'tr' ? 'Akıllı Kadraj / Kırpma (C)' : 'Smart Framing / Crop (C)';
+  const directorLabel =
+    lang === 'tr' ? 'Yönetmen HUD & Skorboard OCR' : 'Director HUD & Scoreboard OCR';
+  const compareLabel = t(lang, 'beforeAfter');
+  const captureLabel =
+    lang === 'tr'
+      ? 'Kare Yakala (Kütüphaneye ekle)'
+      : 'Capture Frame (Save to Library)';
+
   return (
     <>
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 px-2 py-1 rounded-xl bg-cc-surface border border-cc-border shadow-sm">
-        <button
-          type="button"
-          onClick={() => setMagicOpen(true)}
-          className="cc-hover-lift flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-cc-text hover:bg-cc-subtle whitespace-nowrap"
-        >
-          <Sparkles className="w-3.5 h-3.5 text-cc-accent-ink" />
-          <span>{lang === 'tr' ? 'Yapay zekâ ile düzenleyin' : 'Edit with AI'}</span>
-        </button>
+      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 px-1.5 py-1 rounded-xl bg-cc-surface border border-cc-border shadow-sm">
+        <div className="relative group">
+          <button
+            type="button"
+            onClick={() => setMagicOpen(true)}
+            aria-label={aiLabel}
+            title={aiLabel}
+            className="cc-hover-lift p-1.5 rounded-lg text-cc-accent-ink hover:bg-cc-subtle transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+          </button>
+          <span role="tooltip" className={tooltipClass}>
+            {aiLabel}
+          </span>
+        </div>
+
         <div className="h-4 w-px bg-cc-border mx-0.5" />
 
         {/* Instant Visual Preset Filter Selector */}
         {onApplyVisualFilterPreset && (
-          <div ref={filterMenuRef} className="relative">
+          <div ref={filterMenuRef} className="relative group">
             <button
               type="button"
               onClick={() => setFilterMenuOpen((v) => !v)}
               aria-expanded={filterMenuOpen}
-              title={
-                lang === 'tr'
-                  ? 'Anlık görsel ayarlar için hazır filtre seçici'
-                  : 'Preset filter selector for instant visual adjustments'
-              }
-              className={`cc-hover-lift flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap ${
+              aria-label={filterLabel}
+              title={filterLabel}
+              className={`cc-hover-lift relative p-1.5 rounded-lg transition-colors ${
                 filterMenuOpen || activePreset
-                  ? 'bg-cc-accent-soft text-cc-accent-ink border border-cc-accent/40'
-                  : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle border border-transparent'
+                  ? 'bg-cc-accent-soft text-cc-accent-ink'
+                  : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
               }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
@@ -153,19 +180,15 @@ export function StageActionBar({
                 <span
                   aria-hidden="true"
                   style={{ background: activePreset.swatch }}
-                  className="w-2.5 h-2.5 rounded-full border border-white/70 shrink-0"
+                  className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full border border-cc-surface"
                 />
               )}
-              <span className="max-w-[96px] truncate">
-                {activePreset
-                  ? lang === 'tr'
-                    ? activePreset.labelTr
-                    : activePreset.labelEn
-                  : lang === 'tr'
-                    ? 'Filtreler'
-                    : 'Filters'}
-              </span>
             </button>
+            {!filterMenuOpen && (
+              <span role="tooltip" className={tooltipClass}>
+                {filterLabel}
+              </span>
+            )}
 
             {filterMenuOpen &&
               popoverCoords &&
@@ -203,60 +226,84 @@ export function StageActionBar({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => setCropOverlayOpen((v) => !v)}
-          title={lang === 'tr' ? 'Akıllı Kadraj / Kırpma (C)' : 'Smart Framing / Crop (C)'}
-          className={`cc-hover-lift p-1.5 rounded-lg ${
-            cropOverlayOpen
-              ? 'bg-cc-accent-soft text-cc-accent-ink'
-              : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
-          }`}
-        >
-          <Crop className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setDirectorPanelOpen((v) => !v)}
-          title={lang === 'tr' ? 'Yönetmen HUD & Skorboard OCR' : 'Director HUD & Scoreboard OCR'}
-          className={`cc-hover-lift p-1.5 rounded-lg ${
-            directorPanelOpen || directorOverlayEnabled
-              ? 'bg-cc-accent-soft text-cc-accent-ink'
-              : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
-          }`}
-        >
-          <Clapperboard className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setSplitCompare((v) => !v)}
-          title={t(lang, 'beforeAfter')}
-          className={`cc-hover-lift p-1.5 rounded-lg ${
-            splitCompare
-              ? 'bg-cc-accent-soft text-cc-accent-ink'
-              : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
-          }`}
-        >
-          <Columns2 className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => void handleCaptureFrameToLibrary()}
-          title={
-            lang === 'tr'
-              ? 'Önemli anı yakala ve Görüntü Kütüphanesine (Assets) ekle'
-              : 'Capture current video frame into Image Library (Assets)'
-          }
-          className="cc-hover-lift flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cc-subtle hover:bg-cc-accent-soft border border-cc-border hover:border-cc-accent text-[11px] font-medium text-cc-text hover:text-cc-accent-ink whitespace-nowrap"
-        >
-          <Camera className="w-3.5 h-3.5 text-cc-accent-ink" />
-          <span>{lang === 'tr' ? 'Kare Yakala' : 'Capture Frame'}</span>
-          {assets.filter((a) => a.capturedKind === 'frame_capture').length > 0 && (
-            <span className="px-1 py-px rounded bg-cc-accent text-[#051316] text-[9px] font-mono font-bold tabular-nums leading-none">
-              {assets.filter((a) => a.capturedKind === 'frame_capture').length}
-            </span>
-          )}
-        </button>
+        <div className="relative group">
+          <button
+            type="button"
+            onClick={() => setCropOverlayOpen((v) => !v)}
+            aria-label={cropLabel}
+            title={cropLabel}
+            className={`cc-hover-lift p-1.5 rounded-lg transition-colors ${
+              cropOverlayOpen
+                ? 'bg-cc-accent-soft text-cc-accent-ink'
+                : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
+            }`}
+          >
+            <Crop className="w-3.5 h-3.5" />
+          </button>
+          <span role="tooltip" className={tooltipClass}>
+            {cropLabel}
+          </span>
+        </div>
+
+        <div className="relative group">
+          <button
+            type="button"
+            onClick={() => setDirectorPanelOpen((v) => !v)}
+            aria-label={directorLabel}
+            title={directorLabel}
+            className={`cc-hover-lift p-1.5 rounded-lg transition-colors ${
+              directorPanelOpen || directorOverlayEnabled
+                ? 'bg-cc-accent-soft text-cc-accent-ink'
+                : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
+            }`}
+          >
+            <Clapperboard className="w-3.5 h-3.5" />
+          </button>
+          <span role="tooltip" className={tooltipClass}>
+            {directorLabel}
+          </span>
+        </div>
+
+        <div className="relative group">
+          <button
+            type="button"
+            onClick={() => setSplitCompare((v) => !v)}
+            aria-label={compareLabel}
+            title={compareLabel}
+            className={`cc-hover-lift p-1.5 rounded-lg transition-colors ${
+              splitCompare
+                ? 'bg-cc-accent-soft text-cc-accent-ink'
+                : 'text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
+            }`}
+          >
+            <Columns2 className="w-3.5 h-3.5" />
+          </button>
+          <span role="tooltip" className={tooltipClass}>
+            {compareLabel}
+          </span>
+        </div>
+
+        <div className="h-4 w-px bg-cc-border mx-0.5" />
+
+        <div className="relative group">
+          <button
+            type="button"
+            onClick={() => void handleCaptureFrameToLibrary()}
+            aria-label={captureLabel}
+            title={captureLabel}
+            className="cc-hover-lift relative p-1.5 rounded-lg text-cc-accent-ink hover:bg-cc-accent-soft transition-colors"
+          >
+            <Camera className="w-3.5 h-3.5" />
+            {capturedFrameCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-cc-accent text-[#051316] text-[8.5px] font-mono font-bold tabular-nums leading-[14px] text-center">
+                {capturedFrameCount}
+              </span>
+            )}
+          </button>
+          <span role="tooltip" className={tooltipClass}>
+            {captureLabel}
+          </span>
+        </div>
       </div>
     </>
   );

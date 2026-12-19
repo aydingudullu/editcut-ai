@@ -336,6 +336,11 @@ export interface ViralClipCandidate {
   rubric?: ViralClipRubric;
   /** Local transcript features, 0..1 each, as the scorer saw them (feeds performance feedback). */
   features?: { hook: number; payoff: number; standalone: number; emotion: number; pace: number; energy: number };
+  /** Complementary 2-line Hook overlay shown for the first 3.5s (does not duplicate spoken words). */
+  hookLine1?: string;
+  hookLine2?: string;
+  /** Standalone coherence red flags detected in transcript excerpt (e.g., prior-context references). */
+  redFlags?: string[];
 }
 
 export interface ViralClipRubric {
@@ -406,7 +411,9 @@ export type ExportResolution = '720p' | '1080p' | '4k';
 
 export type ExportFormat = 'mp4' | 'webm';
 
-export type CameraTrackMode = 'off' | 'face' | 'active_speaker';
+export type CameraTrackMode = 'off' | 'face' | 'active_speaker' | 'cursor' | 'auto_content';
+
+export type SafeZonePlatform = 'all' | 'instagram' | 'tiktok' | 'shorts';
 
 export type CameraTrackSmoothing = 'cinematic' | 'balanced' | 'snappy';
 
@@ -515,6 +522,8 @@ export interface CameraTrackKeyframe {
   label?: string;
 }
 
+export type FaceTrackingScanSpeed = 'auto' | 'fast' | 'accurate';
+
 export interface CropFrame {
   fitMode: FitMode;
   focalX: number; // -1 to 1 (manual pan offset — works BOTH without tracking and as fine-tune over tracking!)
@@ -524,6 +533,7 @@ export interface CropFrame {
   freeHeightRatio: number; // used when aspectRatio === 'free' (0.4..1.0)
   trackingMode: CameraTrackMode;
   trackingSmoothing: CameraTrackSmoothing;
+  trackingScanSpeed?: FaceTrackingScanSpeed;
   smoothingParams?: CameraSmoothingParams;
   showTrackingOverlay: boolean;
   trackingEngineLabel?: string;
@@ -730,7 +740,9 @@ export interface CaptionWord {
   censored: boolean;
   /** Caption emphasis override: true forces, false suppresses the auto keyword pick. */
   emphasis?: boolean;
-  /** Optional emoji drawn after this word when emphasis emoji are on. */
+  /** Optional per-word viral highlight color override (e.g. #FACC15, #22C55E). */
+  highlightColor?: string;
+  /** Optional emoji drawn after this word. */
   emoji?: string;
   cut?: boolean; // Harfiyen text-based editing (skip during playback & export)
   speakerId?: string; // Harfiyen speaker diarization link
@@ -831,6 +843,10 @@ export interface CaptionStyle {
   auraPalette?: AuraPaletteId;
   /** Schema v2 layers on top of the flat fields; undefined = classic look. */
   effects?: CaptionEffectsV2;
+  /** Automatically keep captions off the speaker's face and platform UI chrome. Default on for 9:16 vertical videos. */
+  faceSafePlacement?: boolean;
+  /** Target platform UI safe-zone profile for vertical caption placement. */
+  safeZonePlatform?: SafeZonePlatform;
 }
 
 export type ShortcutAction =
@@ -1039,6 +1055,14 @@ export interface MagicAction {
   startFaceTracking?: boolean;
   resolution?: '720p' | '1080p' | '4k';
   format?: 'mp4' | 'webm';
+  // Phase 2/3 pro commands (J/L-Cut, Beat-Snap, Best-Take, Auto-QA)
+  cutType?: 'j_cut' | 'l_cut';
+  overlapSec?: number;
+  clipIndex?: number;
+  beatTimestamps?: number[];
+  toleranceSec?: number;
+  scriptText?: string;
+  checkId?: string;
 }
 
 export interface RuntimeCapabilities {
@@ -1062,6 +1086,7 @@ export const DEFAULT_CROP_FRAME: CropFrame = {
   freeHeightRatio: 0.9,
   trackingMode: 'off',
   trackingSmoothing: 'balanced',
+  trackingScanSpeed: 'auto',
   smoothingParams: { ...SMOOTHING_PRESET_PARAMS.balanced },
   showTrackingOverlay: true,
   focalTrack: [],
@@ -1134,6 +1159,7 @@ export const DEFAULT_CAPTION_STYLE: CaptionStyle = {
   kineticPalette: 'night_gold',
   bgMode: 'video',
   auraPalette: 'cini',
+  safeZonePlatform: 'all',
 };
 
 export const DEFAULT_SHORTCUTS: ShortcutMap = {

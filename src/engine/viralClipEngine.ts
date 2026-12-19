@@ -12,6 +12,89 @@ import {
   ViralMixMode,
 } from '../types/studio';
 import { HARFIYEN_CAPTION_THEMES } from './trailerTemplateEngine';
+import { snapClipBoundaries } from './boundarySnapper';
+
+/**
+ * Standalone Coherence Red-Flag Detector (adapted from claude-shorts `scoring-rubric.md`).
+ * Penalizes clips that open with prior-context references or end mid-thought.
+ */
+const CONTEXT_RED_FLAG_PATTERNS: Array<{ re: RegExp; labelTr: string; labelEn: string; penalty: number }> = [
+  {
+    re: /\b(as i mentioned|like i said earlier|going back to what|as we discussed|in the previous part)\b/i,
+    labelTr: 'Önceki bağlama atıf var',
+    labelEn: 'References prior context',
+    penalty: 18,
+  },
+  {
+    re: /\b(az önce dediğim|daha önce bahsettiğim|demin söylediğim|bir önceki bölüm|yukarıda anlattığım|kaldığımız yerden)\b/i,
+    labelTr: 'Önceki bağlama atıf var',
+    labelEn: 'References prior Turkish context',
+    penalty: 18,
+  },
+  {
+    re: /^(so anyway|anyways|and then he said|peki o zaman|neyse işte|işte o yüzden)\b/i,
+    labelTr: 'Zayıf veya bağlam bağımlı açılış',
+    labelEn: 'Weak / context-dependent opener',
+    penalty: 12,
+  },
+];
+
+export function detectStandaloneRedFlags(
+  transcriptExcerpt: string,
+  lang: Language = 'tr'
+): { penalty: number; flags: string[] } {
+  const clean = transcriptExcerpt.trim();
+  if (!clean) return { penalty: 0, flags: [] };
+  const flags: string[] = [];
+  let penalty = 0;
+
+  for (const rule of CONTEXT_RED_FLAG_PATTERNS) {
+    if (rule.re.test(clean)) {
+      penalty += rule.penalty;
+      flags.push(lang === 'tr' ? rule.labelTr : rule.labelEn);
+    }
+  }
+  // Penalize abrupt mid-thought endings that lack terminal punctuation on long excerpts
+  if (clean.split(/\s+/).length >= 10 && !/[.!?…]["'”’)\]]*$/.test(clean)) {
+    penalty += 8;
+    flags.push(lang === 'tr' ? 'Cümle sonu noktalama eksik' : 'Incomplete ending punctuation');
+  }
+  return { penalty: Math.min(35, penalty), flags };
+}
+
+/**
+ * Generate a complementary 2-line Hook overlay (first 3.5s) that frames curiosity
+ * without repeating the opening spoken sentence verbatim (adapted from claude-shorts HookOverlay).
+ */
+export function buildComplementaryHookLines(
+  title: string,
+  transcriptExcerpt: string,
+  lang: Language = 'tr'
+): { hookLine1: string; hookLine2: string } {
+  const cleanTitle = title.replace(/#\d+/g, '').trim();
+  const words = transcriptExcerpt.trim().split(/\s+/).filter(Boolean);
+  const opening4 = words.slice(0, 4).join(' ').toLowerCase();
+  const titleStartsSame =
+    opening4.length > 6 && cleanTitle.toLowerCase().startsWith(opening4.slice(0, 12));
+
+  const hookLine1 =
+    cleanTitle.length >= 8 && !titleStartsSame
+      ? cleanTitle.slice(0, 42)
+      : lang === 'tr'
+      ? 'Çoğu Kişinin Kaçırdığı Kritik Nokta'
+      : 'The Key Insight Most People Miss';
+
+  const hasNumber = /\b\d+\b/.test(transcriptExcerpt);
+  const hookLine2 = hasNumber
+    ? lang === 'tr'
+      ? 'Rakamlarla adım adım özet'
+      : 'Step-by-step breakdown in seconds'
+    : lang === 'tr'
+    ? 'Sonuna kadar izle'
+    : 'Watch the full takeaway';
+
+  return { hookLine1, hookLine2 };
+}
 
 export interface ViralPreferenceWeights {
   loudnessW: number;
@@ -555,30 +638,33 @@ export async function detectAudioViralCandidates(
       ?.trim()
       .slice(0, 62);
 
+    const redFlagCheck = detectStandaloneRedFlags(snapped.transcriptExcerpt, lang);
+    const adjustedScore = Math.max(25, Math.min(99, score100 - redFlagCheck.penalty));
+    const clipTitle =
+      firstSentence && firstSentence.length > 6
+        ? firstSentence.slice(0, 48)
+        : lang === 'tr'
+          ? `Yüksek Enerji Anı #${picked.length + 1}`
+          : `High-Energy Moment #${picked.length + 1}`;
+    const hooks = buildComplementaryHookLines(clipTitle, snapped.transcriptExcerpt, lang);
+
     picked.push({
       id: `viral_${asset.id}_${picked.length}_${Math.round(snapped.startTime * 10)}`,
       assetId: asset.id,
       assetIndex,
       startTime: snapped.startTime,
       endTime: snapped.endTime,
-      durationSec: Number(Math.max(1, snapped.endTime - snapped.startTime).toFixed(1)),
-      title:
-        firstSentence && firstSentence.length > 8
-          ? firstSentence
-          : lang === 'tr'
-            ? `Yüksek Enerjili An #${picked.length + 1}`
-            : `High-Energy Moment #${picked.length + 1}`,
-      hookHeadline:
-        firstSentence && firstSentence.length > 8
-          ? firstSentence.toUpperCase().slice(0, 44)
-          : lang === 'tr'
-            ? `BUNU KAÇIRMA (+${a.peakDbDelta} dB)`
-            : `WATCH THIS MOMENT (+${a.peakDbDelta} dB)`,
+      durationSec: Number((snapped.endTime - snapped.startTime).toFixed(1)),
+      title: clipTitle,
+      hookHeadline: hooks.hookLine1.toUpperCase().slice(0, 44),
+      hookLine1: hooks.hookLine1,
+      hookLine2: hooks.hookLine2,
+      redFlags: redFlagCheck.flags.length > 0 ? redFlagCheck.flags : undefined,
       reason:
         lang === 'tr'
           ? `Ses sıçraması +${a.peakDbDelta} dB, 2-4kHz heyecan %${a.raisedVoice}, diyalog %${a.dialogue}.`
           : `Loudness jump +${a.peakDbDelta} dB, 2-4kHz voice energy ${a.raisedVoice}%, dialogue ${a.dialogue}%.`,
-      viralScore: score100,
+      viralScore: adjustedScore,
       audioEnergyScore: a.audioEnergy,
       raisedVoiceScore: a.raisedVoice,
       dialogueScore: a.dialogue,
@@ -646,15 +732,15 @@ export function applyViralClipToProject(
   }
 ): ProjectState {
   const safeSrcDur = Math.max(2, asset.duration || clip.endTime || 10);
-  // Ensure final single clip boundaries still land cleanly on a complete sentence/joke
-  const refined = snapRangeToSentenceBoundaries(
-    clip.startTime,
-    clip.endTime,
-    Math.min(8, Math.max(4, clip.endTime - clip.startTime)),
-    Math.max(clip.endTime - clip.startTime, 60),
-    safeSrcDur,
-    prev.captions
-  );
+  // Audio/sentence-aware boundary snapping so clips never cut mid-word or mid-sentence
+  const refined = snapClipBoundaries({
+    startTime: clip.startTime,
+    endTime: clip.endTime,
+    words: prev.captions,
+    totalDuration: safeSrcDur,
+    minDurationSec: Math.min(8, Math.max(4, clip.endTime - clip.startTime)),
+    maxDurationSec: Math.max(clip.endTime - clip.startTime + 6, 65),
+  });
   const clipStart = refined.startTime;
   const clipEnd = refined.endTime;
   const dur = Math.max(1.5, Number((clipEnd - clipStart).toFixed(2)));
@@ -684,8 +770,10 @@ export function applyViralClipToProject(
 
   const nextClips: TimelineClip[] = [mainClip];
 
-  // Optional Opening Hook Title Card on V2 — placed safely in the top header band (above speaker's head!)
-  const cleanHook = clip.hookHeadline.trim().slice(0, 34);
+  // Optional Complementary 2-Line Opening Hook Overlay on V2 (first 3.5s, above speaker's head)
+  const fallbackHooks = buildComplementaryHookLines(clip.title, clip.transcriptExcerpt, options.lang);
+  const cleanHook = (clip.hookLine1 || clip.hookHeadline || fallbackHooks.hookLine1).trim().slice(0, 42);
+  const cleanHookSub = (clip.hookLine2 || fallbackHooks.hookLine2).trim().slice(0, 40);
   if (options.includeHookCard && cleanHook) {
     nextClips.push({
       id: `clip_viral_hook_${Date.now()}`,
@@ -694,7 +782,7 @@ export function applyViralClipToProject(
       name: cleanHook,
       type: 'text',
       startTime: 0,
-      duration: Math.min(3.5, Math.max(1.8, dur * 0.2)),
+      duration: Math.min(3.5, Math.max(2.0, dur * 0.2)),
       sourceOffset: 0,
       sourceDuration: 3.5,
       color: { ...DEFAULT_COLOR_GRADE },
@@ -710,6 +798,7 @@ export function applyViralClipToProject(
       audioFadeOut: 0,
       textConfig: {
         content: cleanHook,
+        subtext: cleanHookSub,
         fontFamily: 'Montserrat',
         fontSize: 38,
         fontWeight: 800,
@@ -733,8 +822,8 @@ export function applyViralClipToProject(
 
   const viralTheme = HARFIYEN_CAPTION_THEMES.find((th) => th.id === 'viral_shorts');
   const nextCaptionStyle = viralTheme
-    ? { ...prev.captionStyle, ...viralTheme.patch, positionY: 76 }
-    : { ...prev.captionStyle, positionY: 76 };
+    ? { ...prev.captionStyle, ...viralTheme.patch, positionY: 70, faceSafePlacement: true }
+    : { ...prev.captionStyle, positionY: 70, faceSafePlacement: true };
 
   // Clean pinpoint marker at 0s (no giant orange range bar)
   const marker: TimelineMarker = {

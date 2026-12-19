@@ -17,11 +17,14 @@ import {
   MicOff,
   RotateCcw,
   Settings,
+  ShieldCheck,
   Sparkles,
   SquarePen,
   Undo2,
 } from 'lucide-react';
 import { AiProviderId, Language, MagicAction, ProjectState, ViralClipCandidate } from '../types/studio';
+import type { EditQaCheckId, EditQaReport } from '../engine/editQaEngine';
+import { EditQaPanel } from './EditQaPanel';
 import { stripHeavyDerivedFieldsForHistory } from '../engine/mediaVault';
 import { PROMPT_RECIPES, PROMPT_RECIPE_CATEGORIES } from '../engine/promptRecipes';
 import {
@@ -143,6 +146,10 @@ interface ChatEditPanelProps {
   onPreviewViralClip?: (clip: ViralClipCandidate) => void;
   onApplyViralClip?: (clip: ViralClipCandidate) => void;
   onBuildViralReel?: (clips: ViralClipCandidate[]) => void;
+  editQaReport?: EditQaReport | null;
+  onRunEditQa?: () => void;
+  onFixEditQaIssue?: (checkId: EditQaCheckId) => void;
+  onFixAllEditQa?: () => void;
 }
 
 function summarizeTimelineMetrics(project: ProjectState): { clipCount: number; durationSec: number } {
@@ -332,6 +339,10 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   onPreviewViralClip,
   onApplyViralClip,
   onBuildViralReel,
+  editQaReport,
+  onRunEditQa,
+  onFixEditQaIssue,
+  onFixAllEditQa,
 }) => {
   const tr = lang === 'tr';
   const [messages, setMessages] = useState<ChatEditMessage[]>(() => loadMessages(projectId));
@@ -1393,6 +1404,20 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
         </div>
       )}
 
+      {editQaReport && onRunEditQa && (
+        <div className="shrink-0 border-t border-cc-border px-2.5 py-2 max-h-56 overflow-y-auto">
+          <EditQaPanel
+            lang={lang}
+            report={editQaReport}
+            onRunAudit={onRunEditQa}
+            onFixIssue={onFixEditQaIssue}
+            onFixAll={onFixAllEditQa}
+            compact
+            defaultExpanded={editQaReport.failCount > 0 || editQaReport.warnCount > 0}
+          />
+        </div>
+      )}
+
       <form
         className="shrink-0 border-t border-cc-border p-2.5"
         onSubmit={(e) => {
@@ -1438,6 +1463,21 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               >
                 <BookOpen className="w-4 h-4" />
               </button>
+              {onRunEditQa && (
+                <button
+                  type="button"
+                  onClick={onRunEditQa}
+                  disabled={busy}
+                  className={`p-1.5 rounded-lg shrink-0 transition-colors ${
+                    editQaReport
+                      ? 'bg-cc-accent-soft text-cc-accent-ink'
+                      : 'text-cc-muted hover:text-cc-text hover:bg-cc-subtle'
+                  } disabled:opacity-40`}
+                  title={tr ? 'Otomatik Kurgu Denetimi (Auto-QA)' : 'Run Auto Edit QA'}
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                </button>
+              )}
               {speechSupported && (
                 <button
                   type="button"

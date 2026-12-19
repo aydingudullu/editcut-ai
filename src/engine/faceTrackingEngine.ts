@@ -23,6 +23,7 @@ import {
   CropFrame,
   DetectedFaceBox,
   FaceIndex,
+  FaceTrackingScanSpeed,
   MediaAsset,
   SMOOTHING_PRESET_PARAMS,
   SmartFramingMode,
@@ -42,11 +43,19 @@ import {
   RawTrackSample,
 } from './faceIdentity';
 import { FaceTracker } from './tracking/faceTracker';
+import {
+  classifyVideoContentType,
+  scanTimelineForCursorTracking,
+} from './screenCursorTracker';
 import { solveL1CameraPathWithCuts } from './tracking/cameraPathL1';
 import { buildAudioEnvelope, envelopeAt, mouthOpenness, talkingFaceScores, type AudioEnvelope } from './tracking/talkingFace';
 import { SequentialFrameSource } from './scan/sequentialFrameClient';
+import { FaceAnalysisWorkerClient } from './scan/faceAnalysisClient';
+import type { WorkerEmbedCropRequest } from './scan/faceAnalysisWorker';
 import { createScanPacer } from './scan/scanPacer';
-import { searchCouldHelp, shouldRunFaceSearch } from './tracking/faceSearchSchedule';
+import { computeExportFpsAndEta } from './fastDemuxDecoder';
+import type { ScanDemuxerMode, ScanHardwareMode } from './scan/sequentialFrameWorker';
+import { SEARCH_EVERY_FRAMES, searchCouldHelp, shouldRunFaceSearch } from './tracking/faceSearchSchedule';
 
 export interface EvaluatedCropFocal {
   focalX: number;
@@ -462,24 +471,79 @@ const FACE_LANDMARKER_MODEL_URL = '/mediapipe/models/face_landmarker.task';
 const IMAGE_EMBEDDER_MODEL_URL = '/mediapipe/models/mobilenet_v3_small_embedder.tflite';
 
 let cachedVisionWasmPromise: ReturnType<typeof FilesetResolver.forVisionTasks> | null = null;
-let cachedMediaPipeDetector: { detector: FaceDetector; delegate: 'GPU' | 'CPU' } | null = null;
-let cachedFaceLandmarker: { landmarker: FaceLandmarker; delegate: 'GPU' | 'CPU' } | null = null;
-let cachedImageEmbedder: ImageEmbedder | null = null;
+let cachedMediaPipeDetector: { detector: FaceDetector; delegate: 'GPU' | 'CPU'; requestedGpu: boolean } | null = null;
+let cachedFaceLandmarkerVideo: { landmarker: FaceLandmarker; delegate: 'GPU' | 'CPU'; requestedGpu: boolean } | null = null;
+let cachedFaceLandmarkerImage: { landmarker: FaceLandmarker; delegate: 'GPU' | 'CPU'; requestedGpu: boolean } | null = null;
+let cachedImageEmbedder: { embedder: ImageEmbedder; delegate: 'GPU' | 'CPU'; requestedGpu: boolean } | null = null;
+let lastFaceLandmarkerVideoTsMs = 0;
+
+/**
+ * Immediately close and release all cached main-thread MediaPipe GPU/WASM models
+ * so VRAM and RAM are returned to the video player as soon as a scan completes.
+ */
+export function disposeFaceTrackingModels(): void {
+  const safeClose = (fn?: () => void) => {
+    try {
+      fn?.();
+    } catch {
+      // ignore close errors
+    }
+  };
+  if (cachedFaceLandmarkerVideo) {
+    safeClose(() => cachedFaceLandmarkerVideo?.landmarker.close());
+    cachedFaceLandmarkerVideo = null;
+  }
+  if (cachedFaceLandmarkerImage) {
+    safeClose(() => cachedFaceLandmarkerImage?.landmarker.close());
+    cachedFaceLandmarkerImage = null;
+  }
+  if (cachedMediaPipeDetector) {
+    safeClose(() => cachedMediaPipeDetector?.detector.close());
+    cachedMediaPipeDetector = null;
+  }
+  if (cachedImageEmbedder) {
+    safeClose(() => cachedImageEmbedder?.embedder.close());
+    cachedImageEmbedder = null;
+  }
+  lastFaceLandmarkerVideoTsMs = 0;
+}
 
 /** Appearance embedder for face crops (identity across shots). Null if it cannot load. */
-async function getMediaPipeImageEmbedder(): Promise<ImageEmbedder | null> {
-  if (cachedImageEmbedder) return cachedImageEmbedder;
+async function getMediaPipeImageEmbedder(preferGpu = true): Promise<ImageEmbedder | null> {
+  if (cachedImageEmbedder && cachedImageEmbedder.requestedGpu === preferGpu) {
+    return cachedImageEmbedder.embedder;
+  }
+  if (cachedImageEmbedder) {
+    try {
+      cachedImageEmbedder.embedder.close();
+    } catch {
+      // ignore close errors
+    }
+    cachedImageEmbedder = null;
+  }
   return withSuppressedTfliteInfoLogs(async () => {
     try {
       const vision = await getVisionWasm();
       const { ImageEmbedder } = await loadMediaPipeVision();
-      cachedImageEmbedder = await ImageEmbedder.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: IMAGE_EMBEDDER_MODEL_URL, delegate: 'CPU' },
-        runningMode: 'IMAGE',
-        l2Normalize: true,
-        quantize: false,
-      });
-      return cachedImageEmbedder;
+      const tryCreate = async (delegate: 'GPU' | 'CPU') =>
+        await ImageEmbedder.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: IMAGE_EMBEDDER_MODEL_URL, delegate },
+          runningMode: 'IMAGE',
+          l2Normalize: true,
+          quantize: false,
+        });
+      if (preferGpu) {
+        try {
+          const embedder = await tryCreate('GPU');
+          cachedImageEmbedder = { embedder, delegate: 'GPU', requestedGpu: preferGpu };
+          return embedder;
+        } catch {
+          // Fall back to CPU cleanly
+        }
+      }
+      const embedder = await tryCreate('CPU');
+      cachedImageEmbedder = { embedder, delegate: 'CPU', requestedGpu: preferGpu };
+      return embedder;
     } catch {
       return null;
     }
@@ -617,9 +681,24 @@ async function getVisionWasm() {
 
 async function getMediaPipeFaceLandmarker(
   preferGpu: boolean,
-  onProgress?: (progress: number, statusLabel: string) => void
+  onProgress?: (progress: number, statusLabel: string) => void,
+  runningMode: 'VIDEO' | 'IMAGE' = 'VIDEO'
 ): Promise<{ landmarker: FaceLandmarker; delegate: 'GPU' | 'CPU' } | null> {
-  if (cachedFaceLandmarker) return cachedFaceLandmarker;
+  const cached = runningMode === 'VIDEO' ? cachedFaceLandmarkerVideo : cachedFaceLandmarkerImage;
+  if (cached && cached.requestedGpu === preferGpu) return cached;
+  if (cached) {
+    try {
+      cached.landmarker.close();
+    } catch {
+      // ignore close errors
+    }
+    if (runningMode === 'VIDEO') {
+      cachedFaceLandmarkerVideo = null;
+      lastFaceLandmarkerVideoTsMs = 0;
+    } else {
+      cachedFaceLandmarkerImage = null;
+    }
+  }
 
   return withSuppressedTfliteInfoLogs(async () => {
     try {
@@ -633,7 +712,7 @@ async function getMediaPipeFaceLandmarker(
             modelAssetPath: FACE_LANDMARKER_MODEL_URL,
             delegate,
           },
-          runningMode: 'IMAGE',
+          runningMode,
           numFaces: 4,
           minFaceDetectionConfidence: 0.42,
           minFacePresenceConfidence: 0.42,
@@ -642,19 +721,24 @@ async function getMediaPipeFaceLandmarker(
           outputFacialTransformationMatrixes: false,
         });
 
+      const store = (landmarker: FaceLandmarker, delegate: 'GPU' | 'CPU') => {
+        const entry = { landmarker, delegate, requestedGpu: preferGpu };
+        if (runningMode === 'VIDEO') cachedFaceLandmarkerVideo = entry;
+        else cachedFaceLandmarkerImage = entry;
+        return entry;
+      };
+
       if (preferGpu) {
         try {
           const landmarker = await tryCreate('GPU');
-          cachedFaceLandmarker = { landmarker, delegate: 'GPU' };
-          return cachedFaceLandmarker;
+          return store(landmarker, 'GPU');
         } catch {
           // Fall back to CPU cleanly
         }
       }
 
       const landmarker = await tryCreate('CPU');
-      cachedFaceLandmarker = { landmarker, delegate: 'CPU' };
-      return cachedFaceLandmarker;
+      return store(landmarker, 'CPU');
     } catch {
       return null;
     }
@@ -665,7 +749,17 @@ async function getMediaPipeFaceDetector(
   preferGpu: boolean,
   onProgress?: (progress: number, statusLabel: string) => void
 ): Promise<{ detector: FaceDetector; delegate: 'GPU' | 'CPU' } | null> {
-  if (cachedMediaPipeDetector) return cachedMediaPipeDetector;
+  if (cachedMediaPipeDetector && cachedMediaPipeDetector.requestedGpu === preferGpu) {
+    return cachedMediaPipeDetector;
+  }
+  if (cachedMediaPipeDetector) {
+    try {
+      cachedMediaPipeDetector.detector.close();
+    } catch {
+      // ignore close errors
+    }
+    cachedMediaPipeDetector = null;
+  }
 
   return withSuppressedTfliteInfoLogs(async () => {
     try {
@@ -688,7 +782,7 @@ async function getMediaPipeFaceDetector(
       if (preferGpu) {
         try {
           const detector = await tryCreate('GPU');
-          cachedMediaPipeDetector = { detector, delegate: 'GPU' };
+          cachedMediaPipeDetector = { detector, delegate: 'GPU', requestedGpu: preferGpu };
           return cachedMediaPipeDetector;
         } catch {
           // Fall back to CPU/WASM delegate cleanly
@@ -696,7 +790,7 @@ async function getMediaPipeFaceDetector(
       }
 
       const detector = await tryCreate('CPU');
-      cachedMediaPipeDetector = { detector, delegate: 'CPU' };
+      cachedMediaPipeDetector = { detector, delegate: 'CPU', requestedGpu: preferGpu };
       return cachedMediaPipeDetector;
     } catch {
       return null;
@@ -1429,10 +1523,14 @@ function getWaveformEnergyAtTime(asset: MediaAsset, srcSec: number): number {
 // Extract normalized face boxes + exact Mouth Aspect Ratio (MAR) + ARKit blendshape jaw articulation
 function detectWithFaceLandmarker(
   landmarker: FaceLandmarker,
-  canvas: HTMLCanvasElement
+  canvas: HTMLCanvasElement,
+  videoTimestampMs?: number
 ): RawFaceRect[] {
   const aspect = canvas.width / Math.max(1, canvas.height);
-  const res = landmarker.detect(canvas);
+  const res =
+    videoTimestampMs != null
+      ? landmarker.detectForVideo(canvas, videoTimestampMs)
+      : landmarker.detect(canvas);
   const landmarksList = res.faceLandmarks || [];
   const blendshapesList = res.faceBlendshapes || [];
   const faces: RawFaceRect[] = [];
@@ -1551,14 +1649,68 @@ interface FrameObservation {
   observations: TrackletObservation[];
 }
 
-/** Dense sampling rate when frames come from the sequential decoder. */
+/** Dense sampling rate ceiling (legacy default for chooseScanStep without explicit targetFps). */
 export const DENSE_SCAN_FPS = 15;
-/** Most frames a dense scan looks at (10 minutes at 15 per second); longer timelines are sampled more thinly. */
+/** Fast scan sampling rate: ~2.5x fewer frames, ideal for single-speaker & general framing. */
+export const FAST_SCAN_FPS = 6;
+/** Accurate active-speaker scan rate: stays inside the 0.12s syllable lip-sync window while cutting 33% of frames vs 15 FPS. */
+export const ACCURATE_SCAN_FPS = 10;
+/** Most frames a dense scan looks at; longer timelines are sampled more thinly. */
 export const MAX_DENSE_SCAN_FRAMES = 9000;
 
-/** Gap between scanned frames: 1/15 s when frames are decoded in order, the old sparse spacing otherwise. */
-export function chooseScanStep(totalDurSec: number, dense: boolean): number {
-  if (dense) return Math.max(1 / DENSE_SCAN_FPS, totalDurSec / MAX_DENSE_SCAN_FRAMES);
+/** Choose the optimal sequential scan FPS for the requested tracking mode and speed preset. */
+export function resolveScanFps(
+  trackingMode: Exclude<CameraTrackMode, 'off'>,
+  scanSpeed: FaceTrackingScanSpeed = 'auto'
+): number {
+  if (scanSpeed === 'fast') return FAST_SCAN_FPS;
+  if (scanSpeed === 'accurate') return ACCURATE_SCAN_FPS;
+  // Smart Auto: fast 6 FPS for pure face framing, 10 FPS syllable-sync for active speaker
+  return trackingMode === 'face' ? FAST_SCAN_FPS : ACCURATE_SCAN_FPS;
+}
+
+/** Adaptive BlazeFace re-search interval so steady single-speaker shots skip redundant 3x tile passes. */
+export function resolveAdaptiveSearchInterval(
+  scanSpeed: FaceTrackingScanSpeed,
+  steadySingleFaceChecks: number
+): number {
+  if (scanSpeed === 'accurate') return SEARCH_EVERY_FRAMES;
+  if (scanSpeed === 'fast') return 14;
+  return steadySingleFaceChecks >= 2 ? 12 : SEARCH_EVERY_FRAMES;
+}
+
+/**
+ * Strip heavy duplicated `faces[]` arrays from dense raw keyframes and thin redundant
+ * steady-state samples (>5 Hz) so React state, Undo history, and autosave stay lightweight
+ * while preserving live camera smoothing slider re-computation.
+ */
+export function compactRawFocalTrack(
+  rawKeyframes: CameraTrackKeyframe[],
+  minSpacingSec = 0.2
+): CameraTrackKeyframe[] {
+  if (rawKeyframes.length === 0) return [];
+  const out: CameraTrackKeyframe[] = [];
+  for (let i = 0; i < rawKeyframes.length; i++) {
+    const kf = rawKeyframes[i];
+    const isFirst = i === 0;
+    const isLast = i === rawKeyframes.length - 1;
+    const prev = out.length > 0 ? out[out.length - 1] : null;
+    const speakerChanged = prev != null && kf.activeSpeakerId !== prev.activeSpeakerId;
+    const layoutChanged = prev != null && kf.verticalLayout !== prev.verticalLayout;
+    const dt = prev != null ? kf.time - prev.time : Infinity;
+    if (isFirst || isLast || kf.isSceneCut || speakerChanged || layoutChanged || dt >= minSpacingSec - 1e-4) {
+      out.push({ ...kf, faces: [] });
+    }
+  }
+  return out;
+}
+
+/** Gap between scanned frames: 1/targetFps when frames are decoded in order, sparse spacing otherwise. */
+export function chooseScanStep(totalDurSec: number, dense: boolean, targetFps?: number): number {
+  if (dense) {
+    const fps = targetFps && targetFps > 0 ? targetFps : DENSE_SCAN_FPS;
+    return Math.max(1 / fps, totalDurSec / MAX_DENSE_SCAN_FRAMES);
+  }
   return Math.max(0.2, Math.min(0.4, totalDurSec / 155));
 }
 
@@ -1572,6 +1724,16 @@ export function clipSourceTime(clip: TimelineClip, tSec: number): number {
       : clip.sourceOffset + computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp);
 }
 
+export interface FaceScanTelemetry {
+  decoderMode: ScanHardwareMode | 'seek';
+  demuxer: ScanDemuxerMode | 'video-seek';
+  mlDelegate: 'GPU' | 'CPU';
+  currentFrame: number;
+  totalFrames: number;
+  fps: number;
+  etaSec: number | null;
+}
+
 export interface FaceTrackingScanParams {
   clips: TimelineClip[];
   assets: Map<string, MediaAsset>;
@@ -1581,17 +1743,19 @@ export interface FaceTrackingScanParams {
   trackingMode: Exclude<CameraTrackMode, 'off'>;
   smoothing: CameraTrackSmoothing;
   smoothingParams?: Partial<CameraSmoothingParams>;
+  /** Scan speed preset: 'auto' (adaptive), 'fast' (~6 FPS), or 'accurate' (~10 FPS lip-sync). */
+  scanSpeed?: FaceTrackingScanSpeed;
   aspectRatio?: AspectRatio;
   preferGpu?: boolean;
   autoSplitWideDuo?: boolean;
-  onProgress?: (progress: number, statusLabel: string) => void;
+  onProgress?: (progress: number, statusLabel: string, telemetry?: FaceScanTelemetry) => void;
   lang?: 'tr' | 'en';
   /**
    * Decoded 16 kHz mono audio of an asset, when the app has it. Gives the
    * talking-face score a loudness curve fine enough to line lips up with sound.
    */
   audioForAsset?: (assetId: string) => { pcm16: Int16Array; sampleRate?: number } | null;
-  /** Decode frames in order with WebCodecs and scan 15 per second (default true). */
+  /** Decode frames in order with WebCodecs (default true). */
   denseScan?: boolean;
   /**
    * True while the player is playing. The scan then works in short slices
@@ -1616,6 +1780,8 @@ export interface FaceTrackingScanResult {
   scanFps: number;
   /** True when frames were decoded in order (WebCodecs) rather than by seeking. */
   sequentialDecode: boolean;
+  /** True when MediaPipe AI inference ran inside the dedicated background Web Worker. */
+  usedMlWorker: boolean;
   /** Frames on which the extra face search (BlazeFace + tiles) ran. */
   extraSearchFrames: number;
   /** Wall-clock seconds the whole scan took. */
@@ -1634,6 +1800,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     trackingMode,
     smoothing,
     smoothingParams,
+    scanSpeed = 'auto',
     aspectRatio = '9:16',
     preferGpu = true,
     autoSplitWideDuo = false,
@@ -1656,6 +1823,40 @@ export async function scanVideoForFaceAndSpeakerTracking(
 
   if (v1Clips.length === 0) {
     throw new Error('Yüz takibi için V1 kanalında en az bir video veya görsel klip olmalıdır.');
+  }
+
+  // Dedicated Screen Recording / Cursor Tracking mode (adapted from claude-shorts compute_reframe.py)
+  if (trackingMode === 'cursor') {
+    const cursorRes = await scanTimelineForCursorTracking({
+      clips: v1Clips,
+      assets,
+      lang,
+      onProgress,
+    });
+    const scanSeconds =
+      Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - scanStartedAt) / 100) / 10;
+    return {
+      keyframes: cursorRes.keyframes,
+      rawKeyframes: cursorRes.rawKeyframes,
+      detectedFaceFrames: 0,
+      totalSampledFrames: cursorRes.samplesCount,
+      maxSimultaneousFaces: 0,
+      autoSplitFrames: 0,
+      engineLabel: lang === 'tr' ? 'Ekran / İmleç Takibi' : 'Screen / Cursor Track',
+      faceIndex: {
+        people: [],
+        samples: [],
+        stepSec: 0.4,
+        scannedAt: Date.now(),
+        identityMethod: 'geometry',
+      },
+      usedHiddenScanVideo: true,
+      scanFps: 2.5,
+      sequentialDecode: false,
+      usedMlWorker: false,
+      extraSearchFrames: 0,
+      scanSeconds,
+    };
   }
 
   const totalDur = Math.max(
@@ -1689,7 +1890,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
     seqSources.forEach((src) => src.close());
     seqSources.clear();
   }
-  const stepSec = chooseScanStep(totalDur, dense);
+  const targetFps = resolveScanFps(trackingMode, scanSpeed);
+  const stepSec = chooseScanStep(totalDur, dense, targetFps);
   const scanFps = Number((1 / stepSec).toFixed(2));
 
   // Fine loudness curves for the talking-face score.
@@ -1713,66 +1915,103 @@ export async function scanVideoForFaceAndSpeakerTracking(
     sampleTimes.push(Number((totalDur - 0.05).toFixed(2)));
   }
 
-  // Dynamic aspect-preserving scan canvas (prevents squashing 9:16, 4:3, 1:1, or 21:9 videos!)
+  // Dynamic aspect-preserving scan canvas kept GPU-accelerated (no willReadFrequently!) so
+  // ImageBitmap -> offCanvas -> WebGL2 MediaPipe stays on GPU without CPU roundtrips.
   let scanW = 640;
   let scanH = 360;
   let dominantSrcAspect = 16 / 9;
   const offCanvas = document.createElement('canvas');
   offCanvas.width = scanW;
   offCanvas.height = scanH;
-  const ctx = offCanvas.getContext('2d', { willReadFrequently: true });
+  const ctx = offCanvas.getContext('2d');
   if (!ctx) {
     throw new Error('Canvas 2D bağlamı başlatılamadı.');
   }
+  // Tiny 1/4-scale canvas dedicated to CPU pixel readback for cut detection & mouth luminance fallback
+  // (160x90 = 16x fewer pixels than 640x360, eliminating 921 KB/frame GPU->CPU stalls).
+  let motionW = Math.max(80, Math.round(scanW / 4));
+  let motionH = Math.max(80, Math.round(scanH / 4));
+  const motionCanvas = document.createElement('canvas');
+  motionCanvas.width = motionW;
+  motionCanvas.height = motionH;
+  const motionCtx = motionCanvas.getContext('2d', { willReadFrequently: true });
   const tileCanvas = document.createElement('canvas');
   tileCanvas.width = 360;
   tileCanvas.height = 360;
   const tileCtx = tileCanvas.getContext('2d');
 
-  // Load MediaPipe FaceLandmarker (lip blendshapes + 478 landmarks) & BlazeFace sequentially to avoid WASM/WebGL init race
-  const landmarkerObj = await getMediaPipeFaceLandmarker(preferGpu, onProgress);
-  const mp = await getMediaPipeFaceDetector(preferGpu, onProgress);
-  const nativeDetector = !landmarkerObj && !mp ? createNativeFaceDetector() : null;
-  if (!landmarkerObj && !mp && !nativeDetector) {
-    // The old skin-colour guess was unreliable (and worse on some skin tones): fail clearly instead.
+  // Prefer the dedicated background ML Web Worker so all MediaPipe WebGL2/WASM work
+  // runs completely off the main player/UI thread and is 100% freed on worker.terminate().
+  const needBlendshapes = trackingMode === 'active_speaker';
+  onProgress?.(
+    0.04,
+    lang === 'tr'
+      ? 'Arka plan yapay zeka yüz motoru hazırlanıyor…'
+      : 'Starting background AI face engine…'
+  );
+  const mlWorker = await FaceAnalysisWorkerClient.open({
+    preferGpu,
+    trackingMode,
+    needBlendshapes,
+  }).catch(() => null);
+
+  // Main-thread fallback ONLY if the background ML worker could not initialize
+  const landmarkerObj = mlWorker
+    ? null
+    : await getMediaPipeFaceLandmarker(preferGpu, onProgress, 'VIDEO');
+  let cropLandmarkerObj: { landmarker: FaceLandmarker; delegate: 'GPU' | 'CPU' } | null = null;
+  const mp = mlWorker ? null : await getMediaPipeFaceDetector(preferGpu, onProgress);
+  const nativeDetector = !mlWorker && !landmarkerObj && !mp ? createNativeFaceDetector() : null;
+  if (!mlWorker && !landmarkerObj && !mp && !nativeDetector) {
+    seqSources.forEach((src) => src.close());
     throw new Error('Yüz algılama modeli yüklenemedi. Sayfayı yenileyip tekrar deneyin.');
   }
 
-  const engineLabel = landmarkerObj
-    ? mp
-      ? `FaceLandmarker + BlazeFace (${landmarkerObj.delegate})`
-      : `MediaPipe FaceLandmarker (${landmarkerObj.delegate})`
-    : mp
-      ? `MediaPipe BlazeFace (${mp.delegate})`
-      : 'Tarayıcı FaceDetector';
+  const engineLabel = mlWorker
+    ? `${mlWorker.info.engineLabel.replace(/\)$/, ' · Worker)')}`
+    : landmarkerObj
+      ? mp
+        ? `FaceLandmarker + BlazeFace (${landmarkerObj.delegate})`
+        : `MediaPipe FaceLandmarker (${landmarkerObj.delegate})`
+      : mp
+        ? `MediaPipe BlazeFace (${mp.delegate})`
+        : 'Tarayıcı FaceDetector';
 
   // Scan a hidden copy of each video so the preview is never seeked or frozen.
-  // If a copy cannot load, fall back to the live element and restore its time afterwards.
+  // Skip opening duplicate <video> decoders for assets already decoded sequentially via WebCodecs;
+  // lazily open on-demand only if a sequential frame ever fails.
   const scanVideos = new Map<string, HTMLVideoElement>();
   const ownedScanVideos: HTMLVideoElement[] = [];
   const savedVideoTimes = new Map<HTMLVideoElement, number>();
-  for (const c of v1Clips) {
-    if (scanVideos.has(c.assetId)) continue;
-    const el = mediaElements.get(c.assetId);
-    if (!(el instanceof HTMLVideoElement)) continue;
-    const asset = assets.get(c.assetId);
+  const ensureFallbackScanVideo = async (assetId: string): Promise<HTMLVideoElement | null> => {
+    const existing = scanVideos.get(assetId);
+    if (existing) return existing;
+    const el = mediaElements.get(assetId);
+    if (!(el instanceof HTMLVideoElement)) return null;
+    const asset = assets.get(assetId);
     const hidden = await openScanVideo(el.currentSrc || el.src || asset?.url || '', el.crossOrigin);
     if (hidden) {
-      scanVideos.set(c.assetId, hidden);
+      scanVideos.set(assetId, hidden);
       ownedScanVideos.push(hidden);
-    } else {
-      scanVideos.set(c.assetId, el);
-      savedVideoTimes.set(el, el.currentTime);
+      return hidden;
     }
+    scanVideos.set(assetId, el);
+    savedVideoTimes.set(el, el.currentTime);
+    return el;
+  };
+  for (const c of v1Clips) {
+    if (usesSequential(c) || scanVideos.has(c.assetId)) continue;
+    await ensureFallbackScanVideo(c.assetId);
   }
-  const usedHiddenScanVideo = ownedScanVideos.length > 0 && savedVideoTimes.size === 0;
+  const usedHiddenScanVideo =
+    (ownedScanVideos.length > 0 || seqSources.size > 0) && savedVideoTimes.size === 0;
 
   // Identity across shots: appearance embedding of face crops (+ landmark shape).
-  const imageEmbedder = await getMediaPipeImageEmbedder();
+  const imageEmbedder = mlWorker ? null : await getMediaPipeImageEmbedder(preferGpu);
   const cropCanvas = document.createElement('canvas');
   cropCanvas.width = 112;
   cropCanvas.height = 112;
-  const cropCtx = cropCanvas.getContext('2d');
+  const cropCtx = mlWorker ? null : cropCanvas.getContext('2d');
   const trackInfo = new Map<
     number,
     { frames: number[]; geoSum: number[] | null; geoN: number; app: number[][]; lastEmbedTime: number; bestArea: number; thumb?: string }
@@ -1868,15 +2107,29 @@ export async function scanVideoForFaceAndSpeakerTracking(
   }
   let sequentialFrames = 0;
   let lastProgressAt = 0;
+  let smoothedScanFps = 0;
+  const scanLoopStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const firstSeqInfo = seqSources.values().next().value?.info;
+  const activeDecoderMode: ScanHardwareMode | 'seek' = firstSeqInfo ? firstSeqInfo.decoderMode : 'seek';
+  const activeDemuxer: ScanDemuxerMode | 'video-seek' = firstSeqInfo ? firstSeqInfo.demuxer : 'video-seek';
+  const activeMlDelegate: 'GPU' | 'CPU' =
+    mlWorker?.info.delegate ?? landmarkerObj?.delegate ?? mp?.delegate ?? 'CPU';
   // Extra face search schedule (see faceSearchSchedule.ts).
   let framesSinceSearch = Number.POSITIVE_INFINITY;
   let lastSearchAdded = 0;
   let searchRuns = 0;
+  let steadySingleFaceChecks = 0;
+  let activeMlWorker: FaceAnalysisWorkerClient | null = mlWorker;
+  let workerVideoTsMs = 0;
+
+  const scanVideoBaseTsMs = lastFaceLandmarkerVideoTsMs + 1000;
 
   try {
     for (let i = 0; i < plan.length; i++) {
       const { tSec, clip, asset, mediaEl, srcTime } = plan[i];
-      await pacer.checkpoint();
+      if (!activeMlWorker) {
+        await pacer.checkpoint();
+      }
 
       const clipChanged = clip.id !== prevClipId;
       if (clipChanged) {
@@ -1884,6 +2137,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
         prevClipId = clip.id;
         activeTracklets = [];
         tracker.reset();
+        steadySingleFaceChecks = 0;
       }
 
       // Match offCanvas dimensions to the actual clip's natural aspect ratio (never stretch non-16:9 media)
@@ -1895,80 +2149,184 @@ export async function scanVideoForFaceAndSpeakerTracking(
         scanH = nextScanH;
         offCanvas.width = scanW;
         offCanvas.height = scanH;
+        motionW = Math.max(80, Math.round(scanW / 4));
+        motionH = Math.max(80, Math.round(scanH / 4));
+        motionCanvas.width = motionW;
+        motionCanvas.height = motionH;
         prevRgba = null;
       }
 
+      let workerBitmap: ImageBitmap | null = null;
       let drewSequential = false;
       if (plan[i].sequential) {
         const fr = await seqSources.get(asset.id)!.take();
         if (fr.bitmap) {
-          ctx.clearRect(0, 0, scanW, scanH);
-          try {
-            ctx.drawImage(fr.bitmap, 0, 0, scanW, scanH);
-            drewSequential = true;
-            sequentialFrames++;
-          } catch {
-            // fall back to seeking below
+          drewSequential = true;
+          sequentialFrames++;
+          if (activeMlWorker) {
+            // Zero-copy transfer directly from WebCodecs worker -> ML worker (no main-thread draw!)
+            workerBitmap = fr.bitmap;
+          } else {
+            ctx.clearRect(0, 0, scanW, scanH);
+            try {
+              ctx.drawImage(fr.bitmap, 0, 0, scanW, scanH);
+            } catch {
+              drewSequential = false;
+            }
+            fr.bitmap.close();
           }
-          fr.bitmap.close();
         }
       }
       if (drewSequential) {
-        // frame already on the scan canvas
+        // frame already ready (either as workerBitmap or on offCanvas)
       } else if (mediaEl instanceof HTMLVideoElement) {
+        const seekEl = (await ensureFallbackScanVideo(asset.id)) ?? mediaEl;
         // A hidden copy can wait for the real frame; the live element keeps the old short wait.
-        await seekVideo(mediaEl, srcTime, savedVideoTimes.has(mediaEl) ? 160 : 1500);
+        await seekVideo(seekEl, srcTime, savedVideoTimes.has(seekEl) ? 160 : 1500);
 
-        ctx.clearRect(0, 0, scanW, scanH);
-        try {
-          ctx.drawImage(mediaEl, 0, 0, scanW, scanH);
-        } catch {
-          continue;
+        if (activeMlWorker) {
+          try {
+            workerBitmap = await createImageBitmap(seekEl, {
+              resizeWidth: scanW,
+              resizeHeight: scanH,
+            });
+          } catch {
+            ctx.clearRect(0, 0, scanW, scanH);
+            try {
+              ctx.drawImage(seekEl, 0, 0, scanW, scanH);
+              workerBitmap = await createImageBitmap(offCanvas);
+            } catch {
+              continue;
+            }
+          }
+        } else {
+          ctx.clearRect(0, 0, scanW, scanH);
+          try {
+            ctx.drawImage(seekEl, 0, 0, scanW, scanH);
+          } catch {
+            continue;
+          }
         }
       } else if (mediaEl instanceof HTMLImageElement) {
-        ctx.clearRect(0, 0, scanW, scanH);
-        try {
-          ctx.drawImage(mediaEl, 0, 0, scanW, scanH);
-        } catch {
-          continue;
+        if (activeMlWorker) {
+          try {
+            workerBitmap = await createImageBitmap(mediaEl, {
+              resizeWidth: scanW,
+              resizeHeight: scanH,
+            });
+          } catch {
+            ctx.clearRect(0, 0, scanW, scanH);
+            try {
+              ctx.drawImage(mediaEl, 0, 0, scanW, scanH);
+              workerBitmap = await createImageBitmap(offCanvas);
+            } catch {
+              continue;
+            }
+          }
+        } else {
+          ctx.clearRect(0, 0, scanW, scanH);
+          try {
+            ctx.drawImage(mediaEl, 0, 0, scanW, scanH);
+          } catch {
+            continue;
+          }
         }
       }
 
-      const imgData = ctx.getImageData(0, 0, scanW, scanH);
-      const curRgba = imgData.data;
-      const frameCutDelta = computeFrameCutDelta(curRgba, prevRgba, scanW, scanH);
-      await pacer.checkpoint();
-
+      const searchEveryFrames = resolveAdaptiveSearchInterval(scanSpeed, steadySingleFaceChecks);
+      let curRgba: Uint8ClampedArray | null = null;
+      let curRgbaW = motionW;
+      let curRgbaH = motionH;
+      let frameCutDelta = 0;
       let rawFaces: RawFaceRect[] = [];
+      let workerMouthMotions: number[] | null = null;
 
-      // 1. Primary: MediaPipe FaceLandmarker (real lip openness + jawOpen blendshapes!)
-      if (landmarkerObj) {
+      if (activeMlWorker && workerBitmap) {
+        const nextTs = Math.max(workerVideoTsMs + 1, Math.round(tSec * 1000) + 1);
+        workerVideoTsMs = nextTs;
         try {
-          rawFaces = withSuppressedTfliteInfoLogsSync(() =>
-            detectWithFaceLandmarker(landmarkerObj.landmarker, offCanvas)
-          );
+          const wRes = await activeMlWorker.analyzeFrame({
+            bitmap: workerBitmap,
+            width: scanW,
+            height: scanH,
+            videoTsMs: nextTs,
+            clipChanged,
+            trackingMode,
+            framesSinceSearch,
+            lastSearchAdded,
+            searchEveryFrames,
+          });
+          frameCutDelta = wRes.frameCutDelta;
+          rawFaces = wRes.rawFaces;
+          workerMouthMotions = wRes.mouthMotions;
+          if (wRes.ranSearch) {
+            searchRuns++;
+            framesSinceSearch = 0;
+            lastSearchAdded = wRes.lastSearchAdded;
+            if (rawFaces.length === 1 && wRes.lastSearchAdded === 0) {
+              steadySingleFaceChecks++;
+            } else {
+              steadySingleFaceChecks = 0;
+            }
+          } else if (wRes.searchCouldHelpFlag) {
+            framesSinceSearch++;
+          } else {
+            lastSearchAdded = 0;
+            if (rawFaces.length >= 2) steadySingleFaceChecks = 0;
+          }
         } catch {
-          // fall through cleanly to BlazeFace
+          // Single-frame worker error -> skip cleanly
+          rawFaces = [];
         }
-      }
+      } else {
+        if (motionCtx) {
+          motionCtx.drawImage(offCanvas, 0, 0, motionW, motionH);
+          curRgba = motionCtx.getImageData(0, 0, motionW, motionH).data;
+        } else {
+          curRgba = ctx.getImageData(0, 0, scanW, scanH).data;
+          curRgbaW = scanW;
+          curRgbaH = scanH;
+        }
+        frameCutDelta = computeFrameCutDelta(curRgba, prevRgba, curRgbaW, curRgbaH);
+        await pacer.checkpoint();
 
-      await pacer.checkpoint();
+        // 1. Primary: MediaPipe FaceLandmarker in VIDEO mode (landmark-guided tracking + real lip blendshapes)
+        if (landmarkerObj) {
+          const videoTsMs = Math.max(
+            lastFaceLandmarkerVideoTsMs + 1,
+            scanVideoBaseTsMs + Math.round(tSec * 1000)
+          );
+          lastFaceLandmarkerVideoTsMs = videoTsMs;
+          try {
+            rawFaces = withSuppressedTfliteInfoLogsSync(() =>
+              detectWithFaceLandmarker(landmarkerObj.landmarker, offCanvas, videoTsMs)
+            );
+          } catch {
+            // fall through cleanly to BlazeFace
+          }
+        }
 
-      // 2. Supplement / Fallback: BlazeFace full frame + aspect-safe tiles for wide/distant speakers,
-      //    then refine any BlazeFace-only face with FaceLandmarker on a padded crop so ALL speakers
-      //    get equal-scale lip blendshapes & exact eye coordinates!
-      const searchInput = {
-        trackingMode,
-        landmarkerFaces: rawFaces.length,
-        landmarkerAvailable: Boolean(landmarkerObj),
-        clipChanged,
-        frameDelta: frameCutDelta,
-        framesSinceSearch,
-        lastSearchAdded,
-      };
-      const runSearch = Boolean(mp) && shouldRunFaceSearch(searchInput);
-      if (mp && searchCouldHelp(searchInput) && !runSearch) framesSinceSearch++;
-      if (!searchCouldHelp(searchInput)) lastSearchAdded = 0;
+        await pacer.checkpoint();
+
+        // 2. Supplement / Fallback: BlazeFace full frame + aspect-safe tiles for wide/distant speakers,
+        //    then refine any BlazeFace-only face with IMAGE-mode FaceLandmarker on a padded crop so ALL
+        //    speakers get equal-scale lip blendshapes without disturbing the main VIDEO tracker state.
+        const searchInput = {
+          trackingMode,
+          landmarkerFaces: rawFaces.length,
+          landmarkerAvailable: Boolean(landmarkerObj),
+          clipChanged,
+          frameDelta: frameCutDelta,
+          framesSinceSearch,
+          lastSearchAdded,
+          searchEveryFrames,
+        };
+        const runSearch = Boolean(mp) && shouldRunFaceSearch(searchInput);
+        if (mp && searchCouldHelp(searchInput) && !runSearch) framesSinceSearch++;
+        if (!searchCouldHelp(searchInput)) {
+          lastSearchAdded = 0;
+          if (rawFaces.length >= 2) steadySingleFaceChecks = 0;
+        }
       if (mp && runSearch) {
         searchRuns++;
         framesSinceSearch = 0;
@@ -2008,9 +2366,13 @@ export async function scanVideoForFaceAndSpeakerTracking(
                 };
               });
 
-          const refineWithLandmarker = (cand: RawFaceRect): RawFaceRect => {
+          const refineWithLandmarker = async (cand: RawFaceRect): Promise<RawFaceRect> => {
             if (!landmarkerObj || !tileCtx) return cand;
             try {
+              if (!cropLandmarkerObj) {
+                cropLandmarkerObj = await getMediaPipeFaceLandmarker(preferGpu, undefined, 'IMAGE');
+              }
+              if (!cropLandmarkerObj) return cand;
               const facePxW = cand.w * scanW;
               const facePxH = cand.h * scanH;
               const cropSide = Math.max(96, Math.min(Math.min(scanW, scanH), Math.max(facePxW, facePxH) * 2.1));
@@ -2018,12 +2380,14 @@ export async function scanVideoForFaceAndSpeakerTracking(
               const cyPx = (cand.y + cand.h * 0.5) * scanH;
               const sx = clamp(cxPx - cropSide * 0.5, 0, Math.max(0, scanW - cropSide));
               const sy = clamp(cyPx - cropSide * 0.5, 0, Math.max(0, scanH - cropSide));
-              tileCanvas.width = 320;
-              tileCanvas.height = 320;
+              if (tileCanvas.width !== 320 || tileCanvas.height !== 320) {
+                tileCanvas.width = 320;
+                tileCanvas.height = 320;
+              }
               tileCtx.clearRect(0, 0, 320, 320);
               tileCtx.drawImage(offCanvas, sx, sy, cropSide, cropSide, 0, 0, 320, 320);
               const subFaces = withSuppressedTfliteInfoLogsSync(() =>
-                detectWithFaceLandmarker(landmarkerObj.landmarker, tileCanvas)
+                detectWithFaceLandmarker(cropLandmarkerObj!.landmarker, tileCanvas)
               );
               if (subFaces.length > 0) {
                 // Pick the landmarked face closest to the center of our padded crop
@@ -2058,17 +2422,17 @@ export async function scanVideoForFaceAndSpeakerTracking(
             return cand;
           };
 
-          const addUnique = (cands: RawFaceRect[]) => {
+          const addUnique = async (cands: RawFaceRect[]) => {
             for (const cand of cands) {
               const dup = rawFaces.some((existing) => rectOverlapMinRatio(existing, cand) > 0.35);
               if (!dup && rawFaces.length < 6) {
-                rawFaces.push(refineWithLandmarker(cand));
+                rawFaces.push(await refineWithLandmarker(cand));
               }
             }
           };
 
           const fullRes = withSuppressedTfliteInfoLogsSync(() => mp.detector.detect(offCanvas));
-          addUnique(mapDetections(fullRes.detections, 0, 0, scanW, scanH, scanW, scanH));
+          await addUnique(mapDetections(fullRes.detections, 0, 0, scanW, scanH, scanW, scanH));
 
           if (tileCtx && scanW >= scanH && (rawFaces.length === 0 || (trackingMode === 'active_speaker' && rawFaces.length < 2))) {
             const tileW = Math.min(scanW, Math.max(Math.round(scanH * 1.0), Math.round(scanW * 0.56)));
@@ -2079,12 +2443,14 @@ export async function scanVideoForFaceAndSpeakerTracking(
             for (const reg of tileRegions) {
               const tw = 360;
               const th = Math.max(180, Math.round((360 * reg.sh) / Math.max(1, reg.sw)));
-              tileCanvas.width = tw;
-              tileCanvas.height = th;
+              if (tileCanvas.width !== tw || tileCanvas.height !== th) {
+                tileCanvas.width = tw;
+                tileCanvas.height = th;
+              }
               tileCtx.clearRect(0, 0, tw, th);
               tileCtx.drawImage(offCanvas, reg.sx, reg.sy, reg.sw, reg.sh, 0, 0, tw, th);
               const tileRes = withSuppressedTfliteInfoLogsSync(() => mp.detector.detect(tileCanvas));
-              addUnique(
+              await addUnique(
                 mapDetections(tileRes.detections, reg.sx, reg.sy, reg.sw, reg.sh, tw, th)
               );
             }
@@ -2092,47 +2458,53 @@ export async function scanVideoForFaceAndSpeakerTracking(
         } catch {
           // Ignore single-frame GPU context hiccup
         }
-        lastSearchAdded = Math.max(0, rawFaces.length - facesBeforeSearch);
-      }
-
-      await pacer.checkpoint();
-
-      // 3. Fallback: Native browser FaceDetector
-      if (rawFaces.length === 0 && nativeDetector) {
-        try {
-          const nativeBoxes = await nativeDetector.detect(offCanvas);
-          if (nativeBoxes && nativeBoxes.length > 0) {
-            rawFaces = nativeBoxes.slice(0, 6).map((b) => ({
-              x: clamp(b.boundingBox.x / scanW, 0, 0.95),
-              y: clamp(b.boundingBox.y / scanH, 0, 0.95),
-              w: clamp(b.boundingBox.width / scanW, 0.03, 1),
-              h: clamp(b.boundingBox.height / scanH, 0.04, 1),
-              confidence: 0.9,
-            }));
+          lastSearchAdded = Math.max(0, rawFaces.length - facesBeforeSearch);
+          if (rawFaces.length === 1 && lastSearchAdded === 0) {
+            steadySingleFaceChecks++;
+          } else {
+            steadySingleFaceChecks = 0;
           }
-        } catch {
-          // ignore
         }
-      }
 
-      // Universal false-positive geometry filter (rejects tiny background artifacts / posters / implausible boxes)
-      rawFaces = rawFaces.filter((f) => {
-        const pxW = f.w * scanW;
-        const pxH = f.h * scanH;
-        const area = f.w * f.h;
-        const trueAspect = pxW / Math.max(1, pxH);
-        const minPx = f.fromLandmarker ? 14 : 18;
-        if (pxW < minPx || pxH < minPx) return false;
-        if (area < (f.fromLandmarker ? 0.0016 : 0.0024)) return false;
-        if (trueAspect < 0.42 || trueAspect > 1.95) return false;
-        return true;
-      });
+        await pacer.checkpoint();
 
-      // Filter out tiny background bystanders/posters when a prominent primary face exists
-      if (rawFaces.length > 1) {
-        const maxArea = Math.max(...rawFaces.map((f) => f.w * f.h));
-        if (maxArea > 0.01) {
-          rawFaces = rawFaces.filter((f) => f.w * f.h >= Math.max(0.0024, maxArea * 0.18));
+        // 3. Fallback: Native browser FaceDetector
+        if (rawFaces.length === 0 && nativeDetector) {
+          try {
+            const nativeBoxes = await nativeDetector.detect(offCanvas);
+            if (nativeBoxes && nativeBoxes.length > 0) {
+              rawFaces = nativeBoxes.slice(0, 6).map((b) => ({
+                x: clamp(b.boundingBox.x / scanW, 0, 0.95),
+                y: clamp(b.boundingBox.y / scanH, 0, 0.95),
+                w: clamp(b.boundingBox.width / scanW, 0.03, 1),
+                h: clamp(b.boundingBox.height / scanH, 0.04, 1),
+                confidence: 0.9,
+              }));
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        // Universal false-positive geometry filter (rejects tiny background artifacts / posters / implausible boxes)
+        rawFaces = rawFaces.filter((f) => {
+          const pxW = f.w * scanW;
+          const pxH = f.h * scanH;
+          const area = f.w * f.h;
+          const trueAspect = pxW / Math.max(1, pxH);
+          const minPx = f.fromLandmarker ? 14 : 18;
+          if (pxW < minPx || pxH < minPx) return false;
+          if (area < (f.fromLandmarker ? 0.0016 : 0.0024)) return false;
+          if (trueAspect < 0.42 || trueAspect > 1.95) return false;
+          return true;
+        });
+
+        // Filter out tiny background bystanders/posters when a prominent primary face exists
+        if (rawFaces.length > 1) {
+          const maxArea = Math.max(...rawFaces.map((f) => f.w * f.h));
+          if (maxArea > 0.01) {
+            rawFaces = rawFaces.filter((f) => f.w * f.h >= Math.max(0.0024, maxArea * 0.18));
+          }
         }
       }
 
@@ -2171,6 +2543,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
         tSec,
         rawFaces.map((f) => ({ x: f.x, y: f.y, w: f.w, h: f.h, score: f.confidence }))
       );
+      const workerEmbedReqs: WorkerEmbedCropRequest[] = [];
       const observations: TrackletObservation[] = [];
 
       for (let fi = 0; fi < rawFaces.length; fi++) {
@@ -2193,6 +2566,13 @@ export async function scanVideoForFaceAndSpeakerTracking(
         const curYaw = f.gazeYaw ?? 0;
         let headMotion = 0;
         let lipArticulation = 0;
+        const rawPixelMouthMotion = isVisualCut
+          ? 0.12
+          : workerMouthMotions != null
+            ? (workerMouthMotions[fi] ?? 0.12)
+            : curRgba
+              ? computeMouthRegionMotion(curRgba, prevRgba, curRgbaW, curRgbaH, f)
+              : 0.12;
 
         if (bestMatch) {
           tracklet = bestMatch;
@@ -2213,9 +2593,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
               1
             );
           } else {
-            lipArticulation = isVisualCut
-              ? 0.15
-              : computeMouthRegionMotion(curRgba, prevRgba, scanW, scanH, f);
+            lipArticulation = isVisualCut ? 0.15 : rawPixelMouthMotion;
           }
 
           tracklet.cx = cx;
@@ -2253,9 +2631,6 @@ export async function scanVideoForFaceAndSpeakerTracking(
         // Fuse lip articulation with real audio speech activity (keep size bias very small so a closer silent face never drowns out the actual speaker)
         const audioGate = speechActive ? 0.7 + 0.3 * audioEnergy : 0.22 + 0.3 * audioEnergy;
         const sizeProminence = clamp(Math.sqrt(f.w * f.h) * 2.1, 0.12, 0.95);
-        const rawPixelMouthMotion = isVisualCut
-          ? 0.12
-          : computeMouthRegionMotion(curRgba, prevRgba, scanW, scanH, f);
         const pixelMouthMotion = resolvedSmooth.ignoreHeadNodding
           ? rawPixelMouthMotion * computeHeadNoddingDamping(headMotion, false, lipArticulation)
           : rawPixelMouthMotion;
@@ -2277,30 +2652,45 @@ export async function scanVideoForFaceAndSpeakerTracking(
         }
         const area = f.w * f.h;
         const faceUsable = f.w * scanW >= 28 && f.h * scanH >= 28;
-        if (cropCtx && faceUsable && (area > info.bestArea * 1.15 || (info.app.length < 3 && tSec - info.lastEmbedTime >= 0.6))) {
-          // Square crop around the face with a little margin.
-          const side = Math.max(f.w * scanW, f.h * scanH) * 1.25;
-          const sx = clamp((f.x + f.w / 2) * scanW - side / 2, 0, scanW - side);
-          const sy = clamp((f.y + f.h / 2) * scanH - side / 2, 0, scanH - side);
-          cropCtx.drawImage(offCanvas, sx, sy, side, side, 0, 0, 112, 112);
-          if (imageEmbedder && info.app.length < 3 && tSec - info.lastEmbedTime >= 0.6) {
-            await pacer.checkpoint();
-            try {
-              const emb = withSuppressedTfliteInfoLogsSync(() => imageEmbedder.embed(cropCanvas)).embeddings[0]?.floatEmbedding;
-              if (emb?.length) {
-                info.app.push(emb);
-                info.lastEmbedTime = tSec;
+        const needEmbed = info.app.length < 3 && tSec - info.lastEmbedTime >= 0.6;
+        const needThumb = area > info.bestArea * 1.15 || !info.thumb;
+        if (faceUsable && (needThumb || needEmbed)) {
+          if (activeMlWorker) {
+            if (area > info.bestArea) info.bestArea = area;
+            workerEmbedReqs.push({
+              trackId: tracklet.trackId,
+              x: f.x,
+              y: f.y,
+              w: f.w,
+              h: f.h,
+              needEmbed: needEmbed && activeMlWorker.info.hasEmbedder,
+              needThumb,
+            });
+          } else if (cropCtx) {
+            // Square crop around the face with a little margin.
+            const side = Math.max(f.w * scanW, f.h * scanH) * 1.25;
+            const sx = clamp((f.x + f.w / 2) * scanW - side / 2, 0, Math.max(0, scanW - side));
+            const sy = clamp((f.y + f.h / 2) * scanH - side / 2, 0, Math.max(0, scanH - side));
+            cropCtx.drawImage(offCanvas, sx, sy, side, side, 0, 0, 112, 112);
+            if (imageEmbedder && needEmbed) {
+              await pacer.checkpoint();
+              try {
+                const emb = withSuppressedTfliteInfoLogsSync(() => imageEmbedder.embed(cropCanvas)).embeddings[0]?.floatEmbedding;
+                if (emb?.length) {
+                  info.app.push(emb);
+                  info.lastEmbedTime = tSec;
+                }
+              } catch {
+                // skip this crop
               }
-            } catch {
-              // skip this crop
             }
-          }
-          if (area > info.bestArea) {
-            info.bestArea = area;
-            try {
-              info.thumb = cropCanvas.toDataURL('image/jpeg', 0.7);
-            } catch {
-              // tainted canvas: no thumbnail
+            if (area > info.bestArea) {
+              info.bestArea = area;
+              try {
+                info.thumb = cropCanvas.toDataURL('image/jpeg', 0.7);
+              } catch {
+                // tainted canvas: no thumbnail
+              }
             }
           }
         }
@@ -2334,6 +2724,22 @@ export async function scanVideoForFaceAndSpeakerTracking(
         });
       }
 
+      // Run face identity embeddings & thumbnails off-thread in the ML worker only when needed (~1-2% of frames)
+      if (activeMlWorker && workerEmbedReqs.length > 0) {
+        const cropResults = await activeMlWorker.embedCrops(workerEmbedReqs);
+        for (const cr of cropResults) {
+          const info = trackInfo.get(cr.trackId);
+          if (!info) continue;
+          if (cr.embedding?.length) {
+            info.app.push(cr.embedding);
+            info.lastEmbedTime = tSec;
+          }
+          if (cr.thumb) {
+            info.thumb = cr.thumb;
+          }
+        }
+      }
+
       if (observations.length > 0) {
         detectedFaceFrames++;
         maxSimultaneousFaces = Math.max(maxSimultaneousFaces, observations.length);
@@ -2350,16 +2756,39 @@ export async function scanVideoForFaceAndSpeakerTracking(
       });
 
       // getImageData hands back a fresh buffer each frame, so no copy is needed.
-      prevRgba = curRgba;
+      if (curRgba) prevRgba = curRgba;
 
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
       if (onProgress && (now - lastProgressAt > pacer.progressIntervalMs() || i === plan.length - 1)) {
         lastProgressAt = now;
-        const pct = 0.08 + ((i + 1) / plan.length) * 0.86;
-        onProgress(pct, `${engineLabel} · ${i + 1}/${plan.length} kare analiz edildi`);
+        const framesDone = i + 1;
+        const elapsedSec = Math.max(0.001, (now - scanLoopStartMs) / 1000);
+        const { fps, etaSec } = computeExportFpsAndEta({
+          framesDone,
+          totalFrames: plan.length,
+          elapsedSec,
+          prevFps: smoothedScanFps,
+        });
+        smoothedScanFps = fps;
+        const pct = 0.08 + (framesDone / plan.length) * 0.86;
+        const telemetry: FaceScanTelemetry = {
+          decoderMode: activeDecoderMode,
+          demuxer: activeDemuxer,
+          mlDelegate: activeMlWorker?.info.delegate ?? activeMlDelegate,
+          currentFrame: framesDone,
+          totalFrames: plan.length,
+          fps,
+          etaSec,
+        };
+        onProgress(pct, `${engineLabel} · ${framesDone}/${plan.length} kare analiz edildi`, telemetry);
       }
     }
   } finally {
+    // Release ALL workers, video decoders, canvases, and GPU/WASM ML models immediately
+    // so RAM & VRAM return to the 60fps player the instant scanning finishes!
+    activeMlWorker?.close();
+    activeMlWorker = null;
+    disposeFaceTrackingModels();
     seqSources.forEach((src) => src.close());
     savedVideoTimes.forEach((origTime, vid) => {
       try {
@@ -3030,13 +3459,62 @@ export async function scanVideoForFaceAndSpeakerTracking(
     }
   }
 
+  // Auto-content routing: if footage classifies as a screen recording (no presenter face),
+  // automatically switch to cursor/UI motion tracking so 9:16 framing follows the action.
+  if (trackingMode === 'auto_content') {
+    const contentClass = classifyVideoContentType(
+      rawKeyframes.map((k) => ({
+        faceCount: k.faces.length,
+        faceAreas: k.faces.map((f) => f.w * f.h),
+        faceCenterXs: k.faces.map((f) => f.x + f.w / 2),
+      }))
+    );
+    if (contentClass.contentType === 'screen') {
+      const cursorRes = await scanTimelineForCursorTracking({
+        clips: v1Clips,
+        assets,
+        lang,
+        onProgress,
+      });
+      if (cursorRes.keyframes.length > 0) {
+        return {
+          keyframes: cursorRes.keyframes,
+          rawKeyframes: cursorRes.rawKeyframes,
+          detectedFaceFrames: 0,
+          totalSampledFrames: cursorRes.samplesCount,
+          maxSimultaneousFaces: 0,
+          autoSplitFrames: 0,
+          engineLabel:
+            lang === 'tr'
+              ? 'Otomatik → Ekran / İmleç Takibi'
+              : 'Auto → Screen / Cursor Track',
+          faceIndex: {
+            people: [],
+            samples: [],
+            stepSec: 0.4,
+            scannedAt: Date.now(),
+            identityMethod: 'geometry',
+          },
+          usedHiddenScanVideo: true,
+          scanFps: 2.5,
+          sequentialDecode: false,
+          usedMlWorker: false,
+          extraSearchFrames: 0,
+          scanSeconds:
+            Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - scanStartedAt) / 100) / 10,
+        };
+      }
+    }
+  }
+
   const smoothedDense = resmoothFocalTrack(rawKeyframes, smoothing, resolvedSmooth, aspectRatio);
   const editableKeyframes = thinFocalTrackToEditableKeyframes(smoothedDense);
+  const compactRaw = compactRawFocalTrack(rawKeyframes);
   const autoSplitFrames = editableKeyframes.filter((k) => k.verticalLayout === 'split_2up').length;
 
   return {
     keyframes: editableKeyframes,
-    rawKeyframes,
+    rawKeyframes: compactRaw,
     detectedFaceFrames,
     totalSampledFrames: plan.length,
     maxSimultaneousFaces,
@@ -3046,6 +3524,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     usedHiddenScanVideo,
     scanFps: plan.length > 0 ? scanFps : 0,
     sequentialDecode: sequentialFrames > 0,
+    usedMlWorker: Boolean(mlWorker),
     extraSearchFrames: searchRuns,
     scanSeconds: Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - scanStartedAt) / 100) / 10,
   };

@@ -17,6 +17,7 @@ import {
   sanitizeSentences,
 } from './src/engine/viralTranscript';
 import { registerGpuRoutes } from './server/gpuJobs';
+import { registerViralSfxRoutes } from './server/viralSfxRoutes';
 import {
   createTtsRegistry,
   handleAdapterTts,
@@ -879,6 +880,12 @@ const ALLOWED_MCP_ACTION_TYPES = new Set([
   'add_lower_third',
   'convert_to_shorts',
   'open_export',
+  // Upgraded AI editing & verification primitives
+  'apply_jl_cut',
+  'snap_cuts_to_beats',
+  'select_best_takes',
+  'run_edit_qa',
+  'apply_qa_fixes',
 ]);
 
 const ALLOWED_THEME_TEMPLATE_IDS = new Set([
@@ -1167,6 +1174,51 @@ const MCP_TOOL_DEFINITIONS = [
         outPoint: { type: 'number' },
         closeGaps: { type: 'boolean' },
         historyStep: { type: 'string', enum: ['undo', 'redo'] },
+      },
+    },
+  },
+  {
+    name: 'apply_jl_cut',
+    description:
+      'Apply cinematic J-Cut (next audio starts early) or L-Cut (current audio trails over cut) across primary video seams.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['j_cut', 'l_cut'] },
+        overlapSec: { type: 'number', description: 'Audio lead/lag overlap in seconds (0.15-1.2, default 0.4)' },
+      },
+      required: ['mode'],
+    },
+  },
+  {
+    name: 'snap_cuts_to_beats',
+    description: 'Snap primary video cut seams to nearby musical beat timestamps for rhythmic montage pacing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        maxSnapWindowSec: { type: 'number', description: 'Max beat snap tolerance in seconds (default 0.28)' },
+      },
+    },
+  },
+  {
+    name: 'select_best_takes',
+    description:
+      'Run Smith-Waterman fuzzy alignment across repeated talking-head takes to keep the cleanest delivery and mark retakes as cut.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scriptText: { type: 'string', description: 'Optional written script lines to align attempts against' },
+      },
+    },
+  },
+  {
+    name: 'run_edit_qa',
+    description:
+      'Verify the timeline after editing across 6 checks: dead-air silences, loudness headroom, SFX balance, vertical caption safe zone, transition budget, and A/V flash gaps.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        autoFix: { type: 'boolean', description: 'If true, automatically apply safe non-destructive fixes for failed/warned checks' },
       },
     },
   },
@@ -1508,6 +1560,9 @@ async function startServer() {
   app.get('/api/ai/providers', (_req, res) => {
     res.json({ providers: getProviderStatuses() });
   });
+
+  // Curated Most-Used Internet Viral SFX Catalog, Live Download-Ranked Search & Cached Audio Proxy
+  registerViralSfxRoutes(app);
 
   // Live Local Ollama Model Discovery (queries ${OLLAMA_BASE_URL}/api/tags + curated vision presets)
   app.get('/api/ollama/models', async (req, res) => {
@@ -2318,6 +2373,103 @@ Return a strict JSON object with this exact shape:
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Video understanding failed';
       console.error('[/api/video-understand] Error:', message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Reference Video Style Cloning (Multi-Provider: Gemini / Claude / OpenAI / Ollama)
+  app.post('/api/style-clone', async (req, res) => {
+    try {
+      const {
+        provider = 'gemini',
+        ollamaModel,
+        ollamaBaseUrl,
+        language = 'tr',
+        referenceName = 'Reference Video',
+        durationSec = 30,
+        framesBase64 = [],
+      } = req.body as {
+        provider?: AiProviderId;
+        ollamaModel?: string;
+        ollamaBaseUrl?: string;
+        language?: 'tr' | 'en';
+        referenceName?: string;
+        durationSec?: number;
+        framesBase64?: string[];
+      };
+
+      if (!Array.isArray(framesBase64) || framesBase64.length === 0) {
+        res.status(400).json({
+          error:
+            language === 'tr'
+              ? 'Stil analizi için örnek video kareleri gerekli.'
+              : 'Sample frames are required for reference style analysis.',
+        });
+        return;
+      }
+
+      const images = framesBase64
+        .slice(0, 6)
+        .map((b64, idx) => ({
+          mimeType: 'image/jpeg',
+          data: String(b64).replace(/^data:image\/\w+;base64,/, ''),
+          label: `Reference frame #${idx + 1}`,
+        }))
+        .filter((img) => img.data.length > 20);
+
+      const systemPrompt = `You are a senior short-form video editor and colorist. Study the sampled frames from a reference Reel/Short and reverse-engineer a reusable editing Style Recipe JSON capturing color grade, pacing, zoom pulse, SFX density, and caption styling.`;
+
+      const userPrompt = `Language for recipe name/notes: ${language === 'tr' ? 'Turkish' : 'English'}.
+Reference clip: "${String(referenceName).slice(0, 80)}" (${Number(durationSec || 30).toFixed(1)}s).
+
+Return a STRICT JSON object with this exact shape:
+{
+  "name": "Short evocative style name (2-4 words)",
+  "sourceNote": "1 concise sentence describing visual mood, pacing, and caption aesthetic",
+  "pacing": "fast" | "balanced" | "slow",
+  "avgCutDurationSec": 2.4,
+  "zoomPulse": 1.08,
+  "sfxDensity": "restrained" | "standard" | "rich",
+  "color": {
+    "brightness": 0,
+    "contrast": 12,
+    "saturation": 8,
+    "temperature": 4,
+    "tint": 0,
+    "exposure": 0,
+    "highlights": -5,
+    "shadows": 6,
+    "vignette": 18,
+    "sharpness": 12
+  },
+  "videoEffect": "none" | "film_grain" | "vintage_vhs" | "cinematic_glow" | "noir_bw",
+  "captionStyle": {
+    "fontFamily": "Plus Jakarta Sans" | "Montserrat" | "Oswald" | "Playfair Display",
+    "textColor": "#FFFFFF",
+    "activeColor": "#E5A93C",
+    "textTransform": "none" | "uppercase",
+    "positionY": 68,
+    "wordsPerLine": 3
+  }
+}`;
+
+      const result = await runMultiProviderJson({
+        provider,
+        ollamaModel,
+        ollamaBaseUrl,
+        systemPrompt,
+        userPrompt,
+        imagesBase64: images,
+      });
+
+      res.json({
+        providerUsed: result.providerUsed,
+        modelUsed: result.modelUsed,
+        recipe: result.json,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Reference style analysis failed';
+      console.error('[/api/style-clone] Error:', message);
       res.status(500).json({ error: message });
     }
   });
@@ -4400,6 +4552,58 @@ Return strictly valid JSON:
           if (args.historyStep === 'undo') acts.push({ type: 'undo' });
           if (args.historyStep === 'redo') acts.push({ type: 'redo' });
           queueMany(acts, toolName);
+          return;
+        }
+
+        if (toolName === 'apply_jl_cut') {
+          queueMany(
+            [
+              {
+                type: 'apply_jl_cut',
+                mode: args.mode === 'l_cut' ? 'l_cut' : 'j_cut',
+                overlapSec: typeof args.overlapSec === 'number' ? args.overlapSec : 0.4,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'snap_cuts_to_beats') {
+          queueMany(
+            [
+              {
+                type: 'snap_cuts_to_beats',
+                maxSnapWindowSec: typeof args.maxSnapWindowSec === 'number' ? args.maxSnapWindowSec : 0.28,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'select_best_takes') {
+          queueMany(
+            [
+              {
+                type: 'select_best_takes',
+                scriptText: typeof args.scriptText === 'string' ? args.scriptText : undefined,
+              },
+            ],
+            toolName
+          );
+          return;
+        }
+
+        if (toolName === 'run_edit_qa') {
+          queueMany(
+            [
+              {
+                type: args.autoFix ? 'apply_qa_fixes' : 'run_edit_qa',
+              },
+            ],
+            toolName
+          );
           return;
         }
 

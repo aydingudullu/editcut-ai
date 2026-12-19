@@ -1,5 +1,6 @@
 import { CaptionWord, Language, MediaAsset, ProjectState } from '../types/studio';
 import { normalizeWordToken } from './harfiyenEngine';
+import { selectBestTakes } from './bestTakeSelector';
 
 function escapeXml(str: string): string {
   return str
@@ -250,12 +251,12 @@ const FILLER_WORDS = new Set([
  */
 export function detectRepeatedTakesAndFillers(
   words: CaptionWord[],
-  _lang: Language
+  _lang: Language,
+  opts?: { scriptText?: string }
 ): { updated: CaptionWord[]; fillerCount: number; retakeWordCount: number } {
   const sorted = [...words].sort((a, b) => a.startTime - b.startTime);
   const cutIds = new Set<string>();
   let fillerCount = 0;
-  let retakeWordCount = 0;
 
   // 1. Mark filler tokens
   for (const w of sorted) {
@@ -267,47 +268,12 @@ export function detectRepeatedTakesAndFillers(
     }
   }
 
-  // 2. Group into short phrases and detect consecutive repeated false-start takes
-  const phrases: CaptionWord[][] = [];
-  let cur: CaptionWord[] = [];
-  for (const w of sorted) {
-    if (cutIds.has(w.id) || w.cut) continue;
-    const prev = cur[cur.length - 1];
-    if (
-      cur.length > 0 &&
-      (w.startTime - prev.endTime > 0.45 || /[.!?]$/.test(prev.text.trim()))
-    ) {
-      phrases.push(cur);
-      cur = [];
-    }
-    cur.push(w);
-  }
-  if (cur.length > 0) phrases.push(cur);
-
-  for (let i = 0; i < phrases.length - 1; i++) {
-    const a = phrases[i];
-    const b = phrases[i + 1];
-    const gap = b[0].startTime - a[a.length - 1].endTime;
-    if (gap > 5.0 || a.length < 2 || b.length < 2) continue;
-
-    // Check if the opening 2+ words of phrase A match the opening words of phrase B (classic retake!)
-    const a0 = normalizeWordToken(a[0].text);
-    const a1 = normalizeWordToken(a[1].text);
-    const b0 = normalizeWordToken(b[0].text);
-    const b1 = normalizeWordToken(b[1].text);
-    const sameStart = a0.length >= 2 && a0 === b0 && a1 === b1;
-    const shorterOrEqualFalseStart = a.length <= b.length + 2;
-
-    if (sameStart && shorterOrEqualFalseStart) {
-      for (const w of a) {
-        if (!cutIds.has(w.id)) {
-          cutIds.add(w.id);
-          retakeWordCount++;
-        }
-      }
-    }
-  }
-
-  const updated = words.map((w) => (cutIds.has(w.id) ? { ...w, cut: true } : w));
-  return { updated, fillerCount, retakeWordCount };
+  // 2. Run Smith-Waterman Best-Take selection on remaining uncut words
+  const afterFillers = words.map((w) => (cutIds.has(w.id) ? { ...w, cut: true } : w));
+  const bestTakes = selectBestTakes(afterFillers, { scriptText: opts?.scriptText });
+  return {
+    updated: bestTakes.updatedWords,
+    fillerCount,
+    retakeWordCount: bestTakes.cutWordCount,
+  };
 }

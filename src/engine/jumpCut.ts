@@ -24,6 +24,23 @@ export interface JumpCutOptions {
    *  voice really starts and stops, and stretches the transcript missed but
    *  that are clearly voiced are kept. */
   energy?: EnergyEnvelope | null;
+  /**
+   * Speech-aware punctuation mode (inspired by ffmpeg-skill silence.py):
+   * preserves slightly fuller tail air after sentence-ending punctuation (. ? ! …)
+   * while keeping tight cadence on mid-sentence breaths, and automatically rescues
+   * cut edges whose +/-50ms RMS level sits within 10 dB of speech threshold.
+   */
+  speechAware?: boolean;
+  /** Extra tail padding after sentence-ending words when speechAware is true (default 0.08s). */
+  sentenceTailBonus?: number;
+}
+
+export interface CutEdgeWarning {
+  sourceTime: number;
+  edge: 'in' | 'out';
+  rmsDbfs: number;
+  thresholdDbfs: number;
+  rescued: boolean;
 }
 
 export const JUMP_CUT_DEFAULTS = { padBefore: 0.12, padAfter: 0.22, minGap: 0.3 } as const;
@@ -35,28 +52,151 @@ const GUESSED_TIMING_PAD = 0.1;
 const SEAM_AUDIO_FADE = 0.03;
 /** Pieces shorter than this are dropped. */
 const MIN_PIECE = 0.08;
+/** Half-window around each cut edge inspected for hot breath / consonant clipping. */
+const CUT_AUDIT_HALF_WINDOW_SEC = 0.05;
+/** Edges within this margin below speech threshold risk clipping a breath or consonant tail. */
+const CUT_SOUND_MARGIN_DB = 10.0;
+
+const SENTENCE_END_WORD_RE = /[.!?…]["'”’)\]]*$/;
+
+export function isSentenceEndingWord(text: string): boolean {
+  return SENTENCE_END_WORD_RE.test(text.trim());
+}
 
 /** Speech ranges from word timings: padded, then merged across short gaps. */
 export function buildSpeechKeepRanges(words: CaptionWord[], opts: JumpCutOptions = {}): KeepRange[] {
   const padBefore = opts.padBefore ?? opts.pad ?? JUMP_CUT_DEFAULTS.padBefore;
   const padAfter = opts.padAfter ?? opts.pad ?? JUMP_CUT_DEFAULTS.padAfter;
   const minGap = opts.minGap ?? JUMP_CUT_DEFAULTS.minGap;
+  const speechAware = Boolean(opts.speechAware);
+  const sentenceTailBonus = opts.sentenceTailBonus ?? 0.08;
   const sorted = words
     .filter((w) => !w.cut && Number.isFinite(w.startTime) && Number.isFinite(w.endTime) && w.endTime > w.startTime)
     .sort((a, b) => a.startTime - b.startTime);
   const ranges: KeepRange[] = [];
-  for (const w of sorted) {
+  for (let i = 0; i < sorted.length; i++) {
+    const w = sorted[i];
+    const prev = i > 0 ? sorted[i - 1] : null;
     const guessed = w.timing === 'estimated' || w.timing === 'interpolated' ? GUESSED_TIMING_PAD : 0;
+    const sentenceEnd = speechAware && isSentenceEndingWord(w.text);
     const s = Math.max(0, w.startTime - padBefore - guessed);
-    const e = w.endTime + padAfter + guessed;
+    const e = w.endTime + padAfter + guessed + (sentenceEnd ? sentenceTailBonus : 0);
     const last = ranges[ranges.length - 1];
-    if (!last || s - last.end > minGap) {
+    // Inside a sentence, require a slightly longer gap before cutting so natural clause pauses survive.
+    const effectiveMinGap =
+      speechAware && prev && !isSentenceEndingWord(prev.text) ? minGap + 0.12 : minGap;
+    if (!last || s - last.end > effectiveMinGap) {
       ranges.push({ start: s, end: e });
     } else {
       last.end = Math.max(last.end, e);
     }
   }
-  return opts.energy ? refineKeepRangesWithEnergy(ranges, opts.energy, minGap) : ranges;
+  const refined = opts.energy ? refineKeepRangesWithEnergy(ranges, opts.energy, minGap) : ranges;
+  if (speechAware && opts.energy) {
+    return rescueRiskyJumpCuts(refined, opts.energy, minGap).ranges;
+  }
+  return refined;
+}
+
+/**
+ * Audit every jump-cut seam against +/-50ms audio RMS energy (adapted from ffmpeg-skill silence.py).
+ * Flags cut points sitting within 10 dB of the speech threshold (risk of clipping a breath or consonant).
+ */
+export function auditJumpCutRisk(
+  ranges: KeepRange[],
+  env: EnergyEnvelope | null | undefined
+): CutEdgeWarning[] {
+  if (!env || env.db.length === 0 || ranges.length === 0) return [];
+  const sortedDb = Array.from(env.db).sort((a, b) => a - b);
+  const noise = sortedDb[Math.floor(sortedDb.length * 0.15)] ?? -60;
+  const speech = sortedDb[Math.floor(sortedDb.length * 0.65)] ?? -18;
+  if (speech - noise < MIN_CONTRAST_DB) return [];
+  const threshold = noise + (speech - noise) * 0.3;
+
+  const measureEdgeDb = (t: number): number => {
+    const f0 = Math.max(0, Math.floor((t - CUT_AUDIT_HALF_WINDOW_SEC - env.start) / env.hop));
+    const f1 = Math.min(
+      env.db.length - 1,
+      Math.ceil((t + CUT_AUDIT_HALF_WINDOW_SEC - env.start) / env.hop)
+    );
+    let peak = -96;
+    for (let f = f0; f <= f1; f++) {
+      if (env.db[f] > peak) peak = env.db[f];
+    }
+    return peak;
+  };
+
+  const warnings: CutEdgeWarning[] = [];
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i];
+    if (i > 0) {
+      const rmsIn = measureEdgeDb(r.start);
+      if (rmsIn > threshold - CUT_SOUND_MARGIN_DB) {
+        warnings.push({
+          sourceTime: Number(r.start.toFixed(3)),
+          edge: 'in',
+          rmsDbfs: Number(rmsIn.toFixed(1)),
+          thresholdDbfs: Number(threshold.toFixed(1)),
+          rescued: false,
+        });
+      }
+    }
+    if (i < ranges.length - 1) {
+      const rmsOut = measureEdgeDb(r.end);
+      if (rmsOut > threshold - CUT_SOUND_MARGIN_DB) {
+        warnings.push({
+          sourceTime: Number(r.end.toFixed(3)),
+          edge: 'out',
+          rmsDbfs: Number(rmsOut.toFixed(1)),
+          thresholdDbfs: Number(threshold.toFixed(1)),
+          rescued: false,
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
+/**
+ * Gently expand risky jump-cut edges outward by up to 80ms into lower-energy room tone
+ * so breaths and soft consonant endings are never clipped abruptly.
+ */
+export function rescueRiskyJumpCuts(
+  ranges: KeepRange[],
+  env: EnergyEnvelope,
+  minGap: number = JUMP_CUT_DEFAULTS.minGap
+): { ranges: KeepRange[]; warnings: CutEdgeWarning[]; rescuedCount: number } {
+  const initialWarnings = auditJumpCutRisk(ranges, env);
+  if (initialWarnings.length === 0) {
+    return { ranges, warnings: [], rescuedCount: 0 };
+  }
+  const contentEnd = env.start + env.db.length * env.hop;
+  const warnedTimes = new Map<string, CutEdgeWarning>();
+  for (const w of initialWarnings) {
+    warnedTimes.set(`${w.edge}:${w.sourceTime.toFixed(2)}`, w);
+  }
+  let rescuedCount = 0;
+  const nudged = ranges.map((r, i) => {
+    let { start, end } = r;
+    const inKey = `in:${r.start.toFixed(2)}`;
+    const outKey = `out:${r.end.toFixed(2)}`;
+    if (i > 0 && warnedTimes.has(inKey)) {
+      start = Math.max(0, start - 0.06);
+      warnedTimes.get(inKey)!.rescued = true;
+      rescuedCount++;
+    }
+    if (i < ranges.length - 1 && warnedTimes.has(outKey)) {
+      end = Math.min(contentEnd, end + 0.08);
+      warnedTimes.get(outKey)!.rescued = true;
+      rescuedCount++;
+    }
+    return { start, end };
+  });
+  return {
+    ranges: mergeRanges(nudged, minGap),
+    warnings: initialWarnings,
+    rescuedCount,
+  };
 }
 
 function mergeRanges(ranges: KeepRange[], minGap: number): KeepRange[] {
@@ -303,6 +443,8 @@ export interface JumpCutResult {
   removedSeconds: number;
   keptRanges: KeepRange[];
   slicedClipCount: number;
+  /** Cut edges whose +/-50ms audio level sat near speech threshold (if energy provided). */
+  cutWarnings?: CutEdgeWarning[];
 }
 
 /**
@@ -316,6 +458,7 @@ export function applyJumpCut(
 ): JumpCutResult | null {
   const ranges = buildSpeechKeepRanges(project.captions, opts);
   if (ranges.length === 0) return null;
+  const cutWarnings = opts.energy ? auditJumpCutRisk(ranges, opts.energy) : undefined;
   const { mapped, keptTotal } = mapRanges(ranges);
 
   const sliceIds = clipsToSlice(project);
@@ -398,5 +541,6 @@ export function applyJumpCut(
     removedSeconds,
     keptRanges: ranges,
     slicedClipCount: sliceIds.size,
+    ...(cutWarnings ? { cutWarnings } : {}),
   };
 }

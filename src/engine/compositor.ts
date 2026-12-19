@@ -36,6 +36,7 @@ import {
 import { entryState, gradientPoints } from './captionStyleV2';
 import { applyCubeLutToContext } from './cubeLutEngine';
 import { evaluateCropFocalAtTime } from './faceTrackingEngine';
+import { resolveFaceSafeCaptionStyle } from './faceSafeCaptions';
 import { layerAnimationState } from './layerAnimation';
 import { getScoreboardRoiBox } from './directorOcrEngine';
 
@@ -219,6 +220,8 @@ export interface CompositorInput {
   clips: TimelineClip[];
   assets: Map<string, MediaAsset>;
   mediaElements: Map<string, HTMLVideoElement | HTMLImageElement>;
+  /** Optional zero-copy VideoFrame or canvas overrides (used by fast mediabunny export). */
+  frameOverrides?: Map<string, VideoFrame | HTMLCanvasElement | OffscreenCanvas>;
   captions: CaptionWord[];
   translatedCaptions?: CaptionWord[];
   speakers?: SpeakerProfile[];
@@ -314,6 +317,7 @@ function drawVisualLayersPass(
     clips,
     assets,
     mediaElements,
+    frameOverrides,
     cropFrame,
     customLuts,
   } = input;
@@ -631,7 +635,8 @@ function drawVisualLayersPass(
     );
 
     const clipAsset = isMediaClip ? assets.get(clip.assetId) : undefined;
-    const clipMediaEl = clipAsset ? mediaElements.get(clipAsset.id) : undefined;
+    const overrideFrame = clipAsset ? frameOverrides?.get(clipAsset.id) : undefined;
+    const clipMediaEl = overrideFrame ?? (clipAsset ? mediaElements.get(clipAsset.id) : undefined);
     const useOverflowPan = Boolean(
       isMediaClip && clipAsset && clipMediaEl && cropFrame.fitMode === 'fill'
     );
@@ -799,13 +804,21 @@ function drawVisualLayersPass(
       ctx.restore();
     } else if (clipAsset && clipMediaEl) {
       const mediaW =
-        clipMediaEl instanceof HTMLVideoElement
+        typeof HTMLVideoElement !== 'undefined' && clipMediaEl instanceof HTMLVideoElement
           ? clipMediaEl.videoWidth || width
-          : clipMediaEl.naturalWidth || width;
+          : typeof HTMLImageElement !== 'undefined' && clipMediaEl instanceof HTMLImageElement
+            ? clipMediaEl.naturalWidth || width
+            : typeof VideoFrame !== 'undefined' && clipMediaEl instanceof VideoFrame
+              ? clipMediaEl.displayWidth || clipMediaEl.codedWidth || width
+              : (clipMediaEl as HTMLCanvasElement | OffscreenCanvas).width || width;
       const mediaH =
-        clipMediaEl instanceof HTMLVideoElement
+        typeof HTMLVideoElement !== 'undefined' && clipMediaEl instanceof HTMLVideoElement
           ? clipMediaEl.videoHeight || height
-          : clipMediaEl.naturalHeight || height;
+          : typeof HTMLImageElement !== 'undefined' && clipMediaEl instanceof HTMLImageElement
+            ? clipMediaEl.naturalHeight || height
+            : typeof VideoFrame !== 'undefined' && clipMediaEl instanceof VideoFrame
+              ? clipMediaEl.displayHeight || clipMediaEl.codedHeight || height
+              : (clipMediaEl as HTMLCanvasElement | OffscreenCanvas).height || height;
 
       const scaleFactor =
         cropFrame.fitMode === 'fill'
@@ -1373,8 +1386,19 @@ export function renderStudioFrame(input: CompositorInput): void {
     };
   };
 
+  const { style: effectiveCaptionStyle } = resolveFaceSafeCaptionStyle({
+    captionStyle,
+    cropFrame: input.cropFrame,
+    mediaRect: mediaRect
+      ? { x: mediaRect.drawX, y: mediaRect.drawY, w: mediaRect.drawW, h: mediaRect.drawH }
+      : null,
+    currentTime,
+    width,
+    height,
+  });
+
   let renderedCaptionBounds: RenderedCaptionBounds | null = null;
-  if (captionsGloballyVisible && captionStyle.sceneMode === 'kinetic') {
+  if (captionsGloballyVisible && effectiveCaptionStyle.sceneMode === 'kinetic') {
     const kineticIsTranslation = displayMode === 'translation' && transVisible;
     const kineticWords = kineticIsTranslation ? activeTranslatedWords : activeOriginalWords;
     if (kineticWords.length > 0) {
@@ -1384,7 +1408,7 @@ export function renderStudioFrame(input: CompositorInput): void {
         height,
         currentTime,
         kineticWords,
-        captionStyle,
+        effectiveCaptionStyle,
         speakers,
         input.audioEnergy ?? 0.35,
         kineticIsTranslation ? activeOriginalWords : undefined
@@ -1398,7 +1422,7 @@ export function renderStudioFrame(input: CompositorInput): void {
         height,
         currentTime,
         activeTranslatedWords,
-        captionStyle,
+        effectiveCaptionStyle,
         speakers,
         false,
         input.audioEnergy ?? 0.35,
@@ -1411,7 +1435,7 @@ export function renderStudioFrame(input: CompositorInput): void {
         height,
         currentTime,
         activeOriginalWords,
-        captionStyle,
+        effectiveCaptionStyle,
         speakers,
         false,
         input.audioEnergy ?? 0.35
@@ -1425,7 +1449,7 @@ export function renderStudioFrame(input: CompositorInput): void {
             height,
             currentTime,
             activeOriginalWords,
-            captionStyle,
+            effectiveCaptionStyle,
             speakers,
             transVisible,
             input.audioEnergy ?? 0.35
@@ -1438,7 +1462,7 @@ export function renderStudioFrame(input: CompositorInput): void {
             height,
             currentTime,
             activeTranslatedWords,
-            captionStyle,
+            effectiveCaptionStyle,
             origBounds,
             speakers,
             activeOriginalWords,
@@ -2988,14 +3012,20 @@ function renderHarfiyenCaptions(
         .split(/\s+/)
         .filter(Boolean)
         .map((tok) => ({ word: w, displayText: tok }));
-      if (items.length > 0 && fx?.emphasis?.emoji && emphasis.has(w.id) && !w.censored) {
-        const emoji = w.emoji ?? emojiForWord(w.text, captionLocale);
+      if (items.length > 0 && !w.censored) {
+        const manualEmoji = w.emoji?.trim();
+        const autoEmoji = fx?.emphasis?.emoji && emphasis.has(w.id) ? emojiForWord(w.text, captionLocale) : undefined;
+        const emoji = manualEmoji || autoEmoji;
         if (emoji) items.push({ word: w, displayText: emoji, isEmoji: true });
       }
       return items;
     });
-  const emphasisScale = (item: { word: CaptionWord; isEmoji?: boolean }) =>
-    fx?.emphasis && !item.isEmoji && emphasis.has(item.word.id) ? fx.emphasis.scale : 1;
+  const isWordEmphasized = (word: CaptionWord) =>
+    word.emphasis === true || Boolean(word.highlightColor) || (!!fx?.emphasis && emphasis.has(word.id));
+  const emphasisScale = (item: { word: CaptionWord; isEmoji?: boolean }) => {
+    if (item.isEmoji || !isWordEmphasized(item.word)) return 1;
+    return fx?.emphasis?.scale ?? 1.12;
+  };
 
   if (renderedItems.length === 0) return null;
 
@@ -3106,7 +3136,7 @@ function renderHarfiyenCaptions(
       const slotW = widths[itemIdx];
       const wordW = textWidths[itemIdx];
       const isActive = currentTime >= word.startTime && currentTime <= word.endTime + 0.04;
-      const isEmphasized = !!fx?.emphasis && emphasis.has(word.id);
+      const isEmphasized = isWordEmphasized(word);
       const textX = cursorX + (slotW - wordW) / 2;
       const midX = cursorX + slotW / 2;
 
@@ -3126,11 +3156,13 @@ function renderHarfiyenCaptions(
         if (fx.inactiveOpacity !== undefined && currentTime < word.startTime) {
           alpha *= fx.inactiveOpacity;
         }
-        if (isEmphasized && !isEmoji) scale *= fx.emphasis!.scale;
+        if (isEmphasized && !isEmoji) scale *= fx.emphasis?.scale ?? 1.12;
         if (isActive && fx.active) {
           scale *= fx.active.scale;
           offsetY -= fx.active.lift * fxScale;
         }
+      } else if (isEmphasized && !isEmoji) {
+        scale *= 1.12;
       }
       if (alpha <= 0.001) {
         ctx.restore();
@@ -3164,7 +3196,7 @@ function renderHarfiyenCaptions(
       }
 
       if (isActive && style.animation === 'box') {
-        ctx.fillStyle = style.activeColor;
+        ctx.fillStyle = word.highlightColor || style.activeColor;
         roundRect(
           ctx,
           textX - 8,
@@ -3194,18 +3226,20 @@ function renderHarfiyenCaptions(
 
       const glyphSp = isEmoji ? 0 : letterSp;
 
-      // Fill: active > emphasis > v2 fill > base text color.
+      // Fill: active box > explicit word highlightColor > active > emphasis > v2 fill > base text color.
       let fillStyle: string | CanvasGradient;
       if (isEmoji) {
         fillStyle = '#FFFFFF';
       } else if (isActive && style.animation === 'box') {
         fillStyle = '#09090B';
       } else if (boxed && box?.activeTextColor && (isActive || box.mode === 'all')) {
-        fillStyle = box.activeTextColor;
+        fillStyle = !isActive && word.highlightColor ? word.highlightColor : box.activeTextColor;
+      } else if (word.highlightColor) {
+        fillStyle = word.highlightColor;
       } else if (isActive) {
         fillStyle = fx?.active?.color ?? style.activeColor;
       } else if (isEmphasized) {
-        fillStyle = fx!.emphasis!.color ?? style.activeColor;
+        fillStyle = fx?.emphasis?.color ?? style.activeColor;
       } else if (fx?.fill?.type === 'gradient') {
         const [x0, y0, x1, y1] = gradientPoints(
           fx.fill.angle,
@@ -3406,7 +3440,7 @@ let blurScratchCtx: CanvasRenderingContext2D | null = null;
  */
 function drawFastBlurredBackdrop(
   ctx: CanvasRenderingContext2D,
-  mediaEl: HTMLVideoElement | HTMLImageElement,
+  mediaEl: HTMLVideoElement | HTMLImageElement | VideoFrame | HTMLCanvasElement | OffscreenCanvas,
   dx: number,
   dy: number,
   dw: number,
@@ -3473,9 +3507,10 @@ export function captionCardsFor(
   const semantic = layout?.lineBreak === 'semantic';
   const perLine = semantic ? (layout?.maxCharsPerLine ?? defaultCharsPerLine(width, height)) : 0;
   const emph = style.effects?.emphasis;
+  const emphFlag = emph?.enabled ? `1:${emph.maxPerLine}` : '0:0';
   const key = semantic
-    ? `s:${perLine}:${layout?.maxLines ?? 2}:${emph?.maxPerLine ?? 0}:${locale ?? ''}`
-    : `w:${style.wordsPerLine}:${emph?.maxPerLine ?? 0}:${locale ?? ''}`;
+    ? `s:${perLine}:${layout?.maxLines ?? 2}:${emphFlag}:${locale ?? ''}`
+    : `w:${style.wordsPerLine}:${emphFlag}:${locale ?? ''}`;
   const hit = captionCardsCache.get(captions);
   if (hit && hit.key === key) return hit;
   const cards = semantic

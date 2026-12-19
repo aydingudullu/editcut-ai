@@ -2,9 +2,13 @@
 // all the frames of a file up front, in the order it will use them, and takes
 // them one by one; the worker decodes ahead only as far as it has credit, so
 // at most a few small frames wait in memory.
-import type { SequentialFrameOutMsg } from './sequentialFrameWorker';
+import type {
+  ScanDemuxerMode,
+  ScanHardwareMode,
+  SequentialFrameOutMsg,
+} from './sequentialFrameWorker';
 
-const AHEAD = 8;
+const AHEAD = 12;
 const OPEN_TIMEOUT_MS = 20_000;
 
 export interface SequentialFrame {
@@ -22,6 +26,8 @@ export interface SequentialSourceInfo {
   rotation: number;
   durationSec: number;
   hardware: boolean;
+  decoderMode: ScanHardwareMode;
+  demuxer: ScanDemuxerMode;
 }
 
 /** True when this browser has what the sequential decoder needs. */
@@ -77,8 +83,17 @@ export class SequentialFrameSource {
       worker.terminate();
       return null;
     }
-    const { codec, width, height, rotation, durationSec, hardware } = opened;
-    return new SequentialFrameSource(worker, { codec, width, height, rotation, durationSec, hardware });
+    const { codec, width, height, rotation, durationSec, hardware, decoderMode, demuxer } = opened;
+    return new SequentialFrameSource(worker, {
+      codec,
+      width,
+      height,
+      rotation,
+      durationSec,
+      hardware,
+      decoderMode,
+      demuxer,
+    });
   }
 
   /** Ask for frames at these source times, in this order, scaled to width x height. */

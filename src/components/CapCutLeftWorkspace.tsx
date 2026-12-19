@@ -90,6 +90,7 @@ interface CapCutLeftWorkspaceProps {
   onCutToBeat: () => void;
   onAutoBalanceAudio: () => void;
   onDetachAudio: () => void;
+  audioPolishNode?: React.ReactNode;
   // Captions, Effects & Transitions tabs
   captionStyle: CaptionStyle;
   onUpdateCaptionStyle: (patch: Partial<CaptionStyle>) => void;
@@ -157,6 +158,7 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
   onCutToBeat,
   onAutoBalanceAudio,
   onDetachAudio,
+  audioPolishNode,
   captionStyle,
   onUpdateCaptionStyle,
   selectedClip,
@@ -929,6 +931,10 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                     {lang === 'tr' ? 'Dublaj Panelini Aç' : 'Open Dubbing Panel'}
                   </button>
                 </div>
+
+                {audioPolishNode && (
+                  <div className="pb-3 border-b border-cc-border">{audioPolishNode}</div>
+                )}
 
                 {/* Quick Audio Editing Actions */}
                 <div className="space-y-1.5">

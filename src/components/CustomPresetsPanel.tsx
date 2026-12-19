@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { Bookmark, Check, Layers, Plus, Trash2 } from 'lucide-react';
-import type { Language, TimelineClip } from '../types/studio';
+import React, { useRef, useState } from 'react';
+import { Bookmark, Check, Film, Layers, Loader2, Plus, Sparkles, Trash2 } from 'lucide-react';
+import type { AiProviderId, Language, TimelineClip } from '../types/studio';
 import {
   CustomClipPreset,
   buildClipPatchFromCustomPreset,
@@ -9,12 +9,17 @@ import {
   loadCustomPresets,
   saveCustomPreset,
 } from '../engine/customPresets';
+import { cloneStyleFromReferenceVideo } from '../engine/styleCloneEngine';
 
 interface CustomPresetsPanelProps {
   lang: Language;
   selectedClip: TimelineClip;
   onApplyToSelected: (clipId: string, patch: Partial<TimelineClip>) => void;
   onApplyToAllV1?: (preset: CustomClipPreset) => void;
+  onApplyClonedRecipe?: (preset: CustomClipPreset) => void;
+  aiProvider?: AiProviderId;
+  ollamaModel?: string;
+  ollamaBaseUrl?: string;
 }
 
 export const CustomPresetsPanel: React.FC<CustomPresetsPanelProps> = ({
@@ -22,12 +27,20 @@ export const CustomPresetsPanel: React.FC<CustomPresetsPanelProps> = ({
   selectedClip,
   onApplyToSelected,
   onApplyToAllV1,
+  onApplyClonedRecipe,
+  aiProvider = 'gemini',
+  ollamaModel,
+  ollamaBaseUrl,
 }) => {
   const tr = lang === 'tr';
   const [presets, setPresets] = useState<CustomClipPreset[]>(() => loadCustomPresets());
   const [nameInput, setNameInput] = useState('');
   const [includeMotion, setIncludeMotion] = useState(true);
   const [justSavedId, setJustSavedId] = useState<string | null>(null);
+  const [isCloning, setIsCloning] = useState(false);
+  const [cloneStatus, setCloneStatus] = useState<string | null>(null);
+  const [cloneError, setCloneError] = useState<string | null>(null);
+  const refVideoInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -45,6 +58,46 @@ export const CustomPresetsPanel: React.FC<CustomPresetsPanelProps> = ({
     setPresets((prev) => deleteCustomPreset(prev, id));
   };
 
+  const handleCloneReferenceVideo = async (file: File) => {
+    setIsCloning(true);
+    setCloneError(null);
+    setCloneStatus(tr ? 'Referans kareler çıkarılıyor...' : 'Extracting reference frames...');
+    try {
+      const result = await cloneStyleFromReferenceVideo({
+        file,
+        provider: aiProvider,
+        ollamaModel,
+        ollamaBaseUrl,
+        lang,
+        onStatus: setCloneStatus,
+      });
+      setPresets((prev) => saveCustomPreset(prev, result.preset));
+      setJustSavedId(result.preset.id);
+      setTimeout(() => setJustSavedId((cur) => (cur === result.preset.id ? null : cur)), 2000);
+      if (onApplyClonedRecipe) {
+        onApplyClonedRecipe(result.preset);
+      } else if (onApplyToAllV1) {
+        onApplyToAllV1(result.preset);
+      }
+      setCloneStatus(
+        tr
+          ? `"${result.preset.name}" klonlandı ve uygulandı (${result.providerUsed}).`
+          : `Cloned & applied "${result.preset.name}" (${result.providerUsed}).`
+      );
+    } catch (err) {
+      setCloneError(
+        err instanceof Error
+          ? err.message
+          : tr
+            ? 'Referans videodan stil klonlanamadı.'
+            : 'Failed to clone style from reference video.'
+      );
+      setCloneStatus(null);
+    } finally {
+      setIsCloning(false);
+    }
+  };
+
   return (
     <div className="space-y-2.5 pt-2.5 border-t border-cc-border" data-testid="custom-presets-panel">
       <div className="flex items-center justify-between">
@@ -54,7 +107,45 @@ export const CustomPresetsPanel: React.FC<CustomPresetsPanelProps> = ({
             {tr ? 'Kayıtlı Özel Şablonlarım' : 'My Custom Presets'}
           </span>
         </div>
-        <span className="text-[10px] font-mono text-cc-muted">{presets.length}</span>
+        <span className="text-[10px] font-mono tabular-nums text-cc-muted">{presets.length}</span>
+      </div>
+
+      {/* Reference Video Style Cloning */}
+      <div className="space-y-1">
+        <input
+          ref={refVideoInputRef}
+          type="file"
+          accept="video/*"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = '';
+            if (f) void handleCloneReferenceVideo(f);
+          }}
+        />
+        <button
+          type="button"
+          disabled={isCloning}
+          onClick={() => refVideoInputRef.current?.click()}
+          className="w-full py-1.5 px-2.5 rounded-lg border border-cc-border bg-cc-subtle hover:bg-cc-hover text-cc-text text-[11px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors"
+        >
+          {isCloning ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-cc-accent-ink" />
+          ) : (
+            <Film className="w-3.5 h-3.5 text-cc-accent-ink" />
+          )}
+          {isCloning
+            ? cloneStatus || (tr ? 'Stil analiz ediliyor...' : 'Analyzing style...')
+            : tr
+              ? 'Referans Videodan Stil Klonla'
+              : 'Clone Style from Reference Video'}
+        </button>
+        {!isCloning && cloneStatus && (
+          <p className="text-[10px] text-cc-success leading-snug">{cloneStatus}</p>
+        )}
+        {cloneError && (
+          <p className="text-[10px] text-cc-danger leading-snug">{cloneError}</p>
+        )}
       </div>
 
       {/* Save Current Clip Look as Reusable Preset */}
@@ -106,16 +197,31 @@ export const CustomPresetsPanel: React.FC<CustomPresetsPanelProps> = ({
             >
               <button
                 type="button"
-                onClick={() =>
-                  onApplyToSelected(
-                    selectedClip.id,
-                    buildClipPatchFromCustomPreset(preset, selectedClip.duration)
-                  )
-                }
+                onClick={() => {
+                  if (preset.styleRecipe && onApplyClonedRecipe) {
+                    onApplyClonedRecipe(preset);
+                  } else {
+                    onApplyToSelected(
+                      selectedClip.id,
+                      buildClipPatchFromCustomPreset(preset, selectedClip.duration)
+                    );
+                  }
+                }}
                 className="flex-1 min-w-0 text-left"
-                title={tr ? 'Seçili klibe uygula' : 'Apply to selected clip'}
+                title={
+                  preset.styleRecipe
+                    ? tr
+                      ? 'Klonlanan stili projeye uygula'
+                      : 'Apply cloned style to project'
+                    : tr
+                      ? 'Seçili klibe uygula'
+                      : 'Apply to selected clip'
+                }
               >
                 <div className="flex items-center gap-1.5">
+                  {preset.styleRecipe && (
+                    <Sparkles className="w-3 h-3 text-cc-accent-ink shrink-0" />
+                  )}
                   <span className="text-[11px] font-medium text-cc-text truncate">
                     {preset.name}
                   </span>
@@ -125,6 +231,7 @@ export const CustomPresetsPanel: React.FC<CustomPresetsPanelProps> = ({
                 </div>
                 <span className="text-[9.5px] text-cc-muted block truncate">
                   {[
+                    preset.styleRecipe ? preset.styleRecipe.pacing : null,
                     preset.color.lut !== 'none' ? preset.color.lut : null,
                     preset.videoEffect && preset.videoEffect !== 'none' ? preset.videoEffect : null,
                     preset.transformKeyframes?.length
@@ -140,7 +247,11 @@ export const CustomPresetsPanel: React.FC<CustomPresetsPanelProps> = ({
                 {onApplyToAllV1 && (
                   <button
                     type="button"
-                    onClick={() => onApplyToAllV1(preset)}
+                    onClick={() =>
+                      preset.styleRecipe && onApplyClonedRecipe
+                        ? onApplyClonedRecipe(preset)
+                        : onApplyToAllV1(preset)
+                    }
                     title={tr ? 'Tüm V1 kliplerine uygula' : 'Apply to all V1 clips'}
                     className="p-1 rounded border border-cc-border text-cc-muted hover:text-cc-accent-ink hover:border-cc-accent transition-colors"
                   >

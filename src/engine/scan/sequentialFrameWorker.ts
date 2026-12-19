@@ -3,8 +3,18 @@
 // display-oriented frames at the times the face scan asks for. Replaces
 // seeking a <video> element once per sample, which is slow and can show a
 // stale frame. One worker per media file.
+import {
+  ALL_FORMATS,
+  BlobSource,
+  EncodedPacketSink,
+  Input,
+  type EncodedPacket,
+} from 'mediabunny';
 import { blobReader, readMp4VideoIndex, keyIndexForTime, type Mp4VideoIndex } from './mp4VideoIndex';
 import { displaySize, needsSeek, selectFrame, type DecodeCursor } from './decodePlan';
+
+export type ScanHardwareMode = 'gpu' | 'cpu' | 'unknown';
+export type ScanDemuxerMode = 'mp4-index' | 'mediabunny';
 
 type InMsg =
   | { type: 'open'; src: Blob | string }
@@ -22,6 +32,8 @@ export type SequentialFrameOutMsg =
       rotation: number;
       durationSec: number;
       hardware: boolean;
+      decoderMode: ScanHardwareMode;
+      demuxer: ScanDemuxerMode;
     }
   | { type: 'opened'; ok: false; reason: string }
   | { type: 'frame'; time: number; pts: number | null; bitmap: ImageBitmap | null }
@@ -32,8 +44,18 @@ const post = (m: SequentialFrameOutMsg, transfer: Transferable[] = []) => ctx.po
 
 let index: Mp4VideoIndex | null = null;
 let blob: Blob | null = null;
+let mbInput: Input | null = null;
+let mbSink: EncodedPacketSink | null = null;
+let mbIter: AsyncGenerator<EncodedPacket, void, unknown> | null = null;
+let mbEof = false;
+let mbRotation = 0;
+let demuxerMode: ScanDemuxerMode = 'mp4-index';
+
 let decoder: VideoDecoder | null = null;
+let baseConfig: VideoDecoderConfig | null = null;
 let config: VideoDecoderConfig | null = null;
+let decoderMode: ScanHardwareMode = 'unknown';
+let triedSoftwareFallback = false;
 let closed = false;
 
 const cursor: DecodeCursor = { started: false, nextSample: 0, lastPts: null };
@@ -47,6 +69,24 @@ let wake: (() => void) | null = null;
 const requests: Array<{ t: number; w: number; h: number }> = [];
 let credits = 0;
 let pumping = false;
+
+const READ_CHUNK_BYTES = 2 * 1024 * 1024;
+let readBufStart = 0;
+let readBufEnd = 0;
+let readBuf: Uint8Array | null = null;
+let renderCanvas: OffscreenCanvas | null = null;
+let renderCtx: OffscreenCanvasRenderingContext2D | null = null;
+
+async function readSampleBytes(offset: number, size: number): Promise<Uint8Array> {
+  const end = offset + size;
+  if (!readBuf || offset < readBufStart || end > readBufEnd) {
+    const fetchEnd = Math.min(blob!.size, Math.max(end, offset + READ_CHUNK_BYTES));
+    readBuf = new Uint8Array(await blob!.slice(offset, fetchEnd).arrayBuffer());
+    readBufStart = offset;
+    readBufEnd = readBufStart + readBuf.byteLength;
+  }
+  return readBuf.subarray(offset - readBufStart, end - readBufStart);
+}
 
 const notify = () => {
   const w = wake;
@@ -72,6 +112,19 @@ function dropFrames() {
   while (decoded.length) decoded.shift()!.close();
 }
 
+async function closeMbIterator() {
+  if (mbIter) {
+    const it = mbIter;
+    mbIter = null;
+    try {
+      await it.return(undefined);
+    } catch {
+      // ignore iterator cleanup errors
+    }
+  }
+  mbEof = false;
+}
+
 function makeDecoder(): VideoDecoder {
   const d = new VideoDecoder({
     output: (frame) => {
@@ -91,8 +144,41 @@ function makeDecoder(): VideoDecoder {
   return d;
 }
 
-function seekTo(t: number) {
-  const idx = index!;
+async function negotiateConfig(base: VideoDecoderConfig): Promise<{
+  config: VideoDecoderConfig;
+  mode: ScanHardwareMode;
+} | null> {
+  const attempts: Array<{ pref: HardwareAcceleration; mode: ScanHardwareMode }> = [
+    { pref: 'prefer-hardware', mode: 'gpu' },
+    { pref: 'prefer-software', mode: 'cpu' },
+    { pref: 'no-preference', mode: 'unknown' },
+  ];
+  for (const { pref, mode } of attempts) {
+    const candidate: VideoDecoderConfig = { ...base, hardwareAcceleration: pref, optimizeForLatency: false };
+    const support = await VideoDecoder.isConfigSupported(candidate).catch(() => null);
+    if (support?.supported) {
+      const effectiveHw = support.config?.hardwareAcceleration ?? pref;
+      const reported: ScanHardwareMode =
+        effectiveHw === 'prefer-software'
+          ? 'cpu'
+          : effectiveHw === 'prefer-hardware'
+            ? 'gpu'
+            : mode;
+      return {
+        config: {
+          ...candidate,
+          ...(support.config ?? {}),
+          hardwareAcceleration: effectiveHw,
+          optimizeForLatency: false,
+        },
+        mode: reported,
+      };
+    }
+  }
+  return null;
+}
+
+async function seekTo(t: number) {
   dropFrames();
   if (decoder && decoder.state !== 'closed') {
     try {
@@ -106,38 +192,73 @@ function seekTo(t: number) {
   decodeError = null;
   flushed = false;
   cursor.started = true;
-  cursor.nextSample = keyIndexForTime(idx, t);
   cursor.lastPts = null;
+
+  if (demuxerMode === 'mp4-index' && index) {
+    cursor.nextSample = keyIndexForTime(index, t);
+  } else if (mbSink) {
+    await closeMbIterator();
+    const safeT = Math.max(0, t);
+    let key = await mbSink.getKeyPacket(safeT, { verifyKeyPackets: true });
+    if (!key) key = await mbSink.getKeyPacket(safeT);
+    if (!key) key = await mbSink.getFirstKeyPacket();
+    if (!key) key = await mbSink.getFirstPacket();
+    if (!key) {
+      mbEof = true;
+      return;
+    }
+    mbIter = mbSink.packets(key);
+    mbEof = false;
+  }
 }
 
 async function feedSome(): Promise<void> {
-  const idx = index!;
   const d = decoder!;
-  let fed = 0;
-  while (cursor.nextSample < idx.samples.length && d.decodeQueueSize < 6 && decoded.length < 4 && fed < 8) {
-    const s = idx.samples[cursor.nextSample];
-    const data = new Uint8Array(await blob!.slice(s.offset, s.offset + s.size).arrayBuffer());
-    if (closed || decoder !== d) return;
-    d.decode(
-      new EncodedVideoChunk({
-        type: s.isKey ? 'key' : 'delta',
-        timestamp: Math.round(s.pts * 1e6),
-        duration: Math.max(0, Math.round(s.duration * 1e6)),
-        data,
-      })
-    );
-    cursor.nextSample++;
-    fed++;
+  if (demuxerMode === 'mp4-index' && index) {
+    let fed = 0;
+    while (cursor.nextSample < index.samples.length && d.decodeQueueSize < 12 && decoded.length < 6 && fed < 16) {
+      const s = index.samples[cursor.nextSample];
+      const data = await readSampleBytes(s.offset, s.size);
+      if (closed || decoder !== d) return;
+      d.decode(
+        new EncodedVideoChunk({
+          type: s.isKey ? 'key' : 'delta',
+          timestamp: Math.round(s.pts * 1e6),
+          duration: Math.max(0, Math.round(s.duration * 1e6)),
+          data,
+        })
+      );
+      cursor.nextSample++;
+      fed++;
+    }
+    return;
+  }
+
+  if (mbIter && !mbEof) {
+    let fed = 0;
+    while (d.decodeQueueSize < 12 && decoded.length < 6 && fed < 16 && !mbEof) {
+      const next = await mbIter.next();
+      if (closed || decoder !== d) return;
+      if (next.done || !next.value) {
+        mbEof = true;
+        break;
+      }
+      d.decode(next.value.toEncodedVideoChunk());
+      fed++;
+    }
   }
 }
 
 /** Next frame out of the decoder in presentation order, or null at the end of the file. */
 async function nextDecodedFrame(): Promise<VideoFrame | null> {
-  const idx = index!;
   for (let guard = 0; guard < 100_000; guard++) {
     if (decodeError) throw decodeError;
     if (decoded.length) return decoded.shift()!;
-    if (cursor.nextSample < idx.samples.length) {
+    const hasMore =
+      demuxerMode === 'mp4-index' && index
+        ? cursor.nextSample < index.samples.length
+        : Boolean(mbIter && !mbEof);
+    if (hasMore) {
       await feedSome();
       if (!decoded.length) await waitForChange();
       continue;
@@ -155,11 +276,15 @@ async function nextDecodedFrame(): Promise<VideoFrame | null> {
 }
 
 function render(frame: VideoFrame, w: number, h: number): ImageBitmap {
-  const canvas = new OffscreenCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
-  const g = canvas.getContext('2d')!;
-  const rot = index!.rotation;
-  const cw = canvas.width;
-  const ch = canvas.height;
+  const cw = Math.max(1, Math.round(w));
+  const ch = Math.max(1, Math.round(h));
+  if (!renderCanvas || renderCanvas.width !== cw || renderCanvas.height !== ch || !renderCtx) {
+    renderCanvas = new OffscreenCanvas(cw, ch);
+    renderCtx = renderCanvas.getContext('2d');
+  }
+  const g = renderCtx!;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  const rot = demuxerMode === 'mp4-index' && index ? index.rotation : mbRotation;
   if (rot === 90) {
     g.translate(cw, 0);
     g.rotate(Math.PI / 2);
@@ -175,12 +300,48 @@ function render(frame: VideoFrame, w: number, h: number): ImageBitmap {
   } else {
     g.drawImage(frame, 0, 0, cw, ch);
   }
-  return canvas.transferToImageBitmap();
+  return renderCanvas.transferToImageBitmap();
+}
+
+function shouldSeekRequest(t: number): boolean {
+  if (demuxerMode === 'mp4-index' && index) {
+    return needsSeek(index, cursor, t);
+  }
+  if (!cursor.started) return true;
+  if (cursor.lastPts != null && t < cursor.lastPts - 0.002) return true;
+  if (cursor.lastPts != null && t - cursor.lastPts > 3.0) return true;
+  return false;
+}
+
+async function trySoftwareFallback(t: number): Promise<boolean> {
+  if (triedSoftwareFallback || !baseConfig) return false;
+  triedSoftwareFallback = true;
+  const swCandidate: VideoDecoderConfig = {
+    ...baseConfig,
+    hardwareAcceleration: 'prefer-software',
+    optimizeForLatency: false,
+  };
+  const support = await VideoDecoder.isConfigSupported(swCandidate).catch(() => null);
+  if (!support?.supported) return false;
+  config = {
+    ...swCandidate,
+    ...(support.config ?? {}),
+    hardwareAcceleration: 'prefer-software',
+    optimizeForLatency: false,
+  };
+  decoderMode = 'cpu';
+  try {
+    if (decoder && decoder.state !== 'closed') decoder.close();
+  } catch {
+    // ignore
+  }
+  decoder = null;
+  await seekTo(t);
+  return true;
 }
 
 async function serve(req: { t: number; w: number; h: number }) {
-  const idx = index!;
-  if (needsSeek(idx, cursor, req.t)) seekTo(req.t);
+  if (shouldSeekRequest(req.t)) await seekTo(req.t);
   let answer: VideoFrame | null = null;
   for (;;) {
     if (!lookahead) lookahead = await nextDecodedFrame();
@@ -215,6 +376,14 @@ async function pump() {
       try {
         await serve(req);
       } catch (e) {
+        if (await trySoftwareFallback(req.t)) {
+          try {
+            await serve(req);
+            continue;
+          } catch {
+            // fall through to emit empty frame
+          }
+        }
         // A broken stretch of the file: answer this request empty and restart cleanly at the next.
         cursor.started = false;
         if (credits > 0) credits--;
@@ -235,40 +404,99 @@ async function open(src: Blob | string) {
     }
     blob = typeof src === 'string' ? await (await fetch(src)).blob() : src;
     index = await readMp4VideoIndex(blobReader(blob), blob.size);
-    if (!index) {
+
+    if (index) {
+      demuxerMode = 'mp4-index';
+      const base: VideoDecoderConfig = {
+        codec: index.codec,
+        codedWidth: index.codedWidth,
+        codedHeight: index.codedHeight,
+        ...(index.description ? { description: index.description } : {}),
+        optimizeForLatency: false,
+      };
+      baseConfig = base;
+      const negotiated = await negotiateConfig(base);
+      if (!negotiated) {
+        post({ type: 'opened', ok: false, reason: `unsupported-codec ${index.codec}` });
+        return;
+      }
+      config = negotiated.config;
+      decoderMode = negotiated.mode;
+      triedSoftwareFallback = negotiated.mode === 'cpu';
+      const size = displaySize(index);
+      post({
+        type: 'opened',
+        ok: true,
+        codec: index.codec,
+        width: size.width,
+        height: size.height,
+        rotation: index.rotation,
+        durationSec: index.durationSec,
+        hardware: decoderMode === 'gpu',
+        decoderMode,
+        demuxer: 'mp4-index',
+      });
+      return;
+    }
+
+    // Fallback to mediabunny for fragmented MP4, WebM, MKV, VP9/AV1, and complex MOV files
+    mbInput = new Input({
+      source: new BlobSource(blob),
+      formats: ALL_FORMATS,
+    });
+    const track = await mbInput.getPrimaryVideoTrack();
+    if (!track) {
+      mbInput.dispose();
+      mbInput = null;
       post({ type: 'opened', ok: false, reason: 'unsupported-container' });
       return;
     }
-    const base: VideoDecoderConfig = {
-      codec: index.codec,
-      codedWidth: index.codedWidth,
-      codedHeight: index.codedHeight,
-      ...(index.description ? { description: index.description } : {}),
-      optimizeForLatency: false,
-    };
-    let hardware = true;
-    let support = await VideoDecoder.isConfigSupported({ ...base, hardwareAcceleration: 'prefer-hardware' }).catch(() => null);
-    if (!support?.supported) {
-      hardware = false;
-      support = await VideoDecoder.isConfigSupported(base).catch(() => null);
-    }
-    if (!support?.supported) {
-      post({ type: 'opened', ok: false, reason: `unsupported-codec ${index.codec}` });
+    const mbBase = await track.getDecoderConfig();
+    if (!mbBase) {
+      mbInput.dispose();
+      mbInput = null;
+      post({ type: 'opened', ok: false, reason: 'missing-decoder-config' });
       return;
     }
-    config = hardware ? { ...base, hardwareAcceleration: 'prefer-hardware' } : base;
-    const size = displaySize(index);
+    baseConfig = { ...mbBase, optimizeForLatency: false };
+    const negotiated = await negotiateConfig(baseConfig);
+    if (!negotiated) {
+      mbInput.dispose();
+      mbInput = null;
+      post({ type: 'opened', ok: false, reason: `unsupported-codec ${mbBase.codec}` });
+      return;
+    }
+    demuxerMode = 'mediabunny';
+    mbSink = new EncodedPacketSink(track);
+    mbRotation = (((await track.getRotation().catch(() => 0)) % 360) + 360) % 360;
+    const dispW = await track.getDisplayWidth().catch(() => mbBase.codedWidth ?? 0);
+    const dispH = await track.getDisplayHeight().catch(() => mbBase.codedHeight ?? 0);
+    const durSec = await mbInput.computeDuration().catch(() => 0);
+
+    config = negotiated.config;
+    decoderMode = negotiated.mode;
+    triedSoftwareFallback = negotiated.mode === 'cpu';
     post({
       type: 'opened',
       ok: true,
-      codec: index.codec,
-      width: size.width,
-      height: size.height,
-      rotation: index.rotation,
-      durationSec: index.durationSec,
-      hardware,
+      codec: mbBase.codec,
+      width: dispW,
+      height: dispH,
+      rotation: mbRotation,
+      durationSec: durSec,
+      hardware: decoderMode === 'gpu',
+      decoderMode,
+      demuxer: 'mediabunny',
     });
   } catch (e) {
+    if (mbInput) {
+      try {
+        mbInput.dispose();
+      } catch {
+        // ignore
+      }
+      mbInput = null;
+    }
     post({ type: 'opened', ok: false, reason: e instanceof Error ? e.message : String(e) });
   }
 }
@@ -278,7 +506,7 @@ ctx.onmessage = (ev: MessageEvent<InMsg>) => {
   if (m.type === 'open') {
     void open(m.src);
   } else if (m.type === 'frames') {
-    if (!index || !config) {
+    if ((!index && !mbSink) || !config) {
       for (const t of m.times) post({ type: 'frame', time: t, pts: null, bitmap: null });
       return;
     }
@@ -291,6 +519,21 @@ ctx.onmessage = (ev: MessageEvent<InMsg>) => {
     closed = true;
     requests.length = 0;
     dropFrames();
+    void closeMbIterator();
+    if (mbInput) {
+      try {
+        mbInput.dispose();
+      } catch {
+        // ignore
+      }
+      mbInput = null;
+    }
+    mbSink = null;
+    readBuf = null;
+    readBufStart = 0;
+    readBufEnd = 0;
+    renderCanvas = null;
+    renderCtx = null;
     try {
       if (decoder && decoder.state !== 'closed') decoder.close();
     } catch {

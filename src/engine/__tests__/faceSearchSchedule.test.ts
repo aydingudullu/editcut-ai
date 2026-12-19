@@ -4,6 +4,7 @@ import {
   SEARCH_EVERY_FRAMES,
   searchCouldHelp,
   shouldRunFaceSearch,
+  shouldRunLandscapeTiles,
   type FaceSearchInput,
 } from '../tracking/faceSearchSchedule';
 
@@ -89,5 +90,59 @@ describe('extra face search schedule', () => {
     const before = frames * (1 + 3);
     const after = frames + ran.filter(Boolean).length * 3;
     expect(after / before).toBeLessThan(0.45);
+  });
+
+  it('respects custom adaptive searchEveryFrames while still triggering immediately on cuts', () => {
+    const ran = simulate(
+      Array.from({ length: 24 }, (_, idx) => ({
+        searchEveryFrames: 12,
+        frameDelta: idx === 5 ? LIKELY_CUT_DELTA + 0.05 : 0.02,
+      }))
+    );
+    // Frame 0 (initial), Frame 5 (cut), Frame 17 (5 + 12)
+    expect(ran[0]).toBe(true);
+    expect(ran[5]).toBe(true);
+    expect(ran[10]).toBe(false);
+    expect(ran[17]).toBe(true);
+    expect(ran.filter(Boolean).length).toBe(3);
+  });
+});
+
+describe('adaptive landscape dual-tile schedule', () => {
+  const tileBase = {
+    trackingMode: 'active_speaker' as const,
+    rawFacesCount: 1,
+    clipChanged: false,
+    frameDelta: 0.02,
+    scanW: 640,
+    scanH: 360,
+    tileSkipCounter: 0,
+  };
+
+  it('skips side tiles on portrait frames', () => {
+    expect(shouldRunLandscapeTiles({ ...tileBase, scanW: 360, scanH: 640 })).toBe(false);
+    expect(shouldRunLandscapeTiles({ ...tileBase, scanW: 360, scanH: 640, rawFacesCount: 0 })).toBe(false);
+  });
+
+  it('always runs side tiles when no face is found on landscape frames', () => {
+    expect(shouldRunLandscapeTiles({ ...tileBase, rawFacesCount: 0, tileSkipCounter: 1 })).toBe(true);
+    expect(shouldRunLandscapeTiles({ ...tileBase, trackingMode: 'largest_face', rawFacesCount: 0, tileSkipCounter: 3 })).toBe(true);
+  });
+
+  it('skips side tiles for non-active_speaker modes or when >=2 faces are already found', () => {
+    expect(shouldRunLandscapeTiles({ ...tileBase, trackingMode: 'largest_face' })).toBe(false);
+    expect(shouldRunLandscapeTiles({ ...tileBase, rawFacesCount: 2 })).toBe(false);
+  });
+
+  it('always runs side tiles on clip seams or moderate motion/cuts', () => {
+    expect(shouldRunLandscapeTiles({ ...tileBase, clipChanged: true, tileSkipCounter: 1 })).toBe(true);
+    expect(shouldRunLandscapeTiles({ ...tileBase, frameDelta: 0.15, tileSkipCounter: 1 })).toBe(true);
+  });
+
+  it('alternates side-tile runs on calm single-speaker landscape shots', () => {
+    const seq = [0, 1, 2, 3, 4, 5].map((tileSkipCounter) =>
+      shouldRunLandscapeTiles({ ...tileBase, tileSkipCounter })
+    );
+    expect(seq).toEqual([true, false, true, false, true, false]);
   });
 });

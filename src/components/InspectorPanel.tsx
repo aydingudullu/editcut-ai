@@ -1,5 +1,6 @@
 import { BrandKitPanel } from './BrandKitPanel';
 import type { BrandKit } from '../engine/brandKit';
+import type { FaceScanTelemetry } from '../engine/faceTrackingEngine';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useAudioPeak } from '../app/playheadStore';
 import {
@@ -61,6 +62,7 @@ import {
   DEFAULT_COLOR_GRADE,
   DEFAULT_CROP_FRAME,
   DEFAULT_TRANSFORM,
+  FaceTrackingScanSpeed,
   FadeCurve,
   KineticPaletteId,
   KineticStyleId,
@@ -75,6 +77,8 @@ import {
   SpeakerDecisionMode,
   SpeakerProfile,
   FaceIndex,
+  AiProviderId,
+  SafeZonePlatform,
   SpeedRampPreset,
   TargetLangCode,
   TimelineClip,
@@ -85,6 +89,8 @@ import {
 } from '../types/studio';
 import { t } from '../i18n/translations';
 import { HARFIYEN_CAPTION_THEMES } from '../engine/trailerTemplateEngine';
+import { VIRAL_HIGHLIGHT_SWATCHES } from '../engine/viralCaptionEditor';
+import { VOICE_CLARITY_PRESETS } from '../engine/viralSfxEngine';
 import {
   parseCaptionStyle,
   sanitizeCaptionEffects,
@@ -93,6 +99,8 @@ import {
 import { PresetFilterSelector } from './PresetFilterSelector';
 import { TransformKeyframeEditor } from './TransformKeyframeEditor';
 import { CustomPresetsPanel } from './CustomPresetsPanel';
+import { EditQaPanel } from './EditQaPanel';
+import type { EditQaCheckId, EditQaReport } from '../engine/editQaEngine';
 import type { CustomClipPreset } from '../engine/customPresets';
 import {
   VisualFilterPresetId,
@@ -168,6 +176,7 @@ interface InspectorPanelProps {
   isScanningFaceTrack: boolean;
   faceTrackProgress: number;
   faceTrackStage: string;
+  faceTrackTelemetry?: FaceScanTelemetry | null;
   onRunFaceTracking: (modeOverride?: Exclude<CameraTrackMode, 'off'>) => void;
   onClearFaceTracking: () => void;
   // Captions & Dual Subtitle Style
@@ -208,6 +217,9 @@ interface InspectorPanelProps {
   onFindReplaceCaptions: (find: string, replaceWith: string) => void;
   onAddWord: () => void;
   onClearCaptions: () => void;
+  onAutoHighlightKeywords?: () => void;
+  onClearManualHighlights?: () => void;
+  onOpenStageCaptionEditor?: () => void;
   // Harfiyen Speakers, Number Rules, Retake Cleaner, SRT/VTT, Logo Overlay
   speakers: SpeakerProfile[];
   /** People found by the face scan, to show which face a voice belongs to. */
@@ -303,6 +315,19 @@ interface InspectorPanelProps {
   detectedBpm: number | null;
   onCutToBeat: () => void;
   onAutoBalanceAudio: () => void;
+  activeVoiceClarity?: 'off' | 'studio' | 'podcast' | 'broadcast';
+  onApplyVoiceClarity?: (preset: 'off' | 'studio' | 'podcast' | 'broadcast') => void;
+  onAutoDuckMusic?: (duckLevel: number) => void;
+  onAutoWhooshCuts?: () => void;
+  // Auto-QA & Reference Style Cloning
+  editQaReport?: EditQaReport | null;
+  onRunEditQa?: () => void;
+  onFixEditQaIssue?: (checkId: EditQaCheckId) => void;
+  onFixAllEditQa?: () => void;
+  onApplyClonedRecipe?: (preset: CustomClipPreset) => void;
+  aiProvider?: AiProviderId;
+  ollamaModel?: string;
+  ollamaBaseUrl?: string;
 }
 
 const LUT_OPTIONS: Array<{ id: LutPresetId; label: string }> = [
@@ -559,6 +584,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   isScanningFaceTrack,
   faceTrackProgress,
   faceTrackStage,
+  faceTrackTelemetry,
   onRunFaceTracking,
   onClearFaceTracking,
   currentTime = 0,
@@ -592,6 +618,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onFindReplaceCaptions,
   onAddWord,
   onClearCaptions,
+  onAutoHighlightKeywords,
+  onClearManualHighlights,
+  onOpenStageCaptionEditor,
   speakers,
   faceIndex,
   isDiarizing,
@@ -656,6 +685,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   detectedBpm,
   onCutToBeat,
   onAutoBalanceAudio,
+  activeVoiceClarity = 'off',
+  onApplyVoiceClarity,
+  onAutoDuckMusic,
+  onAutoWhooshCuts,
+  editQaReport,
+  onRunEditQa,
+  onFixEditQaIssue,
+  onFixAllEditQa,
+  onApplyClonedRecipe,
+  aiProvider,
+  ollamaModel,
+  ollamaBaseUrl,
 }) => {
   const fontInputRef = useRef<HTMLInputElement>(null);
   const styleFileInputRef = useRef<HTMLInputElement>(null);
@@ -1836,8 +1877,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   {(
                     [
                       { id: 'off' as CameraTrackMode, tr: 'Kapalı', en: 'Off' },
-                      { id: 'face' as CameraTrackMode, tr: 'Yüz Tespiti', en: 'Face Track' },
+                      { id: 'auto_content' as CameraTrackMode, tr: 'Otomatik', en: 'Auto' },
                       { id: 'active_speaker' as CameraTrackMode, tr: 'Konuşan', en: 'Speaker' },
+                      { id: 'face' as CameraTrackMode, tr: 'Yüz', en: 'Face' },
+                      { id: 'cursor' as CameraTrackMode, tr: 'Ekran/İmleç', en: 'Screen/Cursor' },
                     ]
                   ).map((m) => (
                     <button
@@ -1882,6 +1925,65 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </button>
                   ))}
                 </div>
+
+                {/* Scan Speed Mode (Auto / Fast / Accurate) */}
+                {(() => {
+                  const activeSpeed: FaceTrackingScanSpeed =
+                    cropFrame.trackingScanSpeed ?? 'auto';
+                  const speedHint =
+                    activeSpeed === 'fast'
+                      ? lang === 'tr'
+                        ? '6 FPS — Tek kişi ve hızlı tarama için en yüksek hız.'
+                        : '6 FPS — Fastest scan for single-speaker videos.'
+                      : activeSpeed === 'accurate'
+                      ? lang === 'tr'
+                        ? '10 FPS — Çoklu konuşmacı ve sık dudak/ses senkronu.'
+                        : '10 FPS — Dense lip-sync and multi-speaker detection.'
+                      : lang === 'tr'
+                      ? 'Akıllı — Yüz takibinde 6 FPS, konuşan takibinde 10 FPS.'
+                      : 'Smart — 6 FPS for face track, 10 FPS for speaker sync.';
+                  return (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-cc-muted">
+                        <span className="font-medium">
+                          {lang === 'tr' ? 'Tarama Hızı' : 'Scan Speed'}
+                        </span>
+                        <span className="text-[9px] text-cc-muted/80">
+                          {activeSpeed === 'fast'
+                            ? '6 FPS'
+                            : activeSpeed === 'accurate'
+                            ? '10 FPS'
+                            : lang === 'tr'
+                            ? 'Otomatik'
+                            : 'Adaptive'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {(
+                          [
+                            { id: 'auto' as FaceTrackingScanSpeed, tr: 'Otomatik', en: 'Auto' },
+                            { id: 'fast' as FaceTrackingScanSpeed, tr: 'Hızlı', en: 'Fast' },
+                            { id: 'accurate' as FaceTrackingScanSpeed, tr: 'Hassas', en: 'Accurate' },
+                          ]
+                        ).map((sp) => (
+                          <button
+                            key={sp.id}
+                            type="button"
+                            onClick={() => onUpdateCropFrame({ trackingScanSpeed: sp.id })}
+                            className={`py-1 text-[10px] font-medium rounded border transition-colors ${
+                              activeSpeed === sp.id
+                                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#2FB37E] text-emerald-700 dark:text-emerald-300'
+                                : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                            }`}
+                          >
+                            {lang === 'tr' ? sp.tr : sp.en}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="text-[9px] text-cc-muted leading-snug">{speedHint}</p>
+                    </div>
+                  );
+                })()}
 
                 {/* User-Configurable Camera Smoothing Parameters (Live Re-Smooth) */}
                 {(() => {
@@ -2130,7 +2232,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </button>
 
                 {isScanningFaceTrack && (
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <div className="h-1.5 bg-cc-canvas rounded overflow-hidden">
                       <div
                         className="h-full bg-[#2FB37E] transition-all duration-150"
@@ -2138,6 +2240,56 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       />
                     </div>
                     <p className="text-[10px] font-mono text-cc-muted truncate">{faceTrackStage}</p>
+                    {faceTrackTelemetry && (
+                      <div className="grid grid-cols-2 gap-x-2 gap-y-1 bg-cc-canvas/70 border border-cc-border rounded px-2 py-1.5 text-[10px] font-mono tabular-nums">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-cc-muted">{lang === 'tr' ? 'Mod' : 'Mode'}</span>
+                          <span className="text-cc-text truncate">
+                            {faceTrackTelemetry.decoderMode === 'gpu'
+                              ? 'GPU'
+                              : faceTrackTelemetry.decoderMode === 'cpu'
+                                ? 'CPU'
+                                : faceTrackTelemetry.decoderMode === 'unknown'
+                                  ? 'Oto'
+                                  : 'Seek'}
+                            {' / '}
+                            {faceTrackTelemetry.mlDelegate}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-cc-muted">{lang === 'tr' ? 'Hız' : 'FPS'}</span>
+                          <span className="text-[#2FB37E]">
+                            {faceTrackTelemetry.fps > 0
+                              ? `${faceTrackTelemetry.fps.toFixed(1)} fps`
+                              : '…'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-cc-muted">{lang === 'tr' ? 'Kare' : 'Frame'}</span>
+                          <span className="text-cc-text">
+                            {faceTrackTelemetry.currentFrame}/{faceTrackTelemetry.totalFrames}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-cc-muted">{lang === 'tr' ? 'Kalan' : 'ETA'}</span>
+                          <span className="text-cc-text">
+                            {faceTrackTelemetry.etaSec != null && Number.isFinite(faceTrackTelemetry.etaSec)
+                              ? `${Math.floor(faceTrackTelemetry.etaSec / 60)}:${String(Math.floor(faceTrackTelemetry.etaSec % 60)).padStart(2, '0')}`
+                              : '…'}
+                          </span>
+                        </div>
+                        <div className="col-span-2 flex items-center justify-between border-t border-cc-border/60 pt-1 text-[9px] text-cc-muted">
+                          <span>{lang === 'tr' ? 'Kaynak çözücü' : 'Demuxer'}</span>
+                          <span className="text-cc-secondary">
+                            {faceTrackTelemetry.demuxer === 'mp4-index'
+                              ? 'MP4 Index'
+                              : faceTrackTelemetry.demuxer === 'mediabunny'
+                                ? 'Mediabunny'
+                                : 'Video Seek'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -2218,6 +2370,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 )}
               </div>
             </div>
+
+            {onRunEditQa && (
+              <EditQaPanel
+                lang={lang}
+                report={editQaReport ?? null}
+                onRunAudit={onRunEditQa}
+                onFixIssue={onFixEditQaIssue}
+                onFixAll={onFixAllEditQa}
+                defaultExpanded={Boolean(editQaReport)}
+              />
+            )}
 
             {/* Dual Subtitle Display Mode (Original + Translation simultaneously on video) */}
             <div className="space-y-2 bg-cc-surface border border-cc-border rounded-md p-3">
@@ -2533,6 +2696,79 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     />
                   </label>
                 ))}
+
+                {/* Viral Keyword Highlight Color & Quick Actions */}
+                <div className="pt-1.5 mt-1 border-t border-cc-border/70 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] text-cc-muted">
+                      {lang === 'tr' ? 'Vurgu Rengi' : 'Keyword Color'}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {VIRAL_HIGHLIGHT_SWATCHES.map((sw) => {
+                        const isPicked =
+                          captionStyle.effects?.emphasis?.color?.toLowerCase() === sw.hex.toLowerCase();
+                        return (
+                          <button
+                            key={sw.id}
+                            type="button"
+                            title={lang === 'tr' ? sw.labelTr : sw.labelEn}
+                            onClick={() =>
+                              onUpdateCaptionStyle({
+                                effects: sanitizeCaptionEffects({
+                                  ...captionStyle.effects,
+                                  emphasis: {
+                                    ...(captionStyle.effects?.emphasis ?? { scale: 1.12, emoji: false, maxPerLine: 1 }),
+                                    enabled: true,
+                                    color: sw.hex,
+                                  },
+                                }),
+                              })
+                            }
+                            className={`w-4 h-4 rounded-full transition-transform hover:scale-110 ${
+                              isPicked ? 'ring-2 ring-offset-1 ring-offset-cc-elevated ring-white' : ''
+                            }`}
+                            style={{ backgroundColor: sw.hex }}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {onAutoHighlightKeywords && (
+                      <button
+                        type="button"
+                        disabled={captionsCount === 0}
+                        onClick={onAutoHighlightKeywords}
+                        className="flex items-center justify-center gap-1 px-2 py-1 rounded border border-[#E5A93C]/50 bg-[#E5A93C]/10 text-[10px] font-medium text-[#E5A93C] hover:bg-[#E5A93C]/18 disabled:opacity-40 transition-colors"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        {lang === 'tr' ? 'Oto Vurgula' : 'Auto Highlight'}
+                      </button>
+                    )}
+                    {onOpenStageCaptionEditor ? (
+                      <button
+                        type="button"
+                        disabled={captionsCount === 0}
+                        onClick={onOpenStageCaptionEditor}
+                        className="flex items-center justify-center gap-1 px-2 py-1 rounded border border-cc-border bg-cc-surface text-[10px] font-medium text-cc-secondary hover:text-cc-text hover:border-[#3A3A46] disabled:opacity-40 transition-colors"
+                      >
+                        {lang === 'tr' ? 'Sahnede Düzenle' : 'Edit on Video'}
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {onClearManualHighlights && captionsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={onClearManualHighlights}
+                      className="w-full text-[10px] text-cc-muted hover:text-cc-text text-right transition-colors"
+                    >
+                      {lang === 'tr' ? 'Kelime vurgularını temizle' : 'Reset word highlights'}
+                    </button>
+                  )}
+                </div>
+
                 <div className="grid grid-cols-2 gap-1.5 pt-1">
                   <button
                     type="button"
@@ -2759,6 +2995,71 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 max={8}
                 onChange={(v) => onUpdateCaptionStyle({ wordsPerLine: v })}
               />
+
+              {/* Face-Safe & Platform UI Safe-Zone Caption Placement */}
+              {(() => {
+                const isVertical = aspectRatio === '9:16' || aspectRatio === '4:5';
+                const faceSafeActive =
+                  captionStyle.faceSafePlacement !== undefined
+                    ? captionStyle.faceSafePlacement
+                    : isVertical;
+                const activePlatform: SafeZonePlatform = captionStyle.safeZonePlatform ?? 'all';
+                return (
+                  <div className="space-y-1.5 pt-2 border-t border-cc-border">
+                    <label className="flex items-start justify-between gap-2 cursor-pointer">
+                      <div className="space-y-0.5 min-w-0">
+                        <span className="text-[11px] font-medium text-cc-text block">
+                          {lang === 'tr'
+                            ? 'Yüzden ve UI Butonlarından Kaçın'
+                            : 'Face-Safe & UI-Safe Placement'}
+                        </span>
+                        <span className="text-[10px] text-cc-muted block leading-snug">
+                          {lang === 'tr'
+                            ? isVertical
+                              ? '9:16 dikey videolarda varsayılan açık — yüzün ve platform butonlarının üstüne binmez.'
+                              : 'Altyazıyı yüzün altına/üstüne ve güvenli alana otomatik yerleştirir.'
+                            : isVertical
+                              ? 'Default on for 9:16 vertical — avoids faces and Reels/TikTok/Shorts buttons.'
+                              : 'Auto-places captions clear of faces and platform overlays.'}
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={faceSafeActive}
+                        onChange={(e) =>
+                          onUpdateCaptionStyle({ faceSafePlacement: e.target.checked })
+                        }
+                        className="accent-cc-accent mt-0.5 shrink-0"
+                      />
+                    </label>
+                    {faceSafeActive && (
+                      <div className="grid grid-cols-4 gap-1">
+                        {(
+                          [
+                            { id: 'all' as SafeZonePlatform, tr: 'Tümü', en: 'All' },
+                            { id: 'instagram' as SafeZonePlatform, tr: 'Reels', en: 'Reels' },
+                            { id: 'tiktok' as SafeZonePlatform, tr: 'TikTok', en: 'TikTok' },
+                            { id: 'shorts' as SafeZonePlatform, tr: 'Shorts', en: 'Shorts' },
+                          ]
+                        ).map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => onUpdateCaptionStyle({ safeZonePlatform: p.id })}
+                            className={`py-1 text-[10px] font-medium rounded border transition-colors ${
+                              activePlatform === p.id
+                                ? 'bg-cc-hover border-[#E5A93C] text-cc-text'
+                                : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                            }`}
+                          >
+                            {lang === 'tr' ? p.tr : p.en}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
@@ -5559,6 +5860,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       selectedClip={selectedClip}
                       onApplyToSelected={onUpdateClip}
                       onApplyToAllV1={onApplyCustomPresetToAllV1}
+                      onApplyClonedRecipe={onApplyClonedRecipe}
+                      aiProvider={aiProvider}
+                      ollamaModel={ollamaModel}
+                      ollamaBaseUrl={ollamaBaseUrl}
                     />
 
                     <div className="pt-2 border-t border-cc-border space-y-2">
@@ -6165,6 +6470,55 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <Activity className="w-3.5 h-3.5 text-[#2FB37E]" />
                 {t(lang, 'autoBalanceAudio')}
               </button>
+
+              {(onAutoDuckMusic || onAutoWhooshCuts) && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  {onAutoDuckMusic && (
+                    <button
+                      type="button"
+                      onClick={() => onAutoDuckMusic(0.22)}
+                      className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium bg-[#2FB37E]/12 hover:bg-[#2FB37E]/20 border border-[#2FB37E]/40 rounded text-[#2FB37E] whitespace-nowrap"
+                    >
+                      <Music className="w-3 h-3" />
+                      {lang === 'tr' ? 'Müziği Kıs' : 'Auto-Duck'}
+                    </button>
+                  )}
+                  {onAutoWhooshCuts && (
+                    <button
+                      type="button"
+                      onClick={onAutoWhooshCuts}
+                      className="flex items-center justify-center gap-1 py-1.5 px-2 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border rounded text-cc-text whitespace-nowrap"
+                    >
+                      <Sparkles className="w-3 h-3 text-[#38BDF8]" />
+                      {lang === 'tr' ? 'Kesime Whoosh' : 'Cut Whoosh'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {onApplyVoiceClarity && (
+                <div className="pt-2 space-y-1.5">
+                  <p className="text-[11px] font-medium text-cc-secondary">
+                    {lang === 'tr' ? 'Ses Netliği (Voice Clarity)' : 'Voice Clarity'}
+                  </p>
+                  <div className="grid grid-cols-2 gap-1">
+                    {VOICE_CLARITY_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => onApplyVoiceClarity(preset.id)}
+                        className={`py-1 px-2 text-[10px] font-medium rounded border transition-colors truncate ${
+                          activeVoiceClarity === preset.id
+                            ? 'bg-[#E5A93C]/15 border-[#E5A93C] text-cc-text'
+                            : 'bg-cc-surface border-cc-border text-cc-muted hover:text-cc-text'
+                        }`}
+                      >
+                        {lang === 'tr' ? preset.labelTr : preset.labelEn}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {selectedClip?.type === 'video' && (
                 <button

@@ -100,6 +100,27 @@ import {
   parseSrtOrVttBuffer,
 } from './engine/harfiyenEngine';
 import { subtitleGroupingFor } from './engine/captionLayout';
+import { detectCaptionLocale } from './engine/captionLocale';
+import { sanitizeCaptionEffects } from './engine/captionStyleV2';
+import {
+  applySmartKeywordHighlights,
+  clearManualWordHighlights,
+  deleteCaptionWordInList,
+  mergeCaptionWordWithNextInList,
+  splitCaptionWordInList,
+  updateCaptionWordInList,
+  type CaptionWordPatch,
+} from './engine/viralCaptionEditor';
+import { StageCaptionEditor } from './components/StageCaptionEditor';
+import { ViralAudioPolishPanel } from './components/ViralAudioPolishPanel';
+import {
+  VIRAL_SFX_PRESETS,
+  buildSfxPlacementClips,
+  buildSfxWavAssetPayload,
+  collectKeywordPopTimes,
+  collectVideoCutTimes,
+  type ViralSfxPreset,
+} from './engine/viralSfxEngine';
 import {
   detectRepeatedTakesAndFillers,
   exportProjectToFcpxml,
@@ -188,6 +209,8 @@ import {
 import {
   exportVideoWithWebCodecsMp4,
   getExportPixelDimensions,
+  selectSupportedWebmMimeType,
+  type ExportTelemetry,
 } from './engine/mp4ExportEngine';
 import { collectProjectFontFamilies, ensureFontsReady } from './engine/fontLoader';
 import {
@@ -205,6 +228,7 @@ import {
   scanVideoForFaceAndSpeakerTracking,
   thinFocalTrackToEditableKeyframes,
   upsertCameraKeyframe,
+  type FaceScanTelemetry,
 } from './engine/faceTrackingEngine';
 import { applySpeakerFaceLinks, linkSpeakersToFaces } from './engine/faceIdentity';
 import {
@@ -234,10 +258,12 @@ import {
   applyAddMediaToTimeline,
   applyAddZoomPunch,
   applyAutoDuckMusic,
+  applyBeatSnapCuts,
   applyCutByTranscript,
   applyCutRange,
   applyEnhanceSpeech,
   applyGenerateChapters,
+  applyJLCut,
   applyKeepRange,
   applyRemoveFillerWords,
   applyReorderClip,
@@ -246,6 +272,15 @@ import {
   applySplitByInterval,
   applyTransitionAll,
 } from './engine/editorCommandsEngine';
+import {
+  runEditQaAudit,
+  applyEditQaFix,
+  applyAllEditQaFixes,
+  type EditQaCheckId,
+  type EditQaReport,
+} from './engine/editQaEngine';
+import { selectBestTakes } from './engine/bestTakeSelector';
+import { applyStyleRecipeToProject } from './engine/styleCloneEngine';
 import type { DirectorGenerateParams } from './components/TrailerStudioModal';
 import {
   ExportModal,
@@ -297,11 +332,22 @@ import {
   type EditSegment,
 } from './engine/editList';
 import {
+  computeSeamAudioGain,
+  computeVideoSyncCorrection,
+  computeWebmVideoSyncAction,
+  findUpcomingJumpCutClip,
   needsPlaybackSeek,
+  seekVideoAndWait,
+  shouldSwapStandbyOnSeam,
   smoothVideoClock,
   videoClipsByAssetAt,
   videoFrameReady,
 } from './engine/playbackSync';
+import {
+  WebAudioTimelinePlayer,
+  getAudioOutputLatencySec,
+  type ActiveWebAudioClip,
+} from './engine/webAudioPlayback';
 import {
   DUB_CLIP_NAME_PREFIX,
   applyExportAudioVersion,
@@ -561,6 +607,7 @@ export default function App() {
   const viralHydratedProjectIdRef = useRef<string>(project.id);
   const [isScanningViral, setIsScanningViral] = useState(false);
   const isScanningViralRef = useRef(false);
+  const [editQaReport, setEditQaReport] = useState<EditQaReport | null>(null);
   const [viralScanProgress, setViralScanProgress] = useState(0);
   const [viralScanStage, setViralScanStage] = useState('');
   const [viralError, setViralError] = useState<string | null>(null);
@@ -597,6 +644,7 @@ export default function App() {
   const [isScanningFaceTrack, setIsScanningFaceTrack] = useState(false);
   const [faceTrackProgress, setFaceTrackProgress] = useState(0);
   const [faceTrackStage, setFaceTrackStage] = useState('');
+  const [faceTrackTelemetry, setFaceTrackTelemetry] = useState<FaceScanTelemetry | null>(null);
 
   // Director Overlay & Periodic Match Scoreboard OCR Highlight Trigger States
   const [directorOverlayEnabled, setDirectorOverlayEnabled] = useState(false);
@@ -667,6 +715,9 @@ export default function App() {
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
   const [renderStage, setRenderStage] = useState('');
+  const [exportTelemetry, setExportTelemetry] = useState<ExportTelemetry | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportSuccess, setExportSuccess] = useState<string | null>(null);
 
   const [savedProjects, setSavedProjects] = useState<ProjectState[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -707,10 +758,13 @@ export default function App() {
   } | null>(null);
   const [layerDragGuides, setLayerDragGuides] = useState<null | { v: boolean; h: boolean }>(null);
   const [captionSelectedOnStage, setCaptionSelectedOnStage] = useState(false);
+  const [stageCaptionEditorOpen, setStageCaptionEditorOpen] = useState(false);
   const [hoveredStageBoxId, setHoveredStageBoxId] = useState<string | null>(null);
   const stageLayerOverlayRef = useRef<HTMLDivElement>(null);
   const mediaElementsRef = useRef<Map<string, HTMLVideoElement | HTMLImageElement>>(new Map());
   const audioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const decodedAudioBuffersRef = useRef<Map<string, AudioBuffer>>(new Map());
+  const webAudioPlayerRef = useRef<WebAudioTimelinePlayer | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const bleepOscRef = useRef<OscillatorNode | null>(null);
   const bleepGainRef = useRef<GainNode | null>(null);
@@ -725,6 +779,7 @@ export default function App() {
   const isPlayingRef = useRef(false);
   useEffect(() => {
     isPlayingRef.current = isPlaying;
+    if (isPlaying) setStageCaptionEditorOpen(false);
   }, [isPlaying]);
   // While paused, React state is the source of truth for the playhead (seeks,
   // project loads); keep the store in step so needle and timecodes agree. While
@@ -1236,6 +1291,8 @@ export default function App() {
       });
       mediaElementsRef.current.clear();
       audioElementsRef.current.clear();
+      decodedAudioBuffersRef.current.clear();
+      webAudioPlayerRef.current?.stopAll(audioCtxRef.current);
       setAssets([]);
       setMountedFolderName(null);
       setSelectedClipId(null);
@@ -1306,6 +1363,7 @@ export default function App() {
         mediaElementsRef.current.set(assetId, video);
         const { peaks, audioBuffer } = await extractWaveformPeaks(file, 64);
         if (audioBuffer) {
+          decodedAudioBuffersRef.current.set(assetId, audioBuffer);
           (await loadLocalModelEngine()).cacheDecodedAudioBuffer16k(assetId, audioBuffer, url);
         }
         if (peaks.some((p) => p > 0.004)) {
@@ -1335,6 +1393,7 @@ export default function App() {
         audioElementsRef.current.set(assetId, audio);
         const { peaks, duration, audioBuffer } = await extractWaveformPeaks(file, 96);
         if (audioBuffer) {
+          decodedAudioBuffersRef.current.set(assetId, audioBuffer);
           (await loadLocalModelEngine()).cacheDecodedAudioBuffer16k(assetId, audioBuffer, url);
         }
         return {
@@ -1572,6 +1631,7 @@ export default function App() {
           mediaElementsRef.current.set(id, video);
           const { peaks, audioBuffer: importedVideoAudio } = await extractWaveformPeaks(file, 64);
           if (importedVideoAudio) {
+            decodedAudioBuffersRef.current.set(id, importedVideoAudio);
             (await loadLocalModelEngine()).cacheDecodedAudioBuffer16k(id, importedVideoAudio, url);
           }
           if (peaks.some((p) => p > 0.004)) {
@@ -1600,6 +1660,7 @@ export default function App() {
           audioElementsRef.current.set(id, audio);
           const { peaks, duration, audioBuffer: importedAudioBuf } = await extractWaveformPeaks(file, 96);
           if (importedAudioBuf) {
+            decodedAudioBuffersRef.current.set(id, importedAudioBuf);
             (await loadLocalModelEngine()).cacheDecodedAudioBuffer16k(id, importedAudioBuf, url);
           }
           added.push({
@@ -2395,6 +2456,7 @@ export default function App() {
         existingAud.src = '';
       }
       audioElementsRef.current.delete(assetId);
+      decodedAudioBuffersRef.current.delete(assetId);
       clearDynamicFilmstripCache(assetId);
       void deleteMediaFromVault(assetId);
       if (target?.url && target.url.startsWith('blob:')) {
@@ -2779,6 +2841,71 @@ export default function App() {
     [commitProject, lang, showToast]
   );
 
+  const handleApplyClonedRecipe = useCallback(
+    (preset: CustomClipPreset) => {
+      commitProject((prev) => applyStyleRecipeToProject(prev, preset), true);
+      setTimeout(() => {
+        setEditQaReport(runEditQaAudit(projectRef.current, lang));
+      }, 40);
+      showToast(
+        lang === 'tr'
+          ? `"${preset.name}" referans stili projeye uygulandı.`
+          : `Applied "${preset.name}" cloned style to project.`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleRunEditQa = useCallback(() => {
+    const report = runEditQaAudit(projectRef.current, lang);
+    setEditQaReport(report);
+    const issues = report.warnCount + report.failCount;
+    showToast(
+      issues === 0
+        ? lang === 'tr'
+          ? `Kurgu denetimi temiz: ${report.passedCount}/${report.items.length} kontrol geçti.`
+          : `Edit QA clean: ${report.passedCount}/${report.items.length} checks passed.`
+        : lang === 'tr'
+          ? `Kurgu denetimi tamamlandı: ${report.failCount} sorun, ${report.warnCount} uyarı bulundu.`
+          : `Edit QA complete: ${report.failCount} fail, ${report.warnCount} warn.`
+    );
+    return report;
+  }, [lang, showToast]);
+
+  const handleFixEditQaIssue = useCallback(
+    (checkId: EditQaCheckId) => {
+      let nextProj: ProjectState | null = null;
+      commitProject((prev) => {
+        nextProj = applyEditQaFix(prev, checkId);
+        return nextProj;
+      }, true);
+      setTimeout(() => {
+        setEditQaReport(runEditQaAudit(nextProj ?? projectRef.current, lang));
+      }, 20);
+      showToast(lang === 'tr' ? 'Kurgu bulgusu düzeltildi.' : 'Edit QA issue fixed.');
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleFixAllEditQa = useCallback(() => {
+    let fixedCount = 0;
+    let nextReport: EditQaReport | null = null;
+    commitProject((prev) => {
+      const res = applyAllEditQaFixes(prev, lang);
+      fixedCount = res.fixedIds.length;
+      nextReport = res.report;
+      return res.project;
+    }, true);
+    setTimeout(() => {
+      setEditQaReport(nextReport ?? runEditQaAudit(projectRef.current, lang));
+    }, 20);
+    showToast(
+      lang === 'tr'
+        ? `${fixedCount} kurgu bulgusu tek tıkla düzeltildi.`
+        : `Fixed ${fixedCount} edit QA issue(s) in one click.`
+    );
+  }, [commitProject, lang, showToast]);
+
   const handleChangeAspectRatio = useCallback(
     (ar: AspectRatio) => {
       commitProject((prev) => {
@@ -3075,7 +3202,7 @@ export default function App() {
     // being cut; without it the cut follows the word timings and padding only.
     showToast(lang === 'tr' ? 'Konuşma sesi inceleniyor...' : 'Analyzing the speech audio...');
     const energy = await jumpCutEnergyEnvelope(current, assetsMap);
-    const result = applyJumpCut(current, { energy });
+    const result = applyJumpCut(current, { energy, speechAware: true });
     if (!result || result.slicedClipCount === 0) {
       const msg =
         lang === 'tr'
@@ -3092,11 +3219,19 @@ export default function App() {
       showToast(msg);
       return msg;
     }
-    commitProject((prev) => (prev === current ? result.project : (applyJumpCut(prev, { energy })?.project ?? prev)));
+    commitProject((prev) =>
+      prev === current ? result.project : (applyJumpCut(prev, { energy, speechAware: true })?.project ?? prev)
+    );
+    const rescuedNote =
+      result.cutWarnings && result.cutWarnings.length > 0
+        ? lang === 'tr'
+          ? ` (${result.cutWarnings.length} kesim ucu korunarak yumuşatıldı)`
+          : ` (${result.cutWarnings.length} cut edge(s) padded for speech safety)`
+        : '';
     const okMsg =
       lang === 'tr'
-        ? `Sessizlikler kesildi: ${result.removedSeconds.toFixed(1)} sn çıkarıldı, ${result.keptRanges.length} konuşma parçası timeline'da arka arkaya dizildi.`
-        : `Silences cut: removed ${result.removedSeconds.toFixed(1)}s, ${result.keptRanges.length} speech pieces closed up on the timeline.`;
+        ? `Sessizlikler kesildi: ${result.removedSeconds.toFixed(1)} sn çıkarıldı, ${result.keptRanges.length} konuşma parçası timeline'da arka arkaya dizildi${rescuedNote}.`
+        : `Silences cut: removed ${result.removedSeconds.toFixed(1)}s, ${result.keptRanges.length} speech pieces closed up on the timeline${rescuedNote}.`;
     showToast(okMsg);
     return okMsg;
   }, [assetsMap, commitProject, lang, showToast]);
@@ -3648,6 +3783,7 @@ export default function App() {
       const box = scaleClipId ? boxes.find((b) => b.clipId === scaleClipId) : hitTestLayerBoxes(boxes, x, y);
       if (!box) {
         setCaptionSelectedOnStage(false);
+        setStageCaptionEditorOpen(false);
         return;
       }
       if (box.kind === 'caption' || box.clipId === CAPTION_LAYER_ID) {
@@ -3679,6 +3815,7 @@ export default function App() {
       e.preventDefault();
       stageLayerOverlayRef.current?.setPointerCapture?.(e.pointerId);
       setCaptionSelectedOnStage(false);
+      setStageCaptionEditorOpen(false);
       setSelectedClipId(clip.id);
       // Its text, colours and animations are under Edit.
       setInspectorTab('edit');
@@ -3781,11 +3918,422 @@ export default function App() {
   );
 
   const handleStageLayerPointerUp = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    if (!layerDragRef.current) return;
+    const drag = layerDragRef.current;
+    if (!drag) return;
     stageLayerOverlayRef.current?.releasePointerCapture?.(e.pointerId);
     layerDragRef.current = null;
     setLayerDragGuides(null);
+    // Clean click (no drag) on the caption opens the inline on-stage caption editor
+    if (drag.target === 'caption' && drag.mode === 'move' && !drag.moved && projectRef.current.captions.length > 0) {
+      setIsPlaying(false);
+      setStageCaptionEditorOpen(true);
+    }
   }, []);
+
+  const handleStageUpdateCaptionWord = useCallback(
+    (wordId: string, patch: CaptionWordPatch) => {
+      commitProject((prev) => ({
+        ...prev,
+        captions: updateCaptionWordInList(prev.captions, wordId, patch),
+      }));
+    },
+    [commitProject]
+  );
+
+  const handleStageSplitCaptionWord = useCallback(
+    (wordId: string): string | null => {
+      let createdId: string | null = null;
+      commitProject((prev) => {
+        const res = splitCaptionWordInList(prev.captions, wordId);
+        createdId = res.secondWordId;
+        return { ...prev, captions: res.captions };
+      });
+      return createdId;
+    },
+    [commitProject]
+  );
+
+  const handleStageMergeCaptionWordWithNext = useCallback(
+    (wordId: string) => {
+      commitProject((prev) => {
+        const res = mergeCaptionWordWithNextInList(prev.captions, wordId);
+        return res.merged ? { ...prev, captions: res.captions } : prev;
+      });
+    },
+    [commitProject]
+  );
+
+  const handleStageDeleteCaptionWord = useCallback(
+    (wordId: string) => {
+      commitProject((prev) => ({
+        ...prev,
+        captions: deleteCaptionWordInList(prev.captions, wordId),
+      }));
+    },
+    [commitProject]
+  );
+
+  const handleAutoHighlightKeywords = useCallback(() => {
+    const prevProj = projectRef.current;
+    const { width, height } = getCanvasResolution(prevProj.aspectRatio, prevProj.cropFrame);
+    const locale = detectCaptionLocale(prevProj.captions);
+    const { captions: nextCaptions, highlightedCount } = applySmartKeywordHighlights(
+      prevProj.captions,
+      prevProj.captionStyle,
+      width,
+      height,
+      locale,
+      Math.max(1, prevProj.captionStyle.effects?.emphasis?.maxPerLine ?? 1)
+    );
+    commitProject((prev) => ({
+      ...prev,
+      captions: nextCaptions,
+      captionStyle: {
+        ...prev.captionStyle,
+        effects: sanitizeCaptionEffects({
+          ...prev.captionStyle.effects,
+          emphasis: {
+            ...(prev.captionStyle.effects?.emphasis ?? { scale: 1.14, emoji: false, maxPerLine: 1 }),
+            enabled: true,
+            color: prev.captionStyle.effects?.emphasis?.color ?? '#FACC15',
+          },
+        }),
+      },
+    }));
+    showToast(
+      lang === 'tr'
+        ? `${highlightedCount} anahtar kelime vurgulandı.`
+        : `Highlighted ${highlightedCount} viral keyword(s).`
+    );
+  }, [commitProject, lang, showToast]);
+
+  const handleClearManualHighlights = useCallback(() => {
+    commitProject((prev) => ({
+      ...prev,
+      captions: clearManualWordHighlights(prev.captions),
+    }));
+    showToast(
+      lang === 'tr' ? 'Kelime vurguları temizlendi.' : 'Cleared manual word highlights.'
+    );
+  }, [commitProject, lang, showToast]);
+
+  const sfxAssetCacheRef = useRef<Map<string, MediaAsset>>(new Map());
+
+  const ensureViralSfxAsset = useCallback(
+    async (preset: ViralSfxPreset): Promise<MediaAsset> => {
+      const assetId = `asset_sfx_${preset.id}`;
+      const cached = sfxAssetCacheRef.current.get(preset.id);
+      if (cached && audioElementsRef.current.has(cached.id)) {
+        return cached;
+      }
+      const existing = assets.find((a) => a.id === assetId);
+      if (existing) {
+        if (!audioElementsRef.current.has(existing.id) && existing.url) {
+          const aud = new Audio(existing.url);
+          aud.preload = 'auto';
+          audioElementsRef.current.set(existing.id, aud);
+        }
+        sfxAssetCacheRef.current.set(preset.id, existing);
+        return existing;
+      }
+
+      // Real internet-sourced SFX streamed through our verified server cache proxy
+      if (preset.streamUrl) {
+        try {
+          const resp = await fetch(preset.streamUrl, { credentials: 'same-origin' });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            const ext = preset.fileName?.split('.').pop()?.toLowerCase() || 'mp3';
+            const label = lang === 'tr' ? preset.nameTr : preset.nameEn;
+            const fileName = `${label}.${ext}`;
+            const file = new File([blob], fileName, { type: blob.type || 'audio/mpeg' });
+            const url = URL.createObjectURL(blob);
+            const aud = new Audio(url);
+            aud.preload = 'auto';
+            audioElementsRef.current.set(assetId, aud);
+
+            const extracted = await extractWaveformPeaks(file, 48).catch(() => ({
+              peaks: new Array(48).fill(0.5),
+              duration: preset.durationSec,
+              audioBuffer: null,
+            }));
+            if (extracted.audioBuffer) {
+              decodedAudioBuffersRef.current.set(assetId, extracted.audioBuffer);
+            }
+            const finalDuration = Math.max(0.15, extracted.duration || preset.durationSec || 1);
+
+            const asset: MediaAsset = {
+              id: assetId,
+              name: fileName,
+              type: 'audio',
+              origin: 'generated',
+              url,
+              duration: finalDuration,
+              width: 0,
+              height: 0,
+              sizeBytes: file.size,
+              waveform: extracted.peaks,
+              file,
+            };
+            sfxAssetCacheRef.current.set(preset.id, asset);
+            setAssets((prev) => (prev.some((a) => a.id === assetId) ? prev : [asset, ...prev]));
+            return asset;
+          }
+        } catch {
+          // Fall back gracefully to offline procedural WAV if network stream is unavailable
+        }
+      }
+
+      const built = buildSfxWavAssetPayload(preset.id, lang);
+      const file = new File([built.blob], built.title, { type: 'audio/wav' });
+      const url = URL.createObjectURL(built.blob);
+      const aud = new Audio(url);
+      aud.preload = 'auto';
+      audioElementsRef.current.set(assetId, aud);
+
+      const asset: MediaAsset = {
+        id: assetId,
+        name: built.title,
+        type: 'audio',
+        origin: 'generated',
+        url,
+        duration: built.durationSec,
+        width: 0,
+        height: 0,
+        sizeBytes: file.size,
+        waveform: built.waveform,
+        file,
+      };
+      sfxAssetCacheRef.current.set(preset.id, asset);
+      setAssets((prev) => (prev.some((a) => a.id === assetId) ? prev : [asset, ...prev]));
+      return asset;
+    },
+    [assets, lang]
+  );
+
+  const handlePlaceSfxAtPlayhead = useCallback(
+    async (sfxOrId: ViralSfxPreset | string) => {
+      const preset =
+        typeof sfxOrId === 'string'
+          ? VIRAL_SFX_PRESETS.find((p) => p.id === sfxOrId) ?? VIRAL_SFX_PRESETS[0]
+          : sfxOrId;
+      const asset = await ensureViralSfxAsset(preset);
+      const tNow = currentTimeRef.current;
+      let placedClipId: string | null = null;
+      commitProject((prev) => {
+        const res = buildSfxPlacementClips({
+          project: prev,
+          asset,
+          sfx: preset,
+          times: [tNow],
+          lang,
+          allowNearDuplicate: true,
+        });
+        placedClipId = res.newClips[0]?.id ?? null;
+        return {
+          ...prev,
+          tracks: res.tracks,
+          clips: [...prev.clips, ...res.newClips],
+        };
+      });
+      if (placedClipId) setSelectedClipId(placedClipId);
+      const label = lang === 'tr' ? preset.nameTr : preset.nameEn;
+      showToast(
+        preset.category === 'music'
+          ? lang === 'tr'
+            ? `"${label}" A2 Müzik kanalına eklendi.`
+            : `Added "${label}" to A2 Music track.`
+          : lang === 'tr'
+            ? `"${label}" imleç konumuna eklendi.`
+            : `Placed "${label}" at playhead.`
+      );
+    },
+    [commitProject, ensureViralSfxAsset, lang, showToast]
+  );
+
+  const handleAutoPlaceSfxOnCuts = useCallback(
+    async (sfxOrId: ViralSfxPreset | string) => {
+      const preset =
+        typeof sfxOrId === 'string'
+          ? VIRAL_SFX_PRESETS.find((p) => p.id === sfxOrId) ?? VIRAL_SFX_PRESETS[0]
+          : sfxOrId;
+      const asset = await ensureViralSfxAsset(preset);
+      const cutTimes = collectVideoCutTimes(projectRef.current.clips);
+      if (cutTimes.length === 0) {
+        await handlePlaceSfxAtPlayhead(preset);
+        return;
+      }
+      let addedCount = 0;
+      commitProject((prev) => {
+        const res = buildSfxPlacementClips({
+          project: prev,
+          asset,
+          sfx: preset,
+          times: cutTimes,
+          lang,
+        });
+        addedCount = res.newClips.length;
+        if (addedCount === 0) return prev;
+        return {
+          ...prev,
+          tracks: res.tracks,
+          clips: [...prev.clips, ...res.newClips],
+        };
+      });
+      const label = lang === 'tr' ? preset.nameTr : preset.nameEn;
+      showToast(
+        addedCount > 0
+          ? lang === 'tr'
+            ? `${addedCount} kesim noktasına "${label}" eklendi.`
+            : `Added "${label}" across ${addedCount} cut seam(s).`
+          : lang === 'tr'
+            ? 'Kesim noktalarında zaten SFX bulunuyor.'
+            : 'All cut seams already have SFX placed.'
+      );
+    },
+    [commitProject, ensureViralSfxAsset, handlePlaceSfxAtPlayhead, lang, showToast]
+  );
+
+  const handleAutoPlaceSfxOnKeywords = useCallback(
+    async (sfxOrId: ViralSfxPreset | string) => {
+      const prevProj = projectRef.current;
+      if (prevProj.captions.length === 0) {
+        showToast(
+          lang === 'tr'
+            ? 'Önce altyazı oluşturun, ardından vurgulu kelimelere otomatik pop ekleyebilirsiniz.'
+            : 'Generate captions first to place pop SFX on viral keywords.'
+        );
+        return;
+      }
+      const preset =
+        typeof sfxOrId === 'string'
+          ? VIRAL_SFX_PRESETS.find((p) => p.id === sfxOrId) ?? VIRAL_SFX_PRESETS[2]
+          : sfxOrId;
+      const asset = await ensureViralSfxAsset(preset);
+      let keywordTimes = collectKeywordPopTimes(prevProj.captions);
+      let boostedCaptions = prevProj.captions;
+      if (keywordTimes.length === 0) {
+        const { width, height } = getCanvasResolution(prevProj.aspectRatio, prevProj.cropFrame);
+        const locale = detectCaptionLocale(prevProj.captions);
+        const auto = applySmartKeywordHighlights(prevProj.captions, prevProj.captionStyle, width, height, locale, 1);
+        boostedCaptions = auto.captions;
+        keywordTimes = collectKeywordPopTimes(boostedCaptions);
+      }
+      if (keywordTimes.length === 0) {
+        showToast(
+          lang === 'tr'
+            ? 'Vurgulanacak uygun anahtar kelime bulunamadı.'
+            : 'No keywords found to accent with pop SFX.'
+        );
+        return;
+      }
+      let addedCount = 0;
+      commitProject((prev) => {
+        const res = buildSfxPlacementClips({
+          project: prev,
+          asset,
+          sfx: preset,
+          times: keywordTimes,
+          lang,
+        });
+        addedCount = res.newClips.length;
+        return {
+          ...prev,
+          captions: boostedCaptions,
+          tracks: res.tracks,
+          clips: [...prev.clips, ...res.newClips],
+        };
+      });
+      const label = lang === 'tr' ? preset.nameTr : preset.nameEn;
+      showToast(
+        addedCount > 0
+          ? lang === 'tr'
+            ? `${addedCount} anahtar kelimeye "${label}" eklendi.`
+            : `Placed "${label}" on ${addedCount} highlighted keyword(s).`
+          : lang === 'tr'
+            ? 'Vurgulu kelimelerde zaten SFX bulunuyor.'
+            : 'Highlighted keywords already have pop SFX.'
+      );
+    },
+    [commitProject, ensureViralSfxAsset, lang, showToast]
+  );
+
+  const handleClearSfxTrack = useCallback(() => {
+    commitProject((prev) => ({
+      ...prev,
+      clips: prev.clips.filter((c) => c.trackId !== 'A3'),
+    }));
+    showToast(lang === 'tr' ? 'SFX kanalındaki tüm efektler temizlendi.' : 'Cleared all SFX track clips.');
+  }, [commitProject, lang, showToast]);
+
+  const handleAutoDuckMusic = useCallback(
+    (duckLevel = 0.22) => {
+      let duckedCount = 0;
+      commitProject((prev) => {
+        const res = applyAutoDuckMusic(prev, { duckLevel });
+        duckedCount = res.duckedCount;
+        return duckedCount > 0 ? res.project : prev;
+      });
+      if (duckedCount > 0) {
+        showToast(
+          lang === 'tr'
+            ? `Konuşma sırasında ${duckedCount} müzik bölümü otomatik kısıldı (%${Math.round(duckLevel * 100)}).`
+            : `Auto-ducked music under ${duckedCount} speech section(s) to ${Math.round(duckLevel * 100)}%.`
+        );
+      } else {
+        showToast(
+          lang === 'tr'
+            ? 'A2 Müzik kanalında kısılacak müzik klibi bulunamadı. Önce hazır bir ritim veya müzik ekleyin.'
+            : 'No music clips found on A2 to duck. Add a built-in music bed or audio file first.'
+        );
+      }
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const handleApplyVoiceClarity = useCallback(
+    (preset: 'off' | 'studio' | 'podcast' | 'broadcast') => {
+      const voiceIds = new Set(
+        projectRef.current.clips
+          .filter((c) => (c.type === 'video' && c.trackId === 'V1') || (c.type === 'audio' && c.trackId === 'A1'))
+          .map((c) => c.id)
+      );
+      if (voiceIds.size === 0) {
+        showToast(
+          lang === 'tr'
+            ? 'Ses netliği uygulamak için önce zaman çizelgesine video veya ses ekleyin.'
+            : 'Add a video or voice clip to the timeline first.'
+        );
+        return;
+      }
+      commitProject((prev) => applyEnhanceSpeech(prev, voiceIds, { enabled: preset !== 'off', preset }));
+      showToast(
+        preset === 'off'
+          ? lang === 'tr'
+            ? 'Ses netliği filtresi kapatıldı.'
+            : 'Voice clarity preset turned off.'
+          : lang === 'tr'
+            ? `Ses netliği uygulandı: ${preset === 'studio' ? 'Stüdyo Net' : preset === 'podcast' ? 'Podcast Sıcak' : 'Yayın'}.`
+            : `Applied ${preset} voice clarity preset.`
+      );
+    },
+    [commitProject, lang, showToast]
+  );
+
+  const audioPolishStats = useMemo(() => {
+    const cutCount = collectVideoCutTimes(project.clips).length;
+    const keywordCount = collectKeywordPopTimes(project.captions).length;
+    const musicClipCount = project.clips.filter(
+      (c) => c.type === 'audio' && c.trackId !== 'A3' && (c.trackId !== 'A1' || !c.linkGroupId)
+    ).length;
+    const sfxClipCount = project.clips.filter((c) => c.trackId === 'A3').length;
+    const voiceClip = project.clips.find(
+      (c) => (c.type === 'audio' && c.trackId === 'A1') || (c.type === 'video' && c.trackId === 'V1')
+    );
+    const activeVoiceClarity: 'off' | 'studio' | 'podcast' | 'broadcast' =
+      voiceClip?.speechEnhance ?? 'off';
+    return { cutCount, keywordCount, musicClipCount, sfxClipCount, activeVoiceClarity };
+  }, [project.clips, project.captions]);
 
   // Real-time Master Playback + Animated Aura Loop (NEVER depends on currentTime or project!)
   const bgModeIsAnimated = ['aura', 'halo', 'horizon', 'ridges'].includes(
@@ -3798,14 +4346,40 @@ export default function App() {
 
     let rafId = 0;
     let lastTs = performance.now();
+    let lastAudioCtxTime: number | null = null;
     let lastUiSyncTs = 0;
     let lastActiveV1ClipId: string | null = null;
     const playPending = new WeakSet<HTMLMediaElement>();
     // Which clip last drove each asset's element: a change is a cut seam and
-    // must be seeked at once, not after the drift tolerance runs out.
+    // must be seeked (or swapped from a warm standby) exactly once per seam.
     const lastVideoClipByAsset = new Map<string, string>();
     const lastAudioClipByAsset = new Map<string, string>();
+    // Post-swap / post-seek grace timestamp so newly promoted video decoders
+    // warming up .play() never drag or stall the master timeline clock.
+    const clipSwapTsByAsset = new Map<string, number>();
+    const lastVideoSeekTsByAsset = new Map<string, number>();
+    const VIDEO_SWAP_CLOCK_GRACE_MS = 240;
+    // Ping-pong standby decoders pre-seeked immediately ahead of upcoming jump-cut seams
+    // so cut boundaries swap with zero keyframe stall even near the end of long videos.
+    type StandbyVideoSlot = { el: HTMLVideoElement; clipId: string | null; src: string };
+    type StandbyAudioSlot = { el: HTMLAudioElement; clipId: string | null; src: string };
+    const standbyVideoByAsset = new Map<string, StandbyVideoSlot>();
+    const standbyAudioByAsset = new Map<string, StandbyAudioSlot>();
+    const wasSeekingSet = new WeakSet<HTMLMediaElement>();
+    const seamRampStartMs = new WeakMap<HTMLMediaElement, number>();
+    const lazyAudioDecoding = new Set<string>();
+    const SEAM_AUDIO_RAMP_MS = 35;
     let lastPaintTs = 0;
+
+    if (!webAudioPlayerRef.current) {
+      webAudioPlayerRef.current = new WebAudioTimelinePlayer();
+    }
+    const webAudioPlayer = webAudioPlayerRef.current;
+
+    // Ensure AudioContext is initialized & running whenever playback starts
+    if (isPlaying) {
+      ensureBleepAudio();
+    }
 
     // Lightweight per-reference caches so 60Hz ticks don't scan full captions/tracks arrays every frame
     let cachedCaptionsRef: CaptionWord[] | null = null;
@@ -3822,10 +4396,26 @@ export default function App() {
       string,
       { clip: TimelineClip; local: number; finalVol: number }
     >();
+    const activeWebAudioClips: ActiveWebAudioClip[] = [];
 
     const tick = (now: number) => {
-      const dt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
+      const wallDt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
+
+      // When Web Audio is running during forward playback, drive the master timeline clock
+      // directly from AudioContext.currentTime so heavy canvas/face-tracking frames (>80ms)
+      // NEVER clamp dt and cause progressive drift between audio, captions, and video!
+      let dt = wallDt;
+      const actx = audioCtxRef.current;
+      if (isPlaying && playbackRate > 0 && actx && actx.state === 'running') {
+        const audioNow = actx.currentTime;
+        if (lastAudioCtxTime != null) {
+          dt = Math.min(0.5, Math.max(0, audioNow - lastAudioCtxTime));
+        }
+        lastAudioCtxTime = audioNow;
+      } else {
+        lastAudioCtxTime = null;
+      }
 
       const proj = projectRef.current;
       if (proj.captions !== cachedCaptionsRef) {
@@ -3840,10 +4430,12 @@ export default function App() {
       }
 
       if (isPlaying) {
+        // Master clock runs continuously locked to AudioContext.currentTime (or wall clock)
+        // without freezing on seam seeks, eliminating jump-cut pause-stutter & clock split.
         let nextTime = currentTimeRef.current + dt * playbackRate;
 
-        // Smooth phase-locked video clock: advances smoothly at 60Hz+ between 24/30fps decoder steps
-        // while staying locked to the active HTMLVideoElement and holding if the decoder stalls.
+        // Smooth phase-locked video clock: only active when Web Audio is NOT running for
+        // the current clip; yields during the 240ms post-cut warm-up grace window.
         if (playbackRate > 0) {
           const curClip = proj.clips.find(
             (c) =>
@@ -3855,9 +4447,14 @@ export default function App() {
               currentTimeRef.current >= c.startTime &&
               currentTimeRef.current < c.startTime + c.duration
           );
-          if (curClip && curClip.id === lastActiveV1ClipId) {
+          const swapTs = curClip ? (clipSwapTsByAsset.get(curClip.assetId) ?? 0) : 0;
+          const pastSwapGrace = now - swapTs >= VIDEO_SWAP_CLOCK_GRACE_MS;
+          if (curClip && curClip.id === lastActiveV1ClipId && pastSwapGrace) {
             const vidEl = mediaElementsRef.current.get(curClip.assetId);
+            const hasWebAudioClock =
+              actx?.state === 'running' && decodedAudioBuffersRef.current.has(curClip.assetId);
             if (
+              !hasWebAudioClock &&
               vidEl instanceof HTMLVideoElement &&
               !vidEl.paused &&
               !vidEl.seeking &&
@@ -3956,10 +4553,12 @@ export default function App() {
       let activePeak = isCensoredNow && proj.captionStyle.bleepSoundType !== 'mute' ? 0.72 : 0;
       activeVideoByAsset.clear();
       activeAudioByAsset.clear();
+      activeWebAudioClips.length = 0;
 
       if (isPlaying) {
         // A dub whose file went offline must not leave the original muted.
         const mixClips = withOfflineDubsRestored(proj.clips, (id) => audioElementsRef.current.has(id));
+        const activeAudioAssetIds = new Set<string>();
         for (const clip of mixClips) {
           const local = tNow - clip.startTime;
           if (local < 0 || local >= clip.duration) continue;
@@ -3997,55 +4596,199 @@ export default function App() {
               audioElementsRef.current.set(clip.assetId, linked);
             }
           }
-          if (clip.type === 'audio' && audioElementsRef.current.has(clip.assetId)) {
-            activeAudioByAsset.set(clip.assetId, { clip, local, finalVol });
+          if (clip.type === 'audio') {
+            activeAudioAssetIds.add(clip.assetId);
+            if (audioElementsRef.current.has(clip.assetId)) {
+              activeAudioByAsset.set(clip.assetId, { clip, local, finalVol });
+            }
+            if (playbackRate > 0) {
+              activeWebAudioClips.push({ clip, local, finalVol, playbackRate });
+            }
+          }
+        }
+        // Also let Web Audio drive unmuted V1 video clips that do not have a separate A1 clip
+        if (playbackRate > 0) {
+          activeVideoByAsset.forEach(({ clip, local, finalVol }, assetId) => {
+            if (!activeAudioAssetIds.has(assetId) && finalVol > 0) {
+              activeWebAudioClips.push({ clip, local, finalVol, playbackRate });
+            }
+          });
+        }
+      }
+
+      // Lazy background decode for any active <=220MB asset missing from decodedAudioBuffersRef
+      if (isPlaying && playbackRate > 0) {
+        for (const item of activeWebAudioClips) {
+          const aid = item.clip.assetId;
+          if (!decodedAudioBuffersRef.current.has(aid) && !lazyAudioDecoding.has(aid)) {
+            const asset = assetsMap.get(aid);
+            if (asset?.file && asset.file.size <= 220 * 1024 * 1024) {
+              lazyAudioDecoding.add(aid);
+              void extractWaveformPeaks(asset.file, 8)
+                .then(({ audioBuffer }) => {
+                  if (audioBuffer) decodedAudioBuffersRef.current.set(aid, audioBuffer);
+                })
+                .catch(() => {});
+            }
           }
         }
       }
 
-      // Sync every HTMLVideoElement once per assetId
+      // Sample-accurate 0ms-seek Web Audio playback for all decoded 1x clips
+      // (eliminates MP4 <audio> demuxers, buffer eviction near video end, and cut crackle!)
+      const webAudioHandledAssets =
+        isPlaying && playbackRate > 0 && audioCtxRef.current && audioCtxRef.current.state === 'running'
+          ? webAudioPlayer.sync(
+              audioCtxRef.current,
+              activeWebAudioClips,
+              (id) => decodedAudioBuffersRef.current.get(id)
+            )
+          : (() => {
+              webAudioPlayer.stopAll(audioCtxRef.current);
+              return new Set<string>();
+            })();
+
+      // Sync every HTMLVideoElement once per assetId (snapshot entries so standby swaps are safe)
       const sinkEl = videoSinkRef.current;
-      mediaElementsRef.current.forEach((el, assetId) => {
-        if (!(el instanceof HTMLVideoElement)) return;
+      for (const [assetId, rawEl] of [...mediaElementsRef.current.entries()]) {
+        if (!(rawEl instanceof HTMLVideoElement)) continue;
+        let el: HTMLVideoElement = rawEl;
         const active = activeVideoByAsset.get(assetId);
         if (isPlaying && active) {
-          // Keep active <video> attached in the compositor-active DOM sink so Chromium
-          // never applies background/off-DOM video frame-rate throttling!
-          if (sinkEl && !el.isConnected) {
-            el.className = 'w-px h-px block';
-            sinkEl.appendChild(el);
-          }
           const { clip, local, finalVol } = active;
-          const shouldMute = finalVol <= 0.001;
-          if (el.muted !== shouldMute) el.muted = shouldMute;
-          if (!shouldMute && Math.abs(el.volume - finalVol) > 0.005) el.volume = finalVol;
+          const videoAudioHandledByWebAudio = webAudioHandledAssets.has(assetId);
+          const effectiveTargetVol = videoAudioHandledByWebAudio ? 0 : finalVol;
           const desiredRate = Math.max(0.25, Math.min(4, clip.speed * Math.abs(playbackRate)));
-          if (Math.abs(el.playbackRate - desiredRate) > 0.005) el.playbackRate = desiredRate;
 
           if (playbackRate > 0 && !clip.reversed && clip.frozenAt == null) {
             const rawTarget =
               clip.sourceOffset +
               computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp);
             const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : rawTarget;
-            const targetSrc = Math.max(0, Math.min(maxDur - 0.02, rawTarget));
+            let syncTargetSrc = Math.max(0, Math.min(maxDur - 0.02, rawTarget));
 
-            // Generous drift tolerance inside one clip prevents keyframe re-seek
-            // stutter; a switch to another piece of the same asset (a cut seam)
-            // seeks at once so the gap really is skipped.
+            // Lock muted <video> directly to the exact speaker-audible audio timestamp
+            // (Web Audio output-latency-compensated voice OR fallback A1 <audio> element)
+            // so jump-cut .play() startup latency never leaves lips trailing behind voice!
+            const linkedAudio = activeAudioByAsset.get(assetId);
+            const isAudioLockedVideo = effectiveTargetVol <= 0.001;
+            const linkedAudioAligned =
+              Boolean(linkedAudio) &&
+              Math.abs(
+                linkedAudio!.clip.sourceOffset +
+                  linkedAudio!.local * (linkedAudio!.clip.speed || 1) -
+                  rawTarget
+              ) < 0.05;
+
+            if (videoAudioHandledByWebAudio && actx && actx.state === 'running') {
+              const audibleSrc = linkedAudioAligned
+                ? webAudioPlayer.getAudibleSourceOffset(actx, linkedAudio!.clip.id)
+                : webAudioPlayer.getAudibleSourceOffset(actx, clip.id);
+              if (audibleSrc != null) {
+                syncTargetSrc = Math.max(0, Math.min(maxDur - 0.02, audibleSrc));
+              } else {
+                const outLat = getAudioOutputLatencySec(actx);
+                syncTargetSrc = Math.max(
+                  clip.sourceOffset,
+                  Math.min(maxDur - 0.02, rawTarget - outLat * (clip.speed || 1))
+                );
+              }
+            } else if (isAudioLockedVideo && linkedAudioAligned) {
+              const audEl = audioElementsRef.current.get(assetId);
+              if (audEl && !audEl.paused && !audEl.seeking && audEl.readyState >= 2) {
+                syncTargetSrc = Math.max(0, Math.min(maxDur - 0.02, audEl.currentTime));
+              }
+            }
+
             const prevVideoClip = lastVideoClipByAsset.get(assetId);
             const clipChanged = prevVideoClip !== undefined && prevVideoClip !== clip.id;
-            if (
-              needsPlaybackSeek({
-                currentSrc: el.currentTime,
-                targetSrc,
-                clipChanged,
-                paused: el.paused,
-                seeking: el.seeking,
-              })
-            ) {
-              el.currentTime = targetSrc;
+
+            // Zero-stutter ping-pong swap: promote standby video if ready OR already
+            // mid-seek toward this exact clip (never discard in-progress decode work!).
+            if (clipChanged) {
+              const standby = standbyVideoByAsset.get(assetId);
+              const swapDecision = standby
+                ? shouldSwapStandbyOnSeam({
+                    standbyClipId: standby.clipId,
+                    targetClipId: clip.id,
+                    standbySrcTime: standby.el.currentTime,
+                    targetSrc: syncTargetSrc,
+                    seeking: standby.el.seeking,
+                    readyState: standby.el.readyState,
+                  })
+                : 'none';
+              if (standby && swapDecision !== 'none') {
+                el.muted = true;
+                el.volume = 0;
+                if (!el.paused) el.pause();
+                standbyVideoByAsset.set(assetId, { el, clipId: null, src: standby.src });
+                el = standby.el;
+                mediaElementsRef.current.set(assetId, el);
+                seamRampStartMs.set(el, now);
+                clipSwapTsByAsset.set(assetId, now);
+                lastVideoSeekTsByAsset.set(assetId, now);
+                lastVideoClipByAsset.set(assetId, clip.id);
+              }
             }
-            if (!el.seeking) lastVideoClipByAsset.set(assetId, clip.id);
+
+            // Keep active <video> attached in the compositor-active DOM sink so Chromium
+            // never applies background/off-DOM video frame-rate throttling!
+            if (sinkEl && !el.isConnected) {
+              el.className = 'w-px h-px block';
+              sinkEl.appendChild(el);
+            }
+            if ('preservesPitch' in el) el.preservesPitch = true;
+
+            const effectiveClipChanged =
+              lastVideoClipByAsset.get(assetId) !== undefined &&
+              lastVideoClipByAsset.get(assetId) !== clip.id;
+
+            const syncFix = computeVideoSyncCorrection({
+              currentSrc: el.currentTime,
+              targetSrc: syncTargetSrc,
+              baseRate: desiredRate,
+              clipChanged: effectiveClipChanged,
+              paused: el.paused,
+              seeking: el.seeking,
+              audioLocked: isAudioLockedVideo,
+              recentSeek: now - (lastVideoSeekTsByAsset.get(assetId) ?? 0) < 700,
+            });
+            if (Math.abs(el.playbackRate - syncFix.playbackRate) > 0.005) {
+              el.playbackRate = syncFix.playbackRate;
+            }
+
+            if (syncFix.shouldSeek) {
+              // Mute BEFORE seeking to prevent AAC/MP4 decoder-flush crackle
+              el.muted = true;
+              el.volume = 0;
+              el.currentTime = syncTargetSrc;
+              wasSeekingSet.add(el);
+              clipSwapTsByAsset.set(assetId, now);
+              lastVideoSeekTsByAsset.set(assetId, now);
+              // Record clip ID immediately so we NEVER re-trigger a seek loop when this seek settles!
+              lastVideoClipByAsset.set(assetId, clip.id);
+            } else if (lastVideoClipByAsset.get(assetId) !== clip.id) {
+              lastVideoClipByAsset.set(assetId, clip.id);
+            }
+
+            if (el.seeking) {
+              wasSeekingSet.add(el);
+            } else if (wasSeekingSet.has(el)) {
+              wasSeekingSet.delete(el);
+              seamRampStartMs.set(el, now);
+            }
+
+            const seamGain = computeSeamAudioGain({
+              seeking: el.seeking,
+              nowMs: now,
+              settleStartMs: seamRampStartMs.get(el) ?? null,
+              rampMs: SEAM_AUDIO_RAMP_MS,
+            });
+            const effectiveVol = Math.max(0, Math.min(1, effectiveTargetVol * seamGain));
+            const shouldMute = el.seeking || effectiveVol <= 0.001;
+            if (el.muted !== shouldMute) el.muted = shouldMute;
+            if (!shouldMute && Math.abs(el.volume - effectiveVol) > 0.004) el.volume = effectiveVol;
+
             if (el.paused && !el.ended && !playPending.has(el)) {
               playPending.add(el);
               el.play()
@@ -4054,6 +4797,54 @@ export default function App() {
                   playPending.delete(el);
                 });
             }
+
+            // Immediate full-clip lookahead pre-seek: start warming the standby <video>
+            // for the next jump-cut piece as soon as the current clip begins playing!
+            const upcomingJump = findUpcomingJumpCutClip(proj.clips, clip, tNow, Infinity);
+            if (upcomingJump) {
+              const srcUrl = el.currentSrc || el.src;
+              if (srcUrl) {
+                let slot = standbyVideoByAsset.get(assetId);
+                if (!slot || slot.src !== srcUrl) {
+                  if (slot) {
+                    slot.el.pause();
+                    slot.el.removeAttribute('src');
+                    slot.el.load();
+                    slot.el.remove();
+                  }
+                  const standbyEl = document.createElement('video');
+                  standbyEl.src = srcUrl;
+                  standbyEl.preload = 'auto';
+                  standbyEl.muted = true;
+                  standbyEl.volume = 0;
+                  standbyEl.playsInline = true;
+                  if (sinkEl) {
+                    standbyEl.className = 'w-px h-px block';
+                    sinkEl.appendChild(standbyEl);
+                  }
+                  slot = { el: standbyEl, clipId: null, src: srcUrl };
+                  standbyVideoByAsset.set(assetId, slot);
+                }
+                if (
+                  slot.clipId !== upcomingJump.id &&
+                  slot.el.readyState >= 1 &&
+                  !playPending.has(slot.el)
+                ) {
+                  if (!slot.el.paused) slot.el.pause();
+                  slot.el.muted = true;
+                  slot.el.volume = 0;
+                  slot.el.playbackRate = Math.max(
+                    0.25,
+                    Math.min(4, (upcomingJump.speed || 1) * Math.abs(playbackRate))
+                  );
+                  if ('preservesPitch' in slot.el) slot.el.preservesPitch = true;
+                  const maxD = Number.isFinite(slot.el.duration) && slot.el.duration > 0 ? slot.el.duration : upcomingJump.sourceOffset + 1;
+                  slot.el.currentTime = Math.max(0, Math.min(maxD - 0.02, upcomingJump.sourceOffset));
+                  slot.clipId = upcomingJump.id;
+                }
+              }
+            }
+
             const asset = assetsMap.get(assetId);
             if (asset && asset.waveform.length > 0 && finalVol > 0) {
               const wfIdx = Math.min(
@@ -4064,6 +4855,8 @@ export default function App() {
             }
           } else {
             if (!el.paused) el.pause();
+            const shouldMute = effectiveTargetVol <= 0.001;
+            if (el.muted !== shouldMute) el.muted = shouldMute;
             const rawTarget =
               clip.frozenAt != null
                 ? clip.frozenAt
@@ -4077,34 +4870,108 @@ export default function App() {
         } else if (!el.paused) {
           el.pause();
         }
-      });
+      }
 
-      // Sync every HTMLAudioElement once per assetId
-      audioElementsRef.current.forEach((aud, assetId) => {
+      // Sync fallback HTMLAudioElements ONLY for assets NOT already driven by Web Audio
+      for (const [assetId, rawAud] of [...audioElementsRef.current.entries()]) {
+        let aud: HTMLAudioElement = rawAud;
         const active = activeAudioByAsset.get(assetId);
+        if (webAudioHandledAssets.has(assetId)) {
+          // Handled with 0ms latency by WebAudioTimelinePlayer -> keep MP4 <audio> completely idle!
+          if (!aud.paused) aud.pause();
+          if (!aud.muted) aud.muted = true;
+          if (active) {
+            const asset = assetsMap.get(assetId);
+            if (asset && asset.waveform.length > 0 && active.finalVol > 0) {
+              const wfIdx = Math.min(
+                asset.waveform.length - 1,
+                Math.floor((active.local / Math.max(0.01, active.clip.duration)) * asset.waveform.length)
+              );
+              activePeak = Math.max(activePeak, asset.waveform[wfIdx] * active.finalVol);
+            }
+          }
+          continue;
+        }
         if (isPlaying && active && playbackRate > 0 && !active.clip.reversed) {
           const { clip, local, finalVol } = active;
-          if (Math.abs(aud.volume - finalVol) > 0.005) aud.volume = finalVol;
           const desiredRate = Math.max(0.25, Math.min(4, clip.speed * Math.abs(playbackRate)));
-          if (Math.abs(aud.playbackRate - desiredRate) > 0.005) aud.playbackRate = desiredRate;
 
           const rawTarget = clip.sourceOffset + local * clip.speed;
           const maxDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : rawTarget;
           const targetSrc = Math.max(0, Math.min(maxDur - 0.02, rawTarget));
           const prevAudioClip = lastAudioClipByAsset.get(assetId);
           const clipChanged = prevAudioClip !== undefined && prevAudioClip !== clip.id;
+
+          // Zero-crackle ping-pong swap for fallback HTMLAudioElement (files >220MB or non-1x speed)
+          if (clipChanged) {
+            const standby = standbyAudioByAsset.get(assetId);
+            const swapDecision = standby
+              ? shouldSwapStandbyOnSeam({
+                  standbyClipId: standby.clipId,
+                  targetClipId: clip.id,
+                  standbySrcTime: standby.el.currentTime,
+                  targetSrc,
+                  seeking: standby.el.seeking,
+                  readyState: standby.el.readyState,
+                })
+              : 'none';
+            if (standby && swapDecision !== 'none') {
+              aud.muted = true;
+              aud.volume = 0;
+              if (!aud.paused) aud.pause();
+              standbyAudioByAsset.set(assetId, { el: aud, clipId: null, src: standby.src });
+              aud = standby.el;
+              audioElementsRef.current.set(assetId, aud);
+              seamRampStartMs.set(aud, now);
+              lastAudioClipByAsset.set(assetId, clip.id);
+            }
+          }
+
+          if (Math.abs(aud.playbackRate - desiredRate) > 0.005) aud.playbackRate = desiredRate;
+          if ('preservesPitch' in aud) aud.preservesPitch = true;
+
+          const effectiveClipChanged =
+            lastAudioClipByAsset.get(assetId) !== undefined &&
+            lastAudioClipByAsset.get(assetId) !== clip.id;
+
           if (
             needsPlaybackSeek({
               currentSrc: aud.currentTime,
               targetSrc,
-              clipChanged,
+              clipChanged: effectiveClipChanged,
               paused: aud.paused,
               seeking: aud.seeking,
             })
           ) {
+            // Mute BEFORE seeking to eliminate MP4/AAC packet-flush crackle & digitalization
+            aud.muted = true;
+            aud.volume = 0;
             aud.currentTime = targetSrc;
+            wasSeekingSet.add(aud);
+            // Record clip ID immediately so we never enter a multi-seek stutter loop!
+            lastAudioClipByAsset.set(assetId, clip.id);
+          } else if (lastAudioClipByAsset.get(assetId) !== clip.id) {
+            lastAudioClipByAsset.set(assetId, clip.id);
           }
-          if (!aud.seeking) lastAudioClipByAsset.set(assetId, clip.id);
+
+          if (aud.seeking) {
+            wasSeekingSet.add(aud);
+          } else if (wasSeekingSet.has(aud)) {
+            wasSeekingSet.delete(aud);
+            seamRampStartMs.set(aud, now);
+          }
+
+          const seamGain = computeSeamAudioGain({
+            seeking: aud.seeking,
+            nowMs: now,
+            settleStartMs: seamRampStartMs.get(aud) ?? null,
+            rampMs: SEAM_AUDIO_RAMP_MS,
+          });
+          const effectiveVol = Math.max(0, Math.min(1, finalVol * seamGain));
+          const shouldMute = aud.seeking || effectiveVol <= 0.001;
+          if (aud.muted !== shouldMute) aud.muted = shouldMute;
+          if (!shouldMute && Math.abs(aud.volume - effectiveVol) > 0.004) aud.volume = effectiveVol;
+
           if (aud.paused && !aud.ended && !playPending.has(aud)) {
             playPending.add(aud);
             aud.play()
@@ -4113,6 +4980,46 @@ export default function App() {
                 playPending.delete(aud);
               });
           }
+
+          // Full-clip lookahead pre-seek for fallback HTMLAudioElement
+          const upcomingJump = findUpcomingJumpCutClip(proj.clips, clip, tNow, Infinity);
+          if (upcomingJump) {
+            const srcUrl = aud.currentSrc || aud.src;
+            if (srcUrl) {
+              let slot = standbyAudioByAsset.get(assetId);
+              if (!slot || slot.src !== srcUrl) {
+                if (slot) {
+                  slot.el.pause();
+                  slot.el.removeAttribute('src');
+                  slot.el.load();
+                }
+                const standbyAud = new Audio(srcUrl);
+                standbyAud.preload = 'auto';
+                standbyAud.muted = true;
+                standbyAud.volume = 0;
+                slot = { el: standbyAud, clipId: null, src: srcUrl };
+                standbyAudioByAsset.set(assetId, slot);
+              }
+              if (
+                slot.clipId !== upcomingJump.id &&
+                slot.el.readyState >= 1 &&
+                !playPending.has(slot.el)
+              ) {
+                if (!slot.el.paused) slot.el.pause();
+                slot.el.muted = true;
+                slot.el.volume = 0;
+                slot.el.playbackRate = Math.max(
+                  0.25,
+                  Math.min(4, (upcomingJump.speed || 1) * Math.abs(playbackRate))
+                );
+                if ('preservesPitch' in slot.el) slot.el.preservesPitch = true;
+                const maxD = Number.isFinite(slot.el.duration) && slot.el.duration > 0 ? slot.el.duration : upcomingJump.sourceOffset + 1;
+                slot.el.currentTime = Math.max(0, Math.min(maxD - 0.02, upcomingJump.sourceOffset));
+                slot.clipId = upcomingJump.id;
+              }
+            }
+          }
+
           const asset = assetsMap.get(assetId);
           if (asset && asset.waveform.length > 0 && finalVol > 0) {
             const wfIdx = Math.min(
@@ -4121,10 +5028,11 @@ export default function App() {
             );
             activePeak = Math.max(activePeak, asset.waveform[wfIdx] * finalVol);
           }
-        } else if (!aud.paused) {
-          aud.pause();
+        } else {
+          if (!aud.paused) aud.pause();
+          if (!aud.muted) aud.muted = true;
         }
-      });
+      }
 
       playheadStore.setAudioPeak(activePeak);
 
@@ -4153,6 +5061,22 @@ export default function App() {
 
     return () => {
       cancelAnimationFrame(rafId);
+      webAudioPlayer.stopAll(audioCtxRef.current);
+      standbyVideoByAsset.forEach((slot) => {
+        slot.el.pause();
+        slot.el.muted = true;
+        slot.el.removeAttribute('src');
+        slot.el.load();
+        slot.el.remove();
+      });
+      standbyVideoByAsset.clear();
+      standbyAudioByAsset.forEach((slot) => {
+        slot.el.pause();
+        slot.el.muted = true;
+        slot.el.removeAttribute('src');
+        slot.el.load();
+      });
+      standbyAudioByAsset.clear();
     };
   }, [isPlaying, bgModeIsAnimated, playbackRate, totalDuration, assetsMap, paintCurrentCanvasFrame]);
 
@@ -5942,7 +6866,92 @@ export default function App() {
         } else if (act.type === 'assemble_match_highlights' || act.type === 'assemble_auto_edit') {
           const resMsg = await handleExecuteMagicAutoCut(act);
           if (resMsg) asyncSummaries.push(resMsg);
+        } else if (act.type === 'apply_jl_cut') {
+          const mode = act.cutType === 'l_cut' ? 'l_cut' : 'j_cut';
+          let seams = 0;
+          commitProject((prev) => {
+            const res = applyJLCut(prev, {
+              mode,
+              overlapSec: act.overlapSec,
+              seamIndex: act.clipIndex,
+            });
+            seams = res.appliedSeams;
+            return res.project;
+          }, true);
+          asyncSummaries.push(
+            lang === 'tr'
+              ? `${mode === 'j_cut' ? 'J-Cut' : 'L-Cut'} ${seams} kesim birleşimine uygulandı.`
+              : `Applied ${mode === 'j_cut' ? 'J-Cut' : 'L-Cut'} to ${seams} seam(s).`
+          );
+        } else if (act.type === 'snap_cuts_to_beats') {
+          let snapped = 0;
+          const beats = Array.isArray(act.beatTimestamps) && act.beatTimestamps.length > 0
+            ? act.beatTimestamps
+            : (() => {
+                const bpm = projectRef.current.detectedBpm || 120;
+                const step = 60 / bpm;
+                const total = Math.max(
+                  10,
+                  projectRef.current.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0)
+                );
+                const out: number[] = [];
+                for (let t = 0; t <= total; t += step) out.push(Number(t.toFixed(3)));
+                return out;
+              })();
+          commitProject((prev) => {
+            const res = applyBeatSnapCuts(prev, {
+              beatTimesSec: beats,
+              maxSnapWindowSec: act.toleranceSec,
+            });
+            snapped = res.snappedCuts;
+            return res.project;
+          }, true);
+          asyncSummaries.push(
+            lang === 'tr'
+              ? `${snapped} kesim noktası müzik vuruşuna hizalandı.`
+              : `Snapped ${snapped} cut seam(s) to music beats.`
+          );
+        } else if (act.type === 'select_best_takes') {
+          let cutWords = 0;
+          commitProject((prev) => {
+            const res = selectBestTakes(prev.captions, {
+              scriptText: act.scriptText,
+              focalTrack: prev.cropFrame.focalTrack,
+            });
+            cutWords = res.cutWordCount;
+            return { ...prev, captions: res.updatedWords };
+          }, true);
+          asyncSummaries.push(
+            lang === 'tr'
+              ? `En iyi çekim seçildi (${cutWords} tekrar kelimesi ayıklandı).`
+              : `Selected best takes (${cutWords} repeated words trimmed).`
+          );
+        } else if (act.type === 'run_edit_qa') {
+          const rep = handleRunEditQa();
+          asyncSummaries.push(
+            lang === 'tr'
+              ? `Kurgu denetimi: ${rep.passedCount}/${rep.items.length} geçti, ${rep.warnCount} uyarı, ${rep.failCount} sorun.`
+              : `Edit QA: ${rep.passedCount}/${rep.items.length} passed, ${rep.warnCount} warn, ${rep.failCount} fail.`
+          );
+        } else if (act.type === 'apply_qa_fixes') {
+          if (act.checkId) {
+            handleFixEditQaIssue(act.checkId as EditQaCheckId);
+          } else {
+            handleFixAllEditQa();
+          }
+          asyncSummaries.push(
+            lang === 'tr' ? 'Kurgu denetimi düzeltmeleri uygulandı.' : 'Applied edit QA fixes.'
+          );
         }
+      }
+      // Run Auto-QA automatically after mutating AI edit batches
+      const isReadOnlyQaOnly = actions.every(
+        (a) => a.type === 'run_edit_qa' || a.type === 'zoom_timeline' || a.type === 'open_export'
+      );
+      if (actions.length > 0 && !isReadOnlyQaOnly) {
+        setTimeout(() => {
+          setEditQaReport(runEditQaAudit(projectRef.current, lang));
+        }, 80);
       }
       return asyncSummaries.length > 0 ? asyncSummaries.join(' · ') : null;
     },
@@ -5953,8 +6962,11 @@ export default function App() {
       handleAutoBroll,
       handleCutToBeat,
       handleExecuteMagicAutoCut,
+      handleFixAllEditQa,
+      handleFixEditQaIssue,
       handleJumpCutSilences,
       handleRedo,
+      handleRunEditQa,
       handleSeek,
       handleUndo,
       lang,
@@ -6261,6 +7273,7 @@ export default function App() {
       // The scan reads a hidden copy of the media, so playback can continue.
       setIsScanningFaceTrack(true);
       setFaceTrackProgress(0.05);
+      setFaceTrackTelemetry(null);
       setFaceTrackStage(
         lang === 'tr' ? 'MediaPipe BlazeFace modeli hazırlanıyor...' : 'Loading MediaPipe BlazeFace...'
       );
@@ -6278,6 +7291,7 @@ export default function App() {
           captions: projectRef.current.captions,
           speakers: projectRef.current.speakers ?? [],
           trackingMode: mode,
+          scanSpeed: projectRef.current.cropFrame.trackingScanSpeed ?? 'auto',
           smoothing: projectRef.current.cropFrame.trackingSmoothing,
           smoothingParams: projectRef.current.cropFrame.smoothingParams,
           aspectRatio: projectRef.current.aspectRatio,
@@ -6285,9 +7299,10 @@ export default function App() {
           autoSplitWideDuo: Boolean(projectRef.current.cropFrame.autoSplitWideDuo),
           lang,
           isPreviewPlaying: () => isPlayingRef.current,
-          onProgress: (pct, stage) => {
+          onProgress: (pct, stage, telemetry) => {
             setFaceTrackProgress(pct);
             setFaceTrackStage(stage);
+            if (telemetry) setFaceTrackTelemetry(telemetry);
           },
         });
 
@@ -6342,6 +7357,7 @@ export default function App() {
         setIsScanningFaceTrack(false);
         setFaceTrackProgress(0);
         setFaceTrackStage('');
+        setFaceTrackTelemetry(null);
       }
     },
     [assetsMap, commitProject, lang, showToast]
@@ -8707,6 +9723,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           ? `"${clip.title}" 9:16 dikey viral klibe dönüştürüldü (Ctrl+Z ile geri alınabilir).`
           : `Converted "${clip.title}" into 9:16 vertical viral clip (Ctrl+Z to undo).`
       );
+      setTimeout(() => {
+        setEditQaReport(runEditQaAudit(projectRef.current, lang));
+      }, 90);
       if (opts.autoFaceTrack && opts.layout !== 'blurred_fill') {
         setTimeout(() => {
           void handleRunFaceTracking('active_speaker', false);
@@ -8753,6 +9772,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           ? `${selectedClips.length} farklı andan oluşan 9:16 Viral Reel zaman çizelgesine kurgulandı (Ctrl+Z ile geri alınabilir).`
           : `Built 9:16 Viral Reel from ${selectedClips.length} distinct moments (Ctrl+Z to undo).`
       );
+      setTimeout(() => {
+        setEditQaReport(runEditQaAudit(projectRef.current, lang));
+      }, 90);
       if (opts.autoFaceTrack && opts.layout !== 'blurred_fill') {
         setTimeout(() => {
           void handleRunFaceTracking('active_speaker', false);
@@ -9629,6 +10651,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       audioVersion: ExportAudioVersion = 'timeline'
     ) => {
       setIsPlaying(false);
+      setExportError(null);
+      setExportSuccess(null);
+      setExportTelemetry(null);
       setIsRendering(true);
       setRenderProgress(0.02);
       setRenderStage(lang === 'tr' ? 'Dışa aktarım başlatılıyor...' : 'Starting export...');
@@ -9637,8 +10662,6 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       exportAbortRef.current = controller;
 
       const { startSec, endSec } = getExportRange(useInOut);
-      const safeName = `${project.name.replace(/\s+/g, '_')}${exportAudioVersionSuffix(audioVersion)}`;
-      const filename = `${safeName}_${project.aspectRatio.replace(':', 'x')}_${resolution}.mp4`;
       // Original or dub-only versions change the audio mix, never the picture.
       const exportProject = applyExportAudioVersion(
         {
@@ -9647,9 +10670,26 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         },
         audioVersion
       );
+      const safeName = `${exportProject.name.replace(/\s+/g, '_')}${exportAudioVersionSuffix(audioVersion)}`;
+      const filename = `${safeName}_${exportProject.aspectRatio.replace(':', 'x')}_${resolution}.mp4`;
+      const exportCustomLutMap = new Map(exportProject.customLuts.map((l) => [l.id, l]));
+
+      const checkAborted = () => {
+        if (controller.signal.aborted) {
+          throw new DOMException('Export cancelled by user.', 'AbortError');
+        }
+      };
 
       try {
-        if (format === 'mp4' && capabilities.hasWebCodecs) {
+        if (format === 'mp4') {
+          if (!capabilities.hasWebCodecs) {
+            throw new Error(
+              lang === 'tr'
+                ? 'Bu tarayıcıda WebCodecs MP4 kodlayıcı bulunmuyor. WebM formatını kullanabilirsiniz.'
+                : 'WebCodecs MP4 encoder is not available in this browser. Please export as WebM.'
+            );
+          }
+
           let writableStream: FileSystemWritableFileStream | null = null;
           const pickerWindow = window as unknown as {
             showSaveFilePicker?: (opts?: {
@@ -9657,8 +10697,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               types?: Array<{ description: string; accept: Record<string, string[]> }>;
             }) => Promise<{ createWritable: () => Promise<FileSystemWritableFileStream> }>;
           };
-          // Stream directly to disk on Chromium/Desktop for 4K or long timelines (>45s) to prevent RAM spikes
+          // Stream directly to disk on top-level Chromium/Desktop for 4K or long timelines (>45s)
+          // Never invoke showSaveFilePicker inside an iframe where it is blocked or stalls.
           if (
+            window.self === window.top &&
             typeof pickerWindow.showSaveFilePicker === 'function' &&
             (resolution === '4k' || endSec - startSec > 45)
           ) {
@@ -9670,10 +10712,11 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               writableStream = await handle.createWritable();
             } catch (pickerErr) {
               if ((pickerErr as { name?: string })?.name === 'AbortError') {
-                showToast(lang === 'tr' ? 'Dışa aktarım iptal edildi.' : 'Export cancelled.');
+                const msg = lang === 'tr' ? 'Dışa aktarım iptal edildi.' : 'Export cancelled.';
+                showToast(msg);
                 return;
               }
-              // Fall back to in-memory Blob download when File Picker is blocked in iframe
+              // Fall back to in-memory Blob download when File Picker fails
               writableStream = null;
             }
           }
@@ -9687,25 +10730,26 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             resolution,
             signal: controller.signal,
             writableStream,
-            onProgress: (pct, stage) => {
+            onProgress: (pct, stage, telemetry) => {
               setRenderProgress(pct);
               setRenderStage(stage);
+              if (telemetry) setExportTelemetry(telemetry);
             },
           });
           if (mp4Blob) {
             await saveBlobToDisk(mp4Blob, filename, 'video/mp4');
           }
-          showToast(
+          const okMsg =
             lang === 'tr'
               ? `MP4 video (${resolution}) başarıyla kaydedildi.`
-              : `MP4 video (${resolution}) exported successfully.`
-          );
+              : `MP4 video (${resolution}) exported successfully.`;
+          setExportSuccess(okMsg);
+          showToast(okMsg);
           return;
         }
 
-        // Fallback / Explicit WebM Canvas + Web Audio MediaRecorder export
-        const canvas = canvasRef.current;
-        if (!canvas || typeof MediaRecorder === 'undefined') {
+        // WebM Canvas + Web Audio MediaRecorder export
+        if (typeof MediaRecorder === 'undefined') {
           throw new Error(
             lang === 'tr'
               ? 'Bu tarayıcı video kodlamayı desteklemiyor. FFmpeg komutunu kullanabilirsiniz.'
@@ -9713,13 +10757,23 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           );
         }
 
-        const dims = getExportPixelDimensions(project.aspectRatio, resolution, project.cropFrame);
+        const dims = getExportPixelDimensions(
+          exportProject.aspectRatio,
+          resolution,
+          exportProject.cropFrame
+        );
         const exportCanvas = document.createElement('canvas');
         exportCanvas.width = dims.width;
         exportCanvas.height = dims.height;
-        const eCtx = exportCanvas.getContext('2d')!;
+        const eCtx = exportCanvas.getContext('2d');
+        if (!eCtx) {
+          throw new Error(
+            lang === 'tr' ? 'Canvas 2D bağlamı oluşturulamadı.' : 'Canvas 2D context unavailable.'
+          );
+        }
 
-        await ensureFontsReady(collectProjectFontFamilies(project));
+        await ensureFontsReady(collectProjectFontFamilies(exportProject));
+        checkAborted();
 
         setRenderStage(lang === 'tr' ? 'Ses ve bip kanalları hazırlanıyor...' : 'Mixing audio & bleeps...');
         const { left, right, sampleRate } = await mixTimelineAudioToStereoPcm({
@@ -9729,128 +10783,367 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           tracks: exportProject.tracks,
           clips: exportProject.clips,
           assets: assetsMap,
-          captions: project.captions,
-          captionStyle: project.captionStyle,
-          targetLufs: project.targetLufs,
+          captions: exportProject.captions,
+          captionStyle: exportProject.captionStyle,
+          targetLufs: exportProject.targetLufs,
         });
+        checkAborted();
 
         const Ctx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const actx = new Ctx({ sampleRate });
-        const audioBuf = actx.createBuffer(2, left.length, sampleRate);
-        audioBuf.copyToChannel(new Float32Array(left), 0);
-        audioBuf.copyToChannel(new Float32Array(right), 1);
+        const audioBuf = actx.createBuffer(2, Math.max(1, left.length), sampleRate);
+        if (left.length > 0) {
+          audioBuf.copyToChannel(new Float32Array(left), 0);
+          audioBuf.copyToChannel(new Float32Array(right), 1);
+        }
         const srcNode = actx.createBufferSource();
         srcNode.buffer = audioBuf;
         const destNode = actx.createMediaStreamDestination();
         srcNode.connect(destNode);
 
-        const videoStream = exportCanvas.captureStream(project.fps);
-        const combinedStream = new MediaStream([
-          ...videoStream.getVideoTracks(),
-          ...destNode.stream.getAudioTracks(),
-        ]);
+        // Snapshot and mute all <video> elements so they decode smoothly without
+        // competing with the mixed Web Audio track, then restore them in finally.
+        const savedVideoStates = new Map<
+          HTMLVideoElement,
+          { muted: boolean; playbackRate: number; currentTime: number }
+        >();
+        for (const el of mediaElementsRef.current.values()) {
+          if (el instanceof HTMLVideoElement && !savedVideoStates.has(el)) {
+            savedVideoStates.set(el, {
+              muted: el.muted,
+              playbackRate: el.playbackRate,
+              currentTime: el.currentTime,
+            });
+            el.pause();
+            el.muted = true;
+          }
+        }
 
-        const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
-          ? 'video/webm;codecs=vp9,opus'
-          : 'video/webm';
-        const recorder = new MediaRecorder(combinedStream, {
-          mimeType,
-          videoBitsPerSecond: resolution === '4k' ? 14_000_000 : resolution === '1080p' ? 8_000_000 : 4_500_000,
-        });
+        let videoStream: MediaStream | null = null;
+        let recorder: MediaRecorder | null = null;
+        let srcStarted = false;
 
-        const chunks: BlobPart[] = [];
-        recorder.ondataavailable = (ev) => {
-          if (ev.data.size > 0) chunks.push(ev.data);
+        const computeClipSourceSec = (clip: TimelineClip, timelineSec: number) => {
+          const local = timelineSec - clip.startTime;
+          if (clip.frozenAt != null) return clip.frozenAt;
+          if (clip.reversed) {
+            return Math.max(0, clip.sourceOffset + (clip.duration - local) * clip.speed);
+          }
+          return (
+            clip.sourceOffset +
+            computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp)
+          );
         };
 
-        const donePromise = new Promise<Blob>((resolve) => {
-          recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
-        });
+        try {
+          setRenderStage(lang === 'tr' ? 'İlk kare hazırlanıyor...' : 'Preparing initial frame...');
+          const initialClips = videoClipsByAssetAt(exportProject.clips, startSec);
+          const lastClipByAsset = new Map<string, string>();
+          for (const [assetId, clip] of initialClips) {
+            lastClipByAsset.set(assetId, clip.id);
+            const vid = mediaElementsRef.current.get(assetId);
+            if (vid instanceof HTMLVideoElement) {
+              const targetSrc = computeClipSourceSec(clip, startSec);
+              await seekVideoAndWait(vid, targetSrc);
+            }
+          }
+          checkAborted();
 
-        recorder.start(100);
-        srcNode.start();
-        setRenderStage(lang === 'tr' ? 'WebM kareleri işleniyor...' : 'Encoding WebM frames...');
+          // Paint frame 0 before starting MediaRecorder so the opening frame is crisp
+          renderStudioFrame({
+            ctx: eCtx,
+            width: dims.width,
+            height: dims.height,
+            currentTime: startSec,
+            tracks: exportProject.tracks,
+            clips: exportProject.clips,
+            assets: assetsMap,
+            mediaElements: mediaElementsRef.current,
+            captions: exportProject.captions,
+            translatedCaptions: exportProject.translatedCaptions,
+            speakers: exportProject.speakers,
+            captionStyle: exportProject.captionStyle,
+            cropFrame: exportProject.cropFrame,
+            customLuts: exportCustomLutMap,
+            matchScorebug: exportProject.matchScorebug,
+            logoOverlay: exportProject.logoOverlay,
+            showFaceTrackingOverlay: false,
+            showSafeMargins: false,
+            splitCompare: false,
+            splitCompareX: 0.5,
+          });
 
-        const dur = Math.max(0.5, endSec - startSec);
-        const startWall = performance.now();
-        await new Promise<void>((resolve) => {
-          const step = () => {
-            const elapsed = (performance.now() - startWall) / 1000;
-            const tPos = Math.min(endSec, startSec + elapsed);
-            renderStudioFrame({
-              ctx: eCtx,
-              width: dims.width,
-              height: dims.height,
-              currentTime: tPos,
-              tracks: projectRef.current.tracks,
-              clips: projectRef.current.clips,
-              assets: assetsMap,
-              mediaElements: mediaElementsRef.current,
-              captions: projectRef.current.captions,
-              translatedCaptions: projectRef.current.translatedCaptions,
-              speakers: projectRef.current.speakers,
-              captionStyle: projectRef.current.captionStyle,
-              cropFrame: projectRef.current.cropFrame,
-              customLuts: customLutsMap,
-              matchScorebug: projectRef.current.matchScorebug,
-              logoOverlay: projectRef.current.logoOverlay,
-              showFaceTrackingOverlay: false,
-              showSafeMargins: false,
-            });
-            setRenderProgress(Math.min(0.98, elapsed / dur));
-            if (elapsed >= dur) {
-              resolve();
+          if (actx.state === 'suspended') {
+            await actx.resume();
+          }
+
+          videoStream = exportCanvas.captureStream(exportProject.fps);
+          const combinedStream = new MediaStream([
+            ...videoStream.getVideoTracks(),
+            ...destNode.stream.getAudioTracks(),
+          ]);
+
+          const mimeType = selectSupportedWebmMimeType();
+          recorder = new MediaRecorder(combinedStream, {
+            mimeType,
+            videoBitsPerSecond:
+              resolution === '4k' ? 14_000_000 : resolution === '1080p' ? 8_000_000 : 4_500_000,
+          });
+
+          const chunks: BlobPart[] = [];
+          recorder.ondataavailable = (ev) => {
+            if (ev.data.size > 0) chunks.push(ev.data);
+          };
+
+          const donePromise = new Promise<Blob>((resolve, reject) => {
+            if (!recorder) {
+              reject(new Error('MediaRecorder unavailable'));
               return;
             }
+            recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+            recorder.onerror = (ev) => {
+              const recErr = (ev as Event & { error?: Error }).error;
+              reject(
+                recErr instanceof Error
+                  ? recErr
+                  : new Error(lang === 'tr' ? 'WebM kayıt hatası oluştu.' : 'WebM recording failed.')
+              );
+            };
+          });
+
+          // Kick off active forward <video> elements muted right as recording starts
+          for (const [assetId, clip] of initialClips) {
+            const vid = mediaElementsRef.current.get(assetId);
+            if (vid instanceof HTMLVideoElement && clip.frozenAt == null && !clip.reversed) {
+              vid.playbackRate = Math.max(0.25, Math.min(4, clip.speed || 1));
+              vid.play().catch(() => {
+                // Retry inside rAF loop if browser defers start
+              });
+            }
+          }
+
+          recorder.start(100);
+          const audioStartClock = actx.currentTime;
+          srcNode.start();
+          srcStarted = true;
+          setRenderStage(lang === 'tr' ? 'WebM kareleri işleniyor...' : 'Encoding WebM frames...');
+
+          const dur = Math.max(0.5, endSec - startSec);
+          const webmTotalFrames = Math.max(1, Math.ceil(dur * exportProject.fps));
+          const startWall = performance.now();
+          let lastTelemetryEmitMs = 0;
+          let abortedDuringLoop = false;
+
+          await new Promise<void>((resolve) => {
+            const step = () => {
+              if (controller.signal.aborted) {
+                abortedDuringLoop = true;
+                resolve();
+                return;
+              }
+
+              const wallElapsed = (performance.now() - startWall) / 1000;
+              const audioElapsed = actx.currentTime - audioStartClock;
+              const elapsed =
+                actx.state === 'running' && audioElapsed > 0 ? audioElapsed : wallElapsed;
+              const tPos = Math.min(endSec, startSec + elapsed);
+
+              const activeClips = videoClipsByAssetAt(exportProject.clips, tPos);
+              for (const [assetId, clip] of activeClips) {
+                const vid = mediaElementsRef.current.get(assetId);
+                if (!(vid instanceof HTMLVideoElement)) continue;
+
+                const prevClipId = lastClipByAsset.get(assetId);
+                const clipChanged = prevClipId !== clip.id;
+                lastClipByAsset.set(assetId, clip.id);
+
+                const targetSrc = computeClipSourceSec(clip, tPos);
+                const maxSrc =
+                  Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : targetSrc;
+                const clampedTarget = Math.max(0, Math.min(maxSrc, targetSrc));
+
+                const action = computeWebmVideoSyncAction({
+                  currentSrc: vid.currentTime,
+                  targetSrc: clampedTarget,
+                  speed: clip.speed,
+                  frozen: clip.frozenAt != null,
+                  reversed: Boolean(clip.reversed),
+                  clipChanged,
+                  paused: vid.paused,
+                  seeking: vid.seeking,
+                });
+
+                if (action.mode === 'pause') {
+                  if (!vid.paused) vid.pause();
+                  if (action.shouldSeek) vid.currentTime = clampedTarget;
+                } else {
+                  if (action.shouldSeek) {
+                    vid.currentTime = clampedTarget;
+                  }
+                  if (Math.abs(vid.playbackRate - action.playbackRate) > 0.02) {
+                    vid.playbackRate = action.playbackRate;
+                  }
+                  if (vid.paused) {
+                    vid.play().catch(() => {
+                      // Browser may defer while seeking; next tick retries
+                    });
+                  }
+                }
+              }
+
+              // Pause video elements whose assets are not visible at tPos
+              for (const [assetId, el] of mediaElementsRef.current.entries()) {
+                if (el instanceof HTMLVideoElement && !activeClips.has(assetId)) {
+                  if (!el.paused) el.pause();
+                  lastClipByAsset.delete(assetId);
+                }
+              }
+
+              renderStudioFrame({
+                ctx: eCtx,
+                width: dims.width,
+                height: dims.height,
+                currentTime: tPos,
+                tracks: exportProject.tracks,
+                clips: exportProject.clips,
+                assets: assetsMap,
+                mediaElements: mediaElementsRef.current,
+                captions: exportProject.captions,
+                translatedCaptions: exportProject.translatedCaptions,
+                speakers: exportProject.speakers,
+                captionStyle: exportProject.captionStyle,
+                cropFrame: exportProject.cropFrame,
+                customLuts: exportCustomLutMap,
+                matchScorebug: exportProject.matchScorebug,
+                logoOverlay: exportProject.logoOverlay,
+                showFaceTrackingOverlay: false,
+                showSafeMargins: false,
+                splitCompare: false,
+                splitCompareX: 0.5,
+              });
+              setRenderProgress(Math.min(0.98, elapsed / dur));
+              const nowMs = performance.now();
+              if (nowMs - lastTelemetryEmitMs >= 150 || elapsed >= dur) {
+                lastTelemetryEmitMs = nowMs;
+                const estDone = Math.min(
+                  webmTotalFrames,
+                  Math.max(1, Math.round(elapsed * exportProject.fps))
+                );
+                const wallSec = Math.max(0.05, (nowMs - startWall) / 1000);
+                const curFps = estDone / wallSec;
+                const etaSec = curFps > 0.01 ? Math.max(0, webmTotalFrames - estDone) / curFps : null;
+                setExportTelemetry({
+                  engine: 'legacy_video_seek',
+                  decoderMode: 'unknown',
+                  encoderMode: 'unknown',
+                  currentFrame: estDone,
+                  totalFrames: webmTotalFrames,
+                  fps: curFps,
+                  etaSec,
+                  fallbackReason:
+                    lang === 'tr' ? 'WebM tarayıcı gerçek zamanlı kayıt modu' : 'WebM real-time browser recorder',
+                });
+              }
+
+              if (elapsed >= dur) {
+                resolve();
+                return;
+              }
+              requestAnimationFrame(step);
+            };
             requestAnimationFrame(step);
-          };
-          requestAnimationFrame(step);
-        });
+          });
 
-        recorder.stop();
-        srcNode.stop();
-        await actx.close();
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+          if (srcStarted) {
+            try {
+              srcNode.stop();
+            } catch {
+              // ignore already stopped
+            }
+            srcStarted = false;
+          }
 
-        const webmBlob = await donePromise;
-        setRenderProgress(1);
-        await saveBlobToDisk(webmBlob, `${safeName}_${project.aspectRatio.replace(':', 'x')}_${resolution}.webm`, 'video/webm');
-        showToast(lang === 'tr' ? 'WebM video kaydedildi.' : 'WebM video exported.');
+          if (abortedDuringLoop) {
+            await donePromise.catch(() => null);
+            throw new DOMException('Export cancelled by user.', 'AbortError');
+          }
+
+          const webmBlob = await donePromise;
+          setRenderProgress(1);
+          const webmName = `${safeName}_${exportProject.aspectRatio.replace(':', 'x')}_${resolution}.webm`;
+          await saveBlobToDisk(webmBlob, webmName, 'video/webm');
+          const okMsg =
+            lang === 'tr'
+              ? `WebM video (${resolution}) başarıyla kaydedildi.`
+              : `WebM video (${resolution}) exported successfully.`;
+          setExportSuccess(okMsg);
+          showToast(okMsg);
+        } finally {
+          if (recorder && recorder.state !== 'inactive') {
+            try {
+              recorder.stop();
+            } catch {
+              // ignore cleanup error
+            }
+          }
+          if (srcStarted) {
+            try {
+              srcNode.stop();
+            } catch {
+              // ignore cleanup error
+            }
+          }
+          if (videoStream) {
+            for (const track of videoStream.getTracks()) track.stop();
+          }
+          for (const track of destNode.stream.getTracks()) track.stop();
+          if (actx.state !== 'closed') {
+            await actx.close().catch(() => {});
+          }
+          for (const [vid, saved] of savedVideoStates.entries()) {
+            vid.pause();
+            vid.muted = saved.muted;
+            vid.playbackRate = saved.playbackRate;
+            try {
+              if (Math.abs(vid.currentTime - saved.currentTime) > 0.05) {
+                vid.currentTime = saved.currentTime;
+              }
+            } catch {
+              // ignore seek restore errors
+            }
+          }
+        }
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === 'AbortError') {
           showToast(lang === 'tr' ? 'Dışa aktarım iptal edildi.' : 'Video export cancelled.');
         } else {
-          showToast(
+          const errMsg =
             err instanceof Error
               ? err.message
               : lang === 'tr'
                 ? 'Dışa aktarım sırasında hata oluştu.'
-                : 'Video export failed.'
-          );
+                : 'Video export failed.';
+          setExportError(errMsg);
+          showToast(errMsg);
         }
       } finally {
         exportAbortRef.current = null;
         setIsRendering(false);
         setRenderProgress(0);
         setRenderStage('');
+        setExportTelemetry(null);
       }
     },
     [
       assetsMap,
       capabilities.hasWebCodecs,
-      customLutsMap,
       getExportRange,
       lang,
-      project.aspectRatio,
-      project.captions,
-      project.captionStyle,
-      project.clips,
-      project.cropFrame,
-      project.fps,
-      project.name,
-      project.targetLufs,
-      project.tracks,
       showToast,
     ]
   );
@@ -11047,6 +12340,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 setSettingsInitialTab('local_ai');
                 setSettingsOpen(true);
               }}
+              editQaReport={editQaReport}
+              onRunEditQa={() => void handleRunEditQa()}
+              onFixEditQaIssue={handleFixEditQaIssue}
+              onFixAllEditQa={handleFixAllEditQa}
             />
           }
           directorPanelOpen={directorPanelOpen}
@@ -11057,6 +12354,22 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onCutToBeat={() => void handleCutToBeat()}
           onAutoBalanceAudio={() => void handleAutoBalanceAudio()}
           onDetachAudio={handleDetachAudio}
+          audioPolishNode={
+            <ViralAudioPolishPanel
+              lang={lang}
+              cutCount={audioPolishStats.cutCount}
+              keywordCount={audioPolishStats.keywordCount}
+              musicClipCount={audioPolishStats.musicClipCount}
+              sfxClipCount={audioPolishStats.sfxClipCount}
+              activeVoiceClarity={audioPolishStats.activeVoiceClarity}
+              onPlaceSfxAtPlayhead={handlePlaceSfxAtPlayhead}
+              onAutoPlaceSfxOnCuts={handleAutoPlaceSfxOnCuts}
+              onAutoPlaceSfxOnKeywords={handleAutoPlaceSfxOnKeywords}
+              onClearSfxTrack={handleClearSfxTrack}
+              onAutoDuckMusic={handleAutoDuckMusic}
+              onApplyVoiceClarity={handleApplyVoiceClarity}
+            />
+          }
           captionStyle={project.captionStyle}
           onUpdateCaptionStyle={(patch) =>
             commitProject((prev) => ({
@@ -11494,7 +12807,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                         }}
                       >
                         <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-white whitespace-nowrap">
-                          {lang === 'tr' ? 'Altyazı · sürükle' : 'Caption · drag'}
+                          {lang === 'tr' ? 'Altyazı · düzenlemek için tıkla' : 'Caption · click to edit'}
                         </span>
                       </div>
                     )}
@@ -11516,13 +12829,35 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                         }}
                       >
                         {isCaptionSelected && (
-                          <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-black/80 border border-[#00CAE0]/50 text-[10px] font-mono tabular-nums text-white whitespace-nowrap">
-                            {dragging
-                              ? `X ${Math.round(project.captionStyle.positionX ?? 50)}% · Y ${Math.round(project.captionStyle.positionY)}%`
-                              : lang === 'tr'
-                                ? 'Altyazı — sürükle'
-                                : 'Caption — drag'}
-                          </span>
+                          <div className="absolute -top-6 left-0 flex items-center gap-1">
+                            <span className="px-1.5 py-0.5 rounded bg-black/80 border border-[#00CAE0]/50 text-[10px] font-mono tabular-nums text-white whitespace-nowrap">
+                              {dragging
+                                ? `X ${Math.round(project.captionStyle.positionX ?? 50)}% · Y ${Math.round(project.captionStyle.positionY)}%`
+                                : lang === 'tr'
+                                  ? 'Altyazı · sürükle'
+                                  : 'Caption · drag'}
+                            </span>
+                            {!dragging && project.captions.length > 0 && (
+                              <button
+                                type="button"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setIsPlaying(false);
+                                  setStageCaptionEditorOpen((open) => !open);
+                                }}
+                                className="pointer-events-auto px-1.5 py-0.5 rounded bg-[#E5A93C] text-[#09090B] text-[10px] font-semibold hover:brightness-105 transition-colors whitespace-nowrap"
+                              >
+                                {stageCaptionEditorOpen
+                                  ? lang === 'tr'
+                                    ? 'Kapat'
+                                    : 'Done'
+                                  : lang === 'tr'
+                                    ? 'Düzenle'
+                                    : 'Edit'}
+                              </button>
+                            )}
+                          </div>
                         )}
                         <span
                           className="pointer-events-auto absolute -right-1.5 -bottom-1.5 w-3 h-3 rounded-full bg-white border-[1.5px] border-[#00CAE0] cursor-nwse-resize"
@@ -11542,6 +12877,35 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                   </div>
                 );
               })()}
+
+              {/* Direct On-Stage Viral Caption & Word-Level Editor */}
+              {stageCaptionEditorOpen && !cropOverlayOpen && !isPlaying && project.captions.length > 0 && (
+                <StageCaptionEditor
+                  lang={lang}
+                  captions={project.captions}
+                  captionStyle={project.captionStyle}
+                  currentTime={currentTime}
+                  canvasWidth={stageLayers.width || 1080}
+                  canvasHeight={stageLayers.height || 1920}
+                  onUpdateWord={handleStageUpdateCaptionWord}
+                  onSplitWord={handleStageSplitCaptionWord}
+                  onMergeWordWithNext={handleStageMergeCaptionWordWithNext}
+                  onDeleteWord={handleStageDeleteCaptionWord}
+                  onUpdateCaptionStyle={(patch) =>
+                    commitProject((prev) => ({
+                      ...prev,
+                      captionStyle: { ...prev.captionStyle, ...patch },
+                    }))
+                  }
+                  onAutoHighlightKeywords={handleAutoHighlightKeywords}
+                  onSeek={handleSeek}
+                  onOpenFullInspector={() => {
+                    setInspectorTab('text');
+                    setStageCaptionEditorOpen(false);
+                  }}
+                  onClose={() => setStageCaptionEditorOpen(false)}
+                />
+              )}
 
               {/* Clean CapCut Empty Stage Dropzone (Adapts cleanly to Light & Dark themes) */}
               {project.clips.length === 0 && project.captions.length === 0 && !bgModeIsAnimated && (
@@ -12158,6 +13522,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           isScanningFaceTrack={isScanningFaceTrack}
           faceTrackProgress={faceTrackProgress}
           faceTrackStage={faceTrackStage}
+          faceTrackTelemetry={faceTrackTelemetry}
           onRunFaceTracking={(modeOverride) => void handleRunFaceTracking(modeOverride)}
           onClearFaceTracking={handleClearFaceTracking}
           currentTime={currentTime}
@@ -12235,6 +13600,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               ...prev,
               captions: [...prev.captions, newWord].sort((a, b) => a.startTime - b.startTime),
             }));
+          }}
+          onAutoHighlightKeywords={handleAutoHighlightKeywords}
+          onClearManualHighlights={handleClearManualHighlights}
+          onOpenStageCaptionEditor={() => {
+            setIsPlaying(false);
+            setCaptionSelectedOnStage(true);
+            setStageCaptionEditorOpen(true);
           }}
           onClearCaptions={() => commitProject((prev) => ({ ...prev, captions: [] }))}
           speakers={project.speakers ?? []}
@@ -12316,6 +13688,36 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           detectedBpm={project.detectedBpm}
           onCutToBeat={handleCutToBeat}
           onAutoBalanceAudio={handleAutoBalanceAudio}
+          activeVoiceClarity={audioPolishStats.activeVoiceClarity}
+          onApplyVoiceClarity={handleApplyVoiceClarity}
+          onAutoDuckMusic={handleAutoDuckMusic}
+          onAutoWhooshCuts={() =>
+            void handleAutoPlaceSfxOnCuts({
+              id: 'fast_whoosh_real',
+              category: 'transition',
+              nameTr: 'Hızlı Sinematik Whoosh',
+              nameEn: 'Fast Cinematic Whoosh',
+              descTr: 'Reels & Shorts kesim geçişi',
+              descEn: 'Pro fast cut transition whoosh',
+              durationSec: 2.93,
+              anchorSec: 0.28,
+              defaultVolume: 0.75,
+              accentHex: '#38BDF8',
+              source: 'archive',
+              identifier: 'fast-whoosh-sound-effect-created-by-homemadesfx',
+              fileName: 'Fast Whoosh Sound Effect  Created by @homemadesfx.mp3',
+              streamUrl:
+                '/api/sfx/stream?identifier=fast-whoosh-sound-effect-created-by-homemadesfx&file=Fast%20Whoosh%20Sound%20Effect%20%20Created%20by%20%40homemadesfx.mp3',
+            })
+          }
+          editQaReport={editQaReport}
+          onRunEditQa={() => void handleRunEditQa()}
+          onFixEditQaIssue={handleFixEditQaIssue}
+          onFixAllEditQa={handleFixAllEditQa}
+          onApplyClonedRecipe={handleApplyClonedRecipe}
+          aiProvider={settings.aiProvider}
+          ollamaModel={settings.ollamaModel}
+          ollamaBaseUrl={settings.ollamaBaseUrl}
         />
         </StudioErrorBoundary>
       </main>
@@ -12727,12 +14129,23 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         <ExportModal
           lang={lang}
           isOpen={exportOpen}
-          onClose={() => setExportOpen(false)}
+          onClose={() => {
+            setExportOpen(false);
+            setExportError(null);
+            setExportSuccess(null);
+          }}
           project={project}
           capabilities={capabilities}
           isRendering={isRendering}
           renderProgress={renderProgress}
           renderStage={renderStage}
+          exportTelemetry={exportTelemetry}
+          exportError={exportError}
+          exportSuccess={exportSuccess}
+          onClearExportStatus={() => {
+            setExportError(null);
+            setExportSuccess(null);
+          }}
           sourceLangCode={settings.transcriptionLang}
           translationLangCode={settings.targetTranslationLang}
           onExportVideo={handleExportVideo}

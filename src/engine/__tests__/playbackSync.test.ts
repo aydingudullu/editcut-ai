@@ -1,16 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TimelineClip } from '../../types/studio';
 import {
+  canSwapStandbyMedia,
   clipCoversTime,
+  computeSeamAudioGain,
+  computeVideoSyncCorrection,
+  findUpcomingJumpCutClip,
   followVideoClock,
   needsPlaybackSeek,
   seekVideoAndWait,
+  shouldSwapStandbyOnSeam,
   smoothVideoClock,
   videoClipsByAssetAt,
 } from '../playbackSync';
+import { canUseWebAudioForClip } from '../webAudioPlayback';
 
 function piece(id: string, startTime: number, duration: number, sourceOffset: number): TimelineClip {
-  return { id, assetId: 'a', type: 'video', trackId: 'V1', startTime, duration, sourceOffset } as TimelineClip;
+  return {
+    id,
+    assetId: 'a',
+    type: 'video',
+    trackId: 'V1',
+    startTime,
+    duration,
+    sourceOffset,
+    speed: 1,
+  } as TimelineClip;
 }
 
 /** Minimal stand-in for an HTMLVideoElement whose seeks finish when told to. */
@@ -68,6 +83,150 @@ describe('preview seeks at cut seams (speech drifted behind captions)', () => {
     expect(
       needsPlaybackSeek({ currentSrc: 2.0, targetSrc: 3, clipChanged: true, paused: false, seeking: true })
     ).toBe(false);
+  });
+});
+
+describe('jump-cut ping-pong pre-buffering & click-free seam audio', () => {
+  it('plans immediate lookahead pre-seek by default and respects explicit lookahead window', () => {
+    const a = piece('a', 0, 4.0, 0);
+    const bJump = piece('b', 4.0, 2.5, 6.2); // 2.2s silence removed -> jump cut!
+    const cCont = piece('c', 6.5, 2.0, 8.7); // continuous split -> no jump!
+
+    // Default Infinity lookahead starts pre-seeking as soon as clip begins
+    expect(findUpcomingJumpCutClip([a, bJump, cCont], a, 0.1)?.id).toBe('b');
+    // Explicit tight lookahead window respected
+    expect(findUpcomingJumpCutClip([a, bJump, cCont], a, 1.0, 1.8)).toBeNull();
+    expect(findUpcomingJumpCutClip([a, bJump, cCont], a, 2.5, 1.8)?.id).toBe('b');
+    // Continuous split -> returns null (no standby needed)
+    expect(findUpcomingJumpCutClip([a, bJump, cCont], bJump, 6.0)).toBeNull();
+  });
+
+  it('promotes both ready and in-flight standby decoders so decode progress is never thrown away', () => {
+    expect(
+      canSwapStandbyMedia({
+        standbyClipId: 'b',
+        targetClipId: 'b',
+        standbySrcTime: 6.2,
+        targetSrc: 6.22,
+        seeking: false,
+        readyState: 4,
+      })
+    ).toBe(true);
+    expect(
+      shouldSwapStandbyOnSeam({
+        standbyClipId: 'b',
+        targetClipId: 'b',
+        standbySrcTime: 6.2,
+        targetSrc: 6.22,
+        seeking: false,
+        readyState: 4,
+      })
+    ).toBe('ready');
+    expect(
+      shouldSwapStandbyOnSeam({
+        standbyClipId: 'b',
+        targetClipId: 'b',
+        standbySrcTime: 6.2,
+        targetSrc: 6.22,
+        seeking: true,
+        readyState: 1,
+      })
+    ).toBe('in_flight');
+    expect(
+      shouldSwapStandbyOnSeam({
+        standbyClipId: 'a',
+        targetClipId: 'b',
+        standbySrcTime: 6.2,
+        targetSrc: 6.22,
+        seeking: false,
+        readyState: 4,
+      })
+    ).toBe('none');
+  });
+
+  it('selects sample-accurate Web Audio for 1x normal clips and falls back on non-1x speed', () => {
+    const normal = piece('a', 0, 2, 0);
+    expect(canUseWebAudioForClip(normal, 1)).toBe(true);
+    expect(canUseWebAudioForClip(normal, 1.5)).toBe(false);
+    expect(canUseWebAudioForClip({ ...normal, reversed: true }, 1)).toBe(false);
+  });
+
+  it('mutes audio during active seeks and smoothly cosine-ramps back in after settling', () => {
+    expect(computeSeamAudioGain({ seeking: true, nowMs: 1000, settleStartMs: null })).toBe(0);
+    expect(computeSeamAudioGain({ seeking: false, nowMs: 1000, settleStartMs: 1000, rampMs: 40 })).toBe(0);
+    expect(computeSeamAudioGain({ seeking: false, nowMs: 1020, settleStartMs: 1000, rampMs: 40 })).toBeCloseTo(0.5, 4);
+    expect(computeSeamAudioGain({ seeking: false, nowMs: 1045, settleStartMs: 1000, rampMs: 40 })).toBe(1);
+    expect(computeSeamAudioGain({ seeking: false, nowMs: 1045, settleStartMs: null, rampMs: 40 })).toBe(1);
+  });
+
+  it('locks muted video to audio via smooth rate steering instead of tolerating 200-600ms lip-sync drift', () => {
+    // Inside 28ms deadzone -> exact baseRate, no seek
+    expect(
+      computeVideoSyncCorrection({
+        currentSrc: 10.0,
+        targetSrc: 10.02,
+        baseRate: 1,
+        clipChanged: false,
+        paused: false,
+        seeking: false,
+        audioLocked: true,
+      })
+    ).toEqual({ shouldSeek: false, playbackRate: 1 });
+
+    // Video lagging 150ms behind Web Audio after jump-cut .play() -> smoothly speeds up without seeking
+    const lagFix = computeVideoSyncCorrection({
+      currentSrc: 10.0,
+      targetSrc: 10.15,
+      baseRate: 1,
+      clipChanged: false,
+      paused: false,
+      seeking: false,
+      audioLocked: true,
+    });
+    expect(lagFix.shouldSeek).toBe(false);
+    expect(lagFix.playbackRate).toBeGreaterThan(1.15);
+    expect(lagFix.playbackRate).toBeLessThanOrEqual(1.28);
+
+    // Video ahead of audio by 120ms -> gently slows down
+    const leadFix = computeVideoSyncCorrection({
+      currentSrc: 10.12,
+      targetSrc: 10.0,
+      baseRate: 1,
+      clipChanged: false,
+      paused: false,
+      seeking: false,
+      audioLocked: true,
+    });
+    expect(leadFix.shouldSeek).toBe(false);
+    expect(leadFix.playbackRate).toBeLessThan(0.95);
+    expect(leadFix.playbackRate).toBeGreaterThanOrEqual(0.85);
+
+    // Large drift > 320ms in steady playback -> crisp hard seek
+    expect(
+      computeVideoSyncCorrection({
+        currentSrc: 10.0,
+        targetSrc: 10.4,
+        baseRate: 1,
+        clipChanged: false,
+        paused: false,
+        seeking: false,
+        audioLocked: true,
+      }).shouldSeek
+    ).toBe(true);
+
+    // Recent seek protection: 400ms lag right after a slow seek uses rate catch-up instead of seek-looping
+    const postSeekFix = computeVideoSyncCorrection({
+      currentSrc: 10.0,
+      targetSrc: 10.4,
+      baseRate: 1,
+      clipChanged: false,
+      paused: false,
+      seeking: false,
+      audioLocked: true,
+      recentSeek: true,
+    });
+    expect(postSeekFix.shouldSeek).toBe(false);
+    expect(postSeekFix.playbackRate).toBeCloseTo(1.28, 3);
   });
 });
 

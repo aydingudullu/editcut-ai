@@ -171,6 +171,20 @@ export async function mixTimelineAudioToStereoPcm(params: {
       const outStartIdx = Math.floor((overlapStart - startSec) * sampleRate);
       const outEndIdx = Math.min(totalSamples, Math.floor((overlapEnd - startSec) * sampleRate));
 
+      const enhanceMode = clip.speechEnhance ?? 'off';
+      const enhanceActive = enhanceMode !== 'off';
+      // 1st-order high-pass (~90Hz) removes mic rumble; subtle presence boost (~3.2kHz) improves phone clarity
+      const hpAlpha = Math.exp((-2 * Math.PI * 90) / sampleRate);
+      const presAlpha = Math.exp((-2 * Math.PI * 2600) / sampleRate);
+      const presGain = enhanceMode === 'studio' ? 0.34 : enhanceMode === 'podcast' ? 0.24 : 0.16;
+      const drive = enhanceMode === 'podcast' ? 1.28 : enhanceMode === 'studio' ? 1.2 : 1.08;
+      let hpPrevInL = 0;
+      let hpPrevOutL = 0;
+      let hpPrevInR = 0;
+      let hpPrevOutR = 0;
+      let lpPresL = 0;
+      let lpPresR = 0;
+
       for (let i = outStartIdx; i < outEndIdx; i++) {
         const timelineT = startSec + i / sampleRate;
         const localT = timelineT - clip.startTime;
@@ -189,8 +203,26 @@ export async function mixTimelineAudioToStereoPcm(params: {
           : clip.sourceOffset + localT * clip.speed;
         const srcIdx = Math.floor(srcT * srcRate);
         if (srcIdx >= 0 && srcIdx < srcL.length) {
-          left[i] += srcL[srcIdx] * env * panL;
-          right[i] += srcR[srcIdx] * env * panR;
+          let sL = srcL[srcIdx];
+          let sR = srcR[srcIdx];
+          if (enhanceActive) {
+            const hpL = hpAlpha * (hpPrevOutL + sL - hpPrevInL);
+            hpPrevInL = sL;
+            hpPrevOutL = hpL;
+            const hpR = hpAlpha * (hpPrevOutR + sR - hpPrevInR);
+            hpPrevInR = sR;
+            hpPrevOutR = hpR;
+
+            lpPresL = presAlpha * lpPresL + (1 - presAlpha) * hpL;
+            lpPresR = presAlpha * lpPresR + (1 - presAlpha) * hpR;
+            const highL = hpL - lpPresL;
+            const highR = hpR - lpPresR;
+
+            sL = Math.tanh((hpL + highL * presGain) * drive) / drive;
+            sR = Math.tanh((hpR + highR * presGain) * drive) / drive;
+          }
+          left[i] += sL * env * panL;
+          right[i] += sR * env * panR;
         }
       }
     }

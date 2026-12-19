@@ -9,6 +9,22 @@ import { computeSpeedRampTime, renderStudioFrame } from './compositor';
 import { mixTimelineAudioToStereoPcm } from './audioAnalysisEngine';
 import { collectProjectFontFamilies, ensureFontsReady } from './fontLoader';
 import { seekVideoAndWait, videoClipsByAssetAt, videoFrameReady } from './playbackSync';
+import {
+  AssetFastDecoder,
+  canFastDecodeClip,
+  computeExportFpsAndEta,
+  type ExportEngineMode,
+  type ExportTelemetry,
+  type FastDecoderDiagnostics,
+  type HardwareMode,
+} from './fastDemuxDecoder';
+
+export type { ExportEngineMode, ExportTelemetry, HardwareMode };
+
+export interface NegotiatedVideoEncoderConfig {
+  config: VideoEncoderConfig;
+  mode: HardwareMode;
+}
 
 export function getExportPixelDimensions(
   aspectRatio: AspectRatio,
@@ -42,24 +58,219 @@ export function getExportPixelDimensions(
   return { width: makeEven((shortEdge * 16) / 9), height: makeEven(shortEdge) };
 }
 
+export function getAvcCandidateCodecs(width: number, height: number): string[] {
+  const maxDim = Math.max(width, height);
+  const pixelArea = width * height;
+  // 4K UHD / > 1080p: High → Main → Baseline Level 5.1 / 5.2
+  if (maxDim > 2048 || pixelArea > 2_304_000) {
+    return [
+      'avc1.640033',
+      'avc1.640034',
+      'avc1.4d0033',
+      'avc1.42e033',
+      'avc1.420033',
+    ];
+  }
+  // 1080p: High → Main → Baseline Level 4.0 / 4.1 / 4.2
+  if (maxDim > 1280 || pixelArea > 1_000_000) {
+    return [
+      'avc1.640028',
+      'avc1.640029',
+      'avc1.64002a',
+      'avc1.4d0028',
+      'avc1.4d0029',
+      'avc1.42e028',
+      'avc1.420028',
+    ];
+  }
+  // 720p and below: High → Main → Baseline Level 3.1 / 3.2
+  return [
+    'avc1.64001f',
+    'avc1.640020',
+    'avc1.4d001f',
+    'avc1.4d0020',
+    'avc1.42e01f',
+    'avc1.42001f',
+  ];
+}
+
 /**
  * Selects an H.264 AVC level compatible with the target pixel area & max dimension
  * so WebCodecs VideoEncoder.configure() succeeds cleanly on 720p, 1080p, and 4K UHD.
  */
 export function selectAvcCodecForResolution(width: number, height: number): string {
-  const maxDim = Math.max(width, height);
-  const pixelArea = width * height;
-  // 4K UHD / > 1080p requires H.264 High Profile Level 5.1 (0x33)
-  if (maxDim > 2048 || pixelArea > 2_304_000) {
-    return 'avc1.640033';
-  }
-  // 1080p uses H.264 High Profile Level 4.0 (0x28)
-  if (maxDim > 1280 || pixelArea > 1_000_000) {
-    return 'avc1.640028';
-  }
-  // 720p and below uses H.264 High Profile Level 3.1 (0x1f)
-  return 'avc1.64001f';
+  return getAvcCandidateCodecs(width, height)[0];
 }
+
+/**
+ * Negotiates a supported H.264 VideoEncoderConfig + actual HardwareMode via
+ * VideoEncoder.isConfigSupported, preferring GPU first:
+ * prefer-hardware ('gpu') → no-preference ('unknown') → prefer-software ('cpu').
+ */
+export async function resolveSupportedVideoEncoderConfigWithMode(params: {
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+  preferredHardware?: HardwareAcceleration[];
+}): Promise<NegotiatedVideoEncoderConfig> {
+  const { width, height, fps, bitrate, preferredHardware } = params;
+  const candidates = getAvcCandidateCodecs(width, height);
+  const hwPrefs: HardwareAcceleration[] = preferredHardware ?? [
+    'prefer-hardware',
+    'no-preference',
+    'prefer-software',
+  ];
+  const hasProbe =
+    typeof VideoEncoder !== 'undefined' && typeof VideoEncoder.isConfigSupported === 'function';
+
+  if (!hasProbe) {
+    return {
+      config: {
+        codec: candidates[0],
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        avc: { format: 'avc' },
+      },
+      mode: 'unknown',
+    };
+  }
+
+  for (const hardwareAcceleration of hwPrefs) {
+    for (const codec of candidates) {
+      const cfg: VideoEncoderConfig = {
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        hardwareAcceleration,
+        avc: { format: 'avc' },
+      };
+      try {
+        const support = await VideoEncoder.isConfigSupported(cfg);
+        if (support?.supported) {
+          const effectiveHw = support.config?.hardwareAcceleration ?? hardwareAcceleration;
+          const mode: HardwareMode =
+            effectiveHw === 'prefer-software'
+              ? 'cpu'
+              : effectiveHw === 'prefer-hardware'
+                ? 'gpu'
+                : 'unknown';
+          return {
+            config: {
+              ...cfg,
+              ...(support.config ?? {}),
+              hardwareAcceleration: effectiveHw,
+              avc: { format: 'avc' },
+            },
+            mode,
+          };
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+
+  throw new Error(
+    `Bu tarayıcı H.264 MP4 kodlamayı (${width}×${height}, ${fps} fps) desteklemiyor. WebM formatını kullanabilirsiniz.`
+  );
+}
+
+/**
+ * Backwards-compatible wrapper returning only VideoEncoderConfig.
+ */
+export async function resolveSupportedVideoEncoderConfig(params: {
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+}): Promise<VideoEncoderConfig> {
+  const res = await resolveSupportedVideoEncoderConfigWithMode(params);
+  return res.config;
+}
+
+/**
+ * Negotiates a supported AAC AudioEncoderConfig via AudioEncoder.isConfigSupported.
+ * Returns null if AAC encoding is unavailable in this browser.
+ */
+export async function resolveSupportedAudioEncoderConfig(
+  sampleRate: number
+): Promise<AudioEncoderConfig | null> {
+  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+    return null;
+  }
+  const hasProbe = typeof AudioEncoder.isConfigSupported === 'function';
+  if (!hasProbe) {
+    return {
+      codec: 'mp4a.40.2',
+      numberOfChannels: 2,
+      sampleRate,
+      bitrate: 192_000,
+    };
+  }
+
+  for (const bitrate of [192_000, 128_000]) {
+    const cfg: AudioEncoderConfig = {
+      codec: 'mp4a.40.2',
+      numberOfChannels: 2,
+      sampleRate,
+      bitrate,
+    };
+    try {
+      const support = await AudioEncoder.isConfigSupported(cfg);
+      if (support?.supported) {
+        return {
+          ...cfg,
+          ...(support.config ?? {}),
+        };
+      }
+    } catch {
+      // try next bitrate
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Picks the best supported WebM MIME type for MediaRecorder.
+ */
+export function selectSupportedWebmMimeType(
+  isTypeSupported?: (mime: string) => boolean
+): string {
+  const check =
+    isTypeSupported ??
+    (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
+      ? (mime: string) => MediaRecorder.isTypeSupported(mime)
+      : () => false);
+  const candidates = [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+  ];
+  for (const mime of candidates) {
+    try {
+      if (check(mime)) return mime;
+    } catch {
+      // ignore probe errors
+    }
+  }
+  return 'video/webm';
+}
+
+export interface Mp4ExportResult {
+  blob: Blob | null;
+  telemetry: ExportTelemetry;
+  decoderDiagnostics: FastDecoderDiagnostics[];
+}
+
+const MAX_VIDEO_ENCODE_QUEUE = 8;
 
 export async function exportVideoWithWebCodecsMp4(params: {
   project: ProjectState;
@@ -68,9 +279,11 @@ export async function exportVideoWithWebCodecsMp4(params: {
   startSec: number;
   endSec: number;
   resolution: ExportResolution;
-  onProgress: (pct: number, stage: string) => void;
+  onProgress: (pct: number, stage: string, telemetry?: ExportTelemetry) => void;
   signal?: AbortSignal;
   writableStream?: FileSystemWritableFileStream | null;
+  /** Allows forcing the legacy <video> seek path (used for testing/benchmarking or emergency override). */
+  forceLegacySeek?: boolean;
 }): Promise<Blob | null> {
   const {
     project,
@@ -82,10 +295,11 @@ export async function exportVideoWithWebCodecsMp4(params: {
     onProgress,
     signal,
     writableStream,
+    forceLegacySeek = false,
   } = params;
 
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
-    throw new Error('WebCodecs VideoEncoder is not available in this browser.');
+    throw new Error('Bu tarayıcıda WebCodecs MP4 kodlayıcı bulunmuyor. WebM formatını kullanabilirsiniz.');
   }
 
   const checkAborted = () => {
@@ -108,8 +322,22 @@ export async function exportVideoWithWebCodecsMp4(params: {
   const fps = project.fps;
   const duration = Math.max(0.5, endSec - startSec);
   const totalFrames = Math.ceil(duration * fps);
+  const bitrate =
+    resolution === '4k' ? 16_000_000 : resolution === '1080p' ? 8_000_000 : 4_000_000;
 
-  onProgress(0.04, 'Ses ve bip kanalları miksleniyor...');
+  onProgress(0.03, 'H.264 / AAC kodlayıcı uyumluluğu kontrol ediliyor...');
+  let negotiatedEncoder = await resolveSupportedVideoEncoderConfigWithMode({
+    width,
+    height,
+    fps,
+    bitrate,
+  });
+  let encoderMode: HardwareMode = negotiatedEncoder.mode;
+  let decoderMode: HardwareMode = 'unknown';
+  let fallbackReason: string | undefined;
+  checkAborted();
+
+  onProgress(0.05, 'Ses ve bip kanalları miksleniyor...');
   const { left, right, sampleRate } = await mixTimelineAudioToStereoPcm({
     startSec,
     endSec,
@@ -124,25 +352,44 @@ export async function exportVideoWithWebCodecsMp4(params: {
 
   checkAborted();
 
-  const canEncodeAudio =
-    typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined';
+  let hasAudioSignal = false;
+  for (let i = 0; i < left.length; i += 64) {
+    if (Math.abs(left[i]) > 1e-5 || Math.abs(right[i]) > 1e-5) {
+      hasAudioSignal = true;
+      break;
+    }
+  }
+
+  const audioEncoderConfig = await resolveSupportedAudioEncoderConfig(sampleRate);
+  if (hasAudioSignal && !audioEncoderConfig) {
+    throw new Error(
+      'Bu tarayıcı MP4 (AAC) ses kodlamayı desteklemiyor. Sesli video dışa aktarmak için WebM formatını kullanabilirsiniz.'
+    );
+  }
+
+  const canEncodeAudio = Boolean(audioEncoderConfig) && left.length > 0;
 
   // mp4-muxer is only needed while exporting, so it is loaded on demand.
   const { Muxer, ArrayBufferTarget, StreamTarget } = await import('mp4-muxer');
 
   const isStreamingToDisk = Boolean(writableStream);
   const arrayTarget = isStreamingToDisk ? null : new ArrayBufferTarget();
+  let streamError: Error | null = null;
   let streamWriteChain = Promise.resolve();
   const streamTarget = isStreamingToDisk
     ? new StreamTarget({
         onData: (data, position) => {
-          if (!writableStream) return;
+          if (!writableStream || streamError) return;
           // Copy chunk because mp4-muxer may reuse internal buffers
           const copy = new Uint8Array(data.byteLength);
           copy.set(data);
-          streamWriteChain = streamWriteChain.then(() =>
-            writableStream.write({ type: 'write', position, data: copy })
-          );
+          streamWriteChain = streamWriteChain
+            .then(() => writableStream.write({ type: 'write', position, data: copy }))
+            .catch((e) => {
+              if (!streamError) {
+                streamError = e instanceof Error ? e : new Error(String(e));
+              }
+            });
         },
         chunked: true,
         chunkSize: 1024 * 1024 * 4, // 4 MB chunks keep RAM flat even on 4K exports
@@ -175,39 +422,70 @@ export async function exportVideoWithWebCodecsMp4(params: {
     },
   });
 
-  const bitrate =
-    resolution === '4k' ? 16_000_000 : resolution === '1080p' ? 8_000_000 : 4_000_000;
-  const codec = selectAvcCodecForResolution(width, height);
-
-  videoEncoder.configure({
-    codec,
-    width,
-    height,
-    bitrate,
-    framerate: fps,
-  });
+  try {
+    videoEncoder.configure(negotiatedEncoder.config);
+  } catch (cfgErr) {
+    // Immediate GPU -> CPU fallback if hardware configure throws synchronously
+    if (encoderMode !== 'cpu') {
+      negotiatedEncoder = await resolveSupportedVideoEncoderConfigWithMode({
+        width,
+        height,
+        fps,
+        bitrate,
+        preferredHardware: ['prefer-software', 'no-preference'],
+      });
+      encoderMode = negotiatedEncoder.mode === 'unknown' ? 'cpu' : negotiatedEncoder.mode;
+      fallbackReason =
+        cfgErr instanceof Error
+          ? `GPU kodlayıcı CPU yedeğine geçti: ${cfgErr.message}`
+          : 'GPU kodlayıcı başlatılamadı, CPU moduna geçildi.';
+      videoEncoder.configure(negotiatedEncoder.config);
+    } else {
+      throw cfgErr;
+    }
+  }
 
   let audioEncoder: AudioEncoder | null = null;
+  let audioEncoderError: Error | null = null;
+  const fastDecoders = new Map<string, AssetFastDecoder>();
+  const failedFastAssets = new Set<string>();
+  let usedFastPath = false;
+  let usedLegacyPath = false;
+
+  const disposeFastDecoders = async () => {
+    const entries = [...fastDecoders.values()];
+    fastDecoders.clear();
+    await Promise.all(entries.map((d) => d.dispose().catch(() => {})));
+  };
 
   try {
     // Encode Audio Track via WebCodecs AudioEncoder (AAC)
-    if (canEncodeAudio) {
-      onProgress(0.12, 'AAC ses ve 1 kHz bip kodlanıyor...');
+    if (canEncodeAudio && audioEncoderConfig) {
+      onProgress(0.1, 'AAC ses ve 1 kHz bip kodlanıyor...', {
+        engine: forceLegacySeek ? 'legacy_video_seek' : 'mediabunny_webcodecs',
+        decoderMode,
+        encoderMode,
+        currentFrame: 0,
+        totalFrames,
+        fps: 0,
+        etaSec: null,
+        fallbackReason,
+      });
       audioEncoder = new AudioEncoder({
         output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-        error: (e) => console.error('AudioEncoder error:', e),
+        error: (e) => {
+          audioEncoderError = e instanceof Error ? e : new Error(String(e));
+          console.error('AudioEncoder error:', e);
+        },
       });
 
-      audioEncoder.configure({
-        codec: 'mp4a.40.2',
-        numberOfChannels: 2,
-        sampleRate,
-        bitrate: 192_000,
-      });
+      audioEncoder.configure(audioEncoderConfig);
 
       const chunkSamples = 4096;
       for (let offset = 0; offset < left.length; offset += chunkSamples) {
         checkAborted();
+        if (audioEncoderError) throw audioEncoderError;
+        if (streamError) throw streamError;
         const len = Math.min(chunkSamples, left.length - offset);
         // Planar Float32 buffer: [L0..Ln, R0..Rn]
         const planar = new Float32Array(len * 2);
@@ -222,10 +500,20 @@ export async function exportVideoWithWebCodecsMp4(params: {
           timestamp: Math.round((offset / sampleRate) * 1_000_000),
           data: planar,
         });
-        audioEncoder.encode(audioData);
-        audioData.close();
+
+        try {
+          while (audioEncoder.encodeQueueSize > 32) {
+            checkAborted();
+            if (audioEncoderError) throw audioEncoderError;
+            await new Promise((r) => setTimeout(r, 4));
+          }
+          audioEncoder.encode(audioData);
+        } finally {
+          audioData.close();
+        }
       }
       await audioEncoder.flush();
+      if (audioEncoderError) throw audioEncoderError;
       audioEncoder.close();
       audioEncoder = null;
     }
@@ -234,33 +522,112 @@ export async function exportVideoWithWebCodecsMp4(params: {
     const offCanvas = document.createElement('canvas');
     offCanvas.width = width;
     offCanvas.height = height;
-    const ctx = offCanvas.getContext('2d', { willReadFrequently: true });
+    const ctx = offCanvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable.');
 
     const customLutMap = new Map(project.customLuts.map((l) => [l.id, l]));
+    const frameOverrides = new Map<string, VideoFrame | HTMLCanvasElement | OffscreenCanvas>();
+
+    const renderStartMs = performance.now();
+    let lastEmitMs = 0;
+    let smoothedFps = 0;
+
+    const resolveEngineMode = (): ExportEngineMode => {
+      if (usedFastPath && usedLegacyPath) return 'hybrid';
+      if (usedFastPath) return 'mediabunny_webcodecs';
+      return 'legacy_video_seek';
+    };
+
+    const emitTelemetry = (framesDone: number, force = false) => {
+      const now = performance.now();
+      if (!force && framesDone < totalFrames && now - lastEmitMs < 120) return;
+      lastEmitMs = now;
+      const elapsedSec = (now - renderStartMs) / 1000;
+      const stats = computeExportFpsAndEta({
+        framesDone,
+        totalFrames,
+        elapsedSec,
+        prevFps: smoothedFps,
+      });
+      smoothedFps = stats.fps;
+      const modeTag = isStreamingToDisk ? ' · Diske Akış' : '';
+      const pct = 0.12 + (framesDone / Math.max(1, totalFrames)) * 0.85;
+      onProgress(
+        pct,
+        `Kare ${framesDone} / ${totalFrames} (${width}×${height}${modeTag})`,
+        {
+          engine: resolveEngineMode(),
+          decoderMode,
+          encoderMode,
+          currentFrame: framesDone,
+          totalFrames,
+          fps: stats.fps,
+          etaSec: stats.etaSec,
+          fallbackReason,
+        }
+      );
+    };
 
     for (let f = 0; f < totalFrames; f++) {
       checkAborted();
       if (videoEncoderError) throw videoEncoderError;
+      if (streamError) throw streamError;
 
       const tSec = startSec + f / fps;
+      frameOverrides.clear();
 
-      // Seek real <video> elements precisely for this frame. One clip drives
-      // each asset's element (silence-cut pieces share it), and every seek is
-      // awaited until its frame is decoded, so cut seams never draw a stale
-      // or empty frame.
       for (const [assetId, clip] of videoClipsByAssetAt(project.clips, tSec)) {
-        const vid = mediaElements.get(assetId);
-        if (vid instanceof HTMLVideoElement) {
-          const local = tSec - clip.startTime;
-          const targetSrc =
-            clip.frozenAt != null
-              ? clip.frozenAt
-              : clip.reversed
-                ? Math.max(0, clip.sourceOffset + (clip.duration - local) * clip.speed)
-                : clip.sourceOffset + computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp);
-          if (vid.seeking || Math.abs(vid.currentTime - targetSrc) > 0.4 / fps || !videoFrameReady(vid)) {
-            await seekVideoAndWait(vid, targetSrc);
+        const local = tSec - clip.startTime;
+        const targetSrc =
+          clip.frozenAt != null
+            ? clip.frozenAt
+            : clip.reversed
+              ? Math.max(0, clip.sourceOffset + (clip.duration - local) * clip.speed)
+              : clip.sourceOffset + computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp);
+
+        const asset = assets.get(assetId);
+        const eligibility = forceLegacySeek
+          ? { ok: false, reason: 'Klasik mod seçildi' }
+          : canFastDecodeClip(clip, asset);
+
+        let gotFastFrame = false;
+        if (eligibility.ok && asset?.file && !failedFastAssets.has(assetId)) {
+          let decoder = fastDecoders.get(assetId);
+          if (!decoder) {
+            decoder = new AssetFastDecoder(assetId, asset.file);
+            fastDecoders.set(assetId, decoder);
+          }
+          try {
+            const decodedFrame = await decoder.getFrame(targetSrc, clip.id, signal);
+            if (decodedFrame) {
+              frameOverrides.set(assetId, decodedFrame);
+              gotFastFrame = true;
+              usedFastPath = true;
+              decoderMode = decoder.mode;
+            }
+          } catch (decodeErr) {
+            if ((decodeErr as { name?: string })?.name === 'AbortError') {
+              throw decodeErr;
+            }
+            failedFastAssets.add(assetId);
+            fallbackReason =
+              decodeErr instanceof Error
+                ? `Klasik <video> yedeğine geçildi: ${decodeErr.message}`
+                : 'Hızlı çözücü başarısız oldu, klasik <video> yedeğine geçildi.';
+            fastDecoders.delete(assetId);
+            await decoder.dispose().catch(() => {});
+          }
+        } else if (!eligibility.ok && eligibility.reason && !fallbackReason) {
+          fallbackReason = eligibility.reason;
+        }
+
+        if (!gotFastFrame) {
+          usedLegacyPath = true;
+          const vid = mediaElements.get(assetId);
+          if (vid instanceof HTMLVideoElement) {
+            if (vid.seeking || Math.abs(vid.currentTime - targetSrc) > 0.4 / fps || !videoFrameReady(vid)) {
+              await seekVideoAndWait(vid, targetSrc);
+            }
           }
         }
       }
@@ -274,6 +641,7 @@ export async function exportVideoWithWebCodecsMp4(params: {
         clips: project.clips,
         assets,
         mediaElements,
+        frameOverrides: frameOverrides.size > 0 ? frameOverrides : undefined,
         captions: project.captions,
         translatedCaptions: project.translatedCaptions,
         speakers: project.speakers,
@@ -293,40 +661,60 @@ export async function exportVideoWithWebCodecsMp4(params: {
         duration: Math.round((1 / fps) * 1_000_000),
       });
 
-      // Apply encoder backpressure so long exports do not spike memory
-      while (videoEncoder.encodeQueueSize > 12) {
-        checkAborted();
-        await new Promise((r) => setTimeout(r, 8));
+      try {
+        // Strict encoder queue bound keeps RAM usage flat on long 1080p/4K exports
+        while (videoEncoder.encodeQueueSize > MAX_VIDEO_ENCODE_QUEUE) {
+          checkAborted();
+          if (videoEncoderError) throw videoEncoderError;
+          if (streamError) throw streamError;
+          await new Promise((r) => setTimeout(r, 4));
+        }
+        videoEncoder.encode(frame, { keyFrame: f % (fps * 2) === 0 });
+      } finally {
+        frame.close();
       }
 
-      videoEncoder.encode(frame, { keyFrame: f % (fps * 2) === 0 });
-      frame.close();
-
-      if (f % 6 === 0) {
-        const modeTag = isStreamingToDisk ? ' · Diske Akış' : '';
-        onProgress(
-          0.15 + (f / totalFrames) * 0.82,
-          `Kare ${f + 1} / ${totalFrames} (${width}×${height}${modeTag})`
-        );
-        // Yield briefly to keep UI responsive
-        await new Promise((r) => setTimeout(r, 0));
+      const framesDone = f + 1;
+      if (f === 0 || framesDone === totalFrames || f % 4 === 0) {
+        emitTelemetry(framesDone, f === 0 || framesDone === totalFrames);
+        if (f % 8 === 0) {
+          // Yield briefly so UI renders progress smoothly and Cancel responds instantly
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
     }
 
+    frameOverrides.clear();
+    await disposeFastDecoders();
+
     checkAborted();
-    onProgress(0.98, 'MP4 paketi sonlandırılıyor...');
+    if (videoEncoderError) throw videoEncoderError;
+    if (streamError) throw streamError;
+    onProgress(0.98, 'MP4 paketi sonlandırılıyor...', {
+      engine: resolveEngineMode(),
+      decoderMode,
+      encoderMode,
+      currentFrame: totalFrames,
+      totalFrames,
+      fps: smoothedFps,
+      etaSec: 0,
+      fallbackReason,
+    });
     await videoEncoder.flush();
+    if (videoEncoderError) throw videoEncoderError;
     videoEncoder.close();
     muxer.finalize();
 
     if (isStreamingToDisk && writableStream) {
       await streamWriteChain;
+      if (streamError) throw streamError;
       await writableStream.close();
       return null;
     }
 
     return new Blob([arrayTarget!.buffer], { type: 'video/mp4' });
   } catch (err) {
+    await disposeFastDecoders();
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();
     } catch {
@@ -345,5 +733,7 @@ export async function exportVideoWithWebCodecsMp4(params: {
       }
     }
     throw err;
+  } finally {
+    await disposeFastDecoders();
   }
 }

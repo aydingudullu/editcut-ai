@@ -18,7 +18,16 @@ import {
   talkingFaceScores,
   type MouthSample,
 } from '../tracking/talkingFace';
-import { chooseScanStep, clipSourceTime } from '../faceTrackingEngine';
+import {
+  ACCURATE_SCAN_FPS,
+  FAST_SCAN_FPS,
+  chooseScanStep,
+  clipSourceTime,
+  compactRawFocalTrack,
+  disposeFaceTrackingModels,
+  resolveAdaptiveSearchInterval,
+  resolveScanFps,
+} from '../faceTrackingEngine';
 
 const FIX = join(__dirname, 'fixtures');
 // ffprobe -show_packets of each fixture (pts, dts, size, byte position, key flag).
@@ -137,6 +146,62 @@ describe('scan spacing and clip timing', () => {
     expect(chooseScanStep(60, false)).toBeCloseTo(0.387, 2);
     // A 20-minute timeline stays within the frame budget.
     expect(1200 / chooseScanStep(1200, true)).toBeLessThanOrEqual(9000);
+  });
+
+  it('supports adaptive scan speed presets while staying within lip-sync gap bounds', () => {
+    expect(resolveScanFps('face', 'auto')).toBe(FAST_SCAN_FPS);
+    expect(resolveScanFps('active_speaker', 'auto')).toBe(ACCURATE_SCAN_FPS);
+    expect(resolveScanFps('active_speaker', 'fast')).toBe(FAST_SCAN_FPS);
+    expect(resolveScanFps('face', 'accurate')).toBe(ACCURATE_SCAN_FPS);
+
+    expect(chooseScanStep(60, true, FAST_SCAN_FPS)).toBeCloseTo(1 / FAST_SCAN_FPS, 6);
+    expect(chooseScanStep(60, true, ACCURATE_SCAN_FPS)).toBeCloseTo(1 / ACCURATE_SCAN_FPS, 6);
+    // Accurate/Auto speaker mode gap (0.10s) must stay <= 0.12s syllable sync limit.
+    expect(chooseScanStep(60, true, ACCURATE_SCAN_FPS)).toBeLessThanOrEqual(0.12);
+
+    expect(resolveAdaptiveSearchInterval('accurate', 0)).toBe(5);
+    expect(resolveAdaptiveSearchInterval('accurate', 5)).toBe(5);
+    expect(resolveAdaptiveSearchInterval('auto', 0)).toBe(5);
+    expect(resolveAdaptiveSearchInterval('auto', 2)).toBeGreaterThan(5);
+    expect(resolveAdaptiveSearchInterval('fast', 0)).toBeGreaterThan(
+      resolveAdaptiveSearchInterval('auto', 2)
+    );
+  });
+
+  it('compacts rawFocalTrack by stripping dense faces arrays and thinning steady runs', () => {
+    const dense = Array.from({ length: 40 }, (_, i) => ({
+      time: i * 0.1,
+      focalX: i < 20 ? 0.1 : -0.3,
+      focalY: 0,
+      zoom: 1,
+      activeSpeakerId: i < 20 ? 1 : 2,
+      faces: [
+        {
+          id: i < 20 ? 1 : 2,
+          x: 0.4,
+          y: 0.2,
+          w: 0.2,
+          h: 0.3,
+          confidence: 0.9,
+          speechScore: i < 20 ? 0.8 : 0.1,
+          isActiveSpeaker: i < 20,
+        },
+      ],
+    }));
+    const compacted = compactRawFocalTrack(dense);
+    expect(compacted.length).toBeLessThan(dense.length);
+    // All heavy per-frame face boxes are emptied to keep React/Undo memory light.
+    expect(compacted.every((k) => k.faces.length === 0)).toBe(true);
+    // First frame, speaker switch boundary (i=20), and last frame are preserved.
+    expect(compacted[0].time).toBe(0);
+    expect(compacted[compacted.length - 1].time).toBeCloseTo(3.9, 6);
+    expect(
+      compacted.some((k) => Math.abs(k.time - 2.0) < 1e-6 && k.activeSpeakerId === 2)
+    ).toBe(true);
+  });
+
+  it('safely disposes cached face tracking models even when none are loaded', () => {
+    expect(() => disposeFaceTrackingModels()).not.toThrow();
   });
 
   it('maps timeline time to source time through offsets, speed, reverse and freeze', () => {

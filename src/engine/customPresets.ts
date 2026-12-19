@@ -19,6 +19,23 @@ export interface CustomClipPreset {
   transitionDuration?: number;
   transform?: TransformSettings;
   transformKeyframes?: TransformKeyframe[];
+  /** Optional cloned reference style metadata (from Reference Style Cloner). */
+  styleRecipe?: {
+    pacing: 'fast' | 'balanced' | 'slow';
+    avgCutDurationSec: number;
+    zoomPulse: number;
+    sfxDensity: 'restrained' | 'standard' | 'rich';
+    captionStyle?: {
+      fontFamily?: string;
+      textColor?: string;
+      activeColor?: string;
+      textTransform?: 'none' | 'uppercase';
+      positionY?: number;
+      wordsPerLine?: number;
+    };
+    sourceNote?: string;
+    providerUsed?: string;
+  };
 }
 
 const STORAGE_KEY = 'clipcut_custom_presets_v1';
