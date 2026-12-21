@@ -1,10 +1,13 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  Cloud,
+  CloudUpload,
   Download,
   FilePlus2,
   FileUp,
   FolderPlus,
   Moon,
+  RefreshCw,
   Save,
   Sparkles,
   Sun,
@@ -13,6 +16,7 @@ import {
 import { t } from '../../i18n/translations';
 import { normalizeLoadedProject } from '../../app/projectFactory';
 import { deleteLocalProject, listLocalProjects } from '../../engine/storageBridge';
+import type { CloudProjectItem } from '../../hooks/useCloudProjects';
 import type { Language, ProjectState, StudioSettings } from '../../types/studio';
 
 export interface ProjectsMenuProps {
@@ -32,6 +36,21 @@ export interface ProjectsMenuProps {
   setSavedProjects: React.Dispatch<React.SetStateAction<ProjectState[]>>;
   settings: StudioSettings;
   showToast: (msg: string) => void;
+  cloudProjects?: CloudProjectItem[];
+  isLoadingCloud?: boolean;
+  isSyncingCloud?: boolean;
+  cloudError?: string | null;
+  onSyncProjectToCloud?: () => Promise<void>;
+  onLoadCloudProject?: (projectId: string) => Promise<void>;
+  onDeleteCloudProject?: (projectId: string) => Promise<void>;
+  onRefreshCloudProjects?: () => Promise<void>;
+}
+
+function formatShortCloudDuration(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
 }
 
 export function ProjectsMenu({
@@ -51,9 +70,24 @@ export function ProjectsMenu({
   setSavedProjects,
   settings,
   showToast,
+  cloudProjects = [],
+  isLoadingCloud = false,
+  isSyncingCloud = false,
+  cloudError = null,
+  onSyncProjectToCloud,
+  onLoadCloudProject,
+  onDeleteCloudProject,
+  onRefreshCloudProjects,
 }: ProjectsMenuProps) {
+  const [cloudSearch, setCloudSearch] = useState('');
+  const filteredCloud = cloudSearch.trim()
+    ? cloudProjects.filter((p) =>
+        p.name.toLocaleLowerCase('tr-TR').includes(cloudSearch.trim().toLocaleLowerCase('tr-TR'))
+      )
+    : cloudProjects;
+
   return (
-    <div className="absolute left-0 top-full mt-1.5 w-72 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2 z-50 space-y-1">
+    <div className="absolute left-0 top-full mt-1.5 w-80 bg-cc-surface border border-cc-strong rounded-lg shadow-2xl p-2 z-50 space-y-1">
       <button
         type="button"
         onClick={() => {
@@ -89,8 +123,29 @@ export function ProjectsMenu({
         className="w-full flex items-center gap-2 px-2.5 py-1.5 text-xs text-cc-secondary hover:bg-cc-hover rounded transition-colors"
       >
         <Save className="w-3.5 h-3.5 text-cc-accent-ink" />
-        {lang === 'tr' ? 'Projeyi Kaydet (Ctrl+S)' : 'Save Project (Ctrl+S)'}
+        {lang === 'tr' ? 'Yerel Kaydet (Ctrl+S)' : 'Save Locally (Ctrl+S)'}
       </button>
+
+      {onSyncProjectToCloud && (
+        <button
+          type="button"
+          disabled={isSyncingCloud}
+          onClick={() => void onSyncProjectToCloud()}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs text-cc-text hover:bg-cc-hover rounded transition-colors disabled:opacity-50"
+        >
+          <span className="flex items-center gap-2">
+            <CloudUpload className="w-3.5 h-3.5 text-[#16A34A]" />
+            {isSyncingCloud
+              ? lang === 'tr'
+                ? 'Sunucuya kaydediliyor...'
+                : 'Syncing to server...'
+              : lang === 'tr'
+                ? 'Sunucuya Senkronize Et'
+                : 'Sync Project to Server'}
+          </span>
+          <span className="text-[10px] font-mono text-cc-muted">SQLite</span>
+        </button>
+      )}
 
       <button
         type="button"
@@ -167,11 +222,106 @@ export function ProjectsMenu({
         </div>
       </div>
 
+      {/* Cross-Device Server SQLite Synced Projects */}
+      {onSyncProjectToCloud && (
+        <div className="pt-1.5 border-t border-cc-border space-y-1.5">
+          <div className="flex items-center justify-between px-1">
+            <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
+              <Cloud className="w-3 h-3" />
+              {lang === 'tr' ? 'Sunucu Projeleri' : 'Synced Projects'}
+            </span>
+            {onRefreshCloudProjects && (
+              <button
+                type="button"
+                onClick={() => void onRefreshCloudProjects()}
+                title={lang === 'tr' ? 'Listeyi yenile' : 'Refresh'}
+                className="p-1 text-cc-muted hover:text-cc-text rounded"
+              >
+                <RefreshCw className={`w-3 h-3 ${isLoadingCloud ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+          </div>
+
+          {cloudProjects.length > 3 && (
+            <input
+              type="text"
+              value={cloudSearch}
+              onChange={(e) => setCloudSearch(e.target.value)}
+              placeholder={lang === 'tr' ? 'Projelerde ara...' : 'Search synced projects...'}
+              className="w-full bg-cc-canvas border border-cc-border rounded px-2 py-1 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
+            />
+          )}
+
+          {cloudError && (
+            <p className="px-2 text-[10.5px] text-[#DC2626]">{cloudError}</p>
+          )}
+
+          {isLoadingCloud ? (
+            <div className="space-y-1 px-1">
+              <div className="h-8 bg-cc-subtle/70 rounded animate-pulse" />
+              <div className="h-8 bg-cc-subtle/70 rounded animate-pulse" />
+            </div>
+          ) : filteredCloud.length === 0 ? (
+            <div className="px-2 py-1.5 text-[10.5px] text-cc-muted space-y-1">
+              <p>
+                {cloudProjects.length === 0
+                  ? lang === 'tr'
+                    ? 'Henüz senkronize proje yok. Zaman çizelgesi ve altyazıları cihazlar arasında taşımak için kaydedin (medya dosyaları cihazda kalır).'
+                    : 'No synced projects yet. Save to carry timelines and captions across devices (media stays local).'
+                  : lang === 'tr'
+                    ? 'Aramayla eşleşen proje yok.'
+                    : 'No matching synced projects.'}
+              </p>
+            </div>
+          ) : (
+            <div className="max-h-44 overflow-y-auto space-y-0.5">
+              {filteredCloud.map((cp) => (
+                <div
+                  key={cp.id}
+                  className="flex items-center justify-between gap-1 px-2 py-1.5 rounded hover:bg-cc-hover"
+                >
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (onLoadCloudProject) {
+                        await onLoadCloudProject(cp.id);
+                        setProjectsMenuOpen(false);
+                      }
+                    }}
+                    className="flex-1 text-left min-w-0"
+                  >
+                    <div className="text-xs text-cc-text truncate">{cp.name}</div>
+                    <div className="text-[10px] font-mono tabular-nums text-cc-muted truncate">
+                      {formatShortCloudDuration(cp.durationSec)} · {cp.clipCount}{' '}
+                      {lang === 'tr' ? 'klip' : 'clips'} · {cp.captionCount}{' '}
+                      {lang === 'tr' ? 'kelime' : 'words'}
+                    </div>
+                  </button>
+                  {onDeleteCloudProject && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onDeleteCloudProject(cp.id);
+                      }}
+                      title={lang === 'tr' ? 'Sunucudan sil' : 'Delete from server'}
+                      className="p-1 text-cc-muted hover:text-[#DC2626] rounded shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Saved Local Projects with Direct Open & Delete */}
       {savedProjects.length > 0 && (
-        <div className="pt-1.5 border-t border-cc-border space-y-1 max-h-44 overflow-y-auto">
+        <div className="pt-1.5 border-t border-cc-border space-y-1 max-h-40 overflow-y-auto">
           <p className="px-2 text-[10px] font-semibold uppercase tracking-wider text-cc-muted">
-            {lang === 'tr' ? 'Kayıtlı Projeler' : 'Saved Projects'}
+            {lang === 'tr' ? 'Yerel Projeler' : 'Local Projects'}
           </p>
           {savedProjects.map((sp) => (
             <div
@@ -220,3 +370,4 @@ export function ProjectsMenu({
     </div>
   );
 }
+

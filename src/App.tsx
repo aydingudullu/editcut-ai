@@ -155,6 +155,7 @@ import {
   HARFIYEN_MODEL_SPECS,
   redistributeTranslatedPhrasesToWords,
 } from './engine/localModelCatalog';
+import type { WhisperTelemetry } from './engine/whisperHardware';
 import {
   loadLocalModelEngine,
   loadMatchHighlightAnalyzer,
@@ -220,6 +221,7 @@ import {
 import {
   applyAutoEditPlanToProject,
   buildLocalAutoEditPlan,
+  remapCaptionsToCutRanges,
 } from './engine/trailerTemplateEngine';
 import {
   deleteCameraKeyframeAt,
@@ -248,7 +250,8 @@ import {
 import { MediaHarfiyenPanel } from './components/MediaHarfiyenPanel';
 import { CapCutLeftWorkspace } from './components/CapCutLeftWorkspace';
 import { ChatEditPanel } from './components/ChatEditPanel';
-import { buildTranscriptLines, type AgentContext } from './app/chatAgentTools';
+import { buildTranscriptLines, toolSearchTranscript, type AgentContext } from './app/chatAgentTools';
+import type { AgentCursorState } from './types/agentCursor';
 import { getSemanticIndex } from './engine/semanticIndexClient';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
@@ -359,16 +362,20 @@ import {
   type ExportAudioVersion,
 } from './engine/dubMix';
 import {
+  encodePcm16kForGpuUpload,
   fetchGpuStatus,
   gpuCan,
   gpuTranscriptToCaptions,
-  pcm16kToWavBlob,
   submitGpuJob,
   uploadGpuMedia,
   waitForGpuJob,
   type GpuStatus,
   type GpuTranscriptResult,
 } from './engine/gpuWorkerClient';
+import { assessMediaImportMemoryRisk } from './engine/mediaMemoryAdvisor';
+import { useMcpBridge } from './hooks/useMcpBridge';
+import { useCloudProjects } from './hooks/useCloudProjects';
+import { useAiQuota } from './hooks/useAiQuota';
 import type { SpeechRecognitionLike } from './app/speechRecognition';
 import { StudioErrorBoundary } from './components/StudioErrorBoundary';
 import { CommandPaletteModal, PaletteCommand } from './components/CommandPaletteModal';
@@ -645,6 +652,11 @@ export default function App() {
   const [faceTrackProgress, setFaceTrackProgress] = useState(0);
   const [faceTrackStage, setFaceTrackStage] = useState('');
   const [faceTrackTelemetry, setFaceTrackTelemetry] = useState<FaceScanTelemetry | null>(null);
+  const [agentCursor, setAgentCursor] = useState<AgentCursorState | null>(null);
+  const agentCursorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [whisperVadMode, setWhisperVadMode] = useState<'silero' | 'rms'>('silero');
+  const cloudProjectsApi = useCloudProjects();
+  const aiQuotaApi = useAiQuota();
 
   // Director Overlay & Periodic Match Scoreboard OCR Highlight Trigger States
   const [directorOverlayEnabled, setDirectorOverlayEnabled] = useState(false);
@@ -682,6 +694,11 @@ export default function App() {
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [transcribeProgress, setTranscribeProgress] = useState(0);
   const [transcribeStage, setTranscribeStage] = useState('');
+  const [transcribeTelemetry, setTranscribeTelemetry] = useState<WhisperTelemetry | null>(null);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
+  const handleCancelTranscribe = useCallback(() => {
+    transcribeAbortRef.current?.abort();
+  }, []);
   const [isTranslating, setIsTranslating] = useState(false);
   const [translateProgress, setTranslateProgress] = useState(0);
   const [translateStage, setTranslateStage] = useState('');
@@ -1586,6 +1603,14 @@ export default function App() {
       const added: MediaAsset[] = [];
 
       for (const file of files) {
+        const importAdvisory = assessMediaImportMemoryRisk(file);
+        if (importAdvisory) {
+          showToast(
+            lang === 'tr'
+              ? `${importAdvisory.titleTr}: ${importAdvisory.detailTr}`
+              : `${importAdvisory.titleEn}: ${importAdvisory.detailEn}`
+          );
+        }
         const url = URL.createObjectURL(file);
         const id = `asset_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const isVideo =
@@ -1912,19 +1937,23 @@ export default function App() {
         file = params.existingFile;
       } else {
         const capStyle = projectRef.current.captionStyle;
+        const exportSpeakers =
+          capStyle.showSpeakerNames === true
+            ? (params.speakers ?? projectRef.current.speakers ?? [])
+            : [];
         const serialized =
           subFormat === 'vtt'
             ? exportToVTT(
                 params.words,
                 subtitleGroupingFor(capStyle),
                 capStyle.censorMode,
-                params.speakers ?? projectRef.current.speakers ?? []
+                exportSpeakers
               )
             : exportToSRT(
                 params.words,
                 subtitleGroupingFor(capStyle),
                 capStyle.censorMode,
-                params.speakers ?? projectRef.current.speakers ?? []
+                exportSpeakers
               );
         const mime = subFormat === 'vtt' ? 'text/vtt;charset=utf-8' : 'application/x-subrip;charset=utf-8';
         file = new File([serialized], fileName, { type: mime });
@@ -5461,24 +5490,74 @@ export default function App() {
       audioElementsRef.current.set(asset.id, linkedAudio);
     }
 
+    // Backup full uncut transcript before slicing it onto the highlight reel timeline
+    const fullUncutCaptions = proj.captions;
+    const alreadyBackedUp = assets.some(
+      (a) =>
+        a.type === 'subtitle' &&
+        Array.isArray(a.subtitleWords) &&
+        a.subtitleWords.length >= fullUncutCaptions.length
+    );
+    if (fullUncutCaptions.length > 0 && !alreadyBackedUp) {
+      registerSubtitleAsset({
+        name:
+          lang === 'tr'
+            ? 'Tam Maç Transkripti (Yedek)'
+            : 'Full Match Transcript (Backup)',
+        track: 'T1',
+        origin: 'generated',
+        langCode: lang,
+        words: fullUncutCaptions,
+      });
+    }
+
     const reelClips: TimelineClip[] = [];
+    const reelMarkers: TimelineMarker[] = [];
+    const cutRanges: Array<{
+      srcStart: number;
+      srcEnd: number;
+      destStart: number;
+      speed: number;
+    }> = [];
+    const clipSpeed = Math.max(0.25, srcVideoClip.speed || 1);
+    const clipEndLimit = srcVideoClip.startTime + srcVideoClip.duration;
     let cursor = 0;
+    let prevSegEnd = srcVideoClip.startTime;
+
     for (let i = 0; i < hlMarkers.length; i++) {
       const mk = hlMarkers[i];
-      const segStart = Math.max(0, mk.time);
-      const segEnd = Math.min(
-        srcVideoClip.startTime + srcVideoClip.duration,
-        mk.endTime && mk.endTime > segStart + 1 ? mk.endTime : segStart + 20
-      );
-      const dur = Math.max(1.5, Number((segEnd - segStart).toFixed(2)));
+      const rawStart = Math.max(srcVideoClip.startTime, mk.time);
+      const segStart = Math.max(prevSegEnd, rawStart);
+      const rawEnd =
+        mk.endTime && mk.endTime > rawStart + 1 ? mk.endTime : rawStart + 20;
+      const segEnd = Math.min(clipEndLimit, rawEnd);
+      if (segEnd - segStart < 1.0) continue;
+
+      const dur = Math.max(1.0, Number((segEnd - segStart).toFixed(2)));
       const srcOffset = Math.max(
         0,
-        srcVideoClip.sourceOffset + (segStart - srcVideoClip.startTime) * srcVideoClip.speed
+        srcVideoClip.sourceOffset + (segStart - srcVideoClip.startTime) * clipSpeed
       );
       const vidId = `clip_hl_v_${Date.now()}_${i}`;
       const hlLinkGroupId = hasEmbeddedAudio
         ? `lnk_hl_${Date.now()}_${i}`
         : undefined;
+      cutRanges.push({
+        srcStart: segStart,
+        srcEnd: segEnd,
+        destStart: cursor,
+        speed: clipSpeed,
+      });
+      reelMarkers.push({
+        ...mk,
+        time: Number(cursor.toFixed(2)),
+        endTime: Number((cursor + dur).toFixed(2)),
+        triggerTime:
+          typeof mk.triggerTime === 'number'
+            ? Number((cursor + Math.max(0, Math.min(dur, mk.triggerTime - segStart))).toFixed(2))
+            : undefined,
+      });
+      // Broadcast match highlights use hard cut editing (no fade-to-black / cross-dissolve)
       reelClips.push({
         ...srcVideoClip,
         id: vidId,
@@ -5489,9 +5568,11 @@ export default function App() {
         duration: dur,
         sourceOffset: Number(srcOffset.toFixed(2)),
         audioMuted: hasEmbeddedAudio,
-        transitionIn: i === 0 ? 'dip_black' : 'cross_dissolve',
-        transitionOut: i === hlMarkers.length - 1 ? 'dip_black' : 'cross_dissolve',
-        transitionDuration: 0.45,
+        transitionIn: 'none',
+        transitionOut: 'none',
+        transitionDuration: 0,
+        fadeIn: 0,
+        fadeOut: 0,
       });
       if (hasEmbeddedAudio) {
         reelClips.push({
@@ -5506,28 +5587,80 @@ export default function App() {
           sourceOffset: Number(srcOffset.toFixed(2)),
           audioMuted: false,
           volume: 1,
-          audioFadeIn: 0.2,
-          audioFadeOut: 0.25,
+          audioFadeIn: 0.04,
+          audioFadeOut: 0.04,
           transitionIn: 'none',
           transitionOut: 'none',
+          transitionDuration: 0,
+          fadeIn: 0,
+          fadeOut: 0,
         });
       }
       cursor += dur;
+      prevSegEnd = segEnd;
     }
 
-    commitProject((prev) => ({
-      ...prev,
-      clips: reelClips,
-    }));
+    if (reelClips.length === 0) {
+      showToast(
+        lang === 'tr'
+          ? 'Seçili highlight aralıkları video süresi içinde değil.'
+          : 'Selected highlight ranges fall outside the video duration.'
+      );
+      return;
+    }
+
+    commitProject((prev) => {
+      const nextCaptions = remapCaptionsToCutRanges(prev.captions, cutRanges);
+      const nextTranslatedCaptions = prev.translatedCaptions?.length
+        ? remapCaptionsToCutRanges(prev.translatedCaptions, cutRanges)
+        : prev.translatedCaptions;
+      const nextScorebug = prev.matchScorebug
+        ? {
+            ...prev.matchScorebug,
+            events: prev.matchScorebug.events
+              .map((ev) => {
+                const match = cutRanges.find(
+                  (r) => ev.timeSec >= r.srcStart - 1 && ev.timeSec <= r.srcEnd + 1
+                );
+                if (!match) return null;
+                const mappedStart = Number(
+                  (match.destStart + Math.max(0, ev.timeSec - match.srcStart)).toFixed(2)
+                );
+                const mappedEnd = Number(
+                  (
+                    match.destStart +
+                    Math.min(match.srcEnd - match.srcStart, (ev.endTimeSec ?? ev.timeSec + 6) - match.srcStart)
+                  ).toFixed(2)
+                );
+                return {
+                  ...ev,
+                  timeSec: mappedStart,
+                  endTimeSec: Math.max(mappedStart + 1, mappedEnd),
+                };
+              })
+              .filter((ev): ev is NonNullable<typeof ev> => ev !== null),
+          }
+        : undefined;
+      return {
+        ...prev,
+        clips: reelClips,
+        captions: nextCaptions,
+        translatedCaptions: nextTranslatedCaptions,
+        markers: reelMarkers,
+        inOut: { inPoint: 0, outPoint: Number(cursor.toFixed(2)) },
+        matchScorebug: nextScorebug,
+      };
+    });
     currentTimeRef.current = 0;
     setCurrentTime(0);
+    setTimelineZoomCmd({ mode: 'fit', rev: Date.now() });
     setForceRenderTick((v) => v + 1);
     showToast(
       lang === 'tr'
-        ? `${hlMarkers.length} pozisyondan (${cursor.toFixed(0)}sn) Maç Özeti kurgusu oluşturuldu.`
-        : `Built ${cursor.toFixed(0)}s Match Highlight Reel from ${hlMarkers.length} highlight(s).`
+        ? `${reelMarkers.length} pozisyondan (${cursor.toFixed(0)}sn) düz cut Maç Özeti oluşturuldu.`
+        : `Built ${cursor.toFixed(0)}s hard-cut Match Highlight Reel from ${reelMarkers.length} highlight(s).`
     );
-  }, [assetsMap, commitProject, lang, showToast]);
+  }, [assets, assetsMap, commitProject, lang, registerSubtitleAsset, showToast]);
 
   // 1-Click Local Visual Scene-Cut Detector for Director Overlay + Timeline Vertical Lines
   const handleDetectDirectorScenes = useCallback(async () => {
@@ -6975,117 +7108,149 @@ export default function App() {
     ]
   );
 
-  // Sync & Poll ClipCut AI MCP Bridge every 2.5s (with rich live state + execution acknowledgments)
-  useEffect(() => {
-    const timer = setInterval(async () => {
-      // Skip while playing: the sync serializes every clip and an MCP action
-      // applied mid-playback would re-render the studio under the video.
-      if (isPlayingRef.current) return;
-      try {
-        const proj = projectRef.current;
-        await fetch('/api/mcp/timeline/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            projectName: proj.name,
-            aspectRatio: proj.aspectRatio,
-            fitMode: proj.cropFrame.fitMode,
-            playhead: Number(currentTimeRef.current.toFixed(2)),
-            duration: Number(totalDuration.toFixed(2)),
-            bpm: proj.detectedBpm,
-            inOut: proj.inOut,
-            markersCount: proj.markers.length,
-            markers: proj.markers.slice(0, 60).map((m) => ({
-              id: m.id,
-              time: m.time,
-              endTime: m.endTime,
-              label: m.label,
-              kind: m.kind,
-            })),
-            tracks: proj.tracks.map((tr) => ({
-              id: tr.id,
-              name: tr.name,
-              type: tr.type,
-              muted: tr.muted,
-              locked: tr.locked,
-            })),
-            assets: assets.slice(0, 40).map((a) => ({
-              id: a.id,
-              name: a.name,
-              type: a.type,
-              duration: Number((a.duration || 0).toFixed(2)),
-            })),
-            clips: proj.clips.map((c) => ({
-              id: c.id,
-              name: c.name,
-              type: c.type,
-              trackId: c.trackId,
-              startTime: Number(c.startTime.toFixed(2)),
-              duration: Number(c.duration.toFixed(2)),
-              sourceOffset: Number(c.sourceOffset.toFixed(2)),
-              lut: c.color.lut,
-              speed: c.speed,
-              volume: c.volume,
-              audioMuted: !!c.audioMuted,
-              videoEffect: c.videoEffect || 'none',
-              transitionIn: c.transitionIn,
-              transitionOut: c.transitionOut,
-            })),
-            captionsCount: proj.captions.length,
-          }),
-        });
+  const showExternalAgentCursor = useCallback((cursor: AgentCursorState | null) => {
+    if (agentCursorTimerRef.current) {
+      clearTimeout(agentCursorTimerRef.current);
+      agentCursorTimerRef.current = null;
+    }
+    setAgentCursor(cursor);
+    if (cursor?.visible) {
+      agentCursorTimerRef.current = setTimeout(() => {
+        setAgentCursor(null);
+      }, 3500);
+    }
+  }, []);
 
-        const res = await fetch('/api/mcp/timeline');
-        if (res.ok) {
-          const data = (await res.json()) as {
-            pendingActions?: Array<{ id?: string; source: string; action: MagicAction }>;
-          };
-          if (data.pendingActions && data.pendingActions.length > 0) {
-            const ids = data.pendingActions
-              .map((item) => item.id)
-              .filter((id): id is string => typeof id === 'string' && id.length > 0);
-            try {
-              const summary = await applyMagicActions(
-                data.pendingActions.map((item) => item.action)
-              );
-              if (ids.length > 0) {
-                void fetch('/api/mcp/timeline/ack', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    ids,
-                    status: 'applied',
-                    detail: summary || `Applied ${data.pendingActions.length} action(s)`,
-                  }),
-                });
-              }
-              showToast(
-                summary ||
-                  (lang === 'tr'
-                    ? `MCP Ajanı ${data.pendingActions.length} zaman çizelgesi komutu uyguladı.`
-                    : `MCP Agent applied ${data.pendingActions.length} timeline action(s).`)
-              );
-            } catch (execErr: unknown) {
-              if (ids.length > 0) {
-                void fetch('/api/mcp/timeline/ack', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    ids,
-                    status: 'error',
-                    detail: execErr instanceof Error ? execErr.message : 'Execution error',
-                  }),
-                });
-              }
-            }
+  const executeMcpBatch = useCallback(
+    async (items: Array<{ id?: string; source: string; action: Record<string, unknown> }>) => {
+      const mutating: Array<{ id?: string; source: string; action: MagicAction }> = [];
+      for (const item of items) {
+        const actType = typeof item.action?.type === 'string' ? item.action.type : '';
+        if (actType === 'mcp_query_search_transcript') {
+          const query = String(item.action.query ?? '');
+          const maxResults =
+            typeof item.action.maxResults === 'number' ? item.action.maxResults : 20;
+          const res = toolSearchTranscript(
+            {
+              project: projectRef.current,
+              assets,
+              scenes: sceneAnalyses,
+              playhead: currentTimeRef.current,
+              selectedClipId,
+            },
+            { query, maxResults }
+          );
+          if (item.id) {
+            const matchCount = 'matchCount' in res ? res.matchCount : 0;
+            void fetch('/api/mcp/timeline/ack', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ids: [item.id],
+                status: 'error' in res ? 'error' : 'applied',
+                detail: 'error' in res ? res.error : `${matchCount} match(es)`,
+                result: res,
+              }),
+            });
           }
+          continue;
         }
-      } catch {
-        // Silent ignore when server restarts
+        if (actType === 'run_edit_qa') {
+          const rep = runEditQaAudit(projectRef.current, lang);
+          setEditQaReport(rep);
+          if (item.id) {
+            void fetch('/api/mcp/timeline/ack', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ids: [item.id],
+                status: 'applied',
+                detail: `${rep.passedCount}/${rep.items.length} pass · ${rep.warnCount} warn · ${rep.failCount} fail`,
+                result: rep,
+              }),
+            });
+          }
+          continue;
+        }
+        mutating.push({
+          id: item.id,
+          source: item.source,
+          action: item.action as unknown as MagicAction,
+        });
       }
-    }, 2500);
-    return () => clearInterval(timer);
-  }, [applyMagicActions, assets, lang, showToast, totalDuration]);
+
+      if (mutating.length === 0) return;
+
+      const ids = mutating
+        .map((item) => item.id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0);
+      try {
+        const summary = await applyMagicActions(mutating.map((item) => item.action));
+        await new Promise((r) => setTimeout(r, 60));
+        const after = projectRef.current;
+        const durationSec = Number(
+          after.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0).toFixed(2)
+        );
+        if (ids.length > 0) {
+          void fetch('/api/mcp/timeline/ack', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ids,
+              status: 'applied',
+              detail: summary || `Applied ${mutating.length} action(s)`,
+              result: {
+                summary: summary || undefined,
+                clipCount: after.clips.length,
+                durationSec,
+              },
+            }),
+          });
+        }
+        showToast(
+          summary ||
+            (lang === 'tr'
+              ? `MCP Ajanı ${mutating.length} zaman çizelgesi komutu uyguladı.`
+              : `MCP Agent applied ${mutating.length} timeline action(s).`)
+        );
+      } catch (execErr: unknown) {
+        if (ids.length > 0) {
+          void fetch('/api/mcp/timeline/ack', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ids,
+              status: 'error',
+              detail: execErr instanceof Error ? execErr.message : 'Execution error',
+            }),
+          });
+        }
+      }
+    },
+    [applyMagicActions, assets, lang, sceneAnalyses, selectedClipId, showToast]
+  );
+
+  // Per-user isolated MCP live bridge (SSE + snapshot sync + personal MCP tokens)
+  const {
+    mcpConnected,
+    mcpRoomId,
+    mcpTokens,
+    latestCreatedToken,
+    isLoadingTokens: isLoadingMcpTokens,
+    tokenError: mcpTokenError,
+    refreshMcpTokens,
+    createMcpToken,
+    revokeMcpToken,
+  } = useMcpBridge({
+    projectRef,
+    currentTimeRef,
+    isPlayingRef,
+    totalDuration,
+    assets,
+    executeMcpBatch,
+    showExternalAgentCursor,
+    agentCursorTimerRef,
+  });
 
   // Exact Timeline-Synced Transcription Target Resolver
   // Respects clip startTime, sourceOffset, playback speed, and active In/Out trim range!
@@ -7628,9 +7793,20 @@ export default function App() {
         fallbackUrl: resolved.asset?.url,
       });
       if (pcm.length < 16000 * 0.5) throw new Error(lang === 'tr' ? 'Dosyada ses bulunamadı.' : 'No audio found.');
-      setTranscribeProgress(10);
-      say('Ses GPU sunucusuna yükleniyor...', 'Uploading audio to the GPU server...');
-      const mediaId = await uploadGpuMedia(pcm16kToWavBlob(pcm));
+      setTranscribeProgress(9);
+      say('Ses Opus olarak sıkıştırılıyor...', 'Compressing audio to Opus...');
+      const encodedAudio = await encodePcm16kForGpuUpload(pcm, 16000);
+      setTranscribeProgress(11);
+      const sizeMb = (encodedAudio.encodedBytes / (1024 * 1024)).toFixed(1);
+      say(
+        encodedAudio.codec === 'opus'
+          ? `Opus ses (${sizeMb} MB, ${encodedAudio.compressionRatio}x küçük) GPU sunucusuna yükleniyor...`
+          : `WAV ses (${sizeMb} MB) GPU sunucusuna yükleniyor...`,
+        encodedAudio.codec === 'opus'
+          ? `Uploading Opus audio (${sizeMb} MB, ${encodedAudio.compressionRatio}x smaller) to GPU server...`
+          : `Uploading WAV audio (${sizeMb} MB) to GPU server...`
+      );
+      const mediaId = await uploadGpuMedia(encodedAudio.blob);
       const diarize = gpuCan(gpuStatus, 'diarize');
       const job = await submitGpuJob('transcribe', mediaId, {
         language: settings.transcriptionLang,
@@ -7764,6 +7940,9 @@ export default function App() {
       const timelineStart = autoPlacedStart ?? resolved.startTime;
       const clipSpeed = Math.max(0.25, resolved.speed || 1);
 
+      const abortController = new AbortController();
+      transcribeAbortRef.current = abortController;
+
       setIsTranscribing(true);
       setTranscribeError(null);
       setTranscribeProgress(5);
@@ -7791,9 +7970,29 @@ export default function App() {
           sourceOffsetSec: resolved.sourceOffset,
           clipDurationSec: resolved.duration * clipSpeed,
           speed: clipSpeed,
+          uiLang: lang,
+          signal: abortController.signal,
+          vadMode: whisperVadMode,
           onProgress: (pct, statusText) => {
             setTranscribeProgress(pct);
             setTranscribeStage(statusText);
+          },
+          onTelemetry: (telemetry) => {
+            setTranscribeTelemetry(telemetry);
+          },
+          onPartialWords: (partialRaw) => {
+            if (abortController.signal.aborted || partialRaw.length === 0) return;
+            const partialPlaced = placeTranscriptWords(partialRaw, resolved, timelineStart);
+            if (partialPlaced.timeline.length > 0) {
+              setProject((prev) => ({
+                ...prev,
+                captions: partialPlaced.timeline,
+                captionStyle: {
+                  ...prev.captionStyle,
+                  showCaptions: options?.showCaptions ?? true,
+                },
+              }));
+            }
           },
           onLanguageDetected: (code) => {
             detectedSpokenCode = code;
@@ -7801,6 +8000,7 @@ export default function App() {
         });
         const placed = placeTranscriptWords(rawWords, resolved, timelineStart);
         const words = placed.timeline;
+        const wasCancelled = abortController.signal.aborted;
 
         if (words.length > 0) {
           const finalLangBadge = (detectedSpokenCode ?? effectiveLang).toUpperCase();
@@ -7824,6 +8024,14 @@ export default function App() {
             words,
             source: resolved.asset ? { assetId: resolved.asset.id, words: placed.source } : undefined,
           });
+          if (wasCancelled) {
+            const cancelMsg =
+              lang === 'tr'
+                ? `Deşifre durduruldu — ${words.length} kelime korundu; tekrar başlattığınızda kaldığı yerden devam eder.`
+                : `Transcription stopped — kept ${words.length} words; restart anytime to resume from checkpoint.`;
+            showToast(cancelMsg);
+            return cancelMsg;
+          }
           const langNoteTr = detectedSpokenCode ? ` (tespit edilen dil: ${finalLangBadge})` : '';
           const langNoteEn = detectedSpokenCode ? ` (detected language: ${finalLangBadge})` : '';
           const okMsg =
@@ -7832,6 +8040,10 @@ export default function App() {
               : `Local model (${settings.selectedModel})${langNoteEn} synced ${words.length} words and added T1 subtitles.`;
           showToast(okMsg);
           return okMsg;
+        } else if (wasCancelled) {
+          const stopMsg = lang === 'tr' ? 'Deşifre iptal edildi.' : 'Transcription cancelled.';
+          showToast(stopMsg);
+          return stopMsg;
         } else {
           const emptyMsg =
             lang === 'tr'
@@ -7841,6 +8053,11 @@ export default function App() {
           return emptyMsg;
         }
       } catch (err: unknown) {
+        if (abortController.signal.aborted) {
+          const stopMsg = lang === 'tr' ? 'Deşifre iptal edildi.' : 'Transcription cancelled.';
+          showToast(stopMsg);
+          return stopMsg;
+        }
         const errMsg =
           err instanceof Error
             ? err.message
@@ -7850,9 +8067,13 @@ export default function App() {
         setTranscribeError(errMsg);
         return errMsg;
       } finally {
+        if (transcribeAbortRef.current === abortController) {
+          transcribeAbortRef.current = null;
+        }
         setIsTranscribing(false);
         setTranscribeProgress(0);
         setTranscribeStage('');
+        setTranscribeTelemetry(null);
       }
     },
     [
@@ -7873,6 +8094,7 @@ export default function App() {
       settings.selectedModel,
       settings.transcriptionLang,
       showToast,
+      whisperVadMode,
     ]
   );
 
@@ -11893,6 +12115,46 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 setSavedProjects={setSavedProjects}
                 settings={settings}
                 showToast={showToast}
+                cloudProjects={cloudProjectsApi.cloudProjects}
+                isLoadingCloud={cloudProjectsApi.isLoadingCloud}
+                isSyncingCloud={cloudProjectsApi.isSyncingCloud}
+                cloudError={cloudProjectsApi.cloudError}
+                onRefreshCloudProjects={cloudProjectsApi.refreshCloudProjects}
+                onSyncProjectToCloud={async () => {
+                  const saved = await cloudProjectsApi.saveProjectToCloud(
+                    projectRef.current,
+                    totalDuration
+                  );
+                  if (saved) {
+                    showToast(
+                      lang === 'tr'
+                        ? `Sunucuya senkronize edildi: ${saved.name} (v${saved.version})`
+                        : `Synced to server: ${saved.name} (v${saved.version})`
+                    );
+                  }
+                }}
+                onLoadCloudProject={async (projectId: string) => {
+                  const loaded = await cloudProjectsApi.loadProjectFromCloud(projectId);
+                  if (loaded) {
+                    const normalized = normalizeLoadedProject(loaded, lang);
+                    commitProject(() => normalized);
+                    showToast(
+                      lang === 'tr'
+                        ? `Sunucudan açıldı: ${normalized.name}`
+                        : `Opened from server: ${normalized.name}`
+                    );
+                  }
+                }}
+                onDeleteCloudProject={async (projectId: string) => {
+                  const ok = await cloudProjectsApi.deleteProjectFromCloud(projectId);
+                  if (ok) {
+                    showToast(
+                      lang === 'tr'
+                        ? 'Sunucu projesi silindi.'
+                        : 'Synced project deleted.'
+                    );
+                  }
+                }}
               />
             )}
           </div>
@@ -12310,6 +12572,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               onUndo={handleUndo}
               onRestoreCheckpoint={handleRestoreAiCheckpoint}
               onBusyChange={setChatBusy}
+              onAgentCursorChange={setAgentCursor}
               viralCandidates={viralCandidates}
               onPreviewViralClip={(clip) => {
                 handleSeek(clip.startTime);
@@ -12504,6 +12767,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                   );
                 }
               }}
+              vadMode={whisperVadMode}
+              onChangeVadMode={(mode) => setWhisperVadMode(mode)}
               accuracyMode={settings.accuracyMode}
               transcriptionLang={settings.transcriptionLang}
               targetTranslationLang={settings.targetTranslationLang}
@@ -12520,12 +12785,14 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               isTranscribing={isTranscribing}
               transcribeProgress={transcribeProgress}
               transcribeStage={transcribeStage}
+              transcribeTelemetry={transcribeTelemetry}
               transcribeError={transcribeError}
               onOpenFilePicker={() => headerFileInputRef.current?.click()}
               onImportSrtVtt={(file) => void handleImportSrtVtt(file)}
               onAlignPastedText={handleAlignPastedText}
               onRunLocalModelTranscribe={() => void handleRunLocalModelTranscribe()}
               onRunGeminiTranscribe={() => void handleRunGeminiTranscribe()}
+              onCancelTranscribe={handleCancelTranscribe}
               gpuTranscribeAvailable={gpuCan(gpuStatus, 'transcribe')}
               gpuDiarizeAvailable={gpuCan(gpuStatus, 'diarize')}
               onRunGpuTranscribe={() => void handleRunGpuTranscribe()}
@@ -13730,6 +13997,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       >
       <TimelinePanel
         lang={lang}
+        agentCursor={agentCursor}
         zoomCommand={timelineZoomCmd}
         onApplyVisualFilterPresetToClip={(clipId, presetId) => {
           setSelectedClipId(clipId);
@@ -14062,11 +14330,22 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onRunGemini={(prompt: string) => {
             setMagicOpen(false);
             sendToChat(prompt);
+            setTimeout(() => void aiQuotaApi.refreshQuota(), 2500);
           }}
           onRunLocal={(prompt: string) => {
             setMagicOpen(false);
             sendToChat(prompt, true);
           }}
+          mcpConnected={mcpConnected}
+          mcpRoomId={mcpRoomId}
+          mcpTokens={mcpTokens}
+          latestCreatedToken={latestCreatedToken}
+          isLoadingMcpTokens={isLoadingMcpTokens}
+          mcpTokenError={mcpTokenError}
+          onRefreshMcpTokens={refreshMcpTokens}
+          onCreateMcpToken={createMcpToken}
+          onRevokeMcpToken={revokeMcpToken}
+          aiQuota={aiQuotaApi.quota}
         />
         </Suspense>
       )}
@@ -14156,6 +14435,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onExportSrt={async (channel) => {
             const baseName = project.name.replace(/\s+/g, '_');
             const trTag = settings.targetTranslationLang || 'ceviri';
+            const exportSpeakers =
+              project.captionStyle.showSpeakerNames === true ? project.speakers : [];
             const srt =
               channel === 'dual'
                 ? exportDualSubtitles(
@@ -14164,13 +14445,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                     'srt',
                     project.captionStyle.wordsPerLine,
                     project.captionStyle.censorMode,
-                    project.speakers
+                    exportSpeakers
                   )
                 : exportToSRT(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
                     subtitleGroupingFor(project.captionStyle),
                     project.captionStyle.censorMode,
-                    project.speakers
+                    exportSpeakers
                   );
             const suffix =
               channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
@@ -14196,6 +14477,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onExportVtt={async (channel) => {
             const baseName = project.name.replace(/\s+/g, '_');
             const trTag = settings.targetTranslationLang || 'ceviri';
+            const exportSpeakers =
+              project.captionStyle.showSpeakerNames === true ? project.speakers : [];
             const vtt =
               channel === 'dual'
                 ? exportDualSubtitles(
@@ -14204,13 +14487,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                     'vtt',
                     project.captionStyle.wordsPerLine,
                     project.captionStyle.censorMode,
-                    project.speakers
+                    exportSpeakers
                   )
                 : exportToVTT(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
                     subtitleGroupingFor(project.captionStyle),
                     project.captionStyle.censorMode,
-                    project.speakers
+                    exportSpeakers
                   );
             const suffix =
               channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';
@@ -14236,6 +14519,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onExportTxt={async (channel) => {
             const baseName = project.name.replace(/\s+/g, '_');
             const trTag = settings.targetTranslationLang || 'ceviri';
+            const exportSpeakers =
+              project.captionStyle.showSpeakerNames === true ? project.speakers : [];
             const txt =
               channel === 'dual'
                 ? exportDualSubtitles(
@@ -14244,12 +14529,12 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                     'txt',
                     project.captionStyle.wordsPerLine,
                     project.captionStyle.censorMode,
-                    project.speakers
+                    exportSpeakers
                   )
                 : exportToPlainText(
                     channel === 'translation' ? project.translatedCaptions : project.captions,
                     project.captionStyle.censorMode,
-                    project.speakers
+                    exportSpeakers
                   );
             const suffix =
               channel === 'translation' ? `_${trTag}` : channel === 'dual' ? `_dual_${trTag}` : '';

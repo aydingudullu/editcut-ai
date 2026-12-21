@@ -23,7 +23,8 @@ import {
   Undo2,
 } from 'lucide-react';
 import { AiProviderId, Language, MagicAction, ProjectState, ViralClipCandidate } from '../types/studio';
-import type { EditQaCheckId, EditQaReport } from '../engine/editQaEngine';
+import { runEditQaAudit, type EditQaCheckId, type EditQaReport } from '../engine/editQaEngine';
+import type { AgentCursorState } from '../types/agentCursor';
 import { EditQaPanel } from './EditQaPanel';
 import { stripHeavyDerivedFieldsForHistory } from '../engine/mediaVault';
 import { PROMPT_RECIPES, PROMPT_RECIPE_CATEGORIES } from '../engine/promptRecipes';
@@ -108,6 +109,13 @@ function summarizeResult(name: string, r: Record<string, unknown>, tr: boolean):
   if (name === 'search_transcript') return tr ? `${r.matchCount ?? 0} eşleşme` : `${r.matchCount ?? 0} matches`;
   if (name === 'find_moments') return `${r.count ?? 0}${typeof r.totalSec === 'number' ? ` · ${r.totalSec}s` : ''}`;
   if (name === 'get_transcript') return tr ? `${r.totalLines ?? 0} satır` : `${r.totalLines ?? 0} lines`;
+  if (name === 'run_edit_qa') {
+    const p = Number(r.passedCount ?? 0);
+    const w = Number(r.warnCount ?? 0);
+    const f = Number(r.failCount ?? 0);
+    const tot = p + w + f;
+    return tr ? `${p}/${tot} geçti · ${w} uyarı · ${f} sorun` : `${p}/${tot} pass · ${w} warn · ${f} fail`;
+  }
   if (name === 'edit_timeline') {
     const ch = r.changes as { added?: unknown[]; removed?: unknown[]; changed?: unknown[] } | undefined;
     const errs = (r.errors as string[] | undefined)?.length ?? 0;
@@ -150,6 +158,8 @@ interface ChatEditPanelProps {
   onRunEditQa?: () => void;
   onFixEditQaIssue?: (checkId: EditQaCheckId) => void;
   onFixAllEditQa?: () => void;
+  /** Live AI agent cursor callback for the timeline overlay. */
+  onAgentCursorChange?: (cursor: AgentCursorState | null) => void;
 }
 
 function summarizeTimelineMetrics(project: ProjectState): { clipCount: number; durationSec: number } {
@@ -343,6 +353,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
   onRunEditQa,
   onFixEditQaIssue,
   onFixAllEditQa,
+  onAgentCursorChange,
 }) => {
   const tr = lang === 'tr';
   const [messages, setMessages] = useState<ChatEditMessage[]>(() => loadMessages(projectId));
@@ -454,6 +465,29 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           }
           case 'find_moments':
             return toolFindMoments(ctx, args);
+          case 'run_edit_qa': {
+            if (args.autoFix) {
+              await raceWithAbort(onApplyActions([{ type: 'apply_qa_fixes' } as MagicAction], signal), signal);
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            const report = runEditQaAudit(getAgentContext().project, lang);
+            return {
+              overall: report.overall,
+              passedCount: report.passedCount,
+              warnCount: report.warnCount,
+              failCount: report.failCount,
+              autoFixed: Boolean(args.autoFix),
+              items: report.items.map((it) => ({
+                id: it.id,
+                severity: it.severity,
+                title: it.title,
+                detail: it.detail,
+                metric: it.metric,
+                fixable: it.fixable,
+                timestamps: it.timestamps?.slice(0, 6),
+              })),
+            };
+          }
           case 'edit_timeline': {
             const actions = Array.isArray(args.actions) ? (args.actions as MagicAction[]) : [];
             if (actions.length === 0) return { error: 'actions array is empty or invalid.' };
@@ -491,7 +525,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
         return { error: e instanceof Error ? e.message : String(e) };
       }
     },
-    [getAgentContext, onApplyActions]
+    [getAgentContext, lang, onApplyActions]
   );
 
   const stopCurrentTurn = useCallback(() => {
@@ -517,7 +551,8 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
       })
     );
     setBusy(false);
-  }, [tr]);
+    onAgentCursorChange?.(null);
+  }, [onAgentCursorChange, tr]);
 
   const send = useCallback(
     async (text: string, baseHistory?: ChatEditMessage[], forceLocal = false) => {
@@ -675,6 +710,36 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             const label = describeToolCall(call.name, call.args, tr);
             steps.push({ label, status: 'running' });
             patch({ steps: [...steps] });
+            if (onAgentCursorChange) {
+              const ctxNow = getAgentContext();
+              const acts = Array.isArray(call.args.actions)
+                ? (call.args.actions as Array<Record<string, unknown>>)
+                : [];
+              const firstAct = acts[0];
+              const clipId =
+                (typeof call.args.clipId === 'string' && call.args.clipId) ||
+                (typeof firstAct?.clipId === 'string' && firstAct.clipId) ||
+                null;
+              const matchedClip = clipId ? ctxNow.project.clips.find((c) => c.id === clipId) : undefined;
+              const candidateTime = [
+                call.args.timeSec,
+                call.args.startSec,
+                call.args.seekSec,
+                firstAct?.timeSec,
+                firstAct?.startTime,
+                firstAct?.seekSec,
+                matchedClip?.startTime,
+                ctxNow.playhead,
+              ].find((v) => typeof v === 'number' && Number.isFinite(v)) as number | undefined;
+              onAgentCursorChange({
+                visible: true,
+                actor: tr ? 'AI Ajan' : 'AI Agent',
+                label: label.slice(0, 44),
+                timeSec: Math.max(0, candidateTime ?? 0),
+                clipId,
+                updatedAt: Date.now(),
+              });
+            }
             const result = await executeTool(call, controller.signal);
             if (isStale()) return;
             if (call.name === 'edit_timeline' && result.appliedCount) {
@@ -766,10 +831,11 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
           setBusy(false);
           abortRef.current = null;
           activeAssistantIdRef.current = null;
+          onAgentCursorChange?.(null);
         }
       }
     },
-    [busy, engineMode, executeTool, getAgentContext, lang, ollamaBaseUrl, ollamaModel, onRunLocal, provider, stopCurrentTurn, tr]
+    [busy, engineMode, executeTool, getAgentContext, lang, ollamaBaseUrl, ollamaModel, onAgentCursorChange, onRunLocal, provider, stopCurrentTurn, tr]
   );
 
   useEffect(() => {
@@ -1202,7 +1268,13 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
                       className="flex items-center gap-0.5 text-cc-accent-ink hover:underline"
                     >
                       <Undo2 className="w-3 h-3" />
-                      {tr ? 'Bu AI adımını geri al' : 'Undo AI edit'}
+                      {(m.editCount ?? 0) > 1
+                        ? tr
+                          ? 'Tüm turu geri al'
+                          : 'Undo full turn'
+                        : tr
+                          ? 'Bu AI adımını geri al'
+                          : 'Undo AI edit'}
                     </button>
                   )}
                 {m.error && m.id === messages[messages.length - 1]?.id && (

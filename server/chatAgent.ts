@@ -46,7 +46,14 @@ interface ToolDef {
   parameters: Record<string, unknown>;
 }
 
-export const READ_TOOL_NAMES = ['get_timeline', 'get_media', 'get_transcript', 'search_transcript', 'find_moments'];
+export const READ_TOOL_NAMES = [
+  'get_timeline',
+  'get_media',
+  'get_transcript',
+  'search_transcript',
+  'find_moments',
+  'run_edit_qa',
+];
 const EDIT_TOOL = 'edit_timeline';
 const MAX_MESSAGES = 80;
 const MAX_TEXT = 6000;
@@ -114,6 +121,21 @@ export function buildAgentTools(allowedActionTypes: Set<string>): ToolDef[] {
       },
     },
     {
+      name: 'run_edit_qa',
+      description:
+        'Audit the live timeline across 6 production checks (silence_gap, loudness_peak, sfx_balance, caption_safezone, transition_budget, av_sync) and return the real structured QA report. Pass autoFix=true to automatically repair safe non-destructive issues and re-audit.',
+      parameters: {
+        type: 'object',
+        properties: {
+          autoFix: {
+            type: 'boolean',
+            description: 'If true, automatically fix failed/warned checks and return the updated report.',
+          },
+        },
+        required: [],
+      },
+    },
+    {
       name: EDIT_TOOL,
       description:
         'Apply editing actions to the live timeline in order (cut, trim, move, delete, color, effects, transitions, audio, captions, text and solid layers, transcription, translation, themed auto edits, undo/redo). The result tells you what changed and lists any action that failed, so you can fix it in the next call.',
@@ -130,6 +152,7 @@ How to work:
 - Reply in ${langName}. Talk like a concise human editor.
 - Look before you edit: use get_timeline for exact clip ids and times; use search_transcript (mode "meaning" for described moments) / get_transcript / find_moments to locate content ("where they mention the price", "the silences", "the goals"). Never guess times that a tool can tell you.
 - Then call ${EDIT_TOOL} with all actions needed. Read its result: if an action failed, fix it and call again. Do not repeat actions that already succeeded.
+- After significant multi-step edits (cuts, jumps, audio changes, transitions, captions), call run_edit_qa to verify quality. If run_edit_qa reports warn/fail items that are fixable, either call run_edit_qa with autoFix=true or fix them with ${EDIT_TOOL}, then summarize clearly.
 - When the task is done, stop calling tools and answer with 1-3 sentences: what you changed (with times), or the one question you need answered.
 - Pure questions about the video ("what is said at 1:20?", "how long is it?") are answered from read tools without editing.
 - If something needs a transcript and none exists, run ${EDIT_TOOL} with transcribe_media first; never ask the user to paste text.

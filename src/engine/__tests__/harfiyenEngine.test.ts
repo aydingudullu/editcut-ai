@@ -6,6 +6,7 @@ import {
   exportToVTT,
   formatCensoredText,
   formatTimecode,
+  formatWordTimestamp,
   groupWordsIntoLines,
   isProfaneWord,
   normalizeWordToken,
@@ -53,10 +54,18 @@ describe('formatCensoredText', () => {
 });
 
 describe('formatTimecode', () => {
-  it('formats mm:ss:ff', () => {
+  it('formats mm:ss:ff under an hour and hh:mm:ss:ff for long videos', () => {
     expect(formatTimecode(0)).toBe('00:00:00');
     expect(formatTimecode(65.5, 30)).toBe('01:05:15');
     expect(formatTimecode(-3)).toBe('00:00:00');
+    expect(formatTimecode(3988.65, 30)).toBe('01:06:28:19');
+  });
+
+  it('formats word timestamps as mm:ss.d and h:mm:ss.d without raw 4-digit seconds', () => {
+    expect(formatWordTimestamp(0)).toBe('00:00.0');
+    expect(formatWordTimestamp(65.5)).toBe('01:05.5');
+    expect(formatWordTimestamp(3988.7)).toBe('1:06:28.7');
+    expect(formatWordTimestamp(-5)).toBe('00:00.0');
   });
 });
 

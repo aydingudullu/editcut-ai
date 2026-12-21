@@ -141,18 +141,18 @@ interface UserRow {
 }
 
 // Minimal structural type for node:sqlite so the module type-checks on any @types/node.
-interface SqliteStatement {
+export interface SqliteStatement {
   run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
 }
-interface SqliteDatabase {
+export interface SqliteDatabase {
   exec(sql: string): void;
   prepare(sql: string): SqliteStatement;
   close(): void;
 }
 
-function openSqlite(file: string): SqliteDatabase {
+export function openSqlite(file: string): SqliteDatabase {
   const require = createRequire(import.meta.url);
   // node:sqlite prints an "experimental" warning on first load; keep the console clean.
   const originalEmit = process.emitWarning;
@@ -221,6 +221,11 @@ export class AuthStore {
         // Windows or read-only filesystems: not fatal.
       }
     }
+  }
+
+  /** Exposes the shared SQLite handle for companion studio tables (MCP tokens, quotas, projects). */
+  getDb(): SqliteDatabase {
+    return this.db;
   }
 
   close(): void {

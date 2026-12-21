@@ -189,9 +189,11 @@ export type MatchEventType =
   | 'var'
   | 'red_card'
   | 'yellow_card'
+  | 'foul'
   | 'big_save'
   | 'woodwork'
   | 'chance'
+  | 'highlight'
   | 'halftime'
   | 'second_half'
   | 'fulltime';
@@ -1153,7 +1155,7 @@ export const DEFAULT_CAPTION_STYLE: CaptionStyle = {
   displayMode: 'dual',
   translationColor: '#93C5FD',
   showCaptions: true,
-  showSpeakerNames: true,
+  showSpeakerNames: false,
   sceneMode: 'subtitle',
   kineticStyle: 'poster',
   kineticPalette: 'night_gold',

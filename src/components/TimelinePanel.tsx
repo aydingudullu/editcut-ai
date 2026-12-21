@@ -67,7 +67,7 @@ import {
   getVideoEffectLabel,
   matchVisualFilterPreset,
 } from '../engine/effectsCatalog';
-import { formatTimecode } from '../engine/harfiyenEngine';
+import { formatTimecode, formatWordTimestamp } from '../engine/harfiyenEngine';
 import {
   getDynamicFilmstripUrl,
   quantizeFilmstripTime,
@@ -78,6 +78,7 @@ import { t } from '../i18n/translations';
 import { AudioPeaksLayer } from './AudioPeaksLayer';
 import { PlayheadTimecode } from './PlayheadTimecode';
 import { playheadStore, usePlayheadEffect } from '../app/playheadStore';
+import type { AgentCursorState } from '../types/agentCursor';
 import {
   clampTrimLeftStart,
   clampTrimRightEnd,
@@ -198,6 +199,7 @@ interface TimelinePanelProps {
   onMoveFocalKeyframe?: (index: number, nextTimeSec: number) => void;
   onDeleteFocalKeyframe?: (index: number) => void;
   onApplyVisualFilterPresetToClip?: (clipId: string, presetId: VisualFilterPresetId) => void;
+  agentCursor?: AgentCursorState | null;
 }
 
 interface LinkedDragMember {
@@ -518,6 +520,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onMoveFocalKeyframe,
   onDeleteFocalKeyframe,
   onApplyVisualFilterPresetToClip,
+  agentCursor,
 }) => {
   const [pxPerSec, setPxPerSec] = useState(64);
   const [timelineHeight, setTimelineHeight] = useState(276);
@@ -4930,6 +4933,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             >
               <div className="w-2.5 h-3 -ml-[5px] bg-[#E5A93C] rounded-b-sm" />
             </div>
+
+            {/* Live AI / MCP Agent Cursor */}
+            {agentCursor && agentCursor.visible && (
+              <div
+                aria-live="polite"
+                className="absolute top-0 bottom-0 left-0 w-px bg-[#2FB37E] pointer-events-none z-30 transition-transform duration-150 ease-out will-change-transform"
+                style={{
+                  transform: `translateX(${Math.max(0, agentCursor.timeSec) * pxPerSec}px)`,
+                }}
+              >
+                <div className="absolute top-0 left-1.5 px-1.5 py-0.5 bg-[#0E1F18]/95 border border-[#2FB37E]/60 rounded text-[10px] font-mono tabular-nums text-[#8FE8C0] whitespace-nowrap shadow-md">
+                  {agentCursor.actor}
+                  {agentCursor.label ? ` · ${agentCursor.label}` : ''}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -5633,8 +5652,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     <Play className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                     {lang === 'tr' ? 'Kelime Başlangıcına Git' : 'Seek to Word'}
                   </span>
-                  <span className="text-[9px] font-mono text-cc-muted">
-                    {word.startTime.toFixed(1)}s
+                  <span className="text-[9px] font-mono tabular-nums whitespace-nowrap text-cc-muted shrink-0">
+                    {formatWordTimestamp(word.startTime)}
                   </span>
                 </button>
                 {contextMenu.lane === 'caption' && (

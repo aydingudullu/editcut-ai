@@ -461,6 +461,14 @@ export function describeToolCall(name: string, args: Record<string, unknown>, tr
       const l = labels[String(args.kind)] ?? ['Anlar aranıyor', 'Finding moments'];
       return tr ? l[0] : l[1];
     }
+    case 'run_edit_qa':
+      return args.autoFix
+        ? tr
+          ? 'Auto-QA çalıştırılıyor ve sorunlar düzeltiliyor'
+          : 'Running Auto-QA and applying fixes'
+        : tr
+          ? 'Auto-QA kalite denetimi yapılıyor'
+          : 'Running Auto-QA quality audit';
     case 'edit_timeline': {
       const acts = Array.isArray(args.actions) ? (args.actions as Array<{ type?: string }>) : [];
       const types = [...new Set(acts.map((a) => a.type))].slice(0, 4).join(', ');

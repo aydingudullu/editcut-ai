@@ -196,6 +196,134 @@ export function pcm16kToWavBlob(pcm: Float32Array, sampleRate = 16000): Blob {
   return new Blob([buf], { type: 'audio/wav' });
 }
 
+export interface EncodedGpuAudio {
+  blob: Blob;
+  codec: 'opus' | 'wav';
+  rawBytes: number;
+  encodedBytes: number;
+  compressionRatio: number;
+}
+
+/**
+ * Compresses 16 kHz mono PCM to Opus inside WebM using WebCodecs offline encoding
+ * (via mediabunny) before uploading to `/api/gpu/media`. Shrinks a 2-hour match
+ * from ~230 MB WAV down to ~22-30 MB Opus (~8-10x smaller), and transparently
+ * falls back to WAV if Opus WebCodecs encoding is unavailable or slower/larger.
+ */
+export async function encodePcm16kForGpuUpload(
+  pcm: Float32Array,
+  sampleRate = 16000,
+  opts: { bitrate?: number; signal?: AbortSignal } = {}
+): Promise<EncodedGpuAudio> {
+  const rawBytes = 44 + pcm.length * 2;
+  const wavFallback = (): EncodedGpuAudio => {
+    const blob = pcm16kToWavBlob(pcm, sampleRate);
+    return {
+      blob,
+      codec: 'wav',
+      rawBytes,
+      encodedBytes: blob.size,
+      compressionRatio: 1,
+    };
+  };
+
+  // Very short clips (< 3 s) do not benefit from Opus container overhead.
+  if (pcm.length < sampleRate * 3 || typeof AudioEncoder === 'undefined') {
+    return wavFallback();
+  }
+
+  const bitrate = opts.bitrate ?? 32_000;
+
+  try {
+    const mb = await import('mediabunny');
+    let encodeRate = sampleRate;
+    let supported = await mb.canEncodeAudio('opus', {
+      numberOfChannels: 1,
+      sampleRate: encodeRate,
+      bitrate,
+    });
+    if (!supported && sampleRate === 16000) {
+      encodeRate = 48000;
+      supported = await mb.canEncodeAudio('opus', {
+        numberOfChannels: 1,
+        sampleRate: encodeRate,
+        bitrate,
+      });
+    }
+    if (!supported) {
+      return wavFallback();
+    }
+
+    const target = new mb.BufferTarget();
+    const output = new mb.Output({
+      format: new mb.WebMOutputFormat(),
+      target,
+    });
+    const source = new mb.AudioSampleSource({
+      codec: 'opus',
+      bitrate,
+    });
+    output.addAudioTrack(source);
+    await output.start();
+
+    const chunkSamples = sampleRate; // 1 second of 16 kHz PCM per chunk
+    const upsample3x = encodeRate === 48000 && sampleRate === 16000;
+
+    for (let offset = 0; offset < pcm.length; offset += chunkSamples) {
+      if (opts.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const end = Math.min(pcm.length, offset + chunkSamples);
+      const srcSlice = pcm.subarray(offset, end);
+      let data: Float32Array;
+      if (upsample3x) {
+        data = new Float32Array(srcSlice.length * 3);
+        for (let i = 0; i < srcSlice.length; i++) {
+          const cur = srcSlice[i];
+          const next = i + 1 < srcSlice.length ? srcSlice[i + 1] : cur;
+          const base = i * 3;
+          data[base] = cur;
+          data[base + 1] = cur + (next - cur) / 3;
+          data[base + 2] = cur + ((next - cur) * 2) / 3;
+        }
+      } else {
+        data = new Float32Array(srcSlice);
+      }
+
+      const sample = new mb.AudioSample({
+        format: 'f32',
+        sampleRate: encodeRate,
+        numberOfChannels: 1,
+        timestamp: offset / sampleRate,
+        data,
+      });
+      await source.add(sample);
+      sample.close();
+    }
+
+    source.close();
+    await output.finalize();
+
+    const encodedBuffer = target.buffer;
+    if (!encodedBuffer || encodedBuffer.byteLength === 0 || encodedBuffer.byteLength >= rawBytes * 0.9) {
+      return wavFallback();
+    }
+
+    const blob = new Blob([encodedBuffer], { type: 'audio/webm;codecs=opus' });
+    return {
+      blob,
+      codec: 'opus',
+      rawBytes,
+      encodedBytes: blob.size,
+      compressionRatio: Number((rawBytes / Math.max(1, blob.size)).toFixed(2)),
+    };
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') throw err;
+    console.warn('[gpu-audio] Opus encoding unavailable, falling back to WAV:', err);
+    return wavFallback();
+  }
+}
+
 const SPEAKER_COLORS = ['#E5A93C', '#2FB37E', '#38BDF8', '#A78BFA', '#F472B6', '#FB923C'];
 
 /**

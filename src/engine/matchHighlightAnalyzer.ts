@@ -52,10 +52,13 @@ export type AnalyzedHighlightEventType =
   | 'goal'
   | 'penalty'
   | 'red_card'
+  | 'yellow_card'
+  | 'foul'
   | 'var'
   | 'woodwork'
   | 'big_save'
-  | 'chance';
+  | 'chance'
+  | 'highlight';
 
 export interface AnalyzedMatchHighlight {
   id: string;
@@ -164,18 +167,51 @@ const PENALTY_PATTERNS = [
   /\bpenalti\s+noktasi\b/,
   /\bspot\s+kick\b/,
   /\bfrom\s+the\s+spot\b/,
+  /\bhandball\s+in\s+the\s+box\b/,
+  /\belle\s+oynama\b/,
 ];
 
 const RED_CARD_PATTERNS = [
   /\bkirmizi\s+kart\b/,
   /\bred\s+card\b/,
+  /\bstraight\s+red\b/,
   /\boyundan\s+atildi\b/,
   /\bihrac\b/,
   /\bsent\s+off\b/,
+  /\bdismissed\b/,
   /\bikinci\s+sari\b/,
   /\bsecond\s+yellow\b/,
   /\bon\s+kisi\s+kaldi\b/,
+  /\bdokuz\s+kisi\b/,
   /\bdown\s+to\s+ten\b/,
+];
+
+const YELLOW_CARD_PATTERNS = [
+  /\bsari\s+kart\b/,
+  /\bsariyi\s+gordu\b/,
+  /\byellow\s+card\b/,
+  /\bbooked\b/,
+  /\bcautioned\b/,
+  /\bbooking\b/,
+];
+
+const FOUL_PATTERNS = [
+  /\btehlikeli\s+(faul|serbest\s+vurus|yerden\s+serbest)\b/,
+  /\bsert\s+mudahale\b/,
+  /\bkritik\s+faul\b/,
+  /\bfrikik\s+kazandi\b/,
+  /\bserbest\s+vurus\s+kazandi\b/,
+  /\bdangerous\s+foul\b/,
+  /\bfree\s+kick\s+in\s+a\s+dangerous\b/,
+  /\bbrought\s+down\b/,
+];
+
+const REPLAY_GUARD_PATTERNS = [
+  /\b(yavas|agir)\s+cekim\b/,
+  /\bfarkli\s+acidan\b/,
+  /\b(bir\s+kez\s+daha|tekrar)\s+(izleyelim|gorelim|bakalim)\b/,
+  /\btekrar(inda|i|ini)\b/,
+  /\b(slow\s+motion|another\s+angle|watch\s+(it|that)\s+again|replay)\b/,
 ];
 
 const VAR_PATTERNS = [
@@ -197,15 +233,19 @@ const WOODWORK_PATTERNS = [
 ];
 
 const BIG_SAVE_PATTERNS = [
-  /\bkaleci\s+(kurtardi|cikardi|celdi|tokatladi|uzandi|izin\s+vermedi|gecit\s+vermedi|kapatti|yakaladi)\b/,
-  /\b(muhtesem|muthis|harika|kritik|inanilmaz|dev|buyuk)\s+(kurtaris|refleks)\b/,
-  /\bson\s+anda\s+(cikardi|kurtardi|mudahale|celdi)\b/,
+  /\bkaleci\s+(kurtardi|cikardi|celdi|tokatladi|uzandi|izin\s+vermedi|gecit\s+vermedi|kapatti|yakaladi|devlesti)\b/,
+  /\b(muhtesem|muthis|harika|kritik|inanilmaz|dev|buyuk|mutlak)\s+(kurtaris|refleks)\b/,
+  /\bson\s+anda\s+(cikardi|kurtardi|mudahale|celdi|yatip)\b/,
   /\bparmaklarinin\s+ucuyla\b/,
+  /\bparmak\s+uclariyla\b/,
   /\bkornere\s+(celdi|tokatladi|cikardi)\b/,
   /\bcizgiden\s+(cikardi|cevrildi)\b/,
+  /\b(kalesinde|kalede)\s+(devlesti|buyuk)\b/,
   /\bkurtardi\b/,
-  /\b(great|brilliant|fingertip|massive|big|incredible)\s+save\b/,
-  /\bkeeper\s+(denies|saves|tips)\b/,
+  /\bkurtaris\b/,
+  /\b(great|brilliant|fingertip|massive|big|incredible|world\s*class|reflex)\s+save\b/,
+  /\bkeeper\s+(denies|saves|tips|parries)\b/,
+  /\bparries\s+it\b/,
 ];
 
 const CHANCE_PATTERNS = [
@@ -237,12 +277,18 @@ function getHighlightColor(eventType: AnalyzedHighlightEventType): string {
       return '#F59E0B';
     case 'red_card':
       return '#EF4444';
+    case 'yellow_card':
+      return '#FACC15';
+    case 'foul':
+      return '#FB7185';
     case 'var':
       return '#A855F7';
     case 'woodwork':
       return '#F97316';
     case 'big_save':
       return '#38BDF8';
+    case 'highlight':
+      return '#60A5FA';
     case 'chance':
     default:
       return '#EAB308';
@@ -252,20 +298,26 @@ function getHighlightColor(eventType: AnalyzedHighlightEventType): string {
 function getEventDisplayName(eventType: AnalyzedHighlightEventType, lang: Language): string {
   switch (eventType) {
     case 'goal':
-      return lang === 'tr' ? 'GOL' : 'GOAL';
+      return lang === 'tr' ? 'Gol: Kritik An' : 'Goal: Key Strike';
     case 'penalty':
-      return lang === 'tr' ? 'PENALTI' : 'PENALTY';
+      return lang === 'tr' ? 'Penaltı: Kritik Karar' : 'Penalty: Big Call';
     case 'red_card':
-      return lang === 'tr' ? 'KIRMIZI KART' : 'RED CARD';
+      return lang === 'tr' ? 'Kırmızı Kart: Oyuncu Atıldı' : 'Red Card: Sent Off';
+    case 'yellow_card':
+      return lang === 'tr' ? 'Sarı Kart: Sert Müdahale' : 'Yellow Card: Caution';
+    case 'foul':
+      return lang === 'tr' ? 'Faul: Tehlikeli Serbest Vuruş' : 'Foul: Dangerous Free Kick';
     case 'var':
-      return lang === 'tr' ? 'VAR İNCELEMESİ' : 'VAR REVIEW';
+      return lang === 'tr' ? 'VAR: Kritik İnceleme' : 'VAR: Key Review';
     case 'woodwork':
-      return lang === 'tr' ? 'DİREKTEN DÖNDÜ' : 'WOODWORK';
+      return lang === 'tr' ? 'Önemli An: Top Direkten Döndü' : 'Key Moment: Woodwork';
     case 'big_save':
-      return lang === 'tr' ? 'KRİTİK KURTARIŞ' : 'BIG SAVE';
+      return lang === 'tr' ? 'Kritik Kurtarış: Kaleci Sahneye Çıktı' : 'Big Save: Keeper Denies';
+    case 'highlight':
+      return lang === 'tr' ? 'Önemli An: Kritik Pozisyon' : 'Highlight: Key Moment';
     case 'chance':
     default:
-      return lang === 'tr' ? 'GOL POZİSYONU' : 'BIG CHANCE';
+      return lang === 'tr' ? 'Önemli An: Tehlikeli Atak' : 'Big Chance: Attack';
   }
 }
 
@@ -282,7 +334,13 @@ function getEventPriority(eventType: AnalyzedHighlightEventType): number {
     case 'woodwork':
       return 8;
     case 'big_save':
+      return 8;
+    case 'yellow_card':
       return 7;
+    case 'foul':
+      return 6;
+    case 'highlight':
+      return 6;
     case 'chance':
     default:
       return 6;
@@ -296,24 +354,94 @@ function getDefaultRollWindow(
 ): { pre: number; post: number } {
   if (eventType === 'goal') {
     return {
-      pre: preRollOverride ?? 9.0,
-      post: postRollOverride ?? 16.0,
+      pre: preRollOverride ?? 14.0,
+      post: postRollOverride ?? 32.0,
     };
   }
   if (eventType === 'penalty') {
     return {
-      pre: preRollOverride ?? 7.0,
-      post: postRollOverride ?? 15.0,
+      pre: preRollOverride ?? 12.0,
+      post: postRollOverride ?? 26.0,
     };
   }
   if (eventType === 'red_card' || eventType === 'var') {
-    return { pre: 6.5, post: 13.0 };
+    return { pre: 12.0, post: 24.0 };
   }
   if (eventType === 'woodwork' || eventType === 'big_save') {
-    return { pre: 6.5, post: 10.5 };
+    return { pre: 10.0, post: 18.0 };
   }
-  // chance
-  return { pre: 6.5, post: 9.5 };
+  if (eventType === 'highlight') {
+    return { pre: 5.0, post: 18.0 };
+  }
+  // chance / yellow_card / foul
+  return { pre: 9.0, post: 16.0 };
+}
+
+/**
+ * Snaps a highlight clip's [startTime, endTime] to natural transcript pauses or
+ * sentence boundaries so plays never start or end mid-word or mid-sentence.
+ */
+export function snapHighlightWindowToTranscriptBoundaries(
+  startTime: number,
+  endTime: number,
+  captions: CaptionWord[],
+  maxDurationSec: number,
+  opts: { maxPreShiftSec?: number; maxPostShiftSec?: number } = {}
+): { startTime: number; endTime: number } {
+  const maxPre = opts.maxPreShiftSec ?? 6.5;
+  const maxPost = opts.maxPostShiftSec ?? 8.5;
+  const active = captions
+    .filter((w) => !w.cut && w.text.trim().length > 0)
+    .sort((a, b) => a.startTime - b.startTime);
+
+  let snappedStart = Math.max(0, startTime);
+  let snappedEnd = Math.min(maxDurationSec, endTime);
+  if (active.length === 0) {
+    return {
+      startTime: Number(snappedStart.toFixed(2)),
+      endTime: Number(Math.max(snappedStart + 1, snappedEnd).toFixed(2)),
+    };
+  }
+
+  // Backward snap startTime to nearest sentence start / natural pause (>= 0.45s gap)
+  let bestStart: number | null = null;
+  for (let i = 0; i < active.length; i++) {
+    const w = active[i];
+    if (w.startTime > startTime + 0.25) break;
+    if (startTime - w.startTime > maxPre) continue;
+    const prev = i > 0 ? active[i - 1] : null;
+    const isBoundary =
+      !prev ||
+      w.startTime - prev.endTime >= 0.45 ||
+      /[.!?…]$/.test(prev.text.trim());
+    if (isBoundary) {
+      bestStart = Math.max(0, w.startTime - 0.25);
+    }
+  }
+  if (bestStart !== null) snappedStart = bestStart;
+
+  // Forward snap endTime to nearest sentence end / natural pause so commentary never gets cut off
+  let bestEnd: number | null = null;
+  for (let i = 0; i < active.length; i++) {
+    const w = active[i];
+    if (w.endTime < endTime - 0.35) continue;
+    if (w.endTime - endTime > maxPost) break;
+    const next = i + 1 < active.length ? active[i + 1] : null;
+    const isBoundary =
+      !next ||
+      next.startTime - w.endTime >= 0.45 ||
+      /[.!?…]$/.test(w.text.trim());
+    if (isBoundary) {
+      bestEnd = Math.min(maxDurationSec, w.endTime + 0.4);
+      break;
+    }
+  }
+  if (bestEnd !== null) snappedEnd = bestEnd;
+
+  return {
+    startTime: Number(Math.max(0, snappedStart).toFixed(2)),
+    endTime: Number(Math.min(maxDurationSec, Math.max(snappedStart + 2, snappedEnd)).toFixed(2)),
+  };
 }
 
 /**
@@ -504,6 +632,7 @@ export function detectHighlightsFromHarfiyenTranscript(
     const boost = getAudioBoostNear(startSec);
 
     const hasNonGoalGuard = NON_GOAL_GUARD_PATTERNS.some((re) => re.test(normPhrase));
+    const isReplayMention = REPLAY_GUARD_PATTERNS.some((re) => re.test(normPhrase));
 
     let matched: AnalyzedHighlightEventType | null = null;
     let activePatterns: RegExp[] = [];
@@ -517,7 +646,7 @@ export function detectHighlightsFromHarfiyenTranscript(
     } else if (PENALTY_PATTERNS.some((re) => re.test(normPhrase))) {
       matched = 'penalty';
       activePatterns = PENALTY_PATTERNS;
-    } else if (!hasNonGoalGuard && GOAL_PATTERNS.some((re) => re.test(normPhrase))) {
+    } else if (!hasNonGoalGuard && !isReplayMention && GOAL_PATTERNS.some((re) => re.test(normPhrase))) {
       matched = 'goal';
       activePatterns = GOAL_PATTERNS;
     } else if (WOODWORK_PATTERNS.some((re) => re.test(normPhrase))) {
@@ -526,7 +655,13 @@ export function detectHighlightsFromHarfiyenTranscript(
     } else if (BIG_SAVE_PATTERNS.some((re) => re.test(normPhrase))) {
       matched = 'big_save';
       activePatterns = BIG_SAVE_PATTERNS;
-    } else if (CHANCE_PATTERNS.some((re) => re.test(normPhrase))) {
+    } else if (YELLOW_CARD_PATTERNS.some((re) => re.test(normPhrase))) {
+      matched = 'yellow_card';
+      activePatterns = YELLOW_CARD_PATTERNS;
+    } else if (FOUL_PATTERNS.some((re) => re.test(normPhrase))) {
+      matched = 'foul';
+      activePatterns = FOUL_PATTERNS;
+    } else if (!isReplayMention && CHANCE_PATTERNS.some((re) => re.test(normPhrase))) {
       matched = 'chance';
       activePatterns = CHANCE_PATTERNS;
     }
@@ -539,10 +674,29 @@ export function detectHighlightsFromHarfiyenTranscript(
       return activePatterns.some((re) => re.test(nw));
     });
     const triggerTime = Number((hitWord ? hitWord.startTime : startSec).toFixed(2));
-    const baseConf = matched === 'goal' ? 0.78 : matched === 'penalty' || matched === 'red_card' ? 0.76 : 0.72;
+    // Skip replay chatter appearing within 75s of an already detected major event
+    if (
+      isReplayMention &&
+      raw.some(
+        (prev) =>
+          (prev.eventType === 'goal' || prev.eventType === 'penalty' || prev.eventType === 'big_save') &&
+          triggerTime - prev.triggerTime >= 0 &&
+          triggerTime - prev.triggerTime <= 75
+      )
+    ) {
+      continue;
+    }
+    const baseConf =
+      matched === 'goal'
+        ? 0.78
+        : matched === 'penalty' || matched === 'red_card'
+          ? 0.76
+          : matched === 'big_save' || matched === 'woodwork'
+            ? 0.74
+            : 0.71;
     const conf = Number(Math.min(0.95, baseConf + boost * 0.18).toFixed(2));
 
-    const dedupGap = matched === 'goal' ? 20 : 12;
+    const dedupGap = matched === 'goal' ? 30 : matched === 'penalty' || matched === 'red_card' ? 22 : 16;
     const isDup = raw.some(
       (prev) => prev.eventType === matched && Math.abs(prev.triggerTime - triggerTime) < dedupGap
     );
@@ -551,7 +705,7 @@ export function detectHighlightsFromHarfiyenTranscript(
         eventType: matched,
         triggerTime,
         confidence: conf,
-        excerpt: rawPhrase.slice(0, 96),
+        excerpt: rawPhrase.slice(0, 120),
       });
     }
   }
@@ -662,10 +816,13 @@ async function requestSemanticTranscriptHighlights(params: {
     'goal',
     'penalty',
     'red_card',
+    'yellow_card',
+    'foul',
     'var',
     'woodwork',
     'big_save',
     'chance',
+    'highlight',
   ]);
 
   const allEvents: SemanticTranscriptEvent[] = [];
@@ -766,7 +923,7 @@ async function requestSemanticTranscriptHighlights(params: {
           baseUrl: params.ollamaBaseUrl || 'http://127.0.0.1:11434',
           model: params.ollamaModel || 'llama3.2',
           systemPrompt:
-            'You are a football broadcast highlights director. Scan EVERY line of this transcript part chronologically and extract ALL goals, penalties, red cards, VAR checks, woodwork hits, big saves, and dangerous chances with exact triggerTime, preMarginSec, postMarginSec, startTime, endTime. NEVER return only kickoff/fulltime. Return strictly valid JSON.',
+            'Sen uzman bir futbol maç analistisisin. Verilen transkript parçasını BAŞTAN SONA tara; ilk golde durma. Tüm goal, penalty, red_card, yellow_card, foul, var, woodwork, big_save, chance ve highlight anlarını tam bağlamıyla çıkar. Normal pozisyonlar 20–70sn, goller 30–90sn olmalı; replay/yavaş çekimi yeni olay yapma, aynı olayın endTime süresine dahil et. Başlıklar 3–8 kelimelik canlı yayın başlığı olsun (ör. "Gol: Türkiye Öne Geçti", "Kritik Kurtarış: Kaleci Çıkardı"). Sadece geçerli JSON döndür.',
           userPrompt: `Match Part ${partIdx + 1}/${chunks.length} (${formatMmSsLocal(chunkStart)}..${formatMmSsLocal(chunkEnd)} of ${params.totalDuration.toFixed(1)}s).
 Home="${params.homeTeam}", Away="${params.awayTeam}", Output language="${params.lang === 'tr' ? 'Turkish' : 'English'}".
 Scoreboard Recon: ${reconPayload ? JSON.stringify(reconPayload) : 'None'}
@@ -777,7 +934,7 @@ TRANSCRIPT PART ${partIdx + 1}/${chunks.length}:
 ${transcriptBlock}
 
 Return ONLY valid JSON:
-{"homeTeam":"","awayTeam":"","finalScore":"","events":[{"eventType":"goal|penalty|red_card|var|woodwork|big_save|chance","triggerTime":124.5,"preMarginSec":8.0,"postMarginSec":14.0,"startTime":116.5,"endTime":138.5,"title":"GOL!","scoreSnapshot":"","minute":"","priority":10,"confidence":0.9,"quote":""}]}`,
+{"homeTeam":"","awayTeam":"","finalScore":"","events":[{"eventType":"goal|penalty|red_card|yellow_card|foul|var|woodwork|big_save|chance|highlight","triggerTime":124.5,"preMarginSec":14.0,"postMarginSec":32.0,"startTime":110.5,"endTime":156.5,"title":"Gol: Önemli An","scoreSnapshot":"","minute":"","priority":10,"confidence":0.9,"quote":""}]}`,
         });
         const j = directRes.json as AnalyzeResp;
         if (j && Array.isArray(j.events)) {
@@ -835,23 +992,26 @@ Return ONLY valid JSON:
     if (data.finalScore) detectedFinalScore = data.finalScore;
 
     for (const ev of data.events ?? []) {
-      const et = String(ev.eventType ?? 'chance').toLowerCase() as AnalyzedHighlightEventType;
+      const rawType = String(ev.eventType ?? 'chance').toLowerCase();
+      const et = (rawType === 'save' ? 'big_save' : rawType) as AnalyzedHighlightEventType;
       if (!allowedTypes.has(et)) continue;
       const trig = Number(ev.triggerTime ?? 0);
       if (!Number.isFinite(trig)) continue;
       // Deduplicate overlap window events while retaining the higher-confidence response
-      const dupGap = et === 'goal' ? 20 : 10;
+      const dupGap = et === 'goal' ? 30 : et === 'penalty' || et === 'red_card' ? 20 : 14;
       const existingIdx = allEvents.findIndex(
         (prev) => prev.eventType === et && Math.abs(prev.triggerTime - trig) < dupGap
       );
       const win = getDefaultRollWindow(et);
+      const maxPre = et === 'goal' ? 35 : 25;
+      const maxPost = et === 'goal' ? 65 : 48;
       const preMarginSec =
         typeof ev.preMarginSec === 'number' && Number.isFinite(ev.preMarginSec)
-          ? Math.max(3, Math.min(14, ev.preMarginSec))
+          ? Math.max(4, Math.min(maxPre, ev.preMarginSec))
           : win.pre;
       const postMarginSec =
         typeof ev.postMarginSec === 'number' && Number.isFinite(ev.postMarginSec)
-          ? Math.max(3.5, Math.min(18, ev.postMarginSec))
+          ? Math.max(6, Math.min(maxPost, ev.postMarginSec))
           : win.post;
       const startTime = Number(
         Math.max(
@@ -862,7 +1022,7 @@ Return ONLY valid JSON:
       const endTime = Number(
         Math.min(
           params.totalDuration,
-          Math.max(startTime + 3.0, typeof ev.endTime === 'number' ? ev.endTime : trig + postMarginSec)
+          Math.max(startTime + (et === 'goal' ? 22 : 14), typeof ev.endTime === 'number' ? ev.endTime : trig + postMarginSec)
         ).toFixed(2)
       );
       const candidateEv: SemanticTranscriptEvent = {
@@ -989,6 +1149,7 @@ async function autoTranscribeMatchAudioForAnalysis(params: {
       autoPunctuate: true,
       timeOffsetSec: clipStartTime,
       speed: clipSpeed,
+      uiLang: lang,
       onProgress: (subPct, subStage) => {
         const mappedPct = 42 + Math.round((Math.max(0, Math.min(100, subPct)) / 100) * 10);
         onProgress?.(mappedPct, `${modelLabel}: ${subStage}`);
@@ -1301,12 +1462,14 @@ export async function runMatchHighlightAnalyzer(params: {
       lh.eventType === 'goal' ||
       lh.eventType === 'penalty' ||
       lh.eventType === 'red_card' ||
+      lh.eventType === 'yellow_card' ||
+      lh.eventType === 'foul' ||
       lh.eventType === 'var' ||
       lh.eventType === 'woodwork' ||
       lh.eventType === 'big_save' ||
       transcriptAiStatus !== 'ok' ||
       aiTranscriptEvents.length < 4 ||
-      lh.confidence >= 0.78;
+      lh.confidence >= 0.76;
     if (shouldIncludeLocal) {
       const win = getDefaultRollWindow(lh.eventType, preRollSec, postRollSec);
       const startTime = Number(Math.max(0, lh.triggerTime - win.pre).toFixed(2));
@@ -2037,12 +2200,15 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
           mk.eventType === 'goal' ||
           mk.eventType === 'penalty' ||
           mk.eventType === 'red_card' ||
+          mk.eventType === 'yellow_card' ||
+          mk.eventType === 'foul' ||
           mk.eventType === 'var' ||
           mk.eventType === 'woodwork' ||
           mk.eventType === 'big_save' ||
-          mk.eventType === 'chance'
+          mk.eventType === 'chance' ||
+          mk.eventType === 'highlight'
             ? mk.eventType
-            : 'chance';
+            : 'highlight';
         const win = getDefaultRollWindow(evType);
         combined.push({
           id: mk.id,
@@ -2074,40 +2240,123 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
     );
   }
 
-  const pacingScale = pacing === 'fast' ? 0.82 : pacing === 'cinematic' ? 1.16 : 1.0;
+  const pacingScale = pacing === 'fast' ? 0.85 : pacing === 'cinematic' ? 1.15 : 1.0;
 
-  // ABSOLUTE RULE: NEVER drop any `goal`, `penalty`, or `red_card`!
-  const mandatory = combined.filter(
-    (h) => h.eventType === 'goal' || h.eventType === 'penalty' || h.eventType === 'red_card'
+  // Ensure match opener & closer highlights exist for full broadcast narrative framing
+  const matchStartSec = Math.max(0, analyzerResult.recon?.matchStartSec ?? (bestCaptions[0]?.startTime ?? 0));
+  const matchEndSec = Math.min(
+    assetDur,
+    Math.max(
+      matchStartSec + 40,
+      analyzerResult.recon?.matchEndSec ?? (bestCaptions[bestCaptions.length - 1]?.endTime ?? assetDur)
+    )
   );
-  const optional = combined
-    .filter((h) => h.eventType !== 'goal' && h.eventType !== 'penalty' && h.eventType !== 'red_card')
+  if (assetDur >= 180) {
+    const hasOpener = combined.some((h) => h.startTime <= matchStartSec + 45);
+    if (!hasOpener) {
+      const openStart = Math.max(0, matchStartSec - 2);
+      const openEnd = Math.min(assetDur, openStart + 20);
+      combined.push({
+        id: `mha_opener_${Math.round(openStart)}`,
+        eventType: 'highlight',
+        triggerTime: Number((openStart + 4).toFixed(2)),
+        startTime: Number(openStart.toFixed(2)),
+        endTime: Number(openEnd.toFixed(2)),
+        preMarginSec: 4,
+        postMarginSec: 16,
+        label: lang === 'tr' ? 'Maç Açılışı: Başlama Düdüğü' : 'Kickoff: Match Begins',
+        confidence: 0.9,
+        priority: 8,
+        source: analyzerResult.recon ? 'OCR' : 'Transcript',
+        color: '#60A5FA',
+      });
+    }
+    const hasCloser = combined.some((h) => h.endTime >= matchEndSec - 45);
+    if (!hasCloser) {
+      const closeEnd = Math.min(assetDur, matchEndSec + 10);
+      const closeStart = Math.max(0, closeEnd - 22);
+      combined.push({
+        id: `mha_closer_${Math.round(closeStart)}`,
+        eventType: 'highlight',
+        triggerTime: Number((closeEnd - 12).toFixed(2)),
+        startTime: Number(closeStart.toFixed(2)),
+        endTime: Number(closeEnd.toFixed(2)),
+        preMarginSec: 10,
+        postMarginSec: 12,
+        label:
+          analyzerResult.finalScore
+            ? lang === 'tr'
+              ? `Maç Sonu: Skor Netleşti (${analyzerResult.finalScore})`
+              : `Full Time: Final Score (${analyzerResult.finalScore})`
+            : lang === 'tr'
+              ? 'Maç Sonu: Bitiş Düdüğü'
+              : 'Full Time: Final Whistle',
+        scoreSnapshot: analyzerResult.finalScore,
+        confidence: 0.9,
+        priority: 8,
+        source: analyzerResult.recon ? 'OCR' : 'Transcript',
+        color: '#60A5FA',
+      });
+    }
+  }
+
+  // Fold replay/slow-mo duplicate goals within 75s back into their parent goal clip
+  combined.sort((a, b) => a.triggerTime - b.triggerTime);
+  const foldedCombined: AnalyzedMatchHighlight[] = [];
+  for (const hl of combined) {
+    const prev = foldedCombined[foldedCombined.length - 1];
+    if (
+      prev &&
+      hl.eventType === 'goal' &&
+      prev.eventType === 'goal' &&
+      hl.triggerTime - prev.triggerTime <= 75 &&
+      REPLAY_GUARD_PATTERNS.some((re) => re.test(normalizeTurkishForMatch(hl.excerpt || hl.label)))
+    ) {
+      prev.endTime = Number(Math.min(assetDur, Math.max(prev.endTime, hl.endTime, prev.startTime + 90)).toFixed(2));
+      prev.postMarginSec = Number(Math.max(prev.postMarginSec ?? 0, prev.endTime - prev.triggerTime).toFixed(2));
+      continue;
+    }
+    foldedCombined.push(hl);
+  }
+
+  // ABSOLUTE RULE: NEVER drop any `goal`, `penalty`, `red_card`, or opener/closer `highlight`!
+  const mandatory = foldedCombined.filter(
+    (h) =>
+      h.eventType === 'goal' ||
+      h.eventType === 'penalty' ||
+      h.eventType === 'red_card' ||
+      h.id.startsWith('mha_opener_') ||
+      h.id.startsWith('mha_closer_')
+  );
+  const optional = foldedCombined
+    .filter((h) => !mandatory.includes(h))
     .sort((a, b) => b.priority - a.priority || b.confidence - a.confidence);
 
   const selected: AnalyzedMatchHighlight[] = [...mandatory];
   const mandatorySec = mandatory.reduce(
-    (acc, h) => acc + Math.max(5, (h.endTime - h.startTime) * pacingScale),
+    (acc, h) => acc + Math.max(16, Math.min(90, (h.endTime - h.startTime) * pacingScale)),
     0
   );
   const softBudgetSec = params.targetDurationSec
     ? Math.max(mandatorySec, params.targetDurationSec)
-    : Math.max(mandatorySec + 55, Math.min(280, assetDur * 0.55));
+    : Math.max(mandatorySec + 180, Math.min(600, assetDur * 0.65));
 
   let runningSec = mandatorySec;
   for (const opt of optional) {
-    const d = Math.max(4, Math.min(15, (opt.endTime - opt.startTime) * pacingScale));
-    if (runningSec + d <= softBudgetSec || selected.length < 5) {
+    const est = Math.max(20, Math.min(55, (opt.endTime - opt.startTime) * pacingScale));
+    if (runningSec + est <= softBudgetSec || selected.length < 10) {
       selected.push(opt);
-      runningSec += d;
+      runningSec += est;
     }
   }
 
   // Chronological match order
   selected.sort((a, b) => a.startTime - b.startTime);
 
-  // Convert each event's anchorTime + preMargin/postMargin into COMPLETE, unbroken broadcast windows.
-  // CRITICAL: When two highlights overlap or occur within 4.5s (e.g. shot -> rebound -> goal or VAR),
-  // MERGE them into ONE continuous sequence instead of chopping a play mid-action into 3s fragments!
+  // Convert each event's anchor + margins into COMPLETE, unbroken broadcast windows:
+  //   - Normal plays: 20–70s (build-up + climax + reaction)
+  //   - Goals: 30–90s (build-up + shot/goal + celebration + replay)
+  // Snapped to natural transcript sentence/pause boundaries and guaranteed non-overlapping (>= 1s gap).
   interface ResolvedWindow {
     highlight: AnalyzedMatchHighlight;
     clipStartSec: number;
@@ -2116,52 +2365,74 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
 
   const resolvedWindows: ResolvedWindow[] = [];
   for (const hl of selected) {
+    const isFraming = hl.id.startsWith('mha_opener_') || hl.id.startsWith('mha_closer_');
     const defaultWin = getDefaultRollWindow(hl.eventType);
-    const preM = Math.max(defaultWin.pre * 0.85, (hl.preMarginSec ?? defaultWin.pre) * pacingScale);
-    const postM = Math.max(defaultWin.post * 0.9, (hl.postMarginSec ?? defaultWin.post) * pacingScale);
-    const minDur =
-      hl.eventType === 'goal'
-        ? 16.0
-        : hl.eventType === 'penalty'
-          ? 14.0
-          : hl.eventType === 'red_card' || hl.eventType === 'var'
-            ? 12.0
-            : hl.eventType === 'woodwork' || hl.eventType === 'big_save'
-              ? 11.0
-              : 10.0;
-    const maxDur =
-      hl.eventType === 'goal'
-        ? 30.0
-        : hl.eventType === 'penalty'
-          ? 26.0
-          : hl.eventType === 'red_card' || hl.eventType === 'var'
-            ? 22.0
-            : 20.0;
+    const preM = isFraming
+      ? (hl.preMarginSec ?? 5)
+      : Math.max(defaultWin.pre * 0.85, (hl.preMarginSec ?? defaultWin.pre) * pacingScale);
+    const postM = isFraming
+      ? (hl.postMarginSec ?? 16)
+      : Math.max(defaultWin.post * 0.9, (hl.postMarginSec ?? defaultWin.post) * pacingScale);
 
-    let s = Math.max(0, hl.triggerTime - Math.max(5.5, Math.min(13, preM)));
-    let e = Math.min(assetDur, hl.triggerTime + Math.max(8.5, Math.min(18, postM)));
-    if (e - s > maxDur) {
-      const excess = e - s - maxDur;
-      // Preserve post-action completion more than pre-roll so plays NEVER cut off early!
-      e -= excess * 0.4;
-      s += excess * 0.6;
-    }
+    const minDur = isFraming
+      ? 14.0
+      : hl.eventType === 'goal'
+        ? 30.0
+        : hl.eventType === 'penalty' || hl.eventType === 'red_card' || hl.eventType === 'var'
+          ? 22.0
+          : 20.0;
+    const maxDur = isFraming
+      ? 30.0
+      : hl.eventType === 'goal'
+        ? 90.0
+        : hl.eventType === 'penalty' || hl.eventType === 'red_card' || hl.eventType === 'var'
+          ? 70.0
+          : 55.0;
+
+    let s = Math.max(0, hl.triggerTime - Math.max(isFraming ? 2 : 8, Math.min(35, preM)));
+    let e = Math.min(assetDur, hl.triggerTime + Math.max(isFraming ? 10 : 12, Math.min(65, postM)));
     if (e - s < minDur) {
       e = Math.min(assetDur, s + minDur);
       if (e - s < minDur) s = Math.max(0, e - minDur);
     }
+    if (e - s > maxDur) {
+      const excess = e - s - maxDur;
+      // Preserve post-action completion/replay more than pre-roll so plays never cut off early
+      e -= excess * 0.35;
+      s += excess * 0.65;
+    }
+
+    // Snap boundaries to natural transcript pauses / sentence ends (never cut mid-word/mid-sentence)
+    const snapped = snapHighlightWindowToTranscriptBoundaries(s, e, bestCaptions, assetDur, {
+      maxPreShiftSec: 6,
+      maxPostShiftSec: 8,
+    });
+    s = snapped.startTime;
+    e = snapped.endTime;
 
     const prev = resolvedWindows[resolvedWindows.length - 1];
-    if (prev && s <= prev.clipEndSec + 4.5) {
-      // MERGE overlapping or closely adjacent continuous action into ONE unbroken clip!
-      prev.clipEndSec = Number(Math.min(assetDur, Math.max(prev.clipEndSec, e)).toFixed(2));
-      if (
-        hl.priority > prev.highlight.priority ||
-        (hl.priority === prev.highlight.priority && hl.confidence > prev.highlight.confidence)
-      ) {
-        prev.highlight = hl;
+    if (prev && s < prev.clipEndSec + 1.0) {
+      // Closely linked action (e.g. shot -> save -> goal): merge if total stays <= 90s; otherwise keep clean 1s gap
+      const mergedEnd = Math.min(assetDur, Math.max(prev.clipEndSec, e));
+      if (mergedEnd - prev.clipStartSec <= 90 && !isFraming && !prev.highlight.id.startsWith('mha_opener_')) {
+        prev.clipEndSec = Number(mergedEnd.toFixed(2));
+        if (
+          hl.priority > prev.highlight.priority ||
+          (hl.priority === prev.highlight.priority && hl.confidence > prev.highlight.confidence)
+        ) {
+          prev.highlight = hl;
+        }
+        continue;
       }
-      continue;
+      // Trim current start forward past prev.end + 1.0s without cutting off the event anchor
+      const adjustedStart = Number((prev.clipEndSec + 1.0).toFixed(2));
+      if (adjustedStart < hl.triggerTime - 2.0 && e - adjustedStart >= 6.0) {
+        s = adjustedStart;
+      } else {
+        // Too tight to separate cleanly — fold into previous window
+        prev.clipEndSec = Number(Math.min(assetDur, Math.max(prev.clipEndSec, e)).toFixed(2));
+        continue;
+      }
     }
 
     const minAllowedClip = Math.min(6.0, assetDur);
@@ -2206,12 +2477,16 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
     if (typeof hl.homeScore === 'number') runningHome = hl.homeScore;
     if (typeof hl.awayScore === 'number') runningAway = hl.awayScore;
 
+    // Commentators yell "GOOOOL!" / "KURTARDI!" 2–5s AFTER the actual kick/save!
+    // Start the slow-mo replay ~6.5s BEFORE anchor_time so the shot, net impact, or save are ALWAYS inside!
+    const replayLeadSec =
+      hl.eventType === 'goal' ? 6.5 : hl.eventType === 'big_save' ? 5.0 : 5.5;
     const replayTargetSec = Math.max(
       srcStartSec,
       Math.min(
-        assetDur - 1,
+        Math.max(srcStartSec, srcStartSec + dur - 5.5),
         analysisClip.sourceOffset +
-          (Math.max(w.clipStartSec, hl.triggerTime - 2.2) - analysisClip.startTime) *
+          (Math.max(w.clipStartSec, hl.triggerTime - replayLeadSec) - analysisClip.startTime) *
             (analysisClip.speed || 1)
       )
     );
@@ -2219,7 +2494,11 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
     const scoreDisplay = hl.scoreSnapshot || `${runningHome}-${runningAway}`;
     const isFirst = idx === 0;
     const isLast = idx === resolvedWindows.length - 1;
-    const isMajorPlay = hl.eventType === 'goal' || hl.eventType === 'penalty' || hl.eventType === 'red_card';
+    const isReplayWorthy =
+      hl.eventType === 'goal' ||
+      hl.eventType === 'penalty' ||
+      hl.eventType === 'red_card' ||
+      hl.eventType === 'big_save';
 
     return {
       actLabel: hl.label,
@@ -2228,8 +2507,8 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
       durationSec: dur,
       speed: 1.0,
       speedRamp: 'constant',
-      transitionIn: isFirst ? 'dip_black' : 'cross_dissolve',
-      transitionOut: isLast ? 'dip_black' : 'none',
+      transitionIn: 'none',
+      transitionOut: 'none',
       lut: 'rec709',
       eventType: hl.eventType,
       matchMinute:
@@ -2240,12 +2519,12 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
       awayScore: runningAway,
       isAnnouncement: false,
       replayOverlay:
-        includeReplays && isMajorPlay && dur >= 8.5
+        includeReplays && isReplayWorthy && dur >= 18
           ? {
               sourceOffsetRatio: replayOffsetRatio,
-              startDelayRatio: 0.62,
-              durationSec: Number(Math.min(4.2, dur * 0.34).toFixed(2)),
-              speed: 0.7,
+              startDelayRatio: 0.56,
+              durationSec: Number(Math.min(8.5, Math.max(5.5, dur * 0.3)).toFixed(2)),
+              speed: 0.75,
               label: lang === 'tr' ? 'TEKRAR' : 'REPLAY',
             }
           : undefined,

@@ -119,10 +119,27 @@ export function formatCensoredText(text: string, mode: CensorMode): string {
 
 export function formatTimecode(seconds: number, fps = 30): string {
   const clamped = Math.max(0, seconds);
-  const mins = Math.floor(clamped / 60);
-  const secs = Math.floor(clamped % 60);
-  const frames = Math.floor((clamped - Math.floor(clamped)) * fps);
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}:${String(frames).padStart(2, '0')}`;
+  const totalSec = Math.floor(clamped);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const frames = Math.floor((clamped - totalSec) * fps);
+  const base = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}:${String(frames).padStart(2, '0')}`;
+  return hrs > 0 ? `${String(hrs).padStart(2, '0')}:${base}` : base;
+}
+
+export function formatWordTimestamp(seconds: number): string {
+  const clamped = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const tenthsTotal = Math.floor(clamped * 10 + 1e-6);
+  const tenths = tenthsTotal % 10;
+  const totalSec = Math.floor(tenthsTotal / 10);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
 }
 
 function formatSrtTimestamp(sec: number): string {

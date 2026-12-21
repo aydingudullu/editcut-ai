@@ -5,6 +5,7 @@ import { createEmptyProject } from '../projectFactory';
 import {
   AgentContext,
   buildTranscriptLines,
+  describeToolCall,
   diffTimeline,
   normalizeTr,
   toolFindMoments,
@@ -13,6 +14,7 @@ import {
   validateActions,
 } from '../chatAgentTools';
 import {
+  buildAgentTools,
   runAgentStep,
   sanitizeAgentMessages,
   toClaudeMessages,
@@ -416,5 +418,18 @@ describe('applyIntentGuard trim_clip target duration', () => {
       durationSec: 0.45,
       trackId: 'V1',
     });
+  });
+
+  it('exposes run_edit_qa in agent tools and describes it cleanly', () => {
+    const tools = buildAgentTools(new Set(['split_clip', 'apply_qa_fixes']));
+    const qaTool = tools.find((t) => t.name === 'run_edit_qa');
+    expect(qaTool).toBeDefined();
+    expect(qaTool?.parameters).toMatchObject({
+      type: 'object',
+      properties: { autoFix: { type: 'boolean' } },
+    });
+    expect(describeToolCall('run_edit_qa', {}, true)).toContain('Auto-QA');
+    expect(describeToolCall('run_edit_qa', { autoFix: true }, true)).toContain('düzeltiliyor');
+    expect(describeToolCall('run_edit_qa', { autoFix: true }, false)).toContain('fixes');
   });
 });

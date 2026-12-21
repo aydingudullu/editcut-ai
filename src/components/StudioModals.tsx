@@ -2,6 +2,7 @@ import { PublishPackPanel } from './PublishPackPanel';
 import { hasDubClips, type ExportAudioVersion } from '../engine/dubMix';
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   Check,
   Copy,
@@ -10,9 +11,12 @@ import {
   FileCode2,
   Film,
   FolderOpen,
+  KeyRound,
+  Plus,
   Sparkles,
   Subtitles,
   Terminal,
+  Trash2,
   Wand2,
   X,
 } from 'lucide-react';
@@ -32,6 +36,12 @@ import {
   type ExportTelemetry,
   type HardwareMode,
 } from '../engine/mp4ExportEngine';
+import {
+  assessExportRamRisk,
+  supportsDirectDiskExport,
+} from '../engine/mediaMemoryAdvisor';
+import type { AiQuotaState } from '../hooks/useAiQuota';
+import type { CreatedMcpTokenItem, McpTokenItem } from '../hooks/useMcpBridge';
 import { OllamaModelPicker } from './OllamaModelPicker';
 import { t } from '../i18n/translations';
 
@@ -73,6 +83,16 @@ interface MagicModalProps {
   lastError: string | null;
   onRunGemini: (prompt: string) => void;
   onRunLocal: (prompt: string) => void;
+  mcpConnected?: boolean;
+  mcpRoomId?: string | null;
+  mcpTokens?: McpTokenItem[];
+  latestCreatedToken?: string | null;
+  isLoadingMcpTokens?: boolean;
+  mcpTokenError?: string | null;
+  onRefreshMcpTokens?: () => void;
+  onCreateMcpToken?: (label: string) => Promise<CreatedMcpTokenItem | null>;
+  onRevokeMcpToken?: (tokenId: number) => Promise<boolean>;
+  aiQuota?: AiQuotaState | null;
 }
 
 export const MagicModal: React.FC<MagicModalProps> = ({
@@ -96,9 +116,27 @@ export const MagicModal: React.FC<MagicModalProps> = ({
   lastError,
   onRunGemini,
   onRunLocal,
+  mcpConnected = false,
+  mcpRoomId = null,
+  mcpTokens = [],
+  latestCreatedToken = null,
+  isLoadingMcpTokens = false,
+  mcpTokenError = null,
+  onRefreshMcpTokens,
+  onCreateMcpToken,
+  onRevokeMcpToken,
+  aiQuota = null,
 }) => {
   const [prompt, setPrompt] = useState('');
   const [copiedMcp, setCopiedMcp] = useState(false);
+  const [copiedRawToken, setCopiedRawToken] = useState(false);
+  const [mcpTab, setMcpTab] = useState<'claude' | 'codex' | 'curl'>('claude');
+  const [newTokenLabel, setNewTokenLabel] = useState('Claude Desktop');
+  const [isCreatingToken, setIsCreatingToken] = useState(false);
+
+  React.useEffect(() => {
+    if (isOpen) onRefreshMcpTokens?.();
+  }, [isOpen, onRefreshMcpTokens]);
 
   if (!isOpen) return null;
 
@@ -119,13 +157,58 @@ export const MagicModal: React.FC<MagicModalProps> = ({
           'Add B-roll from my library where the speech mentions it',
         ];
 
-  const mcpCurlSnippet = `curl -X POST http://localhost:3000/api/mcp/timeline/command \\
+  const mcpOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'http://localhost:3000';
+
+  const snippetToken =
+    latestCreatedToken || (lang === 'tr' ? 'cc_mcp_KISISEL_ANAHTARINIZ' : 'cc_mcp_YOUR_PERSONAL_TOKEN');
+
+  const claudeMcpConfig = JSON.stringify(
+    {
+      mcpServers: {
+        clipcut: {
+          url: `${mcpOrigin}/api/mcp`,
+          transport: 'http',
+          headers: {
+            Authorization: `Bearer ${snippetToken}`,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const codexMcpConfig = `# Codex / CLI MCP JSON-RPC (izole oda: ${mcpRoomId ?? 'user'})
+curl -X POST ${mcpOrigin}/api/mcp \\
   -H "Content-Type: application/json" \\
-  -d '{"source":"bashcut","action":{"type":"cut_to_beat"}}'`;
+  -H "Authorization: Bearer ${snippetToken}" \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_edit_qa","arguments":{"autoFix":false}}}'`;
+
+  const mcpCurlSnippet = `curl -X POST ${mcpOrigin}/api/mcp/timeline/command \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${snippetToken}" \\
+  -d '{"source":"bashcut","action":{"type":"remove_filler_words"}}'`;
+
+  const activeMcpSnippet =
+    mcpTab === 'claude' ? claudeMcpConfig : mcpTab === 'codex' ? codexMcpConfig : mcpCurlSnippet;
+
+  const quotaPct =
+    aiQuota && aiQuota.limit && aiQuota.limit > 0
+      ? Math.min(100, Math.round((aiQuota.used / aiQuota.limit) * 100))
+      : 0;
+  const quotaTone =
+    aiQuota && !aiQuota.unlimited && aiQuota.remaining === 0
+      ? 'text-[#DC2626]'
+      : quotaPct >= 80
+        ? 'text-[#D97706]'
+        : 'text-cc-muted';
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl bg-cc-surface border border-cc-border rounded-lg overflow-hidden shadow-2xl">
+      <div className="w-full max-w-2xl max-h-[90vh] bg-cc-surface border border-cc-border rounded-lg overflow-hidden shadow-2xl flex flex-col">
         <div className="px-5 py-3.5 border-b border-cc-border flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-amber-600 dark:text-amber-400" />
@@ -140,7 +223,25 @@ export const MagicModal: React.FC<MagicModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-5 space-y-4 overflow-y-auto flex-1">
+          {aiQuota && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-cc-canvas border border-cc-border rounded text-[11px]">
+              <span className={`font-mono tabular-nums ${quotaTone}`}>
+                {aiQuota.unlimited
+                  ? lang === 'tr'
+                    ? `Günlük Bulut AI: ${aiQuota.used} istek · Sınırsız (Yönetici)`
+                    : `Daily Cloud AI: ${aiQuota.used} requests · Unlimited (Admin)`
+                  : lang === 'tr'
+                    ? `Günlük Bulut AI Kotası: ${aiQuota.used} / ${aiQuota.limit} (Kalan ${aiQuota.remaining})`
+                    : `Daily Cloud AI Quota: ${aiQuota.used} / ${aiQuota.limit} (${aiQuota.remaining} left)`}
+              </span>
+              <span className="text-[10.5px] text-cc-muted">
+                {lang === 'tr'
+                  ? 'Ollama ve yerel Whisper sınırsız'
+                  : 'Ollama & local Whisper unlimited'}
+              </span>
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-cc-muted leading-relaxed">{t(lang, 'magicSubtitle')}</p>
             <div className="flex items-center bg-cc-subtle border border-cc-border rounded p-0.5 shrink-0">
@@ -243,29 +344,183 @@ export const MagicModal: React.FC<MagicModalProps> = ({
             </div>
           )}
 
-          {/* ClipCut MCP & bashcut Bridge */}
-          <div className="pt-4 border-t border-cc-border space-y-2">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-cc-secondary">
+          {/* ClipCut Live MCP & External Agent Bridge (Per-User Isolated Room) */}
+          <div className="pt-4 border-t border-cc-border space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-medium text-cc-secondary">
                 <Terminal className="w-3.5 h-3.5 text-cc-muted" />
-                {t(lang, 'mcpBridgeTitle')}
+                <span>{t(lang, 'mcpBridgeTitle')}</span>
+                <span className="text-[10px] font-mono text-cc-muted">·</span>
+                <span
+                  className={`flex items-center gap-1 text-[10px] font-mono ${
+                    mcpConnected ? 'text-[#16A34A]' : 'text-cc-muted'
+                  }`}
+                >
+                  {mcpConnected && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A]" aria-hidden="true" />
+                  )}
+                  {mcpConnected
+                    ? lang === 'tr'
+                      ? 'Canlı SSE bağlı'
+                      : 'Live SSE connected'
+                    : lang === 'tr'
+                      ? 'Kuyruk modu'
+                      : 'Queue fallback'}
+                </span>
+                {mcpRoomId && (
+                  <>
+                    <span className="text-[10px] font-mono text-cc-muted">·</span>
+                    <span className="text-[10px] font-mono text-cc-muted">{mcpRoomId}</span>
+                  </>
+                )}
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard.writeText(mcpCurlSnippet);
+                  navigator.clipboard.writeText(activeMcpSnippet);
                   setCopiedMcp(true);
                   setTimeout(() => setCopiedMcp(false), 1800);
                 }}
-                className="flex items-center gap-1 text-[11px] text-cc-muted hover:text-cc-text transition-colors"
+                className="flex items-center gap-1 text-[11px] text-cc-muted hover:text-cc-text transition-colors whitespace-nowrap"
               >
-                {copiedMcp ? <Check className="w-3 h-3 text-[#2FB37E]" /> : <Copy className="w-3 h-3" />}
-                {copiedMcp ? t(lang, 'copied') : 'Copy'}
+                {copiedMcp ? <Check className="w-3 h-3 text-[#16A34A]" /> : <Copy className="w-3 h-3" />}
+                {copiedMcp ? t(lang, 'copied') : lang === 'tr' ? 'Kopyala' : 'Copy'}
               </button>
+            </div>
+
+            {/* Personal MCP Access Token Management */}
+            {onCreateMcpToken && (
+              <div className="bg-cc-canvas border border-cc-border rounded p-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-cc-secondary">
+                    <KeyRound className="w-3.5 h-3.5 text-cc-muted" />
+                    <span>
+                      {lang === 'tr'
+                        ? 'Kişisel MCP Erişim Anahtarları'
+                        : 'Personal MCP Access Tokens'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={newTokenLabel}
+                      onChange={(e) => setNewTokenLabel(e.target.value)}
+                      maxLength={48}
+                      placeholder={lang === 'tr' ? 'Etiket (ör. Claude)' : 'Label (e.g. Claude)'}
+                      className="w-36 bg-cc-surface border border-cc-border rounded px-2 py-1 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
+                    />
+                    <button
+                      type="button"
+                      disabled={isCreatingToken}
+                      onClick={async () => {
+                        setIsCreatingToken(true);
+                        try {
+                          await onCreateMcpToken(newTokenLabel.trim() || 'MCP Agent');
+                        } finally {
+                          setIsCreatingToken(false);
+                        }
+                      }}
+                      className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-cc-subtle hover:bg-cc-hover border border-cc-border text-cc-text rounded transition-colors whitespace-nowrap disabled:opacity-45"
+                    >
+                      <Plus className="w-3 h-3" />
+                      {lang === 'tr' ? 'Anahtar Üret' : 'Generate'}
+                    </button>
+                  </div>
+                </div>
+
+                {latestCreatedToken && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-emerald-500/10 border border-[#16A34A]/40 rounded text-[11px]">
+                    <span className="font-mono text-cc-text truncate select-all">
+                      {latestCreatedToken}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(latestCreatedToken);
+                        setCopiedRawToken(true);
+                        setTimeout(() => setCopiedRawToken(false), 1800);
+                      }}
+                      className="flex items-center gap-1 text-[10.5px] font-medium text-[#16A34A] whitespace-nowrap shrink-0"
+                    >
+                      {copiedRawToken ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedRawToken
+                        ? lang === 'tr'
+                          ? 'Kopyalandı'
+                          : 'Copied'
+                        : lang === 'tr'
+                          ? 'Tek seferlik kopyala'
+                          : 'Copy once'}
+                    </button>
+                  </div>
+                )}
+
+                {mcpTokenError && (
+                  <p className="text-[11px] text-[#DC2626]">{mcpTokenError}</p>
+                )}
+
+                {isLoadingMcpTokens ? (
+                  <div className="h-6 bg-cc-subtle/70 rounded animate-pulse" />
+                ) : mcpTokens.length === 0 ? (
+                  <p className="text-[10.5px] text-cc-muted">
+                    {lang === 'tr'
+                      ? 'Henüz kişisel anahtar yok. Claude Desktop veya Codex bağlamak için bir anahtar üretin.'
+                      : 'No personal tokens yet. Generate one to connect Claude Desktop or Codex to your isolated room.'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-cc-border border-t border-cc-border pt-1 max-h-28 overflow-y-auto">
+                    {mcpTokens.map((tk) => (
+                      <div
+                        key={tk.id}
+                        className="flex items-center justify-between gap-2 py-1 text-[11px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-medium text-cc-text truncate">{tk.label}</span>
+                          <span className="font-mono text-[10px] text-cc-muted tabular-nums">
+                            {tk.prefix}
+                          </span>
+                        </div>
+                        {onRevokeMcpToken && (
+                          <button
+                            type="button"
+                            onClick={() => void onRevokeMcpToken(tk.id)}
+                            title={lang === 'tr' ? 'Anahtarı iptal et' : 'Revoke token'}
+                            className="p-1 text-cc-muted hover:text-[#DC2626] rounded transition-colors shrink-0"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center gap-1 bg-cc-subtle border border-cc-border rounded p-0.5 w-fit">
+              {(
+                [
+                  { id: 'claude', label: 'Claude Desktop' },
+                  { id: 'codex', label: 'Codex / Auto-QA' },
+                  { id: 'curl', label: 'cURL Komut' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setMcpTab(tab.id)}
+                  className={`px-2 py-0.5 text-[10.5px] font-medium rounded transition-colors whitespace-nowrap ${
+                    mcpTab === tab.id
+                      ? 'bg-cc-hover text-cc-text'
+                      : 'text-cc-muted hover:text-cc-text'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
             <p className="text-[11px] text-cc-muted">{t(lang, 'mcpBridgeDesc')}</p>
             <pre className="bg-cc-canvas border border-cc-border rounded p-2.5 text-[11px] font-mono text-cc-muted overflow-x-auto">
-              {mcpCurlSnippet}
+              {activeMcpSnippet}
             </pre>
           </div>
         </div>
@@ -358,6 +613,29 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const dims = getExportPixelDimensions(project.aspectRatio, resolution, project.cropFrame);
   const hasInOut = project.inOut.inPoint != null || project.inOut.outPoint != null;
   const ffmpegCmd = buildFfmpegExportCommand(project);
+
+  const computedTotalDuration = project.clips.reduce(
+    (max, c) => Math.max(max, c.startTime + c.duration),
+    0
+  );
+  const exportDurationSec =
+    useInOut && hasInOut
+      ? Math.max(
+          0,
+          (project.inOut.outPoint ?? computedTotalDuration) - (project.inOut.inPoint ?? 0)
+        )
+      : computedTotalDuration;
+  const navMem =
+    typeof navigator !== 'undefined'
+      ? (navigator as unknown as { deviceMemory?: number }).deviceMemory
+      : undefined;
+  const ramAdvisory = assessExportRamRisk({
+    durationSec: exportDurationSec,
+    resolution,
+    format,
+    canStreamToDisk: supportsDirectDiskExport(),
+    deviceMemoryGb: navMem,
+  });
 
   const originalWordCount = project.captions.filter((w) => !w.cut && w.text.trim()).length;
   const translatedWordCount = project.translatedCaptions.filter((w) => !w.cut && w.text.trim()).length;
@@ -632,6 +910,36 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   ? `Yalnızca In–Out aralığını dışa aktar (${(project.inOut.inPoint ?? 0).toFixed(1)}s – ${(project.inOut.outPoint ?? 0).toFixed(1)}s)`
                   : `Export In–Out range only (${(project.inOut.inPoint ?? 0).toFixed(1)}s – ${(project.inOut.outPoint ?? 0).toFixed(1)}s)`}
               </label>
+            )}
+
+            {ramAdvisory.needsWarning && (
+              <div
+                className={`flex items-start gap-2.5 px-3 py-2.5 rounded border text-xs ${
+                  ramAdvisory.severity === 'critical'
+                    ? 'bg-rose-500/10 border-[#DC2626]/50 text-rose-700 dark:text-rose-300'
+                    : 'bg-amber-500/10 border-[#D97706]/50 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-medium tabular-nums">
+                    {lang === 'tr' ? ramAdvisory.reasonTr : ramAdvisory.reasonEn}
+                  </p>
+                  <p className="text-[11px] opacity-90">
+                    {lang === 'tr'
+                      ? ramAdvisory.recommendationTr
+                      : ramAdvisory.recommendationEn}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {ramAdvisory.willStreamToDisk && (
+              <p className="text-[11px] font-mono tabular-nums text-[#16A34A]">
+                {lang === 'tr'
+                  ? `Doğrudan diske akış (StreamTarget) hazır · Tahmini çıktı ~${ramAdvisory.estimatedMb} MB`
+                  : `Direct-to-disk streaming (StreamTarget) ready · Estimated output ~${ramAdvisory.estimatedMb} MB`}
+              </p>
             )}
 
             <div className="flex items-center justify-between gap-4 pt-1">

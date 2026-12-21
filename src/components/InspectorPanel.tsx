@@ -2433,11 +2433,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={captionStyle.showSpeakerNames !== false}
+                    checked={captionStyle.showSpeakerNames === true}
                     onChange={(e) => onUpdateCaptionStyle({ showSpeakerNames: e.target.checked })}
                     className="accent-[#E5A93C]"
                   />
-                  {lang === 'tr' ? 'Konuşanın Adı' : 'Speaker Badge'}
+                  {lang === 'tr' ? 'Konuşmacı Etiketi' : 'Speaker Label'}
                 </label>
               </div>
             </div>

@@ -390,10 +390,28 @@ describe('caption renderer with v2 themes', () => {
     expect(f.gradients.length).toBe(0);
   });
 
-  it('draws a speaker name badge directly above active caption segments even with a single speaker', () => {
+  it('hides speaker name badges by default and draws them above active caption segments when enabled', () => {
     const speakers: SpeakerProfile[] = [{ id: 'spk_1', name: 'Ayşe Yılmaz', color: '#E5A93C' }];
     const tagged = speak('Merhaba dünya bugün harika').map((w) => ({ ...w, speakerId: 'spk_1' }));
-    const f = render(DEFAULT_CAPTION_STYLE, tagged, tagged[1].startTime + 0.05, { speakers });
+    expect(DEFAULT_CAPTION_STYLE.showSpeakerNames).toBe(false);
+
+    const hiddenByDefault = render(DEFAULT_CAPTION_STYLE, tagged, tagged[1].startTime + 0.05, { speakers });
+    expect(hiddenByDefault.texts.find((x) => x.text === 'Ayşe Yılmaz')).toBeUndefined();
+
+    const hiddenWhenUnset = render(
+      { ...DEFAULT_CAPTION_STYLE, showSpeakerNames: undefined },
+      tagged,
+      tagged[1].startTime + 0.05,
+      { speakers }
+    );
+    expect(hiddenWhenUnset.texts.find((x) => x.text === 'Ayşe Yılmaz')).toBeUndefined();
+
+    const f = render(
+      { ...DEFAULT_CAPTION_STYLE, showSpeakerNames: true },
+      tagged,
+      tagged[1].startTime + 0.05,
+      { speakers }
+    );
     const badge = f.texts.find((x) => x.text === 'Ayşe Yılmaz');
     const captionWord = f.texts.find((x) => x.text === 'Merhaba');
     expect(badge).toBeDefined();
@@ -428,14 +446,14 @@ describe('caption renderer with v2 themes', () => {
     expect(hidden.texts.find((x) => x.text === 'Guest')).toBeUndefined();
   });
 
-  it('resolves speaker badges for translated captions via original speaker assignment', () => {
+  it('resolves speaker badges for translated captions via original speaker assignment when enabled', () => {
     const speakers: SpeakerProfile[] = [{ id: 'spk_1', name: 'Deniz', color: '#60A5FA' }];
     const orig = speak('Merhaba dünya').map((w) => ({ ...w, speakerId: 'spk_1' }));
     const trans = speak('Hello world'); // no speakerId directly on translated words
     expect(resolveCaptionSpeaker(trans, trans[0].startTime + 0.05, speakers, orig)?.name).toBe('Deniz');
 
     const f = render(
-      { ...DEFAULT_CAPTION_STYLE, displayMode: 'translation' },
+      { ...DEFAULT_CAPTION_STYLE, displayMode: 'translation', showSpeakerNames: true },
       orig,
       trans[0].startTime + 0.05,
       { speakers, translatedCaptions: trans }

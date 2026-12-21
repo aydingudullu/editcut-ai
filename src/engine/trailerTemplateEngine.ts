@@ -1191,8 +1191,8 @@ export function buildLocalAutoEditPlan(params: {
         durationSec: dur,
         speed: 1.0,
         speedRamp: 'constant',
-        transitionIn: idx === 0 ? 'dip_black' : ev.announcement ? 'cross_dissolve' : 'none',
-        transitionOut: idx === broadcastEvents.length - 1 ? 'dip_black' : 'none',
+        transitionIn: 'none',
+        transitionOut: 'none',
         lut: 'rec709',
         eventType: ev.eventType,
         matchMinute: ev.minute,
@@ -1378,6 +1378,51 @@ export function buildLocalAutoEditPlan(params: {
     captionPresetId: tpl.captionPresetId,
     shots,
   };
+}
+
+export interface CutRangeMapItem {
+  srcStart: number;
+  srcEnd: number;
+  destStart: number;
+  speed: number;
+}
+
+/**
+ * Remaps transcript captions onto cut timeline ranges, keeping ONLY words that
+ * overlap at least one cut segment and shifting their timestamps accordingly.
+ */
+export function remapCaptionsToCutRanges(
+  captions: ProjectState['captions'],
+  cutRanges: CutRangeMapItem[]
+): ProjectState['captions'] {
+  if (captions.length === 0 || cutRanges.length === 0) return [];
+  const remapped: ProjectState['captions'] = [];
+  for (const r of cutRanges) {
+    const safeSpeed = Math.max(0.25, r.speed || 1);
+    for (const w of captions) {
+      if (w.cut) continue;
+      if (w.endTime > r.srcStart && w.startTime < r.srcEnd) {
+        const newStart = Number(
+          (r.destStart + Math.max(0, w.startTime - r.srcStart) / safeSpeed).toFixed(2)
+        );
+        const newEnd = Number(
+          (
+            r.destStart +
+            Math.min(r.srcEnd - r.srcStart, Math.max(0.08, w.endTime - r.srcStart)) / safeSpeed
+          ).toFixed(2)
+        );
+        if (newEnd > newStart + 0.02) {
+          remapped.push({
+            ...w,
+            id: `${w.id}_cut_${Math.round(newStart * 100)}`,
+            startTime: newStart,
+            endTime: newEnd,
+          });
+        }
+      }
+    }
+  }
+  return remapped.sort((a, b) => a.startTime - b.startTime);
 }
 
 // Convert any approved AutoEditPlan (AI or Local) into real live ProjectState tracks, clips, title cards & Act markers
@@ -1612,8 +1657,8 @@ export function applyAutoEditPlanToProject(
           transform: { ...DEFAULT_TRANSFORM },
           transitionIn: 'none',
           transitionOut: 'none',
-          fadeIn: 0.18,
-          fadeOut: 0.18,
+          fadeIn: 0,
+          fadeOut: 0,
           volume: 0,
           audioFadeIn: 0,
           audioFadeOut: 0,
@@ -1695,38 +1740,13 @@ export function applyAutoEditPlanToProject(
     }
   }
 
-  // Remap existing transcript captions into the new cut timeline positions so subtitles stay 100% in sync!
-  let nextCaptions = prev.captions;
-  if (prev.captions.length > 0 && cutRanges.length > 0) {
-    const remapped: typeof prev.captions = [];
-    for (const r of cutRanges) {
-      for (const w of prev.captions) {
-        if (w.cut) continue;
-        if (w.endTime > r.srcStart && w.startTime < r.srcEnd) {
-          const newStart = Number(
-            (r.destStart + Math.max(0, w.startTime - r.srcStart) / r.speed).toFixed(2)
-          );
-          const newEnd = Number(
-            (
-              r.destStart +
-              Math.min(r.srcEnd - r.srcStart, Math.max(0.08, w.endTime - r.srcStart)) / r.speed
-            ).toFixed(2)
-          );
-          if (newEnd > newStart + 0.02) {
-            remapped.push({
-              ...w,
-              id: `${w.id}_cut_${Math.round(newStart * 100)}`,
-              startTime: newStart,
-              endTime: newEnd,
-            });
-          }
-        }
-      }
-    }
-    if (remapped.length > 0) {
-      nextCaptions = remapped.sort((a, b) => a.startTime - b.startTime);
-    }
-  }
+  // Remap existing transcript captions into the new cut timeline positions so ONLY kept segments appear!
+  const nextCaptions =
+    cutRanges.length > 0 ? remapCaptionsToCutRanges(prev.captions, cutRanges) : prev.captions;
+  const nextTranslatedCaptions =
+    cutRanges.length > 0 && prev.translatedCaptions?.length
+      ? remapCaptionsToCutRanges(prev.translatedCaptions, cutRanges)
+      : prev.translatedCaptions;
 
   const matchedCaptionTheme = HARFIYEN_CAPTION_THEMES.find((th) => th.id === plan.captionPresetId);
   const nextCaptionStyle: CaptionStyle = matchedCaptionTheme
@@ -1755,6 +1775,7 @@ export function applyAutoEditPlanToProject(
     targetLufs: plan.targetLufs || prev.targetLufs,
     clips: nextClips,
     captions: nextCaptions,
+    translatedCaptions: nextTranslatedCaptions,
     markers: nextMarkers,
     inOut: { inPoint: 0, outPoint: Number(cursor.toFixed(2)) },
     captionStyle: nextCaptionStyle,

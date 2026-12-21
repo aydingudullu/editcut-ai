@@ -112,8 +112,8 @@ export const HARFIYEN_MODEL_SPECS: LocalModelSpec[] = [
     requiresWebGpu: false,
     languagesTr: 'TR / EN · En düşük gecikme + kelime zamanı',
     languagesEn: 'TR / EN · Lowest latency + word timestamps',
-    descTr: 'Whisper Tiny anlık taslak altyazı ve düşük RAM tüketimi için kuantalama (q8) odaklı en hızlı kelime zamanlı profil.',
-    descEn: 'Fastest quantized Whisper Tiny local profile with native word timestamps for minimal RAM usage.',
+    descTr: 'Whisper Tiny düşük gecikmeli kelime zamanlı profil (WebGPU’da fp16, işlemcide q8).',
+    descEn: 'Fastest Whisper Tiny local profile with native word timestamps (fp16 on WebGPU, q8 on CPU/WASM).',
     recommendedForCpu: true,
   },
   {

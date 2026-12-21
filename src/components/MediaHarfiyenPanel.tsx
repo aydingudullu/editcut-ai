@@ -31,7 +31,12 @@ import {
   TargetLangCode,
   TranscriptionLangCode,
 } from '../types/studio';
-import { formatTimecode } from '../engine/harfiyenEngine';
+import { formatTimecode, formatWordTimestamp } from '../engine/harfiyenEngine';
+import {
+  formatWhisperEta,
+  formatWhisperSpeedXrt,
+  type WhisperTelemetry,
+} from '../engine/whisperHardware';
 import {
   HARFIYEN_MODEL_SPECS,
   SUPPORTED_LANGUAGES,
@@ -53,6 +58,8 @@ interface MediaHarfiyenPanelProps {
   currentTime: number;
   selectedModel: LocalModelId;
   onSelectModel: (modelId: LocalModelId) => void;
+  vadMode?: 'silero' | 'rms';
+  onChangeVadMode?: (mode: 'silero' | 'rms') => void;
   accuracyMode: AccuracyMode;
   transcriptionLang: TranscriptionLangCode;
   targetTranslationLang: TargetLangCode;
@@ -63,12 +70,14 @@ interface MediaHarfiyenPanelProps {
   isTranscribing: boolean;
   transcribeProgress: number;
   transcribeStage: string;
+  transcribeTelemetry?: WhisperTelemetry | null;
   transcribeError: string | null;
   onOpenFilePicker: () => void;
   onImportSrtVtt: (file: File) => void;
   onAlignPastedText: (rawText: string) => void;
   onRunLocalModelTranscribe: () => void;
   onRunGeminiTranscribe: () => void;
+  onCancelTranscribe?: () => void;
   /** A GPU worker that can transcribe is online. */
   gpuTranscribeAvailable?: boolean;
   /** That worker can also tell speakers apart. */
@@ -128,6 +137,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   currentTime,
   selectedModel,
   onSelectModel,
+  vadMode = 'silero',
+  onChangeVadMode,
   accuracyMode,
   transcriptionLang,
   targetTranslationLang,
@@ -138,12 +149,14 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
   isTranscribing,
   transcribeProgress,
   transcribeStage,
+  transcribeTelemetry = null,
   transcribeError,
   onOpenFilePicker,
   onImportSrtVtt,
   onAlignPastedText,
   onRunLocalModelTranscribe,
   onRunGeminiTranscribe,
+  onCancelTranscribe,
   gpuTranscribeAvailable = false,
   gpuDiarizeAvailable = false,
   onRunGpuTranscribe,
@@ -596,6 +609,49 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
             </select>
           </div>
 
+          {selectedModel !== 'gemini' && onChangeVadMode && (
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-cc-muted truncate">
+                {lang === 'tr' ? 'Konuşma filtresi' : 'Speech filter'}
+              </span>
+              <div className="flex items-center bg-cc-subtle border border-cc-border rounded p-0.5 shrink-0">
+                {(
+                  [
+                    {
+                      id: 'silero' as const,
+                      labelTr: 'Silero VAD',
+                      labelEn: 'Silero VAD',
+                      titleTr: 'Stadyum ve kalabalık gürültüsünü eleyen yapay zeka konuşma filtresi (otomatik RMS geri dönüşlü)',
+                      titleEn: 'Neural speech filter that rejects stadium/crowd noise (with automatic RMS fallback)',
+                    },
+                    {
+                      id: 'rms' as const,
+                      labelTr: 'Hızlı RMS',
+                      labelEn: 'Fast RMS',
+                      titleTr: 'İndirme gerektirmeyen hızlı enerji tabanlı konuşma filtresi',
+                      titleEn: 'Zero-download fast energy-based speech filter',
+                    },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isTranscribing}
+                    onClick={() => onChangeVadMode(opt.id)}
+                    title={lang === 'tr' ? opt.titleTr : opt.titleEn}
+                    className={`px-2 py-0.5 text-[10px] font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      vadMode === opt.id
+                        ? 'bg-cc-hover text-cc-text'
+                        : 'text-cc-muted hover:text-cc-text'
+                    }`}
+                  >
+                    {lang === 'tr' ? opt.labelTr : opt.labelEn}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Primary ClipCut Action Button ("Yazıya dök") */}
           <div className="space-y-2 pt-0.5 min-w-0 max-w-full">
             <button
@@ -659,15 +715,54 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
           {isTranscribing && (
             <div className="space-y-1.5 min-w-0 max-w-full overflow-hidden">
-              <div className="w-full h-1.5 bg-cc-subtle rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-[#3B82F6] transition-all duration-150"
-                  style={{ width: `${Math.min(100, Math.max(4, transcribeProgress))}%` }}
-                />
+              <div className="flex items-center gap-2">
+                <div className="flex-1 h-1.5 bg-cc-subtle rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#3B82F6] transition-all duration-150"
+                    style={{ width: `${Math.min(100, Math.max(4, transcribeProgress))}%` }}
+                  />
+                </div>
+                {onCancelTranscribe && (
+                  <button
+                    type="button"
+                    onClick={onCancelTranscribe}
+                    className="shrink-0 px-2 py-0.5 text-[10px] font-medium rounded border border-[#E5484D]/45 text-rose-700 dark:text-rose-300 bg-[#E5484D]/10 hover:bg-[#E5484D]/20 transition-colors"
+                  >
+                    {lang === 'tr' ? 'Durdur' : 'Stop'}
+                  </button>
+                )}
               </div>
               <p className="text-[11px] text-cc-muted leading-snug break-words line-clamp-2">
                 {transcribeStage}
               </p>
+              {transcribeTelemetry && (
+                <div className="rounded-md border border-cc-border bg-cc-subtle/60 px-2.5 py-2 space-y-1 text-[10px] font-mono text-cc-muted">
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="truncate font-semibold text-cc-text">
+                      {transcribeTelemetry.hardwareTierLabel}
+                    </span>
+                    <span className="shrink-0 text-cc-accent-ink">
+                      {transcribeTelemetry.dtypeLabel}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 tabular-nums">
+                    <span className="truncate">
+                      {transcribeTelemetry.device === 'webgpu'
+                        ? `WebGPU${transcribeTelemetry.gpuLabel ? ` (${transcribeTelemetry.gpuLabel})` : ''} · batch:${transcribeTelemetry.batchSize}${transcribeTelemetry.batchAutoTuned ? ' tuned' : transcribeTelemetry.batchBackoff ? ' auto' : ''}`
+                        : `WASM${transcribeTelemetry.fallbackUsed ? ' (fallback)' : ''} · ${transcribeTelemetry.activeWorkers}/${transcribeTelemetry.workerCount}w · ${transcribeTelemetry.cpuCores}c${transcribeTelemetry.wasmThreadsPerWorker > 1 ? ` ×${transcribeTelemetry.wasmThreadsPerWorker}T` : ''}`}
+                      {transcribeTelemetry.resumedSegments && transcribeTelemetry.resumedSegments > 0
+                        ? ` · +${transcribeTelemetry.resumedSegments} ${lang === 'tr' ? 'kayıt' : 'resumed'}`
+                        : ''}
+                    </span>
+                    <span>
+                      {transcribeTelemetry.segmentsDone}/{transcribeTelemetry.segmentsTotal} ·{' '}
+                      {formatWhisperSpeedXrt(transcribeTelemetry.speedXrt)} ·{' '}
+                      {lang === 'tr' ? 'Kalan' : 'ETA'}{' '}
+                      {formatWhisperEta(transcribeTelemetry.etaSec, lang)}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -934,13 +1029,40 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
           {isTranscribing && (
             <div className="px-3.5 py-2 border-b border-cc-border space-y-1 shrink-0 min-w-0 max-w-full overflow-hidden">
-              <div className="w-full h-1.5 bg-cc-subtle rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-[#3B82F6] transition-all duration-150"
-                  style={{ width: `${Math.min(100, Math.max(4, transcribeProgress))}%` }}
-                />
+              <div className="flex items-center gap-2">
+                <div className="flex-1 h-1.5 bg-cc-subtle rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#3B82F6] transition-all duration-150"
+                    style={{ width: `${Math.min(100, Math.max(4, transcribeProgress))}%` }}
+                  />
+                </div>
+                {onCancelTranscribe && (
+                  <button
+                    type="button"
+                    onClick={onCancelTranscribe}
+                    className="shrink-0 px-2 py-0.5 text-[10px] font-medium rounded border border-[#E5484D]/45 text-rose-700 dark:text-rose-300 bg-[#E5484D]/10 hover:bg-[#E5484D]/20 transition-colors"
+                  >
+                    {lang === 'tr' ? 'Durdur' : 'Stop'}
+                  </button>
+                )}
               </div>
               <p className="text-[10px] text-cc-muted truncate">{transcribeStage}</p>
+              {transcribeTelemetry && (
+                <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10px] font-mono text-cc-muted tabular-nums">
+                  <span className="truncate">
+                    {transcribeTelemetry.hardwareTierLabel} ·{' '}
+                    {transcribeTelemetry.device === 'webgpu'
+                      ? `WebGPU b${transcribeTelemetry.batchSize}${transcribeTelemetry.batchAutoTuned ? '✓' : transcribeTelemetry.batchBackoff ? '*' : ''}`
+                      : `WASM${transcribeTelemetry.fallbackUsed ? ' (fb)' : ''} ${transcribeTelemetry.activeWorkers}/${transcribeTelemetry.workerCount}w`} ·{' '}
+                    {transcribeTelemetry.dtypeLabel}
+                  </span>
+                  <span className="shrink-0">
+                    {transcribeTelemetry.segmentsDone}/{transcribeTelemetry.segmentsTotal} ·{' '}
+                    {formatWhisperSpeedXrt(transcribeTelemetry.speedXrt)} ·{' '}
+                    {formatWhisperEta(transcribeTelemetry.etaSec, lang)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -1064,7 +1186,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                       return (
                         <div key={word.id} className="space-y-1">
                           <div
-                            className={`flex items-center gap-1 px-1.5 py-1 rounded text-xs transition-colors ${
+                            className={`flex items-center gap-2 px-1.5 py-1 rounded text-xs transition-colors ${
                               word.cut
                                 ? 'bg-cc-surface opacity-60'
                                 : isActive
@@ -1077,9 +1199,10 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
                             <button
                               type="button"
                               onClick={() => onSeek(word.startTime)}
-                              className="text-[10px] font-mono tabular-nums text-cc-muted hover:text-cc-text w-9 text-left shrink-0"
+                              title={`${word.startTime.toFixed(2)}s`}
+                              className="text-[10px] font-mono tabular-nums whitespace-nowrap text-cc-muted hover:text-cc-accent-ink transition-colors text-left shrink-0 min-w-[44px]"
                             >
-                              {word.startTime.toFixed(1)}s
+                              {formatWordTimestamp(word.startTime)}
                             </button>
 
                             {isEditing ? (

@@ -18,6 +18,15 @@ import {
 } from './src/engine/viralTranscript';
 import { registerGpuRoutes } from './server/gpuJobs';
 import { registerViralSfxRoutes } from './server/viralSfxRoutes';
+import { StudioStore } from './server/studioStore';
+import {
+  createAiQuotaMiddleware,
+  registerAiQuotaRoutes,
+  resolveAiQuotaConfig,
+} from './server/aiQuota';
+import { registerProjectRoutes } from './server/projectRoutes';
+import { McpHub } from './server/mcpHub';
+import { registerMcpRoutes } from './server/mcpRoutes';
 import {
   createTtsRegistry,
   handleAdapterTts,
@@ -29,8 +38,6 @@ import {
   createCrossSiteGuard,
   createForbiddenLogger,
   createHostHeaderGuard,
-  createMcpAuthMiddleware,
-  hasValidMcpToken,
   createRateLimiter,
   isLoopbackHost,
   isSafeOutboundHostResolved,
@@ -797,24 +804,7 @@ async function runMultiProviderJson(
   };
 }
 
-// MCP / External Agent Bridge state (ring-buffered history + live snapshot + action queue)
-interface McpQueuedAction {
-  id: string;
-  createdAt: number;
-  source: string;
-  action: Record<string, unknown>;
-}
-
-interface McpCommandRecord {
-  id: string;
-  createdAt: number;
-  updatedAt: number;
-  source: string;
-  actionType: string;
-  status: 'queued' | 'dispatched' | 'applied' | 'error';
-  detail?: string;
-}
-
+// MCP / External Agent Bridge definitions (per-user room state lives in server/mcpHub.ts)
 const ALLOWED_MCP_ACTION_TYPES = new Set([
   'assemble_match_highlights',
   'assemble_auto_edit',
@@ -886,6 +876,8 @@ const ALLOWED_MCP_ACTION_TYPES = new Set([
   'select_best_takes',
   'run_edit_qa',
   'apply_qa_fixes',
+  // Read/query action delivered to live studio tab for synchronous MCP observations
+  'mcp_query_search_transcript',
 ]);
 
 const ALLOWED_THEME_TEMPLATE_IDS = new Set([
@@ -1222,59 +1214,68 @@ const MCP_TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: 'search_transcript',
+    description:
+      'Search the live project transcript by keyword or phrase and return matching timeline timestamps and snippets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Words or phrase to find in the transcript' },
+        maxResults: { type: 'number', description: 'Maximum matches to return (default 20)' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'remove_filler_words',
+    description: 'Detect and cut filler words (um, uh, ııı, eee, yani, şey) from the transcript and timeline.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'cut_by_transcript',
+    description: 'Keep or cut timeline segments matching the given spoken words/phrase aligned to sentence boundaries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Spoken phrase or topic words to match' },
+        keep: { type: 'boolean', description: 'true to keep only matching sentences, false to cut them' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'add_zoom_punch',
+    description: 'Add a dynamic zoom punch-in emphasis effect on a clip or timestamp.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clipId: { type: 'string' },
+        timeSec: { type: 'number' },
+        scale: { type: 'number', description: 'Target zoom scale (1.05..1.6, default 1.18)' },
+        durationSec: { type: 'number', description: 'Duration of the punch effect in seconds' },
+      },
+    },
+  },
+  {
+    name: 'auto_duck_music',
+    description: 'Automatically lower background music tracks wherever speech occurs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        duckLevel: { type: 'number', description: 'Music volume multiplier during speech (0.05..0.8, default 0.25)' },
+      },
+    },
+  },
+  {
+    name: 'generate_chapters',
+    description: 'Automatically generate timeline chapter markers from visual scenes and transcript topics.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
 ];
 
-let latestTimelineSnapshot: Record<string, unknown> = {
-  projectName: 'Yeni Proje',
-  duration: 0,
-  playhead: 0,
-  aspectRatio: '16:9',
-  clips: [],
-  tracks: [],
-  markers: [],
-  assets: [],
-  captionsCount: 0,
-  updatedAt: Date.now(),
-};
-const mcpActionQueue: McpQueuedAction[] = [];
-const mcpCommandHistory: McpCommandRecord[] = [];
-
-function recordMcpHistory(entry: McpCommandRecord) {
-  mcpCommandHistory.unshift(entry);
-  if (mcpCommandHistory.length > 60) {
-    mcpCommandHistory.length = 60;
-  }
-}
-
-function enqueueValidatedMcpAction(
-  action: Record<string, unknown>,
-  source = 'mcp-agent'
-): McpQueuedAction | null {
-  const rawType = typeof action?.type === 'string' ? action.type.trim() : '';
-  if (!ALLOWED_MCP_ACTION_TYPES.has(rawType)) {
-    return null;
-  }
-  const safeSource = String(source || 'mcp-agent').slice(0, 48);
-  const item: McpQueuedAction = {
-    id: `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    createdAt: Date.now(),
-    source: safeSource,
-    action: { ...action, type: rawType },
-  };
-  mcpActionQueue.push(item);
-  if (mcpActionQueue.length > 100) {
-    mcpActionQueue.splice(0, mcpActionQueue.length - 100);
-  }
-  recordMcpHistory({
-    id: item.id,
-    createdAt: item.createdAt,
-    updatedAt: item.createdAt,
-    source: safeSource,
-    actionType: rawType,
-    status: 'queued',
-  });
-  return item;
-}
+// Isolated per-user MCP hub (one room per authenticated user)
+const mcpHub = new McpHub(ALLOWED_MCP_ACTION_TYPES);
 
 async function planMagicEditActions(params: {
   prompt: string;
@@ -1449,8 +1450,13 @@ async function startServer() {
     '/api/tts/voice-changer',
   ]);
   app.use((req, res, next) => {
-    // The GPU queue streams media and parses its own (larger) JSON bodies.
-    if (req.path.startsWith('/gpu-worker/') || req.path.startsWith('/api/gpu/')) {
+    // The GPU queue streams media and parses its own (larger) JSON bodies;
+    // cloud project sync accepts up to 10 MB project JSON payloads.
+    if (
+      req.path.startsWith('/gpu-worker/') ||
+      req.path.startsWith('/api/gpu/') ||
+      req.path.startsWith('/api/projects/')
+    ) {
       next();
       return;
     }
@@ -1465,41 +1471,40 @@ async function startServer() {
     defaultJson(req, res, next);
   });
 
-  // ---- Local user accounts (login / sign-up) ----
+  // ---- Local user accounts (login / sign-up) & shared SQLite StudioStore ----
   const authConfig = resolveAuthConfig(process.env, { hostIsLoopback: HOST_IS_LOOPBACK });
   for (const warning of authConfig.warnings) console.warn(`[auth] ${warning}`);
   const auth = createAuthService(authConfig);
+  const localStudioDbPath = path.join(path.dirname(authConfig.dbPath), 'editcut-local-studio.db');
+  const studioStore = auth.store
+    ? new StudioStore(auth.store.getDb(), { enforceUserForeignKey: true })
+    : new StudioStore(localStudioDbPath, { enforceUserForeignKey: false });
+  const quotaConfig = resolveAiQuotaConfig(process.env);
+
   app.use('/api/auth', auth.router);
-  // External agents drive the studio through these routes; they keep their own
-  // MCP_AUTH_TOKEN check (createMcpAuthMiddleware below) instead of a login session.
-  const mcpAgentRoutes = new Set([
-    '/mcp',
-    '/mcp/timeline/command',
-    '/mcp/timeline/batch',
-    '/mcp/prompt',
-  ]);
-  // Read-only MCP routes an agent may also read with a valid MCP_AUTH_TOKEN.
-  const mcpTokenReadable = new Set(['/mcp/tools', '/mcp/history']);
-  const requireLogin = auth.requireAuth({
-    allowMcpToken: (req) =>
-      req.method === 'GET' && mcpTokenReadable.has(req.path) && hasValidMcpToken(req),
-  });
+
+  const requireLogin = auth.requireAuth();
   app.use('/api', (req, res, next) => {
     if (req.path === '/health' || req.path === '/auth' || req.path.startsWith('/auth/')) {
       next();
       return;
     }
-    if (req.method === 'POST' && mcpAgentRoutes.has(req.path)) {
+    // MCP routes enforce their own per-user session or personal Bearer token isolation.
+    if (req.path === '/mcp' || req.path.startsWith('/mcp/')) {
       next();
       return;
     }
     requireLogin(req, res, next);
   });
 
-  // Sliding-window rate limits for AI & automation endpoints
+  // Sliding-window rate limits & per-user daily cloud AI quota
   const aiRateLimit = createRateLimiter({ windowMs: 60_000, max: 60, keyPrefix: 'ai' });
   const mcpRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, keyPrefix: 'mcp' });
-  const mcpAuth = createMcpAuthMiddleware(undefined, { requireToken: !HOST_IS_LOOPBACK });
+  const aiQuotaMiddleware = createAiQuotaMiddleware({
+    store: studioStore,
+    auth,
+    config: quotaConfig,
+  });
 
   app.use(
     [
@@ -1518,12 +1523,28 @@ async function startServer() {
     ],
     aiRateLimit
   );
-  app.use('/api/mcp', mcpRateLimit);
   app.use(
-    ['/api/mcp/timeline/command', '/api/mcp/timeline/batch', '/api/mcp/prompt'],
-    mcpAuth
+    [
+      '/api/chat-agent',
+      '/api/chat-edit',
+      '/api/magic-edit',
+      '/api/transcribe',
+      '/api/translate-transcript',
+      '/api/video-understand',
+      '/api/auto-edit-template',
+      '/api/viral-score',
+      '/api/viral-transcript',
+      '/api/ai/scoreboard-ocr',
+      '/api/ai/analyze-match-transcript',
+      '/api/ai/analyze-story-transcript',
+    ],
+    aiQuotaMiddleware
   );
-  app.post('/api/mcp', mcpAuth);
+  app.use('/api/mcp', mcpRateLimit);
+
+  // Per-user Daily AI Quota status/config & SQLite Cloud Project Sync routes
+  registerAiQuotaRoutes(app, { store: studioStore, auth, config: quotaConfig });
+  registerProjectRoutes(app, { store: studioStore, auth });
 
   // GPU worker queue (Faz 2): clients use /api/gpu, Python workers pull from /gpu-worker.
   app.use('/api/gpu', createRateLimiter({ windowMs: 60_000, max: 300, keyPrefix: 'gpu' }));
@@ -3578,32 +3599,47 @@ ${
 }`
         : 'No scoreboard recon supplied.';
 
-      const systemPrompt = `You are a creative, ultra-sharp football (soccer) broadcast highlights director specializing in Turkish (beIN Sports / TRT Spor / Exxen) and English commentary.
-Your mission: Scan EVERY SINGLE LINE of the commentary transcript chronologically and extract ALL goals AND ALL exciting/important match positions with their EXACT ANCHOR TIMESTAMP (triggerTime) and intelligent broadcast cut MARGINS (preMarginSec before anchor for attack build-up, postMarginSec after anchor for finish/celebration/reaction).
+      const systemPrompt = `Sen uzman, son derece dikkatli ve HİÇBİR detayı kaçırmayan bir futbol maç analistisisin (beIN Sports / TRT Spor / Exxen yayın standardı ve İngilizce spiker yayınları).
+Sana verilen zaman damgalı transkript parçasını BAŞTAN SONA eksiksiz analiz edip tüm kritik pozisyonları ve bağlamını çıkarman gerekiyor.
 
-CRITICAL FOOTBALL INTELLIGENCE RULES:
-1. EXTRACT REAL PLAYS — NEVER RETURN ONLY KICKOFF/FULLTIME!
-   - A real match highlight reel consists of GOALS, PENALTIES, RED CARDS, VAR REVIEWS, WOODWORK HITS, BIG SAVES, and DANGEROUS CHANCES / SHOTS / FREE KICKS / HEADERS in strict chronological order!
-   - NEVER return only "kickoff" and "fulltime" or stop after 1–2 events! Inspect the ENTIRE transcript chunk from first line to last line and extract EVERY genuine exciting play (typically 4–14 plays per 15-minute chunk of live football!).
-2. USE SCOREBOARD GROUND TRUTH TO GUARANTEE ZERO MISSED GOALS!
-   - A football match is 90 minutes (45' first half + 45' second half).
-   - If the Scoreboard Reconnaissance shows e.g. Start 0-0 -> HT 1-0 -> Final 2-1, then there MUST be EXACTLY 3 GOALS (1 in 1st half, 2 in 2nd half), and each Wide Scoreboard Change Bracket tells you the exact [prevTimeSec .. currTimeSec] window where each goal happened!
-   - Actively search inside EVERY score-change bracket for the commentator's goal anchor — even if ASR mangled "Gooool!" into "Gool / Go / Oool / top ağlarda / filelerle buluştu / skoru yaptı / öne geçti / beraberliği yakaladı / farkı ikiye çıkardı / penaltıyı gole çevirdi / vurdu ve gol / kendi kalesine / scores / it's in"!
-   - Conversely, if the scoreboard shows 0 goals in a half/bracket and the commentator yells "gol kaçtı / ofsayt / iptal / direkten döndü / kaleci çıkardı", NEVER falsely label it "goal" — label it "chance", "big_save", "woodwork", or "var"!
-3. FIND EXACT ANCHOR TIME + SMART BROADCAST MARGINS FOR EVERY KEY POSITION:
-   - "goal" (priority 10): anchorTime = exact second of the shot/goal call. Margins: preMarginSec 7–10s (pass/assist build-up), postMarginSec 12–16s (net ripple + celebration).
-   - "penalty" (priority 9): anchorTime = penalty whistle or kick. Margins: preMarginSec 5–7s, postMarginSec 10–13s.
-   - "red_card" (priority 9): anchorTime = foul or red card shown. Margins: preMarginSec 5–7s, postMarginSec 8–11s.
-   - "var" (priority 8): anchorTime = VAR check / decision / disallowed goal. Margins: preMarginSec 4–6s, postMarginSec 7–10s.
-   - "woodwork" (priority 8): anchorTime = ball hitting crossbar/post ("direkten döndü / çatal / üst direk"). Margins: preMarginSec 5–6s, postMarginSec 6–8s.
-   - "big_save" (priority 7–8): anchorTime = goalkeeper save ("kaleci çıkardı / son anda / kornere çeldi / kurtardı / parmaklarının ucuyla"). Margins: preMarginSec 4–6s, postMarginSec 5–7s.
-   - "chance" (priority 6–7): anchorTime = dangerous shot / karşı karşıya / kafa vuruşu / frikik / serbest vuruş / mutlak pozisyon / ceza sahası içi tehlike / az farkla aut. Margins: preMarginSec 4–6s, postMarginSec 5–7s.
-4. ZERO HALLUCINATION & ZERO EQUAL-INTERVAL GUESSING:
-   - Ground EVERY triggerTime strictly in the exact [startTime - endTime] timestamps printed in the transcript below within [0, ${Math.max(10, totalDuration).toFixed(1)}].
-   - Ignore pre-match studio talk, halftime commercials, and post-match chatter outside the match boundaries.
-   - Deduplicate: one goal celebrated for 20s of commentary = ONE clean goal event (not 3 duplicates).
-   - Do NOT emit "kickoff", "halftime", or "fulltime" in the events array; emit ONLY real match action events ("goal", "penalty", "red_card", "var", "woodwork", "big_save", "chance").
-5. Return strictly valid JSON.`;
+KRİTİK ANALİZ KURALLARI:
+1. TAM KAPSAM & YÜKSEK RECALL:
+   - İlk satırdan SON satıra kadar her satırı tara; ilk golü bulunca ASLA durma!
+   - Sadece gol veya başlama/bitiş düdüğü döndürmek kabul edilemez.
+2. TÜM KRİTİK OLAY TÜRLERİ:
+   - "goal" (priority 10): gol, kendi kalesine gol, penaltıdan gol.
+   - "penalty" (priority 9): penaltı kararı, beyaz nokta, penaltı vuruşu/kaçması.
+   - "red_card" (priority 9): kırmızı kart, ikinci sarıdan ihraç, oyundan atılma.
+   - "var" (priority 8): VAR incelemesi, monitör, gol iptali / ofsayt iptali.
+   - "woodwork" (priority 8): direkten dönen şut, üst direk, çatal, post/crossbar.
+   - "big_save" (priority 8): kaleci kurtarışı ("kurtardı", "çıkardı", "kornere çeldi", "son anda", "parmak uçlarıyla", "refleks", "izin vermedi", "great save", "denies").
+   - "yellow_card" (priority 7): kritik sarı kart, sert müdahale kartı.
+   - "foul" (priority 6): tehlikeli faul, ceza sahası çevresinde kritik serbest vuruş/frikik kazandıran müdahale.
+   - "chance" (priority 6): net kaçan gol, karşı karşıya, kafa vuruşu, vole, tehlikeli şut, baskı sekansı.
+   - "highlight" (priority 6): maç açılışı/santra, maç sonu/bitiş düdüğü/skor kapanışı veya oyunun kırılma anı.
+3. GOL DOĞRULAMA:
+   - Scoreboard Recon bilgisindeki skor ve beklenen gol sayısı ile bulduğun "goal" olayları tutarlı olmalı.
+   - Skor değişmeyen aralıkta "gol kaçtı / ofsayt / iptal / direkten döndü / kaleci çıkardı" varsa ASLA "goal" yazma; "chance", "var", "woodwork" veya "big_save" kullan.
+   - ASR "Gooool!" kelimesini bozsa bile ("Gool / ağlarda / filelerde / skoru yaptı / öne geçti / eşitliği yakaladı / scores / it's in") skor aralığı içinde mutlaka yakala!
+4. POZİSYON BAĞLAMINI TAM YAKALA — YARIDA KESME:
+   - Sadece spikerin bağırdığı anı değil: ATAĞIN BAŞLANGICI + GELİŞİM + VURUŞ/OLAY + SEVİNÇ/REAKSİYON (+ varsa hemen arkasından gelen yavaş çekim replay) zincirinin tamamını kapsa!
+   - İdeal süreler:
+     * "goal": toplam 30–90 sn (preMarginSec 12–28 sn, postMarginSec 24–55 sn).
+     * "penalty" / "red_card" / "var": toplam 22–70 sn (preMarginSec 10–22 sn, postMarginSec 16–42 sn).
+     * "big_save" / "woodwork": toplam 20–55 sn (preMarginSec 8–18 sn, postMarginSec 12–30 sn).
+     * "yellow_card" / "foul" / "chance": toplam 18–45 sn (preMarginSec 7–15 sn, postMarginSec 10–25 sn).
+     * "highlight" (açılış/kapanış/kırılma): toplam 16–40 sn.
+   - TEKRAR (REPLAY / YAVAŞ ÇEKİM) KURALI: Bir gol veya kurtarıştan sonraki 60–75 sn içindeki replay/yavaş çekim/farklı açı anlatımını ASLA yeni bir aday yapma; aynı olayın "endTime" sınırına dahil et!
+5. SAHNE SINIRLARI & CÜMLE BÜTÜNLÜĞÜ:
+   - "startTime", "endTime" ve "triggerTime" (anchor) değerlerini MUTLAKA transkriptte yazan [start - end] saniye/zaman damgalarından seç; rasgele sayı üretme.
+   - triggerTime (anchor): şutun/vuruşun veya kararın/kurtarışın gerçekleştiği an (spikerin 3–4 sn geç bağırışı yerine mümkünse vuruş/karar başlangıcına yakın!).
+   - startTime: pozisyon kurulmadan önceki doğal duraklama / cümle başlangıcı.
+   - endTime: olay sonrası reaksiyon/tekrar bittiğinde doğal cümle sonu.
+   - Yakın zamanlı ayrı olaylar üst üste binmesin (mümkünse en az 1 sn boşluk bırak).
+6. KART BAŞLIĞI ("title"):
+   - 3–8 kelimelik canlı yayın kart başlığı yaz (description/quote'un aynısı olmasın!).
+   - Örnekler: "Gol: Türkiye Eşitliği Yakaladı", "Kritik Kurtarış: Kaleci Sahneye Çıktı", "Penaltı: Kritik Karar", "Kırmızı Kart: Oyuncu Atıldı", "Sarı Kart: Sert Müdahale", "Faul: Tehlikeli Serbest Vuruş", "Önemli An: Top Direkten Döndü", "Maç Açılışı: Başlama Düdüğü", "Maç Sonu: Skor Netleşti".
+7. SADECE geçerli JSON döndür.`;
 
       const partStartSec = validSegments[0]?.startTime ?? 0;
       const partEndSec = validSegments[validSegments.length - 1]?.endTime ?? totalDuration;
@@ -3629,18 +3665,18 @@ Return strictly valid JSON:
   "finalScore": "<e.g. 2-1 if known, else empty>",
   "events": [
     {
-      "eventType": "goal" | "penalty" | "red_card" | "var" | "woodwork" | "big_save" | "chance",
+      "eventType": "goal" | "penalty" | "red_card" | "yellow_card" | "foul" | "var" | "woodwork" | "big_save" | "chance" | "highlight",
       "triggerTime": 124.5,
-      "preMarginSec": 8.0,
-      "postMarginSec": 14.0,
-      "startTime": 116.5,
-      "endTime": 138.5,
-      "title": "<short vivid Turkish/English broadcast label, e.g. GOL! Icardi (1-0) or Direkten Döndü!>",
+      "preMarginSec": 14.0,
+      "postMarginSec": 32.0,
+      "startTime": 110.5,
+      "endTime": 156.5,
+      "title": "<3-8 word broadcast card title, e.g. Gol: Türkiye Eşitliği Yakaladı or Kritik Kurtarış: Kaleci Sahneye Çıktı>",
       "scoreSnapshot": "<e.g. 1-0 if known, else empty>",
       "minute": "<e.g. 34' if mentioned, else empty>",
       "priority": 10,
-      "confidence": 0.95,
-      "quote": "<short verbatim transcript phrase proving this anchor>"
+      "confidence": 0.92,
+      "quote": "<short description or verbatim phrase covering build-up, event, and reaction>"
     }
   ]
 }`;
@@ -3650,10 +3686,13 @@ Return strictly valid JSON:
           'goal',
           'penalty',
           'red_card',
+          'yellow_card',
+          'foul',
           'var',
           'woodwork',
           'big_save',
           'chance',
+          'highlight',
           'kickoff',
           'halftime',
           'fulltime',
@@ -3662,34 +3701,59 @@ Return strictly valid JSON:
         return rawEvents
           .map((item) => {
             const ev = (item ?? {}) as Record<string, unknown>;
-            const rawType = String(ev.eventType ?? 'chance').toLowerCase();
-            const eventType = allowed.has(rawType) ? rawType : 'chance';
-            const triggerTime = Math.max(0, Math.min(maxDur, Number(ev.triggerTime ?? 0)));
+            const rawType = String(ev.eventType ?? ev.type ?? 'chance').toLowerCase();
+            const eventType = rawType === 'save' ? 'big_save' : allowed.has(rawType) ? rawType : 'chance';
+            const triggerTime = Math.max(0, Math.min(maxDur, Number(ev.triggerTime ?? ev.anchor_time ?? 0)));
             const defaultPre =
-              eventType === 'goal' ? 8.0 : eventType === 'penalty' ? 6.0 : eventType === 'red_card' ? 6.0 : 5.0;
+              eventType === 'goal'
+                ? 14.0
+                : eventType === 'penalty' || eventType === 'red_card' || eventType === 'var'
+                  ? 12.0
+                  : eventType === 'woodwork' || eventType === 'big_save'
+                    ? 10.0
+                    : eventType === 'highlight'
+                      ? 5.0
+                      : 9.0;
             const defaultPost =
-              eventType === 'goal' ? 14.0 : eventType === 'penalty' ? 11.5 : eventType === 'red_card' ? 9.5 : 6.5;
+              eventType === 'goal'
+                ? 32.0
+                : eventType === 'penalty'
+                  ? 26.0
+                  : eventType === 'red_card' || eventType === 'var'
+                    ? 24.0
+                    : eventType === 'woodwork' || eventType === 'big_save'
+                      ? 18.0
+                      : 16.0;
+            const maxPre = eventType === 'goal' ? 35.0 : 25.0;
+            const maxPost = eventType === 'goal' ? 65.0 : 48.0;
             const preMargin =
               typeof ev.preMarginSec === 'number' && Number.isFinite(ev.preMarginSec)
-                ? Math.max(3.0, Math.min(14.0, ev.preMarginSec))
+                ? Math.max(4.0, Math.min(maxPre, ev.preMarginSec))
                 : defaultPre;
             const postMargin =
               typeof ev.postMarginSec === 'number' && Number.isFinite(ev.postMarginSec)
-                ? Math.max(3.5, Math.min(18.0, ev.postMarginSec))
+                ? Math.max(6.0, Math.min(maxPost, ev.postMarginSec))
                 : defaultPost;
             const rawStart =
               typeof ev.startTime === 'number' && Number.isFinite(ev.startTime)
-                ? Math.min(ev.startTime, triggerTime - Math.min(3.5, preMargin))
+                ? Math.min(ev.startTime, triggerTime - Math.min(5.0, preMargin))
                 : triggerTime - preMargin;
             const rawEnd =
               typeof ev.endTime === 'number' && Number.isFinite(ev.endTime)
-                ? Math.max(ev.endTime, triggerTime + Math.min(4.0, postMargin))
+                ? Math.max(ev.endTime, triggerTime + Math.min(8.0, postMargin))
                 : triggerTime + postMargin;
             const startTime = Math.max(0, Math.min(triggerTime, rawStart));
-            const endTime = Math.min(
+            const minClipSpan = eventType === 'goal' ? 22.0 : eventType === 'highlight' ? 12.0 : 14.0;
+            const maxClipSpan = eventType === 'goal' ? 90.0 : 70.0;
+            let endTime = Math.min(
               maxDur,
-              Math.max(startTime + 3.0, Math.max(triggerTime + 2.0, rawEnd))
+              Math.max(startTime + minClipSpan, Math.max(triggerTime + 4.0, rawEnd))
             );
+            if (endTime - startTime > maxClipSpan) {
+              endTime = Math.min(maxDur, startTime + maxClipSpan);
+            }
+            const titleText = String(ev.title ?? ev.short_title ?? '').trim().slice(0, 80);
+            const quoteText = String(ev.quote ?? ev.description ?? '').trim().slice(0, 180);
             return {
               eventType,
               triggerTime: Number(triggerTime.toFixed(2)),
@@ -3697,7 +3761,7 @@ Return strictly valid JSON:
               postMarginSec: Number((endTime - triggerTime).toFixed(2)),
               startTime: Number(startTime.toFixed(2)),
               endTime: Number(endTime.toFixed(2)),
-              title: String(ev.title ?? '').trim().slice(0, 72) || eventType.toUpperCase(),
+              title: titleText || eventType.toUpperCase(),
               scoreSnapshot: String(ev.scoreSnapshot ?? '').trim().slice(0, 12),
               minute: String(ev.minute ?? '').trim().slice(0, 12),
               priority: Math.max(
@@ -3705,7 +3769,7 @@ Return strictly valid JSON:
                 Math.min(10, Math.round(Number(ev.priority ?? (eventType === 'goal' ? 10 : 7))))
               ),
               confidence: Math.max(0.1, Math.min(1, Number(ev.confidence ?? 0.85))),
-              quote: String(ev.quote ?? '').trim().slice(0, 120),
+              quote: quoteText,
             };
           })
           .filter((e) => Number.isFinite(e.triggerTime) && e.endTime > e.startTime)
@@ -3995,628 +4059,20 @@ Return strictly valid JSON:
   // ClipCut Pro MCP Server (JSON-RPC 2.0 + REST Agent Helpers)
   // Designed so any AI / LLM / MCP client can inspect, plan, and drive the full NLE
   // ============================================================================
-
-  app.get('/api/mcp/tools', (_req, res) => {
-    res.json({
-      server: {
-        name: 'clipcut-ai-mcp',
-        version: '2.0.0',
-        protocolVersion: '2024-11-05',
-      },
-      endpoints: {
-        jsonRpc: '/api/mcp',
-        prompt: '/api/mcp/prompt',
-        timeline: '/api/mcp/timeline',
-        command: '/api/mcp/timeline/command',
-        batch: '/api/mcp/timeline/batch',
-        ack: '/api/mcp/timeline/ack',
-        history: '/api/mcp/history',
-      },
-      themes: MCP_THEME_CATALOG,
-      allowedActionTypes: Array.from(ALLOWED_MCP_ACTION_TYPES),
-      tools: MCP_TOOL_DEFINITIONS,
-    });
-  });
-
-  app.get('/api/mcp/history', (_req, res) => {
-    res.json({
-      queuedCount: mcpActionQueue.length,
-      history: mcpCommandHistory.slice(0, 30),
-    });
-  });
-
-  app.get('/api/mcp/timeline', (_req, res) => {
-    const pendingActions = mcpActionQueue.splice(0, mcpActionQueue.length);
-    for (const item of pendingActions) {
-      const rec = mcpCommandHistory.find((h) => h.id === item.id);
-      if (rec) {
-        rec.status = 'dispatched';
-        rec.updatedAt = Date.now();
-      }
-    }
-    res.json({
-      snapshot: latestTimelineSnapshot,
-      pendingActions,
-    });
-  });
-
-  app.post('/api/mcp/timeline/sync', (req, res) => {
-    if (req.body && typeof req.body === 'object') {
-      latestTimelineSnapshot = {
-        ...req.body,
-        updatedAt: Date.now(),
-      };
-    }
-    res.json({ ok: true });
-  });
-
-  app.post('/api/mcp/timeline/ack', (req, res) => {
-    const { ids = [], status = 'applied', detail = '' } = (req.body ?? {}) as {
-      ids?: string[];
-      status?: 'applied' | 'error';
-      detail?: string;
-    };
-    const safeStatus = status === 'error' ? 'error' : 'applied';
-    const safeDetail = String(detail || '').slice(0, 200);
-    if (Array.isArray(ids)) {
-      for (const id of ids.slice(0, 50)) {
-        const rec = mcpCommandHistory.find((h) => h.id === id);
-        if (rec) {
-          rec.status = safeStatus;
-          rec.detail = safeDetail || undefined;
-          rec.updatedAt = Date.now();
-        }
-      }
-    }
-    res.json({ ok: true });
-  });
-
-  app.post('/api/mcp/timeline/command', (req, res) => {
-    const { source = 'mcp-agent', action } = (req.body ?? {}) as {
-      source?: string;
-      action?: Record<string, unknown>;
-    };
-    if (!action || typeof action.type !== 'string') {
-      res.status(400).json({ error: 'Invalid MCP action payload: missing action.type' });
-      return;
-    }
-    const item = enqueueValidatedMcpAction(action, source);
-    if (!item) {
-      res.status(400).json({
-        error: `Unsupported MCP action type "${action.type}".`,
-        allowedActionTypes: Array.from(ALLOWED_MCP_ACTION_TYPES),
-      });
-      return;
-    }
-    res.json({ ok: true, queued: item });
-  });
-
-  app.post('/api/mcp/timeline/batch', (req, res) => {
-    const { source = 'mcp-agent', actions = [] } = (req.body ?? {}) as {
-      source?: string;
-      actions?: Array<Record<string, unknown>>;
-    };
-    if (!Array.isArray(actions) || actions.length === 0) {
-      res.status(400).json({ error: 'Provide a non-empty actions array.' });
-      return;
-    }
-    const queued: McpQueuedAction[] = [];
-    const rejected: string[] = [];
-    for (const act of actions.slice(0, 40)) {
-      const item = enqueueValidatedMcpAction(act, source);
-      if (item) queued.push(item);
-      else rejected.push(String(act?.type ?? 'unknown'));
-    }
-    res.json({ ok: true, queuedCount: queued.length, queued, rejected });
-  });
-
-  // High-level Natural Language MCP Prompt Executor (AI plans actions against live snapshot & auto-queues them)
-  app.post('/api/mcp/prompt', async (req, res) => {
-    try {
-      const {
-        prompt,
-        language = 'tr',
-        provider = 'gemini',
-        ollamaModel,
-        ollamaBaseUrl,
-        source = 'mcp-prompt',
-        autoQueue = true,
-      } = (req.body ?? {}) as {
-        prompt?: string;
-        language?: 'tr' | 'en';
-        provider?: AiProviderId;
-        ollamaModel?: string;
-        ollamaBaseUrl?: string;
-        source?: string;
-        autoQueue?: boolean;
-      };
-
-      if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
-        res.status(400).json({ error: 'prompt is required.' });
-        return;
-      }
-
-      const validProviders: AiProviderId[] = ['gemini', 'openai', 'claude', 'ollama'];
-      const safeProvider: AiProviderId = validProviders.includes(provider) ? provider : 'gemini';
-
-      const planned = await planMagicEditActions({
-        prompt: prompt.trim().slice(0, 2000),
-        language: language === 'en' ? 'en' : 'tr',
-        provider: safeProvider,
-        ollamaModel,
-        ollamaBaseUrl,
-        timelineSummary: latestTimelineSnapshot,
-      });
-
-      const queued: McpQueuedAction[] = [];
-      if (autoQueue) {
-        for (const act of planned.actions.slice(0, 40)) {
-          const item = enqueueValidatedMcpAction(act, source);
-          if (item) queued.push(item);
-        }
-      }
-
-      res.json({
-        ok: true,
-        engine: planned.engine,
-        modelUsed: planned.modelUsed,
-        summary: planned.summary,
-        actions: planned.actions,
-        queuedCount: queued.length,
-        commandIds: queued.map((q) => q.id),
-      });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'MCP prompt execution failed';
-      console.error('[/api/mcp/prompt] Error:', message);
-      res.status(500).json({ error: message });
-    }
-  });
-
-  // Standard JSON-RPC 2.0 MCP Server Endpoint (initialize, tools/list, tools/call, resources/list, resources/read)
-  app.post('/api/mcp', async (req, res) => {
-    const rpc = (req.body ?? {}) as {
-      jsonrpc?: string;
-      id?: string | number | null;
-      method?: string;
-      params?: Record<string, unknown>;
-    };
-    const rpcId = rpc.id ?? null;
-    const method = typeof rpc.method === 'string' ? rpc.method : '';
-
-    const okRpc = (result: unknown) => {
-      res.json({ jsonrpc: '2.0', id: rpcId, result });
-    };
-    const errRpc = (code: number, message: string) => {
-      res.json({ jsonrpc: '2.0', id: rpcId, error: { code, message } });
-    };
-
-    try {
-      if (method === 'initialize') {
-        okRpc({
-          protocolVersion: '2024-11-05',
-          capabilities: { tools: {}, resources: {} },
-          serverInfo: { name: 'clipcut-ai-mcp', version: '2.0.0' },
-        });
-        return;
-      }
-
-      if (method === 'tools/list') {
-        okRpc({ tools: MCP_TOOL_DEFINITIONS });
-        return;
-      }
-
-      if (method === 'resources/list') {
-        okRpc({
-          resources: [
-            {
-              uri: 'clipcut://timeline/snapshot',
-              name: 'Live Timeline Snapshot',
-              mimeType: 'application/json',
-            },
-            {
-              uri: 'clipcut://themes/catalog',
-              name: 'Ready-to-Use Video Themes Catalog',
-              mimeType: 'application/json',
-            },
-            {
-              uri: 'clipcut://commands/history',
-              name: 'Recent MCP Command Execution History',
-              mimeType: 'application/json',
-            },
-          ],
-        });
-        return;
-      }
-
-      if (method === 'resources/read') {
-        const uri = String(rpc.params?.uri ?? '');
-        const payload =
-          uri === 'clipcut://themes/catalog'
-            ? MCP_THEME_CATALOG
-            : uri === 'clipcut://commands/history'
-              ? mcpCommandHistory.slice(0, 30)
-              : latestTimelineSnapshot;
-        okRpc({
-          contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(payload, null, 2) }],
-        });
-        return;
-      }
-
-      if (method === 'tools/call') {
-        const toolName = String(rpc.params?.name ?? '');
-        const args = ((rpc.params?.arguments ?? {}) as Record<string, unknown>) || {};
-        const wrapToolResult = (data: unknown, isError = false) =>
-          okRpc({
-            isError,
-            content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-          });
-
-        if (toolName === 'get_timeline_state') {
-          wrapToolResult({
-            snapshot: latestTimelineSnapshot,
-            queuedCount: mcpActionQueue.length,
-            recentCommands: mcpCommandHistory.slice(0, 10),
-          });
-          return;
-        }
-
-        if (toolName === 'execute_prompt') {
-          const prompt = String(args.prompt ?? '').trim();
-          if (!prompt) {
-            wrapToolResult({ error: 'prompt is required' }, true);
-            return;
-          }
-          const validProviders: AiProviderId[] = ['gemini', 'openai', 'claude', 'ollama'];
-          const safeProvider: AiProviderId = validProviders.includes(args.provider as AiProviderId)
-            ? (args.provider as AiProviderId)
-            : 'gemini';
-          const planned = await planMagicEditActions({
-            prompt: prompt.slice(0, 2000),
-            language: args.language === 'en' ? 'en' : 'tr',
-            provider: safeProvider,
-            timelineSummary: latestTimelineSnapshot,
-          });
-          const queued: McpQueuedAction[] = [];
-          for (const act of planned.actions.slice(0, 40)) {
-            const item = enqueueValidatedMcpAction(act, 'mcp-rpc-prompt');
-            if (item) queued.push(item);
-          }
-          wrapToolResult({
-            ok: true,
-            summary: planned.summary,
-            queuedCount: queued.length,
-            actions: planned.actions,
-            commandIds: queued.map((q) => q.id),
-          });
-          return;
-        }
-
-        const queueMany = (list: Array<Record<string, unknown>>, label: string) => {
-          const queued: McpQueuedAction[] = [];
-          for (const act of list.slice(0, 40)) {
-            const item = enqueueValidatedMcpAction(act, `mcp-tool:${label}`);
-            if (item) queued.push(item);
-          }
-          wrapToolResult({
-            ok: queued.length > 0,
-            queuedCount: queued.length,
-            commandIds: queued.map((q) => q.id),
-            actions: queued.map((q) => q.action),
-          });
-        };
-
-        if (toolName === 'assemble_theme_edit') {
-          const tpl = String(args.templateId ?? 'video_summary');
-          const safeTpl = ALLOWED_THEME_TEMPLATE_IDS.has(tpl) ? tpl : 'video_summary';
-          queueMany(
-            [
-              {
-                type: safeTpl === 'match_highlights' ? 'assemble_match_highlights' : 'assemble_auto_edit',
-                templateId: safeTpl,
-                targetDurationSec:
-                  typeof args.targetDurationSec === 'number' && Number.isFinite(args.targetDurationSec)
-                    ? Math.max(10, Math.min(600, args.targetDurationSec))
-                    : undefined,
-                pacing: ['fast', 'balanced', 'cinematic'].includes(String(args.pacing))
-                  ? args.pacing
-                  : 'balanced',
-                includeTitleCards: args.includeTitleCards !== false,
-                includeReplays: args.includeReplays !== false,
-                prompt: typeof args.prompt === 'string' ? args.prompt.slice(0, 400) : '',
-                homeTeam: typeof args.homeTeam === 'string' ? args.homeTeam.slice(0, 24) : undefined,
-                awayTeam: typeof args.awayTeam === 'string' ? args.awayTeam.slice(0, 24) : undefined,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'apply_edit_actions') {
-          const list = Array.isArray(args.actions) ? (args.actions as Array<Record<string, unknown>>) : [];
-          queueMany(list, toolName);
-          return;
-        }
-
-        if (toolName === 'split_clip') {
-          queueMany([{ type: 'split_clip', clipId: args.clipId, timeSec: Number(args.timeSec ?? 0) }], toolName);
-          return;
-        }
-
-        if (toolName === 'trim_clip') {
-          queueMany(
-            [
-              {
-                type: 'trim_clip',
-                clipId: args.clipId,
-                trimStartSec: args.trimStartSec,
-                trimEndSec: args.trimEndSec,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'move_clip') {
-          queueMany(
-            [
-              {
-                type: 'move_clip',
-                clipId: args.clipId,
-                startTime: Math.max(0, Number(args.startTime ?? 0)),
-                trackId: typeof args.trackId === 'string' ? args.trackId : undefined,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'delete_clip') {
-          queueMany(
-            [{ type: args.ripple === false ? 'delete_clip' : 'ripple_delete', clipId: args.clipId }],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'add_transition') {
-          queueMany(
-            [
-              {
-                type: 'add_transition',
-                clipId: args.clipId,
-                transitionIn: args.transitionIn,
-                transitionOut: args.transitionOut,
-                transitionDurationSec: args.transitionDurationSec,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'set_video_effect') {
-          const eff = String(args.effectId ?? 'none');
-          queueMany(
-            [
-              eff === 'none'
-                ? { type: 'clear_effect', clipId: args.clipId }
-                : {
-                    type: 'set_video_effect',
-                    clipId: args.clipId,
-                    effectId: eff,
-                    effectIntensity:
-                      typeof args.effectIntensity === 'number'
-                        ? Math.max(0.1, Math.min(1, args.effectIntensity))
-                        : 0.75,
-                  },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'set_color_grade') {
-          const acts: Array<Record<string, unknown>> = [];
-          if (typeof args.lut === 'string') {
-            acts.push({ type: 'set_lut', clipId: args.clipId, lut: args.lut });
-          }
-          if (
-            args.exposure !== undefined ||
-            args.contrast !== undefined ||
-            args.saturation !== undefined ||
-            args.temperature !== undefined ||
-            args.tint !== undefined ||
-            args.vignette !== undefined
-          ) {
-            acts.push({
-              type: 'set_color',
-              clipId: args.clipId,
-              exposure: args.exposure,
-              contrast: args.contrast,
-              saturation: args.saturation,
-              temperature: args.temperature,
-              tint: args.tint,
-              vignette: args.vignette,
-            });
-          }
-          queueMany(acts, toolName);
-          return;
-        }
-
-        if (toolName === 'set_speed') {
-          queueMany(
-            [
-              {
-                type: 'set_speed',
-                clipId: args.clipId,
-                speed: Math.max(0.25, Math.min(4, Number(args.speed ?? 1))),
-                speedRamp: args.speedRamp,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'add_text_or_marker') {
-          const isText = args.kind === 'text';
-          queueMany(
-            [
-              isText
-                ? { type: 'add_text_layer', textContent: String(args.text ?? '').slice(0, 140), timeSec: args.timeSec }
-                : { type: 'add_marker', label: String(args.text ?? '').slice(0, 64), timeSec: args.timeSec },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'set_aspect_and_framing') {
-          const acts: Array<Record<string, unknown>> = [];
-          if (typeof args.aspectRatio === 'string') {
-            acts.push({ type: 'set_aspect_ratio', aspectRatio: args.aspectRatio });
-          }
-          if (typeof args.fitMode === 'string') {
-            acts.push({ type: 'set_crop_fit', fitMode: args.fitMode });
-          }
-          queueMany(acts, toolName);
-          return;
-        }
-
-        if (toolName === 'transcribe_media') {
-          queueMany(
-            [
-              {
-                type: 'transcribe_media',
-                transcriptionLang: typeof args.transcriptionLang === 'string' ? args.transcriptionLang : 'auto',
-                showCaptions: args.showCaptions !== false,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'translate_captions') {
-          queueMany(
-            [
-              {
-                type: 'translate_captions',
-                targetLang: typeof args.targetLang === 'string' ? args.targetLang : 'tr',
-                displayMode: typeof args.displayMode === 'string' ? args.displayMode : 'dual',
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'toggle_captions') {
-          queueMany(
-            [
-              {
-                type: 'toggle_captions',
-                showCaptions: typeof args.showCaptions === 'boolean' ? args.showCaptions : undefined,
-                displayMode: typeof args.displayMode === 'string' ? args.displayMode : undefined,
-                showSpeakerNames: typeof args.showSpeakerNames === 'boolean' ? args.showSpeakerNames : undefined,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'detect_speakers') {
-          queueMany([{ type: 'detect_speakers' }], toolName);
-          return;
-        }
-
-        if (toolName === 'scan_viral_clips') {
-          queueMany([{ type: 'scan_viral_clips' }], toolName);
-          return;
-        }
-
-        if (toolName === 'navigate_timeline') {
-          const acts: Array<Record<string, unknown>> = [];
-          if (typeof args.seekSec === 'number') acts.push({ type: 'seek', timeSec: Math.max(0, args.seekSec) });
-          if (typeof args.zoomMode === 'string' || typeof args.pxPerSec === 'number') {
-            acts.push({ type: 'zoom_timeline', zoomMode: args.zoomMode || 'fit', pxPerSec: args.pxPerSec });
-          }
-          if (typeof args.inPoint === 'number' || typeof args.outPoint === 'number') {
-            acts.push({ type: 'set_in_out', inPoint: args.inPoint, outPoint: args.outPoint });
-          }
-          if (args.closeGaps) acts.push({ type: 'close_gaps' });
-          if (args.historyStep === 'undo') acts.push({ type: 'undo' });
-          if (args.historyStep === 'redo') acts.push({ type: 'redo' });
-          queueMany(acts, toolName);
-          return;
-        }
-
-        if (toolName === 'apply_jl_cut') {
-          queueMany(
-            [
-              {
-                type: 'apply_jl_cut',
-                mode: args.mode === 'l_cut' ? 'l_cut' : 'j_cut',
-                overlapSec: typeof args.overlapSec === 'number' ? args.overlapSec : 0.4,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'snap_cuts_to_beats') {
-          queueMany(
-            [
-              {
-                type: 'snap_cuts_to_beats',
-                maxSnapWindowSec: typeof args.maxSnapWindowSec === 'number' ? args.maxSnapWindowSec : 0.28,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'select_best_takes') {
-          queueMany(
-            [
-              {
-                type: 'select_best_takes',
-                scriptText: typeof args.scriptText === 'string' ? args.scriptText : undefined,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'run_edit_qa') {
-          queueMany(
-            [
-              {
-                type: args.autoFix ? 'apply_qa_fixes' : 'run_edit_qa',
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        errRpc(-32601, `Unknown MCP tool: ${toolName}`);
-        return;
-      }
-
-      errRpc(-32601, `Unsupported MCP method: ${method}`);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'MCP execution error';
-      console.error('[/api/mcp] Error:', msg);
-      errRpc(-32603, msg);
-    }
+  // Per-User Isolated MCP Hub, Personal MCP Tokens & JSON-RPC 2.0 Server
+  // ============================================================================
+  registerMcpRoutes({
+    app,
+    auth,
+    store: studioStore,
+    hub: mcpHub,
+    hostIsLoopback: HOST_IS_LOOPBACK,
+    quotaConfig,
+    allowedActionTypes: ALLOWED_MCP_ACTION_TYPES,
+    allowedThemeTemplateIds: ALLOWED_THEME_TEMPLATE_IDS,
+    themeCatalog: MCP_THEME_CATALOG,
+    toolDefinitions: MCP_TOOL_DEFINITIONS,
+    planMagicEditActions,
   });
 
   if (!isProd) {

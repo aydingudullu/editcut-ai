@@ -141,9 +141,11 @@ describe('word timing model choice and loudness fallback', async () => {
 
   it('uses a word-timestamp model, never the cloud model, for timing', () => {
     expect(engine.isWordTimestampModel('seda')).toBe(true);
+    expect(engine.isWordTimestampModel('whisper_medium')).toBe(true);
     expect(engine.isWordTimestampModel('whisper_large_v3_turbo')).toBe(false);
     expect(engine.pickWordTimingModel('gemini')).toBe('seda');
-    expect(engine.pickWordTimingModel('whisper_medium')).toBe('seda');
+    expect(engine.pickWordTimingModel('whisper_large_v3_turbo')).toBe('seda');
+    expect(engine.pickWordTimingModel('whisper_medium')).toBe('whisper_medium');
     expect(engine.pickWordTimingModel('mihu')).toBe('mihu');
   });
 

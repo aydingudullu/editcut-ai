@@ -2575,7 +2575,7 @@ function renderTranslatedSubtitleLine(
   let finalTopY = centerY - boxH / 2;
   let finalLeftX = boxX;
   let finalRightX = boxX + boxW;
-  if (!originalBounds && style.showSpeakerNames !== false && speakers.length > 0) {
+  if (!originalBounds && style.showSpeakerNames === true && speakers.length > 0) {
     const spk = resolveCaptionSpeaker(activeLine, currentTime, speakers, fallbackSpeakerWords);
     if (spk) {
       const badge = renderCaptionSpeakerBadge(ctx, {
@@ -2938,7 +2938,7 @@ function renderKineticTypography(
   const bottomY = Math.min(height, anchorY + boxH / 2);
 
   // Speaker name badge anchored directly above the active kinetic caption segment
-  if (style.showSpeakerNames !== false && speakers.length > 0) {
+  if (style.showSpeakerNames === true && speakers.length > 0) {
     const spk = resolveCaptionSpeaker(activeLine, currentTime, speakers, fallbackSpeakerWords);
     if (spk) {
       const badge = renderCaptionSpeakerBadge(ctx, {
@@ -3335,7 +3335,7 @@ function renderHarfiyenCaptions(
   let finalTopY = blockTopY;
   let finalLeftX = outerLeftX;
   let finalRightX = outerRightX;
-  if (style.showSpeakerNames !== false && speakers.length > 0) {
+  if (style.showSpeakerNames === true && speakers.length > 0) {
     const spk = resolveCaptionSpeaker(activeLine, currentTime, speakers, fallbackSpeakerWords);
     if (spk) {
       const badge = renderCaptionSpeakerBadge(ctx, {

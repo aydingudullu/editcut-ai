@@ -24,8 +24,33 @@ import {
   type AlignedToken,
   type TimedToken,
 } from './wordAlignment';
+import {
+  detectWhisperHardware,
+  planWhisperExecution,
+  resolveWhisperDtype,
+  type WhisperExecutionPlan,
+  type WhisperTelemetry,
+} from './whisperHardware';
+import {
+  disposeWarmWhisperWorker,
+  runWhisperWorkerPool,
+  type WhisperSegmentOutput,
+} from './whisperWorkerPool';
+import {
+  detectSpeechSegmentsWithSileroVad,
+  type ActiveVadEngine,
+  type VadMode,
+} from './sileroVad';
+export type { ActiveVadEngine, VadMode };
+import {
+  buildWhisperCheckpointKey,
+  deleteWhisperCheckpoint,
+  loadWhisperCheckpoint,
+  saveWhisperCheckpoint,
+} from './whisperCheckpoint';
 
 export * from './localModelCatalog';
+export type { WhisperExecutionPlan, WhisperTelemetry };
 
 
 export interface CachedModelStatus {
@@ -71,6 +96,7 @@ const loadedTranslationPipelines = new Map<string, TranslationPipeline>();
 export function clearLoadedPipelines(): void {
   loadedPipelines.clear();
   loadedTranslationPipelines.clear();
+  disposeWarmWhisperWorker();
 }
 
 export async function inspectCachedModels(): Promise<Record<LocalModelId, CachedModelStatus>> {
@@ -291,6 +317,7 @@ export async function deleteLocalModelCache(modelId: LocalModelId): Promise<void
   for (const key of Array.from(loadedPipelines.keys())) {
     if (key.startsWith(`${modelId}:`)) loadedPipelines.delete(key);
   }
+  disposeWarmWhisperWorker();
   markModelDownloaded(modelId, false);
 
   if (typeof caches === 'undefined') return;
@@ -341,6 +368,7 @@ export async function deleteTranslationModelCache(modelId: TranslationModelId): 
 export async function clearAllLocalModelCaches(): Promise<{ deletedCaches: number; deletedEntries: number }> {
   loadedPipelines.clear();
   loadedTranslationPipelines.clear();
+  disposeWarmWhisperWorker();
   try {
     localStorage.removeItem('harfiyen_downloaded_models');
     localStorage.removeItem('harfiyen_downloaded_translation_models');
@@ -408,37 +436,18 @@ export async function loadLocalAsrPipeline(
   transformers.env.allowLocalModels = false;
   transformers.env.useBrowserCache = true;
 
-  const isLargeTier = modelId === 'whisper_large_v3_turbo' || modelId === 'whisper_medium';
-
-  const detectShaderF16 = async (): Promise<boolean> => {
-    try {
-      const nav = navigator as unknown as {
-        gpu?: { requestAdapter: () => Promise<{ features?: { has: (f: string) => boolean } } | null> };
-      };
-      const adapter = await nav.gpu?.requestAdapter();
-      return Boolean(adapter?.features?.has('shader-f16'));
-    } catch {
-      return false;
-    }
-  };
+  const hardware = await detectWhisperHardware();
+  const wasmCfg = transformers.env.backends?.onnx?.wasm as
+    | { numThreads?: number }
+    | undefined;
+  if (wasmCfg) {
+    wasmCfg.numThreads = hardware.crossOriginIsolated
+      ? Math.max(1, Math.min(4, hardware.cpuCores - 1))
+      : 1;
+  }
 
   const createPipe = async (dev: 'webgpu' | 'wasm', allowFp16 = true) => {
-    let dtype: string | Record<string, string>;
-    if (isLargeTier) {
-      if (dev === 'webgpu') {
-        dtype = {
-          encoder_model: allowFp16 ? 'fp16' : 'fp32',
-          decoder_model_merged: 'q4',
-        };
-      } else {
-        dtype = {
-          encoder_model: 'q8',
-          decoder_model_merged: 'q4',
-        };
-      }
-    } else {
-      dtype = modelId === 'mihu' || modelId === 'duyu' ? 'q8' : dev === 'webgpu' ? 'fp32' : 'q8';
-    }
+    const { dtype } = resolveWhisperDtype(modelId, dev, allowFp16);
 
     return (await transformers.pipeline(
       'automatic-speech-recognition',
@@ -462,16 +471,18 @@ export async function loadLocalAsrPipeline(
 
   let asr: AsrPipeline;
   let actualDevice: 'webgpu' | 'wasm' = preferredDevice;
-  const canUseFp16 = preferredDevice === 'webgpu' && isLargeTier ? await detectShaderF16() : false;
+  const canUseFp16 = preferredDevice === 'webgpu' ? hardware.hasShaderF16 : false;
   try {
     asr = await createPipe(preferredDevice, canUseFp16);
   } catch (err) {
-    if (preferredDevice === 'webgpu' && isLargeTier && canUseFp16) {
+    if (preferredDevice === 'webgpu' && canUseFp16) {
       try {
-        onProgress?.(10, 'WebGPU fp16 başarısız oldu, fp32+q4 deneniyor...');
+        console.warn('[whisper] WebGPU fp16 init failed, retrying q8/q4:', err);
+        onProgress?.(10, 'WebGPU fp16 başarısız oldu, q8/q4 deneniyor...');
         asr = await createPipe('webgpu', false);
       } catch (err2) {
         if (computeDevice === 'auto') {
+          console.warn('[whisper] WebGPU init failed, falling back to WASM:', err2);
           onProgress?.(10, 'WebGPU başlatılamadı, İşlemci (WASM) moduna geçiliyor...');
           actualDevice = 'wasm';
           asr = await createPipe('wasm', false);
@@ -480,6 +491,7 @@ export async function loadLocalAsrPipeline(
         }
       }
     } else if (preferredDevice === 'webgpu' && computeDevice === 'auto') {
+      console.warn('[whisper] WebGPU init failed, falling back to WASM:', err);
       onProgress?.(10, 'WebGPU başlatılamadı, İşlemci (WASM) moduna geçiliyor...');
       actualDevice = 'wasm';
       asr = await createPipe('wasm', false);
@@ -505,20 +517,43 @@ interface CachedAudio16kEntry {
 }
 
 // In-memory 16kHz mono Int16 PCM cache (~1.9 MB/min) keyed by assetId / blob URL.
-// Prevents Chromium NotReadableError when a File handle expires while Whisper weights download.
+// Supports up to 180-minute matches (~345 MB Int16) while capping total cache memory at ~400 MB.
 const cachedAudio16kMap = new Map<string, CachedAudio16kEntry>();
 const MAX_CACHED_AUDIO_ENTRIES = 6;
-const MAX_CACHED_AUDIO_SAMPLES = 16000 * 60 * 90; // up to 90 min mono (~172 MB Int16)
+const MAX_CACHED_AUDIO_SAMPLES = 16000 * 60 * 180; // up to 180 min mono (~345 MB Int16)
+const MAX_CACHED_AUDIO_TOTAL_BYTES = 400 * 1024 * 1024; // 400 MB total budget across entries
+
+function computeCachedAudioBytes(): number {
+  const seen = new Set<Int16Array>();
+  let total = 0;
+  for (const entry of cachedAudio16kMap.values()) {
+    if (!seen.has(entry.pcm16)) {
+      seen.add(entry.pcm16);
+      total += entry.pcm16.byteLength;
+    }
+  }
+  return total;
+}
 
 function putCachedAudio16k(keys: Array<string | undefined>, entry: CachedAudio16kEntry): void {
   if (entry.pcm16.length === 0 || entry.pcm16.length > MAX_CACHED_AUDIO_SAMPLES) return;
   const validKeys = keys.filter((k): k is string => Boolean(k && k.trim()));
   if (validKeys.length === 0) return;
-  while (cachedAudio16kMap.size >= MAX_CACHED_AUDIO_ENTRIES * 2) {
+
+  const incomingBytes = entry.pcm16.byteLength;
+  while (
+    cachedAudio16kMap.size > 0 &&
+    (cachedAudio16kMap.size >= MAX_CACHED_AUDIO_ENTRIES * 2 ||
+      computeCachedAudioBytes() + incomingBytes > MAX_CACHED_AUDIO_TOTAL_BYTES)
+  ) {
     const oldestKey = cachedAudio16kMap.keys().next().value;
     if (!oldestKey) break;
-    cachedAudio16kMap.delete(oldestKey);
+    const oldestEntry = cachedAudio16kMap.get(oldestKey);
+    for (const [k, v] of Array.from(cachedAudio16kMap.entries())) {
+      if (v === oldestEntry) cachedAudio16kMap.delete(k);
+    }
   }
+
   for (const k of validKeys) {
     cachedAudio16kMap.set(k, entry);
   }
@@ -749,7 +784,14 @@ export async function resampleTo16kMonoFloat32(
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new Ctx();
-  const decoded = await ctx.decodeAudioData(buf.slice(0));
+  let decoded: AudioBuffer;
+  try {
+    // Pass buf directly (no buf.slice(0) copy) so multi-GB non-MP4 files don't double RAM usage.
+    // decodeAudioData takes ownership of the ArrayBuffer so GC reclaims it once decoded.
+    decoded = await ctx.decodeAudioData(buf);
+  } finally {
+    await ctx.close().catch(() => undefined);
+  }
 
   // Immediately cache full 16kHz mono PCM so future Whisper/Gemini runs never hit disk again
   if (sliceRange?.cacheKey || sliceRange?.fallbackUrl) {
@@ -783,7 +825,6 @@ export async function resampleTo16kMonoFloat32(
       monoSlice[i] += chData[startSample + i] * scale;
     }
   }
-  await ctx.close();
 
   const targetLen = Math.max(1, Math.round((sliceSamples / srcRate) * targetRate));
   let pcm: Float32Array;
@@ -1319,6 +1360,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   modelId: LocalModelId;
   pcm: Float32Array;
   durationSec?: number;
+  cacheKey?: string;
   targetWindows?: Array<{ startSec: number; endSec: number }>;
   hasWebGpu: boolean;
   computeDevice?: ComputeDeviceMode;
@@ -1329,8 +1371,18 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   profanitySensitivity?: ProfanitySensitivity;
   timeOffsetSec: number;
   speed?: number;
+  uiLang?: 'tr' | 'en';
+  signal?: AbortSignal;
+  /** Persist segment checkpoints to IndexedDB on >= 3 min media so reloads resume seamlessly. */
+  enableCheckpoint?: boolean;
   onProgress?: (pct: number, statusText: string) => void;
+  onTelemetry?: (telemetry: WhisperTelemetry) => void;
+  onPartialWords?: (words: CaptionWord[]) => void;
   onLanguageDetected?: (langCode: string) => void;
+  /** Prefer dedicated off-main-thread Web Worker pool (auto-scales on WASM CPU). Defaults to true. */
+  useWorkerPool?: boolean;
+  /** Speech activity filter mode: 'silero' (neural ONNX, best for stadium noise; auto-falls back to RMS) or 'rms'. */
+  vadMode?: VadMode;
   /**
    * When the model gives no word timestamps, a small word-timestamp Whisper model listens again
    * and the text is aligned onto its words. Set false to skip that pass (used by the pass itself).
@@ -1341,6 +1393,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     modelId,
     pcm,
     durationSec,
+    cacheKey,
     targetWindows,
     hasWebGpu,
     computeDevice = 'auto',
@@ -1351,8 +1404,15 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     profanitySensitivity = 'medium',
     timeOffsetSec,
     speed = 1,
+    uiLang = 'tr',
+    signal,
+    enableCheckpoint = true,
     onProgress,
+    onTelemetry,
+    onPartialWords,
     onLanguageDetected,
+    useWorkerPool = true,
+    vadMode = 'silero',
   } = params;
 
   const safeSpeed = Math.max(0.25, speed || 1);
@@ -1360,9 +1420,30 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   const duration = durationSec && durationSec > 0 ? durationSec : pcm.length / SR;
   if (pcm.length < SR * 0.2) return [];
 
-  const asr = await loadLocalAsrPipeline(modelId, hasWebGpu, onProgress, computeDevice);
+  const hardware = await detectWhisperHardware();
+  const effectiveHardware = {
+    ...hardware,
+    hasWebGpu: hardware.hasWebGpu || hasWebGpu,
+  };
+  const preliminaryPlan = planWhisperExecution({
+    hardware: effectiveHardware,
+    modelId,
+    computeDevice,
+    accuracyMode,
+    durationSec: duration,
+  });
 
-  onProgress?.(55, 'Konuşma aralıkları (VAD) tespit ediliyor...');
+  let activeVadEngine: ActiveVadEngine = vadMode === 'rms' ? 'rms' : 'silero';
+  onProgress?.(
+    55,
+    vadMode === 'silero'
+      ? uiLang === 'tr'
+        ? 'Konuşma aralıkları (Silero VAD) tespit ediliyor...'
+        : 'Detecting speech intervals (Silero VAD)...'
+      : uiLang === 'tr'
+        ? 'Konuşma aralıkları (RMS VAD) tespit ediliyor...'
+        : 'Detecting speech intervals (RMS VAD)...'
+  );
   let speechSegments: Array<{ startSec: number; endSec: number }>;
   if (Array.isArray(targetWindows) && targetWindows.length > 0) {
     speechSegments = [];
@@ -1374,7 +1455,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
       const endSample = Math.min(pcm.length, Math.ceil(e0 * SR));
       if (endSample - startSample < SR * 0.2) continue;
       const slice = pcm.subarray(startSample, endSample);
-      const subSegs = detectSpeechSegmentsFromPcm(slice, SR, 12);
+      const subSegs = detectSpeechSegmentsFromPcm(slice, SR, Math.min(20, preliminaryPlan.maxSegmentSec));
       if (subSegs.length > 0) {
         for (const sub of subSegs) {
           speechSegments.push({
@@ -1386,38 +1467,60 @@ export async function transcribePcmWithLocalOnnxModel(params: {
         speechSegments.push({ startSec: s0, endSec: e0 });
       }
     }
+    activeVadEngine = 'rms';
+  } else if (vadMode === 'silero') {
+    const sileroResult = await detectSpeechSegmentsWithSileroVad(pcm, SR, {
+      maxSegmentSec: preliminaryPlan.maxSegmentSec,
+      signal,
+      onProgress: (vadPct) => {
+        onProgress?.(
+          55 + Math.round((vadPct / 100) * 2),
+          uiLang === 'tr'
+            ? `Konuşma aralıkları (Silero VAD · %${vadPct})...`
+            : `Detecting speech intervals (Silero VAD · ${vadPct}%)...`
+        );
+      },
+    });
+    if (sileroResult && sileroResult.segments.length > 0) {
+      speechSegments = sileroResult.segments;
+      activeVadEngine = 'silero';
+    } else {
+      activeVadEngine = 'rms-fallback';
+      onProgress?.(
+        56,
+        uiLang === 'tr'
+          ? 'Silero VAD kullanılamadı, hızlı RMS VAD ile devam ediliyor...'
+          : 'Silero VAD unavailable, continuing with fast RMS VAD...'
+      );
+      speechSegments = detectSpeechSegmentsFromPcm(pcm, SR, preliminaryPlan.maxSegmentSec);
+    }
   } else {
-    // Tight 10s speech windows prevent long-segment drift and give whisper_timestamped crisp boundaries
-    speechSegments = detectSpeechSegmentsFromPcm(pcm, SR, 10);
+    // Hardware-tuned window size (12s short, 18s medium, 24s long match) minimizes encoder overhead
+    // while keeping whisper_timestamped cleanly within Whisper's 30s attention context.
+    speechSegments = detectSpeechSegmentsFromPcm(pcm, SR, preliminaryPlan.maxSegmentSec);
   }
+  void activeVadEngine;
 
-  const numBeams = accuracyMode === 'accurate' ? 4 : accuracyMode === 'balanced' ? 2 : 1;
+  const finalPlan = planWhisperExecution({
+    hardware: effectiveHardware,
+    modelId,
+    computeDevice,
+    accuracyMode,
+    durationSec: duration,
+    totalSegments: speechSegments.length,
+  });
+
   const baseOptions: Record<string, unknown> = {
-    chunk_length_s: 30,
-    stride_length_s: 5,
+    chunk_length_s: finalPlan.chunkLengthSec,
+    stride_length_s: finalPlan.strideLengthSec,
     task: 'transcribe',
-    num_beams: numBeams,
+    num_beams: finalPlan.numBeams,
   };
   let resolvedDetectedCode: string | null = null;
   if (language !== 'auto') {
     const langSpec = getLanguageSpec(language);
     if (langSpec) {
       baseOptions.language = langSpec.whisperName;
-    }
-  } else {
-    // Transformers.js silently forces English ('en') whenever `language` is omitted.
-    // Detect the video's actual spoken language from the audio before transcribing.
-    onProgress?.(56, 'Videonun konuşma dili tespit ediliyor...');
-    const detected = await detectSpokenLanguageWithWhisper(asr, pcm, speechSegments);
-    if (detected) {
-      resolvedDetectedCode = detected.code;
-      baseOptions.language = detected.whisperName;
-      onLanguageDetected?.(detected.code);
-      const spec = getLanguageSpec(detected.code);
-      onProgress?.(
-        57,
-        `Konuşma dili tespit edildi: ${spec ? `${spec.labelTr} (${spec.badge})` : detected.code.toUpperCase()}`
-      );
     }
   }
 
@@ -1428,53 +1531,16 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   const allWords: CaptionWord[] = [];
   const runStamp = Date.now();
 
-  for (let segIdx = 0; segIdx < speechSegments.length; segIdx++) {
-    const seg = speechSegments[segIdx];
-    const segDur = Math.max(0.2, seg.endSec - seg.startSec);
-    const sStartSample = Math.max(0, Math.floor(seg.startSec * SR));
-    const sEndSample = Math.min(pcm.length, Math.ceil(seg.endSec * SR));
-    if (sEndSample - sStartSample < 1600) continue; // skip < 0.1s slices
-
-    const segPcm = pcm.subarray(sStartSample, sEndSample);
-    const pct = 58 + Math.round(((segIdx + 1) / Math.max(1, speechSegments.length)) * 38);
-    onProgress?.(
-      pct,
-      `${modelLabel} çözümlüyor (${segIdx + 1}/${speechSegments.length} konuşma bölümü)...`
-    );
-
-    let output: {
+  const appendSegmentOutput = (
+    segIdx: number,
+    seg: { startSec: number; endSec: number },
+    output: {
       text?: string;
       chunks?: Array<{ text: string; timestamp?: [number | null, number | null] }>;
-    };
-
-    if (timestampMode === 'word') {
-      try {
-        output = await asr(segPcm, { ...baseOptions, return_timestamps: 'word' });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (/cross attention|output_attentions|timestamp/i.test(msg)) {
-          timestampMode = 'chunk';
-          try {
-            output = await asr(segPcm, { ...baseOptions, return_timestamps: true });
-          } catch {
-            timestampMode = 'none';
-            output = await asr(segPcm, { ...baseOptions, return_timestamps: false });
-          }
-        } else {
-          throw err;
-        }
-      }
-    } else if (timestampMode === 'chunk') {
-      try {
-        output = await asr(segPcm, { ...baseOptions, return_timestamps: true });
-      } catch {
-        timestampMode = 'none';
-        output = await asr(segPcm, { ...baseOptions, return_timestamps: false });
-      }
-    } else {
-      output = await asr(segPcm, { ...baseOptions, return_timestamps: false });
-    }
-
+    },
+    segTimestampMode: 'word' | 'chunk' | 'none'
+  ) => {
+    const segDur = Math.max(0.2, seg.endSec - seg.startSec);
     const rawChunks = Array.isArray(output.chunks)
       ? output.chunks.filter((c) => (c.text ?? '').trim().length > 0)
       : [];
@@ -1504,7 +1570,6 @@ export async function transcribePcmWithLocalOnnxModel(params: {
 
         const chunkTokens = rawText.split(/\s+/).filter(Boolean);
         if (chunkTokens.length === 1) {
-          // Exact native word-level timestamp from whisper_*_timestamped!
           const tok = autoPunctuate ? chunkTokens[0] : chunkTokens[0].replace(/[.,!?;:]/g, '');
           if (tok) {
             const tlStart = timeOffsetSec + (seg.startSec + t0) / safeSpeed;
@@ -1515,7 +1580,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
               startTime: Number(tlStart.toFixed(2)),
               endTime: Number(Math.max(tlEnd, tlStart + 0.07).toFixed(2)),
               censored: isProfaneWord(tok, customProfanity, profanitySensitivity),
-              timing: timestampMode === 'word' ? 'asr' : 'estimated',
+              timing: segTimestampMode === 'word' ? 'asr' : 'estimated',
             });
           }
         } else {
@@ -1549,6 +1614,306 @@ export async function transcribePcmWithLocalOnnxModel(params: {
       });
       allWords.push(...segWords);
     }
+  };
+
+  const buildWordsFromOutputs = (
+    outputs: Array<{
+      segIdx: number;
+      text?: string;
+      chunks?: Array<{ text: string; timestamp?: [number | null, number | null] }>;
+      timestampMode: 'word' | 'chunk' | 'none';
+    }>
+  ): CaptionWord[] => {
+    const built: CaptionWord[] = [];
+    for (const r of outputs) {
+      const seg = speechSegments[r.segIdx];
+      if (!seg) continue;
+      const prevLen = allWords.length;
+      appendSegmentOutput(r.segIdx, seg, r, r.timestampMode);
+      for (let i = prevLen; i < allWords.length; i++) built.push(allWords[i]);
+      allWords.length = prevLen;
+    }
+    built.sort((a, b) => a.startTime - b.startTime);
+    for (let i = 1; i < built.length; i++) {
+      if (built[i].startTime < built[i - 1].endTime) {
+        built[i - 1].endTime = Number(
+          Math.max(built[i - 1].startTime + 0.06, built[i].startTime - 0.01).toFixed(2)
+        );
+      }
+    }
+    return built;
+  };
+
+  // IndexedDB checkpoint & resume for medium/long videos (>= 3 minutes)
+  const shouldCheckpoint = enableCheckpoint && duration >= 180 && speechSegments.length >= 6;
+  const checkpointKey = shouldCheckpoint
+    ? buildWhisperCheckpointKey({
+        cacheKey,
+        modelId,
+        language,
+        durationSec: duration,
+        segmentCount: speechSegments.length,
+        pcm,
+      })
+    : null;
+
+  let preCompletedResults: WhisperSegmentOutput[] = [];
+  if (checkpointKey && !signal?.aborted) {
+    const saved = await loadWhisperCheckpoint(checkpointKey, speechSegments.length);
+    if (saved && saved.segments.length > 0 && saved.segments.length < speechSegments.length) {
+      preCompletedResults = saved.segments;
+      if (saved.detectedLanguageCode) {
+        resolvedDetectedCode = saved.detectedLanguageCode;
+        const langSpec = getLanguageSpec(saved.detectedLanguageCode);
+        if (langSpec) baseOptions.language = langSpec.whisperName;
+      }
+      onProgress?.(
+        55,
+        uiLang === 'tr'
+          ? `Önceki kayıttan devam ediliyor (${saved.segments.length}/${speechSegments.length} bölüm hazır)...`
+          : `Resuming from checkpoint (${saved.segments.length}/${speechSegments.length} segments ready)...`
+      );
+      if (onPartialWords) {
+        const resumedWords = buildWordsFromOutputs(preCompletedResults);
+        if (resumedWords.length > 0) onPartialWords(resumedWords);
+      }
+    }
+  }
+
+  let handledByWorkerPool = false;
+  let wasAborted = Boolean(signal?.aborted);
+  const canUseWorkers =
+    useWorkerPool &&
+    typeof Worker !== 'undefined' &&
+    Boolean(specForTs?.hfModelId) &&
+    speechSegments.length > 0;
+
+  if (!wasAborted && canUseWorkers && specForTs?.hfModelId) {
+    try {
+      const jobs = speechSegments
+        .map((seg, segIdx) => {
+          const sStart = Math.max(0, Math.floor(seg.startSec * SR));
+          const sEnd = Math.min(pcm.length, Math.ceil(seg.endSec * SR));
+          if (sEnd - sStart < 1600) return null;
+          return {
+            segIdx,
+            startSec: seg.startSec,
+            endSec: seg.endSec,
+            pcm: pcm.subarray(sStart, sEnd),
+          };
+        })
+        .filter((j): j is NonNullable<typeof j> => j !== null);
+
+      if (jobs.length > 0) {
+        const langSamples =
+          language === 'auto' && !baseOptions.language
+            ? selectLanguageDetectionSamples(pcm, speechSegments, SR)
+            : undefined;
+        let lastCheckpointSavedCount = preCompletedResults.length;
+        let lastCheckpointSavedAt = Date.now();
+        let lastPartialEmittedCount = preCompletedResults.length;
+
+        const poolRes = await runWhisperWorkerPool({
+          modelId,
+          hfModelId: specForTs.hfModelId,
+          isLargeTier: modelId === 'whisper_large_v3_turbo' || modelId === 'whisper_medium',
+          isTinyQuant: modelId === 'mihu' || modelId === 'duyu',
+          hardware: effectiveHardware,
+          plan: finalPlan,
+          allowFallbackToWasm: computeDevice === 'auto',
+          segments: jobs,
+          preCompletedResults,
+          languageSamplesForDetect: langSamples,
+          resolveWhisperLanguageName: (code) => getLanguageSpec(code)?.whisperName ?? code,
+          baseOptions,
+          initialTimestampMode: timestampMode,
+          modelLabel,
+          uiLang,
+          signal,
+          onProgress,
+          onTelemetry,
+          onLanguageDetected: (code) => {
+            resolvedDetectedCode = code;
+            onLanguageDetected?.(code);
+          },
+          onSegmentsCompleted: (soFar, detLang) => {
+            const now = Date.now();
+            if (
+              checkpointKey &&
+              (soFar.length - lastCheckpointSavedCount >= 4 || now - lastCheckpointSavedAt >= 7000)
+            ) {
+              lastCheckpointSavedCount = soFar.length;
+              lastCheckpointSavedAt = now;
+              void saveWhisperCheckpoint({
+                key: checkpointKey,
+                modelId,
+                language,
+                segmentCount: speechSegments.length,
+                durationSec: duration,
+                detectedLanguageCode: detLang ?? resolvedDetectedCode,
+                updatedAt: now,
+                segments: soFar,
+              });
+            }
+            if (onPartialWords && soFar.length - lastPartialEmittedCount >= 6) {
+              lastPartialEmittedCount = soFar.length;
+              const liveWords = buildWordsFromOutputs(soFar);
+              if (liveWords.length > 0) onPartialWords(liveWords);
+            }
+          },
+        });
+
+        wasAborted = poolRes.aborted;
+        if (poolRes.detectedLanguageCode) {
+          resolvedDetectedCode = poolRes.detectedLanguageCode;
+        }
+        for (const r of poolRes.results) {
+          const seg = speechSegments[r.segIdx];
+          if (seg) appendSegmentOutput(r.segIdx, seg, r, r.timestampMode);
+        }
+        if (checkpointKey) {
+          if (wasAborted && poolRes.results.length > 0 && poolRes.results.length < jobs.length) {
+            await saveWhisperCheckpoint({
+              key: checkpointKey,
+              modelId,
+              language,
+              segmentCount: speechSegments.length,
+              durationSec: duration,
+              detectedLanguageCode: resolvedDetectedCode,
+              updatedAt: Date.now(),
+              segments: poolRes.results,
+            });
+          } else if (!wasAborted) {
+            await deleteWhisperCheckpoint(checkpointKey);
+          }
+        }
+        handledByWorkerPool = true;
+      }
+    } catch (workerErr) {
+      if (signal?.aborted) {
+        wasAborted = true;
+        handledByWorkerPool = true;
+      } else {
+        console.warn('[whisper] Worker pool failed; falling back to main-thread pipeline.', workerErr);
+      }
+    }
+  }
+
+  if (!handledByWorkerPool && !wasAborted) {
+    const asr = await loadLocalAsrPipeline(modelId, hasWebGpu, onProgress, computeDevice);
+    if (language === 'auto' && !baseOptions.language) {
+      onProgress?.(56, 'Videonun konuşma dili tespit ediliyor...');
+      const detected = await detectSpokenLanguageWithWhisper(asr, pcm, speechSegments);
+      if (detected) {
+        resolvedDetectedCode = detected.code;
+        baseOptions.language = detected.whisperName;
+        onLanguageDetected?.(detected.code);
+        const spec = getLanguageSpec(detected.code);
+        onProgress?.(
+          57,
+          `Konuşma dili tespit edildi: ${spec ? `${spec.labelTr} (${spec.badge})` : detected.code.toUpperCase()}`
+        );
+      }
+    }
+
+    const completedSet = new Set(preCompletedResults.map((r) => r.segIdx));
+    for (const r of preCompletedResults) {
+      const seg = speechSegments[r.segIdx];
+      if (seg) appendSegmentOutput(r.segIdx, seg, r, r.timestampMode);
+    }
+
+    const totalSegAudio = speechSegments.reduce((s, seg) => s + Math.max(0.2, seg.endSec - seg.startSec), 0);
+    let doneSegAudio = 0;
+    const inferStartMs = performance.now();
+
+    for (let segIdx = 0; segIdx < speechSegments.length; segIdx++) {
+      if (signal?.aborted) {
+        wasAborted = true;
+        break;
+      }
+      if (completedSet.has(segIdx)) {
+        doneSegAudio += Math.max(0.2, speechSegments[segIdx].endSec - speechSegments[segIdx].startSec);
+        continue;
+      }
+      const seg = speechSegments[segIdx];
+      const sStartSample = Math.max(0, Math.floor(seg.startSec * SR));
+      const sEndSample = Math.min(pcm.length, Math.ceil(seg.endSec * SR));
+      if (sEndSample - sStartSample < 1600) continue;
+
+      const segPcm = pcm.subarray(sStartSample, sEndSample);
+      const pct = 58 + Math.round(((segIdx + 1) / Math.max(1, speechSegments.length)) * 38);
+      const status = `${modelLabel} çözümlüyor (${segIdx + 1}/${speechSegments.length} konuşma bölümü)...`;
+      onProgress?.(pct, status);
+
+      let output: {
+        text?: string;
+        chunks?: Array<{ text: string; timestamp?: [number | null, number | null] }>;
+      };
+
+      if (timestampMode === 'word') {
+        try {
+          output = await asr(segPcm, { ...baseOptions, return_timestamps: 'word' });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/cross attention|output_attentions|timestamp/i.test(msg)) {
+            timestampMode = 'chunk';
+            try {
+              output = await asr(segPcm, { ...baseOptions, return_timestamps: true });
+            } catch {
+              timestampMode = 'none';
+              output = await asr(segPcm, { ...baseOptions, return_timestamps: false });
+            }
+          } else {
+            throw err;
+          }
+        }
+      } else if (timestampMode === 'chunk') {
+        try {
+          output = await asr(segPcm, { ...baseOptions, return_timestamps: true });
+        } catch {
+          timestampMode = 'none';
+          output = await asr(segPcm, { ...baseOptions, return_timestamps: false });
+        }
+      } else {
+        output = await asr(segPcm, { ...baseOptions, return_timestamps: false });
+      }
+
+      appendSegmentOutput(segIdx, seg, output, timestampMode);
+      doneSegAudio += Math.max(0.2, seg.endSec - seg.startSec);
+      const elapsedSec = Math.max(0.05, (performance.now() - inferStartMs) / 1000);
+      const speedXrt = doneSegAudio / elapsedSec;
+      const etaSec = speedXrt > 0.05 ? Math.max(0, totalSegAudio - doneSegAudio) / speedXrt : null;
+      onTelemetry?.({
+        hardwareTier: finalPlan.hardwareTier,
+        hardwareTierLabel:
+          uiLang === 'tr' ? finalPlan.hardwareTierLabelTr : finalPlan.hardwareTierLabelEn,
+        device: finalPlan.preferredDevice,
+        dtypeLabel: finalPlan.dtypeLabel,
+        gpuLabel: finalPlan.preferredDevice === 'webgpu' ? effectiveHardware.gpuLabel : undefined,
+        cpuCores: effectiveHardware.cpuCores,
+        deviceMemoryGb: effectiveHardware.deviceMemoryGb,
+        workerCount: 1,
+        activeWorkers: 1,
+        batchSize: 1,
+        batchBackoff: false,
+        wasmThreadsPerWorker: effectiveHardware.crossOriginIsolated
+          ? Math.max(1, Math.min(4, effectiveHardware.cpuCores - 1))
+          : 1,
+        crossOriginIsolated: effectiveHardware.crossOriginIsolated,
+        segmentsDone: segIdx + 1,
+        segmentsTotal: speechSegments.length,
+        audioSecDone: doneSegAudio,
+        audioSecTotal: totalSegAudio,
+        speedXrt,
+        etaSec,
+        elapsedSec,
+        fallbackUsed: true,
+        statusText: status,
+      });
+    }
+    if (checkpointKey && !wasAborted) {
+      await deleteWhisperCheckpoint(checkpointKey);
+    }
   }
 
   // Guarantee strictly non-overlapping chronological order
@@ -1561,7 +1926,12 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     }
   }
 
-  if (params.wordTimingPass !== false && allWords.some((w) => w.timing === 'estimated')) {
+  if (
+    !wasAborted &&
+    params.wordTimingPass !== false &&
+    !finalPlan.skipSecondTimingPass &&
+    allWords.some((w) => w.timing === 'estimated')
+  ) {
     const timingModelId = pickWordTimingModel(modelId);
     if (timingModelId && timingModelId !== modelId) {
       try {
@@ -1579,7 +1949,10 @@ export async function transcribePcmWithLocalOnnxModel(params: {
           accuracyMode: 'fast',
           autoPunctuate: false,
           wordTimingPass: false,
+          enableCheckpoint: false,
           onProgress: undefined,
+          onTelemetry: undefined,
+          onPartialWords: undefined,
           onLanguageDetected: undefined,
         });
         const asrTimed = timed.filter((w) => w.timing === 'asr');
@@ -1730,7 +2103,12 @@ export async function transcribeWithLocalOnnxModel(params: {
   sourceOffsetSec?: number;
   clipDurationSec?: number;
   speed?: number;
+  uiLang?: 'tr' | 'en';
+  signal?: AbortSignal;
+  vadMode?: VadMode;
   onProgress?: (pct: number, statusText: string) => void;
+  onTelemetry?: (telemetry: WhisperTelemetry) => void;
+  onPartialWords?: (words: CaptionWord[]) => void;
   onLanguageDetected?: (langCode: string) => void;
 }): Promise<CaptionWord[]> {
   const {
@@ -1749,7 +2127,12 @@ export async function transcribeWithLocalOnnxModel(params: {
     sourceOffsetSec = 0,
     clipDurationSec,
     speed = 1,
+    uiLang = 'tr',
+    signal,
+    vadMode = 'silero',
     onProgress,
+    onTelemetry,
+    onPartialWords,
     onLanguageDetected,
   } = params;
 
@@ -1767,10 +2150,13 @@ export async function transcribeWithLocalOnnxModel(params: {
     fallbackUrl,
   });
 
+  if (signal?.aborted) return [];
+
   return transcribePcmWithLocalOnnxModel({
     modelId,
     pcm,
     durationSec: duration,
+    cacheKey: cacheKey ?? fallbackUrl,
     hasWebGpu,
     computeDevice,
     language,
@@ -1780,7 +2166,12 @@ export async function transcribeWithLocalOnnxModel(params: {
     profanitySensitivity,
     timeOffsetSec,
     speed: safeSpeed,
+    uiLang,
+    signal,
+    vadMode,
     onProgress,
+    onTelemetry,
+    onPartialWords,
     onLanguageDetected,
   });
 }
