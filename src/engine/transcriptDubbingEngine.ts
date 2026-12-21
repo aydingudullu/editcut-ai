@@ -30,14 +30,13 @@ import {
   type CharAlignment,
   cutTimesBySilence,
   cutTimesFromAlignment,
-  fitSpeedup,
   groupSegmentsIntoUtterances,
   memberSpans,
   neighbourTexts,
   sliceAt,
   speakerSeed,
-  timeStretchWsola,
 } from './dubNaturalness';
+import { assembleDubTrack, DUB_SAMPLE_RATE, type DubPiece } from './dubRevision';
 
 export * from './dubbingCatalog';
 
@@ -133,7 +132,7 @@ function trimEdgeSilence(samples: Float32Array, sampleRate: number): Float32Arra
   return samples.subarray(s, e);
 }
 
-function encodeMonoWavBlob(samples: Float32Array, sampleRate: number): Blob {
+export function encodeMonoWavBlob(samples: Float32Array, sampleRate: number): Blob {
   const numSamples = samples.length;
   const dataBytes = numSamples * 2;
   const buffer = new ArrayBuffer(44 + dataBytes);
@@ -162,7 +161,7 @@ function encodeMonoWavBlob(samples: Float32Array, sampleRate: number): Blob {
   let offset = 44;
   for (let i = 0; i < numSamples; i++) {
     const clamped = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+    view.setInt16(offset, Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff), true);
     offset += 2;
   }
 
@@ -466,18 +465,13 @@ export async function synthesizeTimeAlignedTranscriptDub(
     }
   });
 
-  const TARGET_SR = 24000;
+  const TARGET_SR = DUB_SAMPLE_RATE;
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const decodeCtx = new AudioCtx();
 
-  interface DecodedSegment {
-    segment: DubbingSegment;
-    samples: Float32Array;
-  }
-
-  const decoded: DecodedSegment[] = [];
+  const decoded: DubPiece[] = [];
   let modelUsed = params.model || 'edge';
   const usedVoices = new Set<string>();
 
@@ -501,6 +495,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
   );
   const utterances = groupSegmentsIntoUtterances(segments, resolvedList.map(voiceKeyOf));
   const piecesBySegment: Float32Array[] = new Array(segments.length);
+  const optionsBySegment: DubSynthesisOptions[] = new Array(segments.length);
   // Vendor request ids per voice, for ElevenLabs request stitching (last three only).
   const requestIdsByKey = new Map<string, string[]>();
 
@@ -565,24 +560,25 @@ export async function synthesizeTimeAlignedTranscriptDub(
 
       const neighbours = neighbourTexts(utterances, ui);
       const earlierIds = requestIdsByKey.get(utt.key) ?? [];
+      const localVoice = localVoiceFor({
+        speakerPitch: resolved.localPitch,
+        speakerSeed: resolved.localSeed,
+        basePitch: params.localPitch,
+        baseSeed: params.localSeed,
+        speakerIndex: spIdx,
+        speakerCount: firstSeg.speakerId ? speakerIndexMap.size : 1,
+      });
+      const uttOptions: DubSynthesisOptions = {
+        ...resolvedToSynthesisOptions(params, resolved),
+        localPitch: localVoice.pitch,
+        localSeed: localVoice.seed,
+        localSpeed: Math.max(0.82, Math.min(1.22, baseLocalSpeed + toneSpeedOffset)),
+      };
+      for (const m of utt.members) optionsBySegment[m] = uttOptions;
       const res = await synthesizeDubSegment({
         text: utt.text,
         mode: 'single',
-        options: {
-          ...resolvedToSynthesisOptions(params, resolved),
-          ...(() => {
-            const v = localVoiceFor({
-              speakerPitch: resolved.localPitch,
-              speakerSeed: resolved.localSeed,
-              basePitch: params.localPitch,
-              baseSeed: params.localSeed,
-              speakerIndex: spIdx,
-              speakerCount: firstSeg.speakerId ? speakerIndexMap.size : 1,
-            });
-            return { localPitch: v.pitch, localSeed: v.seed };
-          })(),
-          localSpeed: Math.max(0.82, Math.min(1.22, baseLocalSpeed + toneSpeedOffset)),
-        },
+        options: uttOptions,
         continuity: {
           previousText: neighbours.previousText,
           nextText: neighbours.nextText,
@@ -634,68 +630,61 @@ export async function synthesizeTimeAlignedTranscriptDub(
           : 'Assembling time-aligned 24kHz WAV dub track...',
     });
 
-    interface Placement {
-      startSample: number;
-      samples: Float32Array;
-    }
-
-    const placements: Placement[] = [];
-    let cursorSec = 0;
-
-    for (let i = 0; i < decoded.length; i++) {
-      const item = decoded[i];
-      if (item.samples.length === 0) continue;
-      const nextSeg = decoded[i + 1]?.segment;
-      const startSec = Math.max(item.segment.startTime, cursorSec);
-      let clipSamples = item.samples;
-      let clipDurSec = clipSamples.length / TARGET_SR;
-
-      if (nextSeg) {
-        // Speed up without changing pitch, at most 25% so speech stays natural.
-        const factor = fitSpeedup(clipDurSec, nextSeg.startTime - startSec - 0.05);
-        if (factor > 1) {
-          clipSamples = timeStretchWsola(clipSamples, factor, TARGET_SR);
-          clipDurSec = clipSamples.length / TARGET_SR;
-        }
-      }
-
-      const startSample = Math.round(startSec * TARGET_SR);
-      placements.push({ startSample, samples: clipSamples });
-      cursorSec = startSec + clipDurSec + 0.05;
-    }
-
-    const lastTranscriptEnd = segments[segments.length - 1].endTime + 0.35;
-    const totalDurationSec = Math.max(lastTranscriptEnd, cursorSec + 0.25);
-    const totalSamples = Math.max(TARGET_SR, Math.ceil(totalDurationSec * TARGET_SR));
-    const master = new Float32Array(totalSamples);
-
-    const fadeSamples = Math.round(TARGET_SR * 0.012);
-
-    for (const p of placements) {
-      const len = p.samples.length;
-      for (let j = 0; j < len; j++) {
-        const idx = p.startSample + j;
-        if (idx >= totalSamples) break;
-        let gain = 1;
-        if (j < fadeSamples) gain = j / fadeSamples;
-        else if (j > len - fadeSamples) gain = Math.max(0, (len - j) / fadeSamples);
-        const mixed = master[idx] + p.samples[j] * gain;
-        master[idx] = Math.max(-0.98, Math.min(0.98, mixed));
-      }
-    }
+    const { samples: master, placements } = assembleDubTrack(decoded, TARGET_SR);
 
     const wavBlob = encodeMonoWavBlob(master, TARGET_SR);
     const spokenText = segments.map((s) => s.text).join(' ');
 
     return {
       wavBlob,
-      durationSec: totalSamples / TARGET_SR,
+      durationSec: master.length / TARGET_SR,
       segmentsCount: segments.length,
       spokenText,
       modelUsed,
       voiceSummary: Array.from(usedVoices).join(' + '),
+      segments,
+      placements,
+      options: optionsBySegment,
     };
   } finally {
     await decodeCtx.close().catch(() => {});
+  }
+}
+
+/** One line read again, trimmed and at the dub's sample rate. */
+export async function synthesizeDubLine(params: {
+  text: string;
+  options: DubSynthesisOptions;
+  speakerId?: string;
+  take: number;
+  previousText?: string;
+  nextText?: string;
+  signal?: AbortSignal;
+  onLocalStatus?: (label: string) => void;
+}): Promise<{ samples: Float32Array; wavBlob: Blob }> {
+  const res = await synthesizeDubSegment({
+    text: params.text,
+    options: params.options,
+    continuity: {
+      previousText: params.previousText,
+      nextText: params.nextText,
+      seed: (speakerSeed(params.speakerId) + params.take) >>> 0,
+    },
+    signal: params.signal,
+    onLocalStatus: params.onLocalStatus,
+  });
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioCtx();
+  try {
+    const audio = await ctx.decodeAudioData(res.arrayBuffer.slice(0));
+    const samples = trimEdgeSilence(
+      resampleLinear(audio.getChannelData(0), audio.sampleRate, DUB_SAMPLE_RATE),
+      DUB_SAMPLE_RATE
+    ).slice();
+    return { samples, wavBlob: encodeMonoWavBlob(samples, DUB_SAMPLE_RATE) };
+  } finally {
+    await ctx.close().catch(() => {});
   }
 }
