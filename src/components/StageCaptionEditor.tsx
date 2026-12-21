@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { CaptionStyle, CaptionWord, Language } from '../types/studio';
+import { CaptionThemeCard } from './CaptionThemePicker';
 import { HARFIYEN_CAPTION_THEMES, VIRAL_STAGE_PRESET_IDS } from '../engine/trailerTemplateEngine';
 import { sanitizeCaptionEffects } from '../engine/captionStyleV2';
 import { detectCaptionLocale } from '../engine/captionLocale';
@@ -203,7 +204,7 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
       aria-label={lang === 'tr' ? 'Sahne Üzerinde Altyazı Düzenleyici' : 'On-Stage Caption Editor'}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      className={`absolute left-1/2 -translate-x-1/2 z-40 w-[min(436px,calc(100%-16px))] rounded-xl border border-cc-border bg-cc-elevated/96 backdrop-blur-md shadow-2xl text-cc-text transition-opacity ${
+      className={`absolute left-1/2 -translate-x-1/2 z-40 w-[min(436px,calc(100%-16px))] rounded-xl border border-cc-border bg-cc-surface/96 backdrop-blur-md shadow-2xl text-cc-text transition-opacity ${
         dockTop ? 'top-2.5' : 'bottom-2.5'
       }`}
     >
@@ -224,7 +225,7 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
               </button>
-              <span className="px-1">
+              <span className="px-1 whitespace-nowrap">
                 {activeCardInfo.cardIndex + 1} / {activeCardInfo.totalCards}
               </span>
               <button
@@ -246,7 +247,7 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
             onClick={onOpenFullInspector}
             className="px-2 py-1 rounded text-[10px] font-medium text-cc-secondary hover:text-cc-text hover:bg-cc-subtle transition-colors whitespace-nowrap"
           >
-            {lang === 'tr' ? 'Tüm Stil Ayarları' : 'Full Inspector'}
+            {lang === 'tr' ? 'Tüm Ayarlar' : 'Full Inspector'}
           </button>
           <button
             type="button"
@@ -275,39 +276,23 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
             </button>
           </div>
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-thin">
-            {stageThemes.map((theme) => {
-              const isActive = captionStyle.presetId === theme.id;
-              return (
-                <button
-                  key={theme.id}
-                  type="button"
-                  onClick={() => onUpdateCaptionStyle(theme.patch)}
-                  className={`shrink-0 flex flex-col items-start gap-1 p-1.5 rounded-lg border text-left transition-colors ${
-                    isActive
-                      ? 'border-[#E5A93C] bg-cc-subtle'
-                      : 'border-cc-border bg-cc-surface hover:border-cc-secondary/50'
-                  }`}
-                >
-                  <div
-                    style={{ backgroundColor: theme.previewBg }}
-                    className="w-[74px] h-5 rounded px-1.5 flex items-center justify-center gap-0.5 text-[9px] font-extrabold tracking-tight overflow-hidden"
-                  >
-                    <span style={{ color: theme.previewText }}>VIRAL</span>
-                    <span style={{ color: theme.previewAccent }}>POP</span>
-                  </div>
-                  <span className="text-[10px] font-medium text-cc-secondary whitespace-nowrap max-w-[74px] truncate">
-                    {lang === 'tr' ? theme.labelTr : theme.labelEn}
-                  </span>
-                </button>
-              );
-            })}
+            {stageThemes.map((theme) => (
+              <CaptionThemeCard
+                key={theme.id}
+                theme={theme}
+                lang={lang}
+                active={captionStyle.presetId === theme.id}
+                onSelect={() => onUpdateCaptionStyle(theme.patch)}
+                className="shrink-0 w-[84px]"
+              />
+            ))}
           </div>
         </div>
 
         {/* Interactive Word Selector for Current On-Screen Line */}
         {card.length > 0 ? (
           <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-1.5 p-2 rounded-lg bg-cc-surface border border-cc-border">
+            <div className="flex items-center gap-1.5 p-2 overflow-x-auto scrollbar-thin rounded-lg bg-cc-surface border border-cc-border">
               {card.map((word) => {
                 const isSel = selectedWord?.id === word.id;
                 const isAuto = Boolean(activeCardInfo?.autoEmphasizedIds.has(word.id));
@@ -321,10 +306,10 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
                     key={word.id}
                     type="button"
                     onClick={() => selectWord(word, true)}
-                    className={`relative px-2 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                    className={`relative shrink-0 px-2 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
                       isSel
                         ? 'bg-[#00CAE0]/18 text-cc-text ring-1 ring-[#00CAE0]'
-                        : 'bg-cc-elevated text-cc-secondary hover:text-cc-text hover:bg-cc-subtle'
+                        : 'bg-cc-subtle text-cc-secondary hover:text-cc-text hover:bg-cc-hover'
                     } ${word.censored ? 'line-through opacity-70' : ''}`}
                   >
                     <span>{word.text}</span>
@@ -344,7 +329,7 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
             {/* Selected Word Inline Controls */}
             {selectedWord && (
               <div className="space-y-2">
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <input
                     ref={inputRef}
                     type="text"
@@ -352,7 +337,7 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
                     onChange={(e) => onUpdateWord(selectedWord.id, { text: e.target.value })}
                     onKeyDown={handleInputKeyDown}
                     placeholder={lang === 'tr' ? 'Kelime metni…' : 'Word text…'}
-                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-cc-surface border border-cc-border text-xs font-medium text-cc-text focus:outline-none focus:border-[#00CAE0]"
+                    className="flex-1 min-w-[96px] h-8 px-2.5 rounded-lg bg-cc-surface border border-cc-border text-xs font-medium text-cc-text focus:outline-none focus:border-[#00CAE0]"
                   />
 
                   <button
@@ -433,11 +418,12 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
                 </div>
 
                 {/* Per-Word Highlight Color Swatches */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] text-cc-muted whitespace-nowrap">
-                      {lang === 'tr' ? 'Kelime Rengi' : 'Word Color'}
-                    </span>
+                <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-2">
+                  <div
+                    role="group"
+                    aria-label={lang === 'tr' ? 'Kelime rengi' : 'Word color'}
+                    className="flex items-center gap-1"
+                  >
                     <button
                       type="button"
                       onClick={() => onUpdateWord(selectedWord.id, { highlightColor: undefined })}
@@ -459,7 +445,7 @@ export const StageCaptionEditor: React.FC<StageCaptionEditorProps> = ({
                           onClick={() => toggleWordColor(swatch.hex)}
                           title={lang === 'tr' ? swatch.labelTr : swatch.labelEn}
                           className={`w-5 h-5 rounded-full transition-transform hover:scale-110 ${
-                            active ? 'ring-2 ring-offset-1 ring-offset-cc-elevated ring-white scale-110' : ''
+                            active ? 'ring-2 ring-offset-1 ring-offset-cc-surface ring-white scale-110' : ''
                           }`}
                           style={{ backgroundColor: swatch.hex }}
                         />

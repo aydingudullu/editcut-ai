@@ -48,7 +48,7 @@ import {
   VideoEffectId,
   ViralClipCandidate,
 } from '../types/studio';
-import { HARFIYEN_CAPTION_THEMES } from '../engine/trailerTemplateEngine';
+import { CaptionThemePicker } from './CaptionThemePicker';
 import { EffectsTransitionsDrawer } from './EffectsTransitionsDrawer';
 import type { VisualFilterPresetId } from '../engine/effectsCatalog';
 import { InspectorTab } from './InspectorPanel';
@@ -1154,45 +1154,11 @@ export const CapCutLeftWorkspace: React.FC<CapCutLeftWorkspaceProps> = ({
                 </div>
 
                 {/* Preset Theme Cards */}
-                <div className="space-y-1.5">
-                  <p className="text-[11px] font-medium text-cc-muted">
-                    {lang === 'tr' ? 'Hazır Kinetik Temalar' : 'Kinetic Themes'}
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    {HARFIYEN_CAPTION_THEMES.map((theme) => {
-                      const active = captionStyle.presetId === theme.id;
-                      return (
-                        <button
-                          key={theme.id}
-                          type="button"
-                          onClick={() => onUpdateCaptionStyle(theme.patch)}
-                          className={`cc-hover-lift rounded-lg border overflow-hidden text-left ${
-                            active
-                              ? 'border-cc-accent ring-1 ring-cc-accent'
-                              : 'border-cc-border hover:border-cc-strong'
-                          }`}
-                        >
-                          <div
-                            style={{ backgroundColor: theme.previewBg }}
-                            className="h-12 px-2 flex items-center justify-center"
-                          >
-                            <span
-                              style={{ color: theme.previewText }}
-                              className="text-xs font-extrabold tracking-tight"
-                            >
-                              Clip<span style={{ color: theme.previewAccent }}>Cut</span>
-                            </span>
-                          </div>
-                          <div className="px-2 py-1.5 bg-cc-surface">
-                            <p className="text-[10px] font-medium text-cc-text truncate">
-                              {lang === 'tr' ? theme.labelTr : theme.labelEn}
-                            </p>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                <CaptionThemePicker
+                  lang={lang}
+                  activeId={captionStyle.presetId}
+                  onApply={onUpdateCaptionStyle}
+                />
 
                 {/* Direct Jump to Live Segment & Translation Editor */}
                 <button

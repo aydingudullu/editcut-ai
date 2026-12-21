@@ -88,7 +88,7 @@ import {
   TranslationModelId,
 } from '../types/studio';
 import { t } from '../i18n/translations';
-import { HARFIYEN_CAPTION_THEMES } from '../engine/trailerTemplateEngine';
+import { CaptionThemePicker } from './CaptionThemePicker';
 import { VIRAL_HIGHLIGHT_SWATCHES } from '../engine/viralCaptionEditor';
 import { VOICE_CLARITY_PRESETS } from '../engine/viralSfxEngine';
 import {
@@ -490,6 +490,8 @@ const BUILTIN_FONTS = [
   'Outfit',
   'Bricolage Grotesque',
   'Montserrat',
+  'Poppins',
+  'Anton',
   'Literata',
   'JetBrains Mono',
 ];
@@ -2603,34 +2605,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <SlidersHorizontal className="w-3 h-3 text-amber-600 dark:text-amber-400" />
                 {lang === 'tr' ? 'Altyazı Temaları' : 'Caption Themes'}
               </p>
-              <div className="grid grid-cols-2 gap-1.5">
-                {HARFIYEN_CAPTION_THEMES.map((theme) => {
-                  const isActive = captionStyle.presetId === theme.id;
-                  return (
-                    <button
-                      key={theme.id}
-                      type="button"
-                      onClick={() => onUpdateCaptionStyle(theme.patch)}
-                      className={`cc-hover-lift p-2 rounded border text-left space-y-1 ${
-                        isActive
-                          ? 'bg-cc-subtle border-[#E5A93C]'
-                          : 'bg-cc-surface border-cc-border hover:border-[#3A3A46]'
-                      }`}
-                    >
-                      <div
-                        style={{ backgroundColor: theme.previewBg }}
-                        className="h-6 rounded px-1.5 flex items-center justify-center gap-1 text-[10px] font-bold tracking-tight overflow-hidden"
-                      >
-                        <span style={{ color: theme.previewText }}>Clip</span>
-                        <span style={{ color: theme.previewAccent }}>Cut</span>
-                      </div>
-                      <p className="text-[10px] font-medium text-cc-secondary truncate">
-                        {lang === 'tr' ? theme.labelTr : theme.labelEn}
-                      </p>
-                    </button>
-                  );
-                })}
-              </div>
+              <CaptionThemePicker
+                lang={lang}
+                activeId={captionStyle.presetId}
+                onApply={onUpdateCaptionStyle}
+              />
 
               {/* Caption style v2: layout, emphasis, style files */}
               <div className="space-y-1.5 pt-1">
@@ -2725,7 +2704,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               })
                             }
                             className={`w-4 h-4 rounded-full transition-transform hover:scale-110 ${
-                              isPicked ? 'ring-2 ring-offset-1 ring-offset-cc-elevated ring-white' : ''
+                              isPicked ? 'ring-2 ring-offset-1 ring-offset-cc-surface ring-white' : ''
                             }`}
                             style={{ backgroundColor: sw.hex }}
                           />
@@ -2921,7 +2900,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 label={t(lang, 'fontSize')}
                 value={captionStyle.fontSize}
                 min={26}
-                max={96}
+                max={160}
                 display={`${captionStyle.fontSize}px`}
                 onChange={(v) => onUpdateCaptionStyle({ fontSize: v })}
               />
