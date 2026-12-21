@@ -2296,7 +2296,7 @@ export async function translateCaptionsWithLocalOnnx(params: {
     computeDevice
   );
 
-  const translatedSegments: Array<{ text: string; startTime: number; endTime: number }> = [];
+  const translatedSegments: typeof phrases = [];
 
   for (let i = 0; i < phrases.length; i++) {
     const ph = phrases[i];
@@ -2313,11 +2313,7 @@ export async function translateCaptionsWithLocalOnnx(params: {
       ? res[0]?.translation_text ?? ph.text
       : res?.translation_text ?? ph.text;
 
-    translatedSegments.push({
-      text: outText.trim() || ph.text,
-      startTime: ph.startTime,
-      endTime: ph.endTime,
-    });
+    translatedSegments.push({ ...ph, text: outText.trim() || ph.text });
   }
 
   onProgress?.(100, 'Çeviri tamamlandı');

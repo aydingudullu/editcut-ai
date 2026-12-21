@@ -188,19 +188,23 @@ export interface CaptionPhraseSegment {
   text: string;
   startTime: number;
   endTime: number;
+  speakerId?: string;
 }
 
+/** Phrases to translate: words cut from the edit are left out and speakers are never mixed. */
 export function groupCaptionWordsIntoPhrases(words: CaptionWord[]): CaptionPhraseSegment[] {
-  const sorted = [...words].sort((a, b) => a.startTime - b.startTime);
+  const sorted = words.filter((w) => !w.cut).sort((a, b) => a.startTime - b.startTime);
   const phrases: CaptionPhraseSegment[] = [];
   let bucket: CaptionWord[] = [];
 
   const flush = () => {
     if (bucket.length === 0) return;
+    const speakerId = bucket.find((w) => w.speakerId)?.speakerId;
     phrases.push({
       text: bucket.map((w) => w.text).join(' '),
       startTime: bucket[0].startTime,
       endTime: bucket[bucket.length - 1].endTime,
+      ...(speakerId ? { speakerId } : {}),
     });
     bucket = [];
   };
@@ -208,7 +212,8 @@ export function groupCaptionWordsIntoPhrases(words: CaptionWord[]): CaptionPhras
   for (let i = 0; i < sorted.length; i++) {
     const w = sorted[i];
     const prev = bucket[bucket.length - 1];
-    if (prev && w.startTime - prev.endTime > 0.65) {
+    const speakerChanged = Boolean(prev?.speakerId && w.speakerId && prev.speakerId !== w.speakerId);
+    if (prev && (speakerChanged || w.startTime - prev.endTime > 0.65)) {
       flush();
     }
     bucket.push(w);
@@ -221,7 +226,7 @@ export function groupCaptionWordsIntoPhrases(words: CaptionWord[]): CaptionPhras
 }
 
 export function redistributeTranslatedPhrasesToWords(
-  segments: Array<{ text: string; startTime: number; endTime: number }>,
+  segments: CaptionPhraseSegment[],
   customProfanity: string[]
 ): CaptionWord[] {
   const words: CaptionWord[] = [];
@@ -244,8 +249,33 @@ export function redistributeTranslatedPhrasesToWords(
         startTime: Number(wStart.toFixed(2)),
         endTime: Number(Math.max(wEnd, wStart + 0.12).toFixed(2)),
         censored: isProfaneWord(tok, customProfanity),
+        ...(seg.speakerId ? { speakerId: seg.speakerId } : {}),
       });
     });
   });
   return words;
+}
+
+/**
+ * Gives translated words without a speaker the speaker of the original words spoken at the
+ * same time, for translations made before the speakers were detected.
+ */
+export function inheritSpeakers(translated: CaptionWord[], original: CaptionWord[]): CaptionWord[] {
+  const spoken = original
+    .filter((w) => !w.cut && w.speakerId)
+    .sort((a, b) => a.startTime - b.startTime);
+  if (spoken.length === 0) return translated;
+  let i = 0;
+  const speakerByWord = new Map<CaptionWord, string>();
+  for (const w of [...translated].sort((a, b) => a.startTime - b.startTime)) {
+    if (w.speakerId) continue;
+    const mid = (w.startTime + w.endTime) / 2;
+    const distance = (o: CaptionWord) => Math.max(o.startTime - mid, mid - o.endTime, 0);
+    while (i + 1 < spoken.length && distance(spoken[i + 1]) <= distance(spoken[i])) i++;
+    if (distance(spoken[i]) <= 1) speakerByWord.set(w, spoken[i].speakerId!);
+  }
+  return translated.map((w) => {
+    const speakerId = speakerByWord.get(w);
+    return speakerId ? { ...w, speakerId } : w;
+  });
 }

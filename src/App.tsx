@@ -153,6 +153,7 @@ import {
 import {
   groupCaptionWordsIntoPhrases,
   HARFIYEN_MODEL_SPECS,
+  inheritSpeakers,
   redistributeTranslatedPhrasesToWords,
 } from './engine/localModelCatalog';
 import type { WhisperTelemetry } from './engine/whisperHardware';
@@ -8105,7 +8106,7 @@ export default function App() {
       displayMode?: CaptionDisplayMode;
     }): Promise<string | null> => {
       const currentCaptions = projectRef.current.captions;
-      if (currentCaptions.length === 0) {
+      if (!currentCaptions.some((w) => !w.cut)) {
         const msg =
           lang === 'tr'
             ? 'Çeviri yapmak için önce videoyu yazıya dökün veya altyazı ekleyin.'
@@ -8180,7 +8181,9 @@ export default function App() {
             if (!resp.ok) {
               throw new Error(data.error || 'AI translation failed');
             }
-            translatedSegments = Array.isArray(data.segments) ? data.segments : phrases;
+            // The server answers one text per phrase, in order; speaker and timing stay ours.
+            const texts: Array<{ text?: string }> = Array.isArray(data.segments) ? data.segments : [];
+            translatedSegments = phrases.map((seg, idx) => ({ ...seg, text: texts[idx]?.text || seg.text }));
           }
 
           setTranslateProgress(90);
@@ -8316,13 +8319,15 @@ export default function App() {
       const tol = 0.12;
       commitProject(
         (prev) => {
-          const remaining = prev.translatedCaptions.filter((tw) => {
+          const isInside = (tw: CaptionWord) => {
             const mid = (tw.startTime + tw.endTime) * 0.5;
-            return mid < startTime - tol || mid > endTime + tol;
-          });
+            return mid >= startTime - tol && mid <= endTime + tol;
+          };
+          const remaining = prev.translatedCaptions.filter((tw) => !isInside(tw));
+          const speakerId = prev.translatedCaptions.find((tw) => tw.speakerId && isInside(tw))?.speakerId;
           const replacement = cleaned
             ? redistributeTranslatedPhrasesToWords(
-                [{ startTime, endTime: Math.max(endTime, startTime + 0.25), text: cleaned }],
+                [{ startTime, endTime: Math.max(endTime, startTime + 0.25), text: cleaned, speakerId }],
                 prev.captionStyle.customProfanity
               )
             : [];
@@ -8821,7 +8826,7 @@ export default function App() {
     ): Promise<string | null> => {
       const words =
         opts.source === 'translation'
-          ? projectRef.current.translatedCaptions
+          ? inheritSpeakers(projectRef.current.translatedCaptions ?? [], projectRef.current.captions)
           : projectRef.current.captions;
 
       if (!words || words.filter((w) => !w.cut && w.text.trim()).length === 0) {
