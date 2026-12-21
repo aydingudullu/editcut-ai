@@ -540,14 +540,20 @@ export function registerGpuRoutes(app: Express, opts: GpuRoutesOptions) {
   const token = (opts.workerToken ?? '').trim();
 
   let saveTimer: NodeJS.Timeout | null = null;
+  let unsaved: GpuJob[] | null = null;
+  const save = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    if (!unsaved) return;
+    const tmp = `${jobsFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(unsaved));
+    fs.renameSync(tmp, jobsFile);
+    unsaved = null;
+  };
   const persist = (jobs: GpuJob[]) => {
+    unsaved = jobs;
     if (saveTimer) return;
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      const tmp = `${jobsFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(jobs));
-      fs.renameSync(tmp, jobsFile);
-    }, 200);
+    saveTimer = setTimeout(save, 200);
     saveTimer.unref?.();
   };
   // Jobs that were running when the server stopped go back to the queue on the next lease.
@@ -853,5 +859,10 @@ export function registerGpuRoutes(app: Express, opts: GpuRoutesOptions) {
 
   app.use('/gpu-worker', worker);
 
-  return { queue, sweep, close: () => clearInterval(sweeper) };
+  const close = () => {
+    clearInterval(sweeper);
+    // Write now what the delayed save still holds, so nothing touches the disk after closing.
+    save();
+  };
+  return { queue, sweep, close };
 }
