@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   detectHighlightsFromHarfiyenTranscript,
+  selectAnalysisClipFromV1,
   snapHighlightWindowToTranscriptBoundaries,
 } from '../matchHighlightAnalyzer';
 import {
@@ -172,5 +173,71 @@ describe('highlight reel hard cuts and caption remapping', () => {
       expect(shot.transitionIn).toBe('none');
       expect(shot.transitionOut).toBe('none');
     }
+  });
+
+  it('always honors the trimmed/cut V1 timeline clip instead of expanding to the full source asset', () => {
+    const asset: MediaAsset = {
+      id: 'vid_full',
+      name: 'full_match.mp4',
+      type: 'video',
+      url: 'blob:test',
+      duration: 5400,
+      width: 1920,
+      height: 1080,
+      sizeBytes: 4096,
+      waveform: [],
+    };
+    const makeClip = (id: string, startTime: number, sourceOffset: number, duration: number) => ({
+      id,
+      assetId: asset.id,
+      trackId: 'V1',
+      name: id,
+      type: 'video' as const,
+      startTime,
+      duration,
+      sourceOffset,
+      sourceDuration: 5400,
+      color: {
+        exposure: 0,
+        contrast: 0,
+        saturation: 0,
+        temperature: 0,
+        tint: 0,
+        highlights: 0,
+        shadows: 0,
+        whites: 0,
+        blacks: 0,
+        clarity: 0,
+        vibrance: 0,
+        vignette: 0,
+        sharpness: 0,
+        grain: 0,
+        fade: 0,
+        lut: 'rec709' as const,
+      },
+      speed: 1,
+      speedRamp: 'constant' as const,
+      transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, flipH: false, flipV: false },
+      transitionIn: 'none' as const,
+      transitionOut: 'none' as const,
+      fadeIn: 0,
+      fadeOut: 0,
+      volume: 1,
+      audioFadeIn: 0,
+      audioFadeOut: 0,
+    });
+
+    const firstHalf = makeClip('half1', 0, 0, 2700);
+    expect(selectAnalysisClipFromV1([firstHalf], [asset], asset, 5400)).toBe(firstHalf);
+
+    const secondHalf = makeClip('half2', 0, 2700, 2700);
+    expect(selectAnalysisClipFromV1([secondHalf], [asset], asset, 5400)).toBe(secondHalf);
+
+    const shortIntro = makeClip('intro', 0, 0, 45);
+    expect(selectAnalysisClipFromV1([shortIntro, firstHalf], [asset], asset, 5400)).toBe(firstHalf);
+
+    const fallback = selectAnalysisClipFromV1([], [asset], asset, 5400);
+    expect(fallback.id).toBe('virtual_match_vid_full');
+    expect(fallback.duration).toBe(5400);
   });
 });
