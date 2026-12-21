@@ -47,6 +47,10 @@ Tam liste ve açıklamalar `.env.example` içinde. Önemli olanlar:
 | `AUTH_SETUP_TOKEN` | İnternete açık sunucuda önerilir: ilk (yönetici) hesabı yalnızca bu anahtarı bilen açabilir |
 | `TRUST_PROXY` | Ters vekil arkasında `true`; HTTPS ve gerçek istemci IP'si doğru görünür |
 | `DATA_DIR` / `AUTH_DB_PATH` | Kullanıcı veritabanının yeri (varsayılan `./data/editcut-auth.db`) |
+| `DAILY_AI_QUOTA` | Kullanıcı başına günlük bulut yapay zekâ isteği (varsayılan `60`) |
+| `DAILY_TTS_CHAR_QUOTA` | Kullanıcı başına günlük ücretli seslendirme karakteri (varsayılan `50000`) |
+| `ADMIN_AI_QUOTA_UNLIMITED` | Yöneticiler kotadan muaftır; onlara da uygulamak için `false` |
+| `OLLAMA_BASE_URL` | Sunucunun kullanacağı Ollama adresi. Ağa açık sunucuda Ollama aynı makinedeyse gereklidir. |
 | `CSP_MODE` | İçerik güvenlik politikası: `report` (varsayılan, yalnızca konsol uyarısı), `enforce` veya `off` |
 
 ## Güvenlik notları
@@ -54,6 +58,7 @@ Tam liste ve açıklamalar `.env.example` içinde. Önemli olanlar:
 - Sunucu varsayılan olarak yalnızca bu makineden erişilebilir (`127.0.0.1`).
 - `/api` uçları başka sitelerden gelen tarayıcı isteklerini reddeder; DNS rebinding'e karşı Host başlığı denetlenir.
 - Ollama ve VoxCPM2 adresleri DNS çözümlendikten sonra denetlenir, yönlendirmeler izlenmez.
+- Ağa açık sunucuda kullanıcılar Ollama adresi olarak sunucunun kendisini (`127.0.0.1`) ya da yerel ağı seçemez. Oradaki bir Ollama'yı `OLLAMA_BASE_URL` ile siz tanımlayın.
 - Derlenmiş uygulama bir içerik güvenlik politikası (CSP) gönderir; şimdilik yalnızca rapor modunda. Masaüstü penceresi de aynı sunucuyu açtığı için politika orada da geçerlidir (`tauri.conf.json` içindeki `csp` ayarı yalnızca Tauri'nin kendi sunduğu dosyalara uygulanır). Konsolda CSP uyarısı kalmadığında `CSP_MODE=enforce` yapın.
 - Sunucuyu internete açacaksanız önüne TLS'li bir ters vekil (Caddy, Nginx, Traefik) koyun, `TRUST_PROXY=true`, `AUTH_SETUP_TOKEN` ve `MCP_AUTH_TOKEN` belirleyin.
 
@@ -68,6 +73,23 @@ Tam liste ve açıklamalar `.env.example` içinde. Önemli olanlar:
 - Dış yapay zekâ ajanları MCP uçlarını (`POST /api/mcp`, `/api/mcp/prompt`, `/api/mcp/timeline/command`, `/api/mcp/timeline/batch`) eskisi gibi `MCP_AUTH_TOKEN` ile kullanır. `MCP_AUTH_TOKEN` tanımlı değilken bu uçlar yalnızca sunucu `127.0.0.1`'e bağlıysa açıktır; o zaman aynı bilgisayardaki her program onları çağırabilir.
 - Yönetici şifresini unutursanız: sunucuyu durdurup veritabanı dosyasını silin; hesaplar sıfırlanır ve ilk kayıt yeniden yönetici olur.
 - Yalnızca kendi bilgisayarınızda girişi kapatmak için `AUTH_DISABLED=true`. Sunucu ağa açıkken bu ayar yok sayılır.
+
+## Kullanım kotaları
+
+Kotalar her kullanıcı için ayrı sayılır ve her gün UTC 00:00'da yenilenir.
+
+- **Yapay zekâ istekleri (`DAILY_AI_QUOTA`):** sohbetle kurgu, bulutta yazıya dökme, çeviri, video analizi, stil kopyalama, ses klonlama, ses tasarımı ve ses değiştirici. Ollama ile çalışan istekler sayılmaz.
+- **Ücretli seslendirme (`DAILY_TTS_CHAR_QUOTA`):** ElevenLabs, Gemini, OpenAI gibi sağlayıcılara gönderilen karakterler. Edge, VoxCPM2 ve tarayıcı içi sesler sayılmaz. Başarısız isteklerin karakterleri geri verilir.
+
+## Klon ve tasarlanmış sesler
+
+- Klonlanan ya da tasarlanan bir sesi yalnızca onu oluşturan kullanıcı ve yöneticiler görür ve kullanır. Sağlayıcının hazır sesleri herkese açıktır.
+- Sahibi kayıtlı olmayan özel sesler (bu özellikten önce ya da doğrudan sağlayıcının sitesinde oluşturulanlar) listede yalnızca yöneticilere görünür. Kimliği projede kayıtlı olan sesler çalışmaya devam eder.
+
+## Çeviri ve dublaj
+
+- Çeviri konuşmacıları korur; kurgudan silinen kelimeler çevrilmez ve seslendirilmez.
+- Bir sonraki cümleye taşan dublaj cümlesi, perdesi değişmeden en fazla %25 hızlandırılır. Çeviri özgün metinden çok uzunsa dublaj yine de geride kalabilir; o cümleyi kısaltın.
 
 ## Masaüstü uygulamasının adı
 
@@ -87,6 +109,8 @@ docker compose up -d --build
 ```
 
 `docker-compose.yml` portu yalnızca `127.0.0.1:3000` üzerinde açar. Dışarıya açmadan önce bir ters vekil ekleyin. Sağlık kontrolü: `GET /api/health`. Hesaplar `editcut-data` biriminde durur; yeniden derlemede silinmez.
+
+Sunucu istemci dosyalarını sıkıştırarak gönderir. Adında içerik özeti olan dosyalar tarayıcıda bir yıl önbellekte kalır; `index.html` her açılışta denetlenir, böylece yeni sürüm hemen görünür.
 
 ## Fontlar
 

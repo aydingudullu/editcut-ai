@@ -158,6 +158,22 @@ export class StudioStore {
         PRIMARY KEY (user_id, day_key)
       );
 
+      CREATE TABLE IF NOT EXISTS user_tts_usage (
+        user_id INTEGER NOT NULL${userFk},
+        day_key TEXT NOT NULL,
+        char_count INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, day_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_tts_voices (
+        provider TEXT NOT NULL,
+        voice_id TEXT NOT NULL,
+        user_id INTEGER NOT NULL${userFk},
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (provider, voice_id)
+      );
+
       CREATE TABLE IF NOT EXISTS studio_settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -376,6 +392,74 @@ export class StudioStore {
         unlimited,
       };
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Per-User Daily Cloud Speech Budget (characters) & Custom Voice Ownership
+  // -------------------------------------------------------------------------
+
+  /** Reserves `chars` of today's speech budget; nothing is reserved when it does not fit. */
+  consumeTtsChars(
+    userId: number,
+    chars: number,
+    limit: number | null,
+    now = Date.now()
+  ): AiQuotaSnapshot & { allowed: boolean } {
+    const dayKey = utcDayKey(now);
+    return this.transaction(() => {
+      const row = this.db
+        .prepare('SELECT char_count FROM user_tts_usage WHERE user_id = ? AND day_key = ?')
+        .get(userId, dayKey) as { char_count: number } | undefined;
+      const current = row ? Number(row.char_count) : 0;
+      const allowed = limit === null || current + chars <= limit;
+      if (allowed) {
+        this.db
+          .prepare(
+            `INSERT INTO user_tts_usage (user_id, day_key, char_count, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id, day_key) DO UPDATE SET
+               char_count = char_count + excluded.char_count,
+               updated_at = excluded.updated_at`
+          )
+          .run(userId, dayKey, chars, now);
+      }
+      const used = allowed ? current + chars : current;
+      return {
+        allowed,
+        dayKey,
+        used,
+        limit,
+        remaining: limit === null ? null : Math.max(0, limit - used),
+        resetAt: nextUtcResetMs(now),
+        unlimited: limit === null,
+      };
+    });
+  }
+
+  /** Gives back characters reserved for a request that failed. */
+  refundTtsChars(userId: number, chars: number, dayKey: string): void {
+    this.db
+      .prepare(
+        'UPDATE user_tts_usage SET char_count = MAX(0, char_count - ?) WHERE user_id = ? AND day_key = ?'
+      )
+      .run(chars, userId, dayKey);
+  }
+
+  /** Remembers who cloned or designed a voice on the shared vendor account. */
+  recordTtsVoice(userId: number, provider: string, voiceId: string, now = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO user_tts_voices (provider, voice_id, user_id, created_at)
+         VALUES (?, ?, ?, ?) ON CONFLICT(provider, voice_id) DO NOTHING`
+      )
+      .run(provider, voiceId, userId, now);
+  }
+
+  getTtsVoiceOwner(provider: string, voiceId: string): number | null {
+    const row = this.db
+      .prepare('SELECT user_id FROM user_tts_voices WHERE provider = ? AND voice_id = ?')
+      .get(provider, voiceId) as { user_id: number } | undefined;
+    return row ? Number(row.user_id) : null;
   }
 
   // -------------------------------------------------------------------------

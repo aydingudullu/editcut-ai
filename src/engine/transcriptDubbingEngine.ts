@@ -30,6 +30,7 @@ import {
   type CharAlignment,
   cutTimesBySilence,
   cutTimesFromAlignment,
+  fitSpeedup,
   groupSegmentsIntoUtterances,
   memberSpans,
   neighbourTexts,
@@ -45,9 +46,6 @@ function localModelName(model: string): string {
   if (model === 'supertonic-onnx') return 'Supertonic';
   return BROWSER_TTS_MODELS.find((m) => m.id === model)?.name ?? 'EMA Lightning';
 }
-
-/** Most a dubbed line is sped up to fit before the next line starts. */
-const MAX_FIT_SPEEDUP = 1.25;
 
 /** Segments with the same key share one voice and can be sent as one utterance. */
 function voiceKeyOf(r: ResolvedSegmentDubConfig): string {
@@ -653,11 +651,10 @@ export async function synthesizeTimeAlignedTranscriptDub(
       let clipDurSec = clipSamples.length / TARGET_SR;
 
       if (nextSeg) {
-        const availableSec = Math.max(0.45, nextSeg.startTime - startSec - 0.05);
-        if (clipDurSec > availableSec && availableSec > 0.45) {
-          // Speed up without changing pitch, at most 25% so speech stays natural.
-          const appliedFactor = Math.min(MAX_FIT_SPEEDUP, clipDurSec / availableSec);
-          clipSamples = timeStretchWsola(clipSamples, appliedFactor, TARGET_SR);
+        // Speed up without changing pitch, at most 25% so speech stays natural.
+        const factor = fitSpeedup(clipDurSec, nextSeg.startTime - startSec - 0.05);
+        if (factor > 1) {
+          clipSamples = timeStretchWsola(clipSamples, factor, TARGET_SR);
           clipDurSec = clipSamples.length / TARGET_SR;
         }
       }

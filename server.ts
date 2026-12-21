@@ -21,6 +21,7 @@ import { registerViralSfxRoutes } from './server/viralSfxRoutes';
 import { StudioStore } from './server/studioStore';
 import {
   createAiQuotaMiddleware,
+  createTtsQuotaMiddleware,
   registerAiQuotaRoutes,
   resolveAiQuotaConfig,
 } from './server/aiQuota';
@@ -31,8 +32,13 @@ import {
   createTtsRegistry,
   handleAdapterTts,
   registerTtsRoutes,
+  resolveVoiceId,
+  sendTtsError,
+  voiceForbiddenError,
   type GeminiTtsClient,
 } from './server/tts';
+import { registerStaticClient } from './server/staticFiles';
+import { createVoiceAccess } from './server/voiceAccess';
 import { getEmotion } from './server/tts/emotions';
 import {
   createCrossSiteGuard,
@@ -452,7 +458,7 @@ function sanitizeOllamaBaseUrl(raw?: string): string {
 
 /**
  * sanitizeOllamaBaseUrl + DNS check: a user-supplied host name must not resolve to the cloud
- * metadata service or (on a network-facing server) to a private LAN address.
+ * metadata service or (on a network-facing server) to loopback or a private LAN address.
  * The env-configured OLLAMA_BASE_URL is trusted and not re-checked.
  */
 async function resolveOllamaBaseUrl(raw?: string): Promise<string> {
@@ -462,7 +468,12 @@ async function resolveOllamaBaseUrl(raw?: string): Promise<string> {
   const allowPrivateLan =
     process.env.ALLOW_PRIVATE_OLLAMA_PROXY === 'true' || !isProd || HOST_IS_LOOPBACK;
   const hostname = new URL(baseUrl).hostname;
-  const safe = await isSafeOutboundHostResolved(hostname, { allowLoopback: true, allowPrivateLan });
+  // On a network-facing server, loopback is the server's own machine: letting any signed-in user
+  // pick it would expose its internal services. Set OLLAMA_BASE_URL to use an Ollama there.
+  const safe = await isSafeOutboundHostResolved(hostname, {
+    allowLoopback: allowPrivateLan,
+    allowPrivateLan,
+  });
   return safe ? baseUrl : fallback;
 }
 
@@ -1505,6 +1516,13 @@ async function startServer() {
     auth,
     config: quotaConfig,
   });
+  // These call a paid vendor whatever `provider` says.
+  const cloudOnlyQuotaMiddleware = createAiQuotaMiddleware({
+    store: studioStore,
+    auth,
+    config: quotaConfig,
+    alwaysCloud: true,
+  });
 
   app.use(
     [
@@ -1514,6 +1532,7 @@ async function startServer() {
       '/api/transcribe',
       '/api/translate-transcript',
       '/api/video-understand',
+      '/api/style-clone',
       '/api/auto-edit-template',
       '/api/viral-score',
       '/api/viral-transcript',
@@ -1528,9 +1547,9 @@ async function startServer() {
       '/api/chat-agent',
       '/api/chat-edit',
       '/api/magic-edit',
-      '/api/transcribe',
       '/api/translate-transcript',
       '/api/video-understand',
+      '/api/style-clone',
       '/api/auto-edit-template',
       '/api/viral-score',
       '/api/viral-transcript',
@@ -1540,6 +1559,12 @@ async function startServer() {
     ],
     aiQuotaMiddleware
   );
+  app.use(
+    ['/api/transcribe', '/api/tts/clone', '/api/tts/design', '/api/tts/voice-changer'],
+    cloudOnlyQuotaMiddleware
+  );
+  // Speech is budgeted by characters, on its own route only (not /api/tts/*).
+  app.post('/api/tts', createTtsQuotaMiddleware({ store: studioStore, auth, config: quotaConfig }));
   app.use('/api/mcp', mcpRateLimit);
 
   // Per-user Daily AI Quota status/config & SQLite Cloud Project Sync routes
@@ -2850,7 +2875,8 @@ For EACH candidate id, return strictly valid JSON:
   const ttsRegistry = createTtsRegistry({
     getGeminiClient: () => getGeminiTtsClient() as unknown as GeminiTtsClient,
   });
-  const ttsRoutes = registerTtsRoutes(app, { registry: ttsRegistry });
+  const voiceAccess = createVoiceAccess({ store: studioStore, auth });
+  const ttsRoutes = registerTtsRoutes(app, { registry: ttsRegistry, voiceAccess });
 
   // Multi-Provider Dubbing / TTS Readiness Endpoint (never returns secrets)
   app.get('/api/tts-providers', async (_req, res) => {
@@ -2964,6 +2990,12 @@ For EACH candidate id, return strictly valid JSON:
       }
       if (refAudioBase64 && refAudioBase64.length > 12_000_000) {
         res.status(400).json({ error: 'Referans ses dosyası çok büyük (en fazla ~8 MB).' });
+        return;
+      }
+
+      const requestedVoice = resolveVoiceId(provider, req.body as Record<string, unknown>);
+      if (requestedVoice && !voiceAccess.canUse(req, provider, requestedVoice)) {
+        sendTtsError(res, voiceForbiddenError(provider), '/api/tts');
         return;
       }
 
@@ -4083,12 +4115,9 @@ Return strictly valid JSON:
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    // SPA fallback. Express 4 (path-to-regexp 0.1) does not understand the
-    // Express 5 '/{*splat}' syntax, so match with a regex and leave /api alone.
-    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    registerStaticClient(app, path.resolve(__dirname, 'dist'), {
+      // The desktop app reads from its own loopback server, where compressing only costs CPU.
+      compress: process.env.EXIT_ON_STDIN_CLOSE !== '1',
     });
   }
 

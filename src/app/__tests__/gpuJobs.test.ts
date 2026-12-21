@@ -334,4 +334,18 @@ describe('GPU routes', () => {
     srv.close();
     fs.rmSync(d, { recursive: true, force: true });
   });
+
+  it('writes every queued job when it closes, and nothing after that', async () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'clipcut-gpu-'));
+    const gpu = registerGpuRoutes(express(), { dataDir: d, workerToken: TOKEN });
+    const file = path.join(d, 'gpu', 'jobs.json');
+    gpu.queue.enqueue({ type: 'scenes', mediaId: 'a'.repeat(32), options: {} });
+    gpu.queue.enqueue({ type: 'scenes', mediaId: 'b'.repeat(32), options: {} });
+    gpu.close();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toHaveLength(2);
+    fs.rmSync(file);
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(fs.existsSync(file)).toBe(false);
+    fs.rmSync(d, { recursive: true, force: true });
+  });
 });

@@ -263,6 +263,19 @@ export function timeStretchWsola(input: Float32Array, rate: number, sampleRate: 
   return result;
 }
 
+/** Most a dubbed line is sped up to fit before the next line starts. */
+export const MAX_FIT_SPEEDUP = 1.25;
+
+/**
+ * Speed-up for a line that has `availableSec` until the next one. A line that already starts
+ * late has little or no room left; it gets the full speed-up so the dub catches up again.
+ */
+export function fitSpeedup(clipSec: number, availableSec: number): number {
+  if (clipSec <= availableSec) return 1;
+  if (availableSec <= 0) return MAX_FIT_SPEEDUP;
+  return Math.min(MAX_FIT_SPEEDUP, clipSec / availableSec);
+}
+
 /** Largest pitch change, in semitones either way, that the local voices allow. */
 export const MAX_PITCH_SEMITONES = 3;
 

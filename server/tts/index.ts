@@ -242,8 +242,26 @@ function audioMime(v: unknown, fallback: string): string {
   return m && /^(audio|video)\/[a-z0-9.+-]{1,40}$/.test(m) ? m : fallback;
 }
 
+/**
+ * All studio users share one vendor account, so its voice list mixes everyone's clones.
+ * The studio decides who may see and use each one.
+ */
+export interface TtsVoiceAccess {
+  /** May this user see the voice in the list? */
+  canList(req: Request, provider: string, voice: TtsVoiceInfo): boolean;
+  /** May this user speak with the voice id? */
+  canUse(req: Request, provider: string, voiceId: string): boolean;
+  /** Called after a clone or a designed voice was saved. */
+  onCreated(req: Request, provider: string, voiceId: string): void;
+}
+
+export function voiceForbiddenError(provider?: string): TtsError {
+  return new TtsError('Bu ses başka bir kullanıcıya ait.', { status: 403, code: 'VOICE_FORBIDDEN', provider });
+}
+
 export interface TtsRouteDeps {
   registry: TtsRegistry;
+  voiceAccess?: TtsVoiceAccess;
   env?: TtsContext['env'];
   fetch?: FetchLike;
 }
@@ -283,7 +301,12 @@ export function registerTtsRoutes(app: Express, deps: TtsRouteDeps) {
         voices = await adapter.listVoices!(ctxFor(req, res), { search, language });
         voiceCache.set(key, voices);
       }
-      res.json({ provider: adapter.id, voices });
+      const { voiceAccess } = deps;
+      res.json({
+        provider: adapter.id,
+        // The cache holds the whole account's list; filter it per user.
+        voices: voiceAccess ? voices.filter((v) => voiceAccess.canList(req, adapter.id, v)) : voices,
+      });
     } catch (err) {
       sendTtsError(res, err, '/api/tts/voices');
     }
@@ -331,6 +354,7 @@ export function registerTtsRoutes(app: Express, deps: TtsRouteDeps) {
         },
         ctxFor(req, res)
       );
+      deps.voiceAccess?.onCreated(req, adapter.id, result.voiceId);
       voiceCache.clear();
       console.info(`[tts] voice clone created on ${adapter.id} (consent confirmed)`);
       res.json({ provider: adapter.id, ...result });
@@ -375,6 +399,7 @@ export function registerTtsRoutes(app: Express, deps: TtsRouteDeps) {
         throw new TtsError('Kaydetmek için ad, tarif ve bir önizleme seçin.', { status: 400, code: 'BAD_REQUEST' });
       }
       const result = await adapter.saveDesignedVoice!({ generatedVoiceId, name, description }, ctxFor(req, res));
+      deps.voiceAccess?.onCreated(req, adapter.id, result.voiceId);
       voiceCache.clear();
       res.json({ provider: adapter.id, ...result });
     } catch (err) {
@@ -389,6 +414,9 @@ export function registerTtsRoutes(app: Express, deps: TtsRouteDeps) {
       const voiceId = str(body.voiceId)?.trim() || '';
       if (!isSafeVoiceId(voiceId)) {
         throw new TtsError('Hedef ses seçin.', { status: 400, code: 'BAD_VOICE', provider: adapter.id });
+      }
+      if (deps.voiceAccess && !deps.voiceAccess.canUse(req, adapter.id, voiceId)) {
+        throw voiceForbiddenError(adapter.id);
       }
       const payload = decodeBase64Payload(str(body.audioBase64) || '');
       if (payload.data.length < 1024) {
