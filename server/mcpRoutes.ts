@@ -4,6 +4,7 @@
  * external agent (Claude Desktop / Codex / CLI) communicate strictly within
  * their own isolated MCP room (`user:<id>`).
  */
+import { randomUUID } from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import type { AuthService, AuthUser } from './auth';
 import {
@@ -318,7 +319,13 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
     const identity = requireMcpIdentity(req, res);
     if (!identity) return;
     if (req.body && typeof req.body === 'object') {
-      hub.updateSnapshot(identity.roomId, req.body as Record<string, unknown>);
+      const { tabId, idleMs, ...snapshot } = req.body as Record<string, unknown>;
+      hub.updateSnapshot(
+        identity.roomId,
+        snapshot,
+        typeof tabId === 'string' ? tabId : undefined,
+        typeof idleMs === 'number' && Number.isFinite(idleMs) ? idleMs : 0
+      );
     }
     res.json({ ok: true, roomId: identity.roomId });
   });
@@ -340,9 +347,10 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    room.sseClients.add(res);
+    const tabId = (typeof req.query.tab === 'string' && req.query.tab.slice(0, 64)) || randomUUID();
+    hub.connectTab(identity.roomId, tabId, res);
     res.write(
-      `event: connected\ndata: ${JSON.stringify({ roomId: room.roomId, clientCount: room.sseClients.size })}\n\n`
+      `event: connected\ndata: ${JSON.stringify({ roomId: room.roomId, clientCount: room.tabs.size })}\n\n`
     );
 
     if (room.actionQueue.length > 0) {
@@ -357,13 +365,13 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
         res.write(': ping\n\n');
       } catch {
         clearInterval(heartbeat);
-        room.sseClients.delete(res);
+        hub.disconnectTab(identity.roomId, tabId, res);
       }
     }, 25_000);
 
     req.on('close', () => {
       clearInterval(heartbeat);
-      room.sseClients.delete(res);
+      hub.disconnectTab(identity.roomId, tabId, res);
     });
   });
 
@@ -632,6 +640,23 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
         if (!hub.isStudioOnline(identity.roomId)) {
           reply(
             { status: 'error', error: 'No ClipCut Studio tab is open for this account. Ask the user to open the studio and load the project, then try again. Nothing was queued.' },
+            true
+          );
+          return;
+        }
+
+        // The user moved to another tab, or reloaded: that is another project. Let the agent look
+        // before it changes or exports it.
+        const tab = hub.targetTab(room);
+        const moved = room.agentTabId !== null && tab !== null && tab !== room.agentTabId;
+        if (tab) room.agentTabId = tab;
+        if (moved && (!call || call.tool === 'edit_timeline' || call.tool === 'export_video')) {
+          reply(
+            {
+              status: 'error',
+              error:
+                'The user has switched to another studio tab or reloaded it, so a different project may be open. Nothing was changed. Check get_timeline_state, then call again if it is the right project.',
+            },
             true
           );
           return;

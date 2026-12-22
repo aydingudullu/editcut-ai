@@ -61,6 +61,14 @@ export function getCanvasResolution(
   return { width: even(1280), height: even(720) };
 }
 
+/**
+ * Layer offsets (clip.transform.x/y) are stored in pixels of the full-quality player.
+ * Every other output size scales them by this, so a layer stays where the user put it.
+ */
+export function layerOffsetScale(aspectRatio: AspectRatio, cropFrame: CropFrame, width: number): number {
+  return width / getCanvasResolution(aspectRatio, cropFrame).width;
+}
+
 export function buildCssFilterFromColor(color: ColorGrade): string {
   let brightness = 1 + color.exposure / 120;
   let contrast = 1 + color.contrast / 100;
@@ -213,6 +221,8 @@ export function computeCropMediaPan(input: CropMediaPanInput): {
 }
 
 export interface CompositorInput {
+  /** With the crop frame, says how big the player canvas is: layer offsets are measured on it. */
+  aspectRatio: AspectRatio;
   ctx: CanvasRenderingContext2D;
   width: number;
   height: number;
@@ -294,10 +304,11 @@ function recordLayerBox(
   if (!boxes || boxes.some((b) => b.clipId === clip.id)) return;
   const { width, height } = input;
   const scale = Math.abs(clip.transform.scale || 1);
+  const offsetScale = layerOffsetScale(input.aspectRatio, input.cropFrame, width);
   boxes.push({
     clipId: clip.id,
-    cx: width / 2 + clip.transform.x + (localCx - width / 2) * scale,
-    cy: height / 2 + clip.transform.y + (localCy - height / 2) * scale,
+    cx: width / 2 + clip.transform.x * offsetScale + (localCx - width / 2) * scale,
+    cy: height / 2 + clip.transform.y * offsetScale + (localCy - height / 2) * scale,
     w: localW * scale,
     h: localH * scale,
     rotation: clip.transform.rotation || 0,
@@ -649,9 +660,10 @@ function drawVisualLayersPass(
     const panY = useOverflowPan || isCustomVerticalLayout ? 0 : effFocalY * height * 0.35;
     const outerZoom = isCustomVerticalLayout ? 1 : effZoom;
 
+    const offsetScale = layerOffsetScale(input.aspectRatio, cropFrame, width);
     ctx.translate(
-      width / 2 + animatedTransform.x + slideOffsetX + fxOffsetX + glitchJitterX + panX,
-      height / 2 + animatedTransform.y + slideOffsetY + fxOffsetY + panY
+      width / 2 + animatedTransform.x * offsetScale + slideOffsetX + fxOffsetX + glitchJitterX + panX,
+      height / 2 + animatedTransform.y * offsetScale + slideOffsetY + fxOffsetY + panY
     );
     ctx.rotate(((animatedTransform.rotation + transRotationDeg + fxRotDeg) * Math.PI) / 180);
     ctx.scale(

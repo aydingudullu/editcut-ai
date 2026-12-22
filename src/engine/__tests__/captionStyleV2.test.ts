@@ -337,6 +337,7 @@ function render(
     translatedCaptions: extra?.translatedCaptions,
     speakers: extra?.speakers,
     captionStyle: style,
+    aspectRatio: '9:16',
     cropFrame: DEFAULT_CROP_FRAME,
     showSafeMargins: false,
   });

@@ -1574,7 +1574,7 @@ export function applyAddLowerThird(
   const startTime = Math.max(0, Number(params.timeSec ?? params.playheadSec ?? 0) || 0);
   const duration = clamp(Number(params.durationSec ?? 5) || 5, 1, 30);
   const pos = params.position || 'bottom_left';
-  const offsetX = pos === 'bottom_left' ? -240 : pos === 'bottom_right' ? 240 : 0;
+  // The alignment alone puts the text at the left or right margin; an extra offset pushed it off screen.
   const align: 'left' | 'center' | 'right' =
     pos === 'bottom_left' ? 'left' : pos === 'bottom_right' ? 'right' : 'center';
 
@@ -1609,7 +1609,7 @@ export function applyAddLowerThird(
     speedRamp: 'constant',
     transform: {
       ...DEFAULT_TRANSFORM,
-      x: offsetX,
+      x: 0,
       y: 260,
       opacity: 1,
     },

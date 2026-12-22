@@ -276,6 +276,9 @@ describe('editorCommandsEngine pro commands', () => {
     expect(l3?.textConfig?.content).toBe('Ahmet Yılmaz');
     expect(l3?.textConfig?.subtext).toBe('Kurucu');
     expect(l3?.startTime).toBe(3);
+    // Left alignment already puts it at the margin; an extra offset pushed it off screen.
+    expect(l3?.textConfig?.align).toBe('left');
+    expect(l3?.transform.x).toBe(0);
   });
 
   it('extractTopicFromShortVideoPrompt extracts Turkish & English topic short video queries', () => {
