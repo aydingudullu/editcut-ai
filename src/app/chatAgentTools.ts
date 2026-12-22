@@ -380,10 +380,15 @@ export function buildTimelineBrief(ctx: AgentContext) {
 
 // ---------- edit_timeline validation and change report ----------
 
+/** Without a clipId and a selection these would hit whichever clip happens to be first. */
+const NEEDS_TARGET = new Set(['delete_clip', 'ripple_delete', 'move_clip', 'duplicate_clip']);
+/** split_clip leaves at least this much on both sides of the cut. */
+const SPLIT_MARGIN_SEC = 0.15;
+
 const TIME_REQUIRED: Record<string, string> = { split_clip: 'timeSec', seek: 'timeSec' };
 
 /** Reject actions that cannot work (unknown clip, missing time) with a message the model can act on. */
-export function validateActions(actions: MagicAction[], project: ProjectState) {
+export function validateActions(actions: MagicAction[], project: ProjectState, selectedClipId?: string | null) {
   const ids = new Set(project.clips.map((c) => c.id));
   const valid: MagicAction[] = [];
   const errors: string[] = [];
@@ -398,11 +403,20 @@ export function validateActions(actions: MagicAction[], project: ProjectState) {
       errors.push(`#${i + 1} ${a.type}: "${field}" (seconds) is required.`);
       return;
     }
-    if (a.type === 'split_clip' && a.clipId && typeof a.timeSec === 'number') {
-      const c = project.clips.find((x) => x.id === a.clipId)!;
-      if (a.timeSec <= c.startTime || a.timeSec >= c.startTime + c.duration) {
+    if (NEEDS_TARGET.has(a.type) && !a.clipId && !(selectedClipId && ids.has(selectedClipId)) && project.clips.length > 1) {
+      errors.push(`#${i + 1} ${a.type}: clipId is required, because no clip is selected.`);
+      return;
+    }
+    // Earlier actions in the list may move clips, so only the first action can be checked against today's times.
+    if (a.type === 'split_clip' && typeof a.timeSec === 'number' && (a.clipId || i === 0)) {
+      const t = a.timeSec;
+      const targets = a.clipId ? project.clips.filter((x) => x.id === a.clipId) : project.clips;
+      if (!targets.some((c) => t > c.startTime + SPLIT_MARGIN_SEC && t < c.startTime + c.duration - SPLIT_MARGIN_SEC)) {
+        const c = a.clipId ? targets[0] : undefined;
         errors.push(
-          `#${i + 1} split_clip: timeSec ${a.timeSec} is outside clip ${c.id} (${r2(c.startTime)}-${r2(c.startTime + c.duration)}).`
+          c
+            ? `#${i + 1} split_clip: timeSec ${t} is outside clip ${c.id} (${r2(c.startTime)}-${r2(c.startTime + c.duration)}) or too close to its edge.`
+            : `#${i + 1} split_clip: no clip can be split at ${t}s.`
         );
         return;
       }
@@ -423,6 +437,7 @@ export function diffTimeline(before: ProjectState, after: ProjectState) {
   const other: string[] = [];
   if (before.aspectRatio !== after.aspectRatio) other.push(`aspectRatio ${before.aspectRatio} -> ${after.aspectRatio}`);
   if (before.markers.length !== after.markers.length) other.push(`markers ${before.markers.length} -> ${after.markers.length}`);
+  else if (JSON.stringify(before.markers) !== JSON.stringify(after.markers)) other.push('markers edited');
   if (before.captions.length !== after.captions.length) other.push(`transcript words ${before.captions.length} -> ${after.captions.length}`);
   if (JSON.stringify(before.captionStyle) !== JSON.stringify(after.captionStyle)) other.push('caption style changed');
   else if (JSON.stringify(before.captions) !== JSON.stringify(after.captions)) other.push('transcript words edited (cut, censored or retimed)');
@@ -431,6 +446,8 @@ export function diffTimeline(before: ProjectState, after: ProjectState) {
   if (JSON.stringify(before.inOut) !== JSON.stringify(after.inOut)) other.push('in/out points changed');
   if (before.translatedCaptions.length !== after.translatedCaptions.length)
     other.push(`translated words ${before.translatedCaptions.length} -> ${after.translatedCaptions.length}`);
+  else if (JSON.stringify(before.translatedCaptions) !== JSON.stringify(after.translatedCaptions)) other.push('translation edited');
+  if (JSON.stringify(before.speakers) !== JSON.stringify(after.speakers)) other.push('speakers changed');
   return {
     added: added.slice(0, 40),
     removed: removed.slice(0, 40),

@@ -10,8 +10,15 @@ export interface McpQueuedAction {
   id: string;
   createdAt: number;
   source: string;
+  /** For a tool call this only names the tool, so cursor and history can show it. */
   action: Record<string, unknown>;
+  /** Set when the studio should run an agent tool and send its result back. */
+  tool?: string;
+  args?: Record<string, unknown>;
 }
+
+/** "no_change": it ran but the project stayed the same. "partial": some of its actions were left out. */
+export type McpCommandOutcome = 'applied' | 'partial' | 'no_change' | 'error';
 
 export interface McpCommandRecord {
   id: string;
@@ -19,7 +26,7 @@ export interface McpCommandRecord {
   updatedAt: number;
   source: string;
   actionType: string;
-  status: 'queued' | 'dispatched' | 'applied' | 'error';
+  status: 'queued' | 'dispatched' | McpCommandOutcome;
   detail?: string;
 }
 
@@ -33,7 +40,7 @@ export interface McpAgentCursor {
 }
 
 export interface McpAckResult {
-  status: 'applied' | 'error' | 'timeout';
+  status: McpCommandOutcome | 'running';
   detail?: string;
   result?: unknown;
 }
@@ -44,13 +51,11 @@ export interface McpRoom {
   actionQueue: McpQueuedAction[];
   commandHistory: McpCommandRecord[];
   sseClients: Set<express.Response>;
-  pendingAcks: Map<
-    string,
-    {
-      resolve: (ack: { status: 'applied' | 'error'; detail?: string; result?: unknown }) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >;
+  /** One command can have several waiters: the call itself and later polls. */
+  pendingAcks: Map<string, Set<(ack: McpAckResult) => void>>;
+  /** Recent results, for agents that come back for a long job. */
+  results: Map<string, McpAckResult>;
+  lastSyncAt: number;
   latestAgentCursor: McpAgentCursor | null;
   lastActivityAt: number;
 }
@@ -89,6 +94,8 @@ export class McpHub {
         commandHistory: [],
         sseClients: new Set(),
         pendingAcks: new Map(),
+        results: new Map(),
+        lastSyncAt: 0,
         latestAgentCursor: null,
         lastActivityAt: Date.now(),
       };
@@ -163,13 +170,32 @@ export class McpHub {
     if (!this.allowedActionTypes.has(rawType)) {
       return null;
     }
+    return this.dispatch(roomId, { ...action, type: rawType }, source);
+  }
+
+  /** Hands one agent tool call to the studio tab; its result comes back through ackCommands. */
+  enqueueToolCall(roomId: string, tool: string, args: Record<string, unknown>, source: string): McpQueuedAction {
+    // For edits the cursor and history show the first action instead of the tool's name.
+    const first = Array.isArray(args.actions) ? (args.actions[0] as Record<string, unknown> | undefined) : undefined;
+    const time = Array.isArray(args.times) ? args.times[0] : undefined;
+    return this.dispatch(roomId, first ?? { type: tool, timeSec: time }, source, { tool, args });
+  }
+
+  private dispatch(
+    roomId: string,
+    action: Record<string, unknown>,
+    source: string,
+    call?: { tool: string; args: Record<string, unknown> }
+  ): McpQueuedAction {
+    const rawType = String(action.type);
     const room = this.getRoom(roomId);
     const safeSource = String(source || 'mcp-agent').slice(0, 48);
     const item: McpQueuedAction = {
       id: `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       createdAt: Date.now(),
       source: safeSource,
-      action: { ...action, type: rawType },
+      action,
+      ...call,
     };
     this.recordHistory(room, {
       id: item.id,
@@ -201,40 +227,60 @@ export class McpHub {
     return item;
   }
 
-  waitForAck(roomId: string, id: string, timeoutMs = 12_000): Promise<McpAckResult> {
+  /** True while a studio tab listens on SSE, or polled us a moment ago where SSE is blocked. */
+  isStudioOnline(roomId: string): boolean {
     const room = this.getRoom(roomId);
+    return room.sseClients.size > 0 || Date.now() - room.lastSyncAt < 15_000;
+  }
+
+  /** Resolves with the result, or with "running" when it takes longer than `timeoutMs`. */
+  waitForAck(roomId: string, id: string, timeoutMs: number): Promise<McpAckResult> {
+    const room = this.getRoom(roomId);
+    const done = room.results.get(id);
+    if (done) return Promise.resolve(done);
     return new Promise((resolve) => {
+      const waiters = room.pendingAcks.get(id) ?? new Set();
+      room.pendingAcks.set(id, waiters);
+      const settle = (ack: McpAckResult) => {
+        clearTimeout(timer);
+        waiters.delete(settle);
+        if (waiters.size === 0) room.pendingAcks.delete(id);
+        resolve(ack);
+      };
       const timer = setTimeout(() => {
-        room.pendingAcks.delete(id);
-        resolve({ status: 'timeout', detail: 'Studio tab did not respond in time.' });
+        // Never picked up: take it back, so it cannot surprise the user when a tab opens later.
+        const at = room.actionQueue.findIndex((q) => q.id === id);
+        if (at < 0) {
+          settle({ status: 'running' });
+          return;
+        }
+        room.actionQueue.splice(at, 1);
+        this.ackCommands(roomId, [id], 'error', 'The studio tab did not pick up this command, so it was cancelled.');
       }, timeoutMs);
-      room.pendingAcks.set(id, { resolve, timer });
+      waiters.add(settle);
     });
   }
 
   ackCommands(
     roomId: string,
     ids: string[],
-    status: 'applied' | 'error',
+    status: McpCommandOutcome,
     detail?: string,
     result?: unknown
   ): void {
     const room = this.getRoom(roomId);
-    const safeStatus = status === 'error' ? 'error' : 'applied';
-    const safeDetail = String(detail || '').slice(0, 200);
+    const safeDetail = String(detail || '').slice(0, 200) || undefined;
     for (const id of ids.slice(0, 50)) {
       const rec = room.commandHistory.find((h) => h.id === id);
-      if (rec) {
-        rec.status = safeStatus;
-        rec.detail = safeDetail || undefined;
-        rec.updatedAt = Date.now();
-      }
-      const waiter = room.pendingAcks.get(id);
-      if (waiter) {
-        clearTimeout(waiter.timer);
-        room.pendingAcks.delete(id);
-        waiter.resolve({ status: safeStatus, detail: safeDetail || undefined, result });
-      }
+      // Unknown ids are not stored: only commands this room sent can have a result.
+      if (!rec) continue;
+      rec.status = status;
+      rec.detail = safeDetail;
+      rec.updatedAt = Date.now();
+      const ack: McpAckResult = { status, detail: safeDetail, result };
+      room.results.set(id, ack);
+      if (room.results.size > 20) room.results.delete(room.results.keys().next().value!);
+      for (const settle of [...(room.pendingAcks.get(id) ?? [])]) settle(ack);
     }
   }
 
@@ -253,6 +299,7 @@ export class McpHub {
 
   updateSnapshot(roomId: string, snapshot: Record<string, unknown>): void {
     const room = this.getRoom(roomId);
+    room.lastSyncAt = Date.now();
     room.latestTimelineSnapshot = {
       ...snapshot,
       updatedAt: Date.now(),

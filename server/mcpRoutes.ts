@@ -11,7 +11,16 @@ import {
   setQuotaHeaders,
   type AiQuotaConfig,
 } from './aiQuota';
-import { McpHub, type McpQueuedAction } from './mcpHub';
+import { McpHub, type McpAckResult, type McpCommandOutcome, type McpQueuedAction } from './mcpHub';
+import {
+  checkActions,
+  describeActions,
+  MCP_INSTRUCTIONS,
+  MCP_THEME_CATALOG,
+  MCP_TOOL_DEFINITIONS,
+  toMcpWording,
+  toStudioCall,
+} from './mcpTools';
 import { hasValidMcpToken, presentedMcpToken } from './securityMiddleware';
 import type { StudioStore } from './studioStore';
 
@@ -31,9 +40,6 @@ export interface RegisterMcpRoutesDeps {
   hostIsLoopback: boolean;
   quotaConfig: AiQuotaConfig;
   allowedActionTypes: Set<string>;
-  allowedThemeTemplateIds: Set<string>;
-  themeCatalog: ReadonlyArray<Record<string, unknown>>;
-  toolDefinitions: ReadonlyArray<Record<string, unknown>>;
   planMagicEditActions: (params: {
     prompt: string;
     language: 'tr' | 'en';
@@ -47,6 +53,40 @@ export interface RegisterMcpRoutesDeps {
     summary: string;
     actions: Array<Record<string, unknown>>;
   }>;
+}
+
+/** Claude Code gives up on a remote tool call after 60 seconds by default; longer work is polled. */
+const MCP_WAIT_MS = 45_000;
+
+/** Turns what the studio sent back into the tool answer; rendered frames become image blocks. */
+export function toToolReply(commandId: string, ack: McpAckResult, errors: string[] = []) {
+  if (ack.status === 'running') {
+    return {
+      data: {
+        status: 'running',
+        commandId,
+        note: 'Still working, or waiting for an earlier command. Call get_command_result with this commandId.',
+        ...(errors.length ? { errors } : {}),
+      } as Record<string, unknown>,
+      images: [],
+    };
+  }
+  const { frames, ...result } = (ack.result && typeof ack.result === 'object' ? ack.result : {}) as Record<string, unknown>;
+  for (const key of ['error', 'note']) {
+    if (typeof result[key] === 'string') result[key] = toMcpWording(result[key]);
+  }
+  const allErrors = [...errors, ...(Array.isArray(result.errors) ? result.errors : [])];
+  const images = (Array.isArray(frames) ? (frames as Array<{ jpegBase64?: unknown }>) : [])
+    .filter((f) => typeof f?.jpegBase64 === 'string')
+    .map((f) => ({ type: 'image', data: f.jpegBase64, mimeType: 'image/jpeg' }));
+  const data: Record<string, unknown> = {
+    status: ack.status === 'applied' && allErrors.length ? 'partial' : ack.status,
+    commandId,
+    ...(ack.status === 'error' && !result.error && ack.detail ? { error: ack.detail } : {}),
+    ...result,
+    ...(allErrors.length ? { errors: allErrors } : {}),
+  };
+  return { data, images };
 }
 
 export function createMcpIdentityResolver(deps: {
@@ -129,9 +169,6 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
     hostIsLoopback,
     quotaConfig,
     allowedActionTypes,
-    allowedThemeTemplateIds,
-    themeCatalog,
-    toolDefinitions,
     planMagicEditActions,
   } = deps;
 
@@ -235,7 +272,7 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
     res.json({
       server: {
         name: 'clipcut-ai-mcp',
-        version: '2.1.0',
+        version: '2.2.0',
         protocolVersion: '2024-11-05',
       },
       endpoints: {
@@ -248,9 +285,9 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
         history: '/api/mcp/history',
         tokens: '/api/mcp/tokens',
       },
-      themes: themeCatalog,
+      themes: MCP_THEME_CATALOG,
       allowedActionTypes: Array.from(allowedActionTypes),
-      tools: toolDefinitions,
+      tools: MCP_TOOL_DEFINITIONS,
     });
   });
 
@@ -356,12 +393,13 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
     if (!identity) return;
     const { ids = [], status = 'applied', detail = '', result } = (req.body ?? {}) as {
       ids?: string[];
-      status?: 'applied' | 'error';
+      status?: McpCommandOutcome;
       detail?: string;
       result?: unknown;
     };
     if (Array.isArray(ids)) {
-      hub.ackCommands(identity.roomId, ids, status === 'error' ? 'error' : 'applied', detail, result);
+      const outcomes: McpCommandOutcome[] = ['applied', 'partial', 'no_change', 'error'];
+      hub.ackCommands(identity.roomId, ids, outcomes.includes(status) ? status : 'applied', detail, result);
     }
     res.json({ ok: true });
   });
@@ -503,13 +541,14 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
         okRpc({
           protocolVersion: '2024-11-05',
           capabilities: { tools: {}, resources: {} },
-          serverInfo: { name: 'clipcut-ai-mcp', version: '2.1.0' },
+          serverInfo: { name: 'clipcut-ai-mcp', version: '2.2.0' },
+          instructions: MCP_INSTRUCTIONS,
         });
         return;
       }
 
       if (method === 'tools/list') {
-        okRpc({ tools: toolDefinitions });
+        okRpc({ tools: MCP_TOOL_DEFINITIONS });
         return;
       }
 
@@ -540,7 +579,7 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
         const uri = String(rpc.params?.uri ?? '');
         const payload =
           uri === 'clipcut://themes/catalog'
-            ? themeCatalog
+            ? MCP_THEME_CATALOG
             : uri === 'clipcut://commands/history'
               ? room.commandHistory.slice(0, 30)
               : room.latestTimelineSnapshot;
@@ -553,26 +592,55 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
       if (method === 'tools/call') {
         const toolName = String(rpc.params?.name ?? '');
         const args = ((rpc.params?.arguments ?? {}) as Record<string, unknown>) || {};
-        const wrapToolResult = (data: unknown, isError = false) =>
-          okRpc({
-            isError,
-            content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-          });
+        const reply = (data: Record<string, unknown>, isError = false, images: unknown[] = []) =>
+          okRpc({ isError, content: [{ type: 'text', text: JSON.stringify(data) }, ...images] });
+        const finish = async (commandId: string, errors: string[] = [], extra: Record<string, unknown> = {}) => {
+          const ack = await hub.waitForAck(identity.roomId, commandId, MCP_WAIT_MS);
+          const { data, images } = toToolReply(commandId, ack, errors);
+          reply({ ...data, ...extra }, data.status === 'error', images);
+        };
 
-        if (toolName === 'get_timeline_state') {
-          wrapToolResult({
-            roomId: room.roomId,
-            snapshot: room.latestTimelineSnapshot,
-            queuedCount: room.actionQueue.length,
-            recentCommands: room.commandHistory.slice(0, 10),
-          });
+        if (toolName === 'get_action_catalog') {
+          const found = describeActions(args.types);
+          reply(found, 'error' in found);
+          return;
+        }
+
+        if (toolName === 'get_command_result') {
+          const commandId = String(args.commandId ?? '');
+          if (!room.commandHistory.some((h) => h.id === commandId)) {
+            reply({ status: 'error', error: 'Unknown commandId, or too old to look up.' }, true);
+            return;
+          }
+          if (!room.results.has(commandId) && !hub.isStudioOnline(identity.roomId)) {
+            reply({ status: 'error', commandId, error: 'The studio tab was closed before this finished. Its result is lost.' }, true);
+            return;
+          }
+          await finish(commandId);
+          return;
+        }
+
+        const call = toolName === 'execute_prompt' ? null : toStudioCall(toolName, args);
+        if (!call && toolName !== 'execute_prompt') {
+          errRpc(-32601, `Unknown MCP tool: ${toolName}`);
+          return;
+        }
+        if (call?.tool === 'edit_timeline' && (call.args.actions as unknown[]).length === 0) {
+          reply({ status: 'error', errors: call.errors }, true);
+          return;
+        }
+        if (!hub.isStudioOnline(identity.roomId)) {
+          reply(
+            { status: 'error', error: 'No ClipCut Studio tab is open for this account. Ask the user to open the studio and load the project, then try again. Nothing was queued.' },
+            true
+          );
           return;
         }
 
         if (toolName === 'execute_prompt') {
           const prompt = String(args.prompt ?? '').trim();
           if (!prompt) {
-            wrapToolResult({ error: 'prompt is required' }, true);
+            reply({ status: 'error', error: 'prompt is required' }, true);
             return;
           }
           const validProviders: McpAiProviderId[] = ['gemini', 'openai', 'claude', 'ollama'];
@@ -588,453 +656,18 @@ export function registerMcpRoutes(deps: RegisterMcpRoutesDeps): {
             provider: safeProvider,
             timelineSummary: room.latestTimelineSnapshot,
           });
-          const queued: McpQueuedAction[] = [];
-          for (const act of planned.actions.slice(0, 40)) {
-            const item = hub.enqueueValidatedAction(identity.roomId, act, 'mcp-rpc-prompt');
-            if (item) queued.push(item);
-          }
-          wrapToolResult({
-            ok: true,
-            roomId: identity.roomId,
-            summary: planned.summary,
-            queuedCount: queued.length,
-            actions: planned.actions,
-            commandIds: queued.map((q) => q.id),
-          });
-          return;
-        }
-
-        const queueMany = async (
-          list: Array<Record<string, unknown>>,
-          label: string,
-          awaitAck = true
-        ) => {
-          const queued: McpQueuedAction[] = [];
-          for (const act of list.slice(0, 40)) {
-            const item = hub.enqueueValidatedAction(identity.roomId, act, `mcp-tool:${label}`);
-            if (item) queued.push(item);
-          }
-          if (awaitAck && room.sseClients.size > 0 && queued.length > 0) {
-            const acks = await Promise.all(
-              queued.map((q) => hub.waitForAck(identity.roomId, q.id, 12_000))
-            );
-            const results = acks.map((a, idx) => ({
-              id: queued[idx].id,
-              actionType: queued[idx].action.type,
-              status: a.status,
-              detail: a.detail,
-              ...(a.result !== undefined ? { result: a.result } : {}),
-            }));
-            const anyError = acks.some((a) => a.status === 'error');
-            wrapToolResult(
-              {
-                ok: !anyError,
-                liveExecuted: true,
-                appliedCount: acks.filter((a) => a.status === 'applied').length,
-                commandIds: queued.map((q) => q.id),
-                results,
-                result: results.length === 1 ? results[0].result : undefined,
-              },
-              anyError
-            );
+          const { actions, errors } = checkActions(planned.actions);
+          if (actions.length === 0) {
+            reply({ status: 'error', plan: planned.summary, errors: planned.actions.length ? errors : ['The planner returned no actions.'] }, true);
             return;
           }
-          wrapToolResult({
-            ok: queued.length > 0,
-            liveExecuted: false,
-            queuedCount: queued.length,
-            commandIds: queued.map((q) => q.id),
-            actions: queued.map((q) => q.action),
-          });
-        };
-
-        if (toolName === 'assemble_theme_edit') {
-          const tpl = String(args.templateId ?? 'video_summary');
-          const safeTpl = allowedThemeTemplateIds.has(tpl) ? tpl : 'video_summary';
-          await queueMany(
-            [
-              {
-                type: safeTpl === 'match_highlights' ? 'assemble_match_highlights' : 'assemble_auto_edit',
-                templateId: safeTpl,
-                targetDurationSec:
-                  typeof args.targetDurationSec === 'number' && Number.isFinite(args.targetDurationSec)
-                    ? Math.max(10, Math.min(600, args.targetDurationSec))
-                    : undefined,
-                pacing: ['fast', 'balanced', 'cinematic'].includes(String(args.pacing))
-                  ? args.pacing
-                  : 'balanced',
-                includeTitleCards: args.includeTitleCards !== false,
-                includeReplays: args.includeReplays !== false,
-                prompt: typeof args.prompt === 'string' ? args.prompt.slice(0, 400) : '',
-                homeTeam: typeof args.homeTeam === 'string' ? args.homeTeam.slice(0, 24) : undefined,
-                awayTeam: typeof args.awayTeam === 'string' ? args.awayTeam.slice(0, 24) : undefined,
-              },
-            ],
-            toolName
-          );
+          const item = hub.enqueueToolCall(identity.roomId, 'edit_timeline', { actions }, 'mcp-rpc-prompt');
+          await finish(item.id, errors, { plan: planned.summary, actions });
           return;
         }
 
-        if (toolName === 'apply_edit_actions') {
-          const list = Array.isArray(args.actions) ? (args.actions as Array<Record<string, unknown>>) : [];
-          await queueMany(list, toolName);
-          return;
-        }
-
-        if (toolName === 'split_clip') {
-          await queueMany([{ type: 'split_clip', clipId: args.clipId, timeSec: Number(args.timeSec ?? 0) }], toolName);
-          return;
-        }
-
-        if (toolName === 'trim_clip') {
-          await queueMany(
-            [
-              {
-                type: 'trim_clip',
-                clipId: args.clipId,
-                trimStartSec: args.trimStartSec,
-                trimEndSec: args.trimEndSec,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'move_clip') {
-          await queueMany(
-            [
-              {
-                type: 'move_clip',
-                clipId: args.clipId,
-                startTime: Math.max(0, Number(args.startTime ?? 0)),
-                trackId: typeof args.trackId === 'string' ? args.trackId : undefined,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'delete_clip') {
-          await queueMany(
-            [{ type: args.ripple === false ? 'delete_clip' : 'ripple_delete', clipId: args.clipId }],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'add_transition') {
-          await queueMany(
-            [
-              {
-                type: 'add_transition',
-                clipId: args.clipId,
-                transitionIn: args.transitionIn,
-                transitionOut: args.transitionOut,
-                transitionDurationSec: args.transitionDurationSec,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'set_video_effect') {
-          const eff = String(args.effectId ?? 'none');
-          await queueMany(
-            [
-              eff === 'none'
-                ? { type: 'clear_effect', clipId: args.clipId }
-                : {
-                    type: 'set_video_effect',
-                    clipId: args.clipId,
-                    effectId: eff,
-                    effectIntensity:
-                      typeof args.effectIntensity === 'number'
-                        ? Math.max(0.1, Math.min(1, args.effectIntensity))
-                        : 0.75,
-                  },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'set_color_grade') {
-          const acts: Array<Record<string, unknown>> = [];
-          if (typeof args.lut === 'string') {
-            acts.push({ type: 'set_lut', clipId: args.clipId, lut: args.lut });
-          }
-          if (
-            args.exposure !== undefined ||
-            args.contrast !== undefined ||
-            args.saturation !== undefined ||
-            args.temperature !== undefined ||
-            args.tint !== undefined ||
-            args.vignette !== undefined
-          ) {
-            acts.push({
-              type: 'set_color',
-              clipId: args.clipId,
-              exposure: args.exposure,
-              contrast: args.contrast,
-              saturation: args.saturation,
-              temperature: args.temperature,
-              tint: args.tint,
-              vignette: args.vignette,
-            });
-          }
-          await queueMany(acts, toolName);
-          return;
-        }
-
-        if (toolName === 'set_speed') {
-          await queueMany(
-            [
-              {
-                type: 'set_speed',
-                clipId: args.clipId,
-                speed: Math.max(0.25, Math.min(4, Number(args.speed ?? 1))),
-                speedRamp: args.speedRamp,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'add_text_or_marker') {
-          const isText = args.kind === 'text';
-          await queueMany(
-            [
-              isText
-                ? { type: 'add_text_layer', textContent: String(args.text ?? '').slice(0, 140), timeSec: args.timeSec }
-                : { type: 'add_marker', label: String(args.text ?? '').slice(0, 64), timeSec: args.timeSec },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'set_aspect_and_framing') {
-          const acts: Array<Record<string, unknown>> = [];
-          if (typeof args.aspectRatio === 'string') {
-            acts.push({ type: 'set_aspect_ratio', aspectRatio: args.aspectRatio });
-          }
-          if (typeof args.fitMode === 'string') {
-            acts.push({ type: 'set_crop_fit', fitMode: args.fitMode });
-          }
-          await queueMany(acts, toolName);
-          return;
-        }
-
-        if (toolName === 'transcribe_media') {
-          await queueMany(
-            [
-              {
-                type: 'transcribe_media',
-                transcriptionLang: typeof args.transcriptionLang === 'string' ? args.transcriptionLang : 'auto',
-                showCaptions: args.showCaptions !== false,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'translate_captions') {
-          await queueMany(
-            [
-              {
-                type: 'translate_captions',
-                targetLang: typeof args.targetLang === 'string' ? args.targetLang : 'tr',
-                displayMode: typeof args.displayMode === 'string' ? args.displayMode : 'dual',
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'toggle_captions') {
-          await queueMany(
-            [
-              {
-                type: 'toggle_captions',
-                showCaptions: typeof args.showCaptions === 'boolean' ? args.showCaptions : undefined,
-                displayMode: typeof args.displayMode === 'string' ? args.displayMode : undefined,
-                showSpeakerNames: typeof args.showSpeakerNames === 'boolean' ? args.showSpeakerNames : undefined,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'detect_speakers') {
-          await queueMany([{ type: 'detect_speakers' }], toolName);
-          return;
-        }
-
-        if (toolName === 'scan_viral_clips') {
-          await queueMany([{ type: 'scan_viral_clips' }], toolName);
-          return;
-        }
-
-        if (toolName === 'navigate_timeline') {
-          const acts: Array<Record<string, unknown>> = [];
-          if (typeof args.seekSec === 'number') acts.push({ type: 'seek', timeSec: Math.max(0, args.seekSec) });
-          if (typeof args.zoomMode === 'string' || typeof args.pxPerSec === 'number') {
-            acts.push({ type: 'zoom_timeline', zoomMode: args.zoomMode || 'fit', pxPerSec: args.pxPerSec });
-          }
-          if (typeof args.inPoint === 'number' || typeof args.outPoint === 'number') {
-            acts.push({ type: 'set_in_out', inPoint: args.inPoint, outPoint: args.outPoint });
-          }
-          if (args.closeGaps) acts.push({ type: 'close_gaps' });
-          if (args.historyStep === 'undo') acts.push({ type: 'undo' });
-          if (args.historyStep === 'redo') acts.push({ type: 'redo' });
-          await queueMany(acts, toolName);
-          return;
-        }
-
-        if (toolName === 'apply_jl_cut') {
-          await queueMany(
-            [
-              {
-                type: 'apply_jl_cut',
-                mode: args.mode === 'l_cut' ? 'l_cut' : 'j_cut',
-                overlapSec: typeof args.overlapSec === 'number' ? args.overlapSec : 0.4,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'snap_cuts_to_beats') {
-          await queueMany(
-            [
-              {
-                type: 'snap_cuts_to_beats',
-                maxSnapWindowSec: typeof args.maxSnapWindowSec === 'number' ? args.maxSnapWindowSec : 0.28,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'select_best_takes') {
-          await queueMany(
-            [
-              {
-                type: 'select_best_takes',
-                scriptText: typeof args.scriptText === 'string' ? args.scriptText : undefined,
-              },
-            ],
-            toolName
-          );
-          return;
-        }
-
-        if (toolName === 'run_edit_qa') {
-          await queueMany(
-            [
-              {
-                type: args.autoFix ? 'apply_qa_fixes' : 'run_edit_qa',
-              },
-            ],
-            toolName,
-            true
-          );
-          return;
-        }
-
-        if (toolName === 'search_transcript') {
-          await queueMany(
-            [
-              {
-                type: 'mcp_query_search_transcript',
-                query: String(args.query ?? '').slice(0, 200),
-                maxResults:
-                  typeof args.maxResults === 'number' && Number.isFinite(args.maxResults)
-                    ? Math.max(1, Math.min(50, Math.round(args.maxResults)))
-                    : 20,
-              },
-            ],
-            toolName,
-            true
-          );
-          return;
-        }
-
-        if (toolName === 'remove_filler_words') {
-          await queueMany([{ type: 'remove_filler_words' }], toolName, true);
-          return;
-        }
-
-        if (toolName === 'cut_by_transcript') {
-          await queueMany(
-            [
-              {
-                type: 'cut_by_transcript',
-                text: String(args.text ?? '').slice(0, 300),
-                keep: Boolean(args.keep),
-              },
-            ],
-            toolName,
-            true
-          );
-          return;
-        }
-
-        if (toolName === 'add_zoom_punch') {
-          await queueMany(
-            [
-              {
-                type: 'add_zoom_punch',
-                clipId: typeof args.clipId === 'string' ? args.clipId : undefined,
-                timeSec: typeof args.timeSec === 'number' ? Math.max(0, args.timeSec) : undefined,
-                scale:
-                  typeof args.scale === 'number'
-                    ? Math.max(1.05, Math.min(1.6, args.scale))
-                    : 1.18,
-                durationSec:
-                  typeof args.durationSec === 'number'
-                    ? Math.max(0.2, Math.min(5, args.durationSec))
-                    : 0.9,
-              },
-            ],
-            toolName,
-            true
-          );
-          return;
-        }
-
-        if (toolName === 'auto_duck_music') {
-          await queueMany(
-            [
-              {
-                type: 'auto_duck_music',
-                duckLevel:
-                  typeof args.duckLevel === 'number'
-                    ? Math.max(0.05, Math.min(0.8, args.duckLevel))
-                    : 0.25,
-              },
-            ],
-            toolName,
-            true
-          );
-          return;
-        }
-
-        if (toolName === 'generate_chapters') {
-          await queueMany([{ type: 'generate_chapters' }], toolName, true);
-          return;
-        }
-
-        errRpc(-32601, `Unknown MCP tool: ${toolName}`);
+        const item = hub.enqueueToolCall(identity.roomId, call!.tool, call!.args, `mcp-tool:${toolName}`);
+        await finish(item.id, call!.errors);
         return;
       }
 

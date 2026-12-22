@@ -169,8 +169,8 @@ export const MagicModal: React.FC<MagicModalProps> = ({
     {
       mcpServers: {
         clipcut: {
+          type: 'http',
           url: `${mcpOrigin}/api/mcp`,
-          transport: 'http',
           headers: {
             Authorization: `Bearer ${snippetToken}`,
           },
