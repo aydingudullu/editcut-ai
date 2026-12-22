@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import type { CaptionWord } from '../../types/studio';
-import { buildAutoDubOptions, guessCaptionLang, orderEdgeVoicePool, pickDubVoice, planProjectDub } from '../projectDub';
+import {
+  buildAutoDubOptions,
+  EDGE_ALLOWED_VOICES,
+  edgeVoiceForLang,
+  guessCaptionLang,
+  orderEdgeVoicePool,
+  pickDubVoice,
+  planProjectDub,
+  voiceSpeaksLang,
+} from '../projectDub';
+import { EDGE_VOICE_PRESETS } from '../dubbingCatalog';
 import { applyIntentGuard, detectDubTargetLang } from '../../../server/chatEdit';
 
 const words = (text: string): CaptionWord[] =>
@@ -96,5 +106,35 @@ describe('dub intent in chat', () => {
     const out = { reply: '', actions: [] as Array<Record<string, unknown>> };
     applyIntentGuard(deps, out, 'almanca dublaj yap, orijinal sesi kapat', summary, 'tr');
     expect(out.actions[0]).toMatchObject({ type: 'dub_project', targetLang: 'de', originalAudioHandling: 'mute' });
+  });
+});
+
+describe('the panel voice follows the dub language', () => {
+  const AHMET = 'tr-TR-AhmetNeural';
+  const EMEL = 'tr-TR-EmelNeural';
+
+  it('switches to a native voice of the same gender', () => {
+    expect(edgeVoiceForLang('tr', {}, AHMET)).toBe(AHMET);
+    expect(edgeVoiceForLang('en', {}, AHMET)).toBe('en-US-AndrewMultilingualNeural');
+    expect(edgeVoiceForLang('de', {}, EMEL)).toBe('de-DE-KatjaNeural');
+    expect(edgeVoiceForLang('ja', {}, EMEL)).toBe('en-US-AvaMultilingualNeural');
+  });
+
+  it('keeps the voice picked for a language, and the last pick when the language is unknown', () => {
+    expect(edgeVoiceForLang('de', { de: 'de-DE-ConradNeural' }, EMEL)).toBe('de-DE-ConradNeural');
+    expect(edgeVoiceForLang(null, {}, EMEL)).toBe(EMEL);
+  });
+
+  it('knows which voices are tied to one language', () => {
+    expect(voiceSpeaksLang('edge', AHMET, 'en')).toBe(false);
+    expect(voiceSpeaksLang('edge', 'en-US-AvaMultilingualNeural', 'fr')).toBe(true);
+    expect(voiceSpeaksLang('clipcut_local', 'ema-lightning-tr', 'en')).toBe(false);
+    expect(voiceSpeaksLang('gemini', 'Kore', 'en')).toBe(true);
+    expect(voiceSpeaksLang('edge', undefined, 'en')).toBe(true);
+  });
+
+  it('offers every voice it can switch to', () => {
+    const listed = EDGE_VOICE_PRESETS.map((v) => v.id);
+    expect(EDGE_ALLOWED_VOICES.filter((id) => !listed.includes(id))).toEqual([]);
   });
 });

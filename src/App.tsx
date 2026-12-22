@@ -14269,6 +14269,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onUploadCustomFont={handleUploadCustomFont}
           transcriptionLang={settings.transcriptionLang}
           targetTranslationLang={settings.targetTranslationLang}
+          translationTextLang={
+            SUPPORTED_LANGUAGES.find((l) => l.code === assets.find((a) => a.subtitleTrack === 'T2')?.subtitleLang)?.code ??
+            settings.targetTranslationLang
+          }
           onChangeTargetTranslationLang={(code: TargetLangCode) =>
             handleUpdateSettings({ targetTranslationLang: code })
           }

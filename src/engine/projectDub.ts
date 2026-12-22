@@ -1,6 +1,8 @@
 import type { CaptionWord, TargetLangCode, TranscriptionLangCode } from '../types/studio';
 import type { DubSynthesisOptions, OriginalAudioHandling } from './dubbingCatalog';
+import { isBrowserTtsModel } from './browserTts/models';
 import { DUB_PROVIDER_MODELS } from './dubbingCatalog';
+import { voiceGenderOf } from './speakerVoices';
 
 /**
  * One-step "dub this project into <language>" planning, used by the chat agent's
@@ -60,6 +62,30 @@ export function pickDubVoice(target: TargetLangCode, gender: DubVoiceGender = 'm
   const entry = PROJECT_DUB_VOICES[target];
   if (entry) return entry[gender];
   return gender === 'female' ? MULTI_FEMALE : MULTI_MALE;
+}
+
+/**
+ * Whether a voice can read `target` without a foreign accent. Only Edge voices tied to one
+ * language and the Turkish browser voices are limited; every other service follows the text.
+ */
+export function voiceSpeaksLang(provider: string | undefined, voiceId: string | undefined, target: TargetLangCode): boolean {
+  if (!voiceId) return true;
+  if (provider === 'edge') return voiceId.toLowerCase().startsWith(`${target}-`) || /Multilingual/.test(voiceId);
+  if (provider === 'clipcut_local') return target === 'tr' || !isBrowserTtsModel(voiceId);
+  return true;
+}
+
+/**
+ * The Edge voice for a dub in `target`: the one picked for that language, else a native one
+ * of the same gender as the last pick. With an unknown language the last pick stays.
+ */
+export function edgeVoiceForLang(
+  target: TargetLangCode | null,
+  picks: Partial<Record<TargetLangCode, string>>,
+  lastPick: string
+): string {
+  if (!target) return lastPick;
+  return picks[target] ?? pickDubVoice(target, voiceGenderOf(lastPick));
 }
 
 /** Free Edge Neural defaults, the same provider the Inspector starts with. */
