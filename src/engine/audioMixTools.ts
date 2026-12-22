@@ -25,8 +25,12 @@ export function clipFadeGain(
 }
 
 /** Microphone takes and generated voices, by the id they are created with. */
+function isVoiceAsset(assetId: string): boolean {
+  return assetId.startsWith('asset_mic_') || assetId.startsWith('asset_tts_');
+}
+
 function isVoiceRecording(clip: TimelineClip): boolean {
-  return isDubClip(clip) || clip.assetId.startsWith('asset_mic_') || clip.assetId.startsWith('asset_tts_');
+  return isDubClip(clip) || isVoiceAsset(clip.assetId);
 }
 
 /**
@@ -49,6 +53,28 @@ export function findMusicClips(clips: TimelineClip[]): TimelineClip[] {
   const ids = new Set(candidates.map((c) => c.id));
   const hasSpeaker = clips.some((c) => (c.type === 'video' || c.type === 'audio') && c.trackId !== 'A3' && !ids.has(c.id));
   return hasSpeaker ? candidates : [];
+}
+
+/**
+ * Where a file added from the media list goes: after what is on its own track.
+ * Audio added to a project that has a picture is background music, so it goes
+ * under the picture on the music track. Voice recordings, and audio in a
+ * project without a picture, stay on the dialogue track.
+ */
+export function placeAddedMedia(
+  project: Pick<ProjectState, 'tracks' | 'clips'>,
+  media: { id: string; type: 'video' | 'audio' | 'image' }
+): { trackId: string; startTime: number } {
+  let trackId = media.type === 'audio' ? 'A1' : 'V1';
+  const hasPicture = project.clips.some((c) => c.type === 'video' || c.type === 'image');
+  if (media.type === 'audio' && hasPicture && !isVoiceAsset(media.id)) {
+    const free = project.tracks.filter((t) => t.type === 'audio' && !t.locked && t.id !== 'A1' && t.id !== 'A3');
+    trackId = (free.find((t) => t.id === 'A2') ?? free[0])?.id ?? trackId;
+  }
+  const startTime = project.clips
+    .filter((c) => c.trackId === trackId)
+    .reduce((end, c) => Math.max(end, c.startTime + c.duration), 0);
+  return { trackId, startTime };
 }
 
 export type DetachOutcome = 'detached' | 'unlinked' | 'already_separate' | 'no_video';

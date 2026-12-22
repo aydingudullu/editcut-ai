@@ -388,6 +388,7 @@ import {
   detachClipAudio,
   measureLufs,
   pickBeatSource,
+  placeAddedMedia,
   splitClipAt,
 } from './engine/audioMixTools';
 import {
@@ -2120,7 +2121,6 @@ export default function App() {
       }
 
       const clipKind: 'video' | 'audio' | 'image' = asset.type;
-      const targetTrackId = clipKind === 'audio' ? 'A1' : 'V1';
       let replacedDemo = false;
       commitProject((prev) => {
         const isUserAsset = !asset.id.startsWith('asset_demo_');
@@ -2133,10 +2133,9 @@ export default function App() {
           replacedDemo = true;
         }
 
-        const trackClips = baseClips.filter((c) => c.trackId === targetTrackId);
-        const endOfTrack = trackClips.reduce(
-          (max, c) => Math.max(max, c.startTime + c.duration),
-          0
+        const { trackId: targetTrackId, startTime: endOfTrack } = placeAddedMedia(
+          { tracks: prev.tracks, clips: baseClips },
+          { id: asset.id, type: clipKind }
         );
         const hasEmbeddedAudio =
           clipKind === 'video' && asset.waveform.some((p) => p > 0.004);

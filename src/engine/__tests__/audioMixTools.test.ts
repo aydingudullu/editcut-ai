@@ -11,6 +11,7 @@ import {
   findMusicClips,
   measureLufs,
   pickBeatSource,
+  placeAddedMedia,
 } from '../audioMixTools';
 import { applyAutoDuckMusic, applyEnhanceSpeech } from '../editorCommandsEngine';
 import { voiceClarityIir, voiceClarityParams } from '../voiceClarity';
@@ -86,6 +87,18 @@ describe('which clip is music', () => {
     expect(findMusicClips([...others, music({ trackId: 'A1' })]).map((c) => c.id)).toEqual(['m']);
     // A podcast: the only audio on A1 is the voice.
     expect(findMusicClips([music({ trackId: 'A1' })])).toEqual([]);
+  });
+});
+
+describe('adding a file with +', () => {
+  it('puts music under the picture and keeps voices and videos in line', () => {
+    const p = project(videoWithSound);
+    const add = (id: string, type: 'audio' | 'video', to = p) => placeAddedMedia(to, { id, type });
+    expect(add('mus', 'audio')).toEqual({ trackId: 'A2', startTime: 0 });
+    expect(add('mus2', 'audio', project([...videoWithSound, music({ duration: 4 })]))).toEqual({ trackId: 'A2', startTime: 4 });
+    expect(add('asset_mic_1', 'audio')).toEqual({ trackId: 'A1', startTime: 10 });
+    expect(add('vid2', 'video')).toEqual({ trackId: 'V1', startTime: 10 });
+    expect(add('voice', 'audio', project([]))).toEqual({ trackId: 'A1', startTime: 0 });
   });
 });
 
