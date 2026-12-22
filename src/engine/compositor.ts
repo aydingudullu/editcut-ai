@@ -23,6 +23,7 @@ import {
   TimelineClip,
   TimelineTrack,
 } from '../types/studio';
+import { findClipSeams, heldClipTime, transitionSeconds, type ClipSeam, type SeamFrameSource } from './clipSeams';
 import { evaluateClipTransformAt } from './transformKeyframes';
 import { hasRtl, isRtlText, joinCaptionTexts, needsSpaceBetween, visualWordOrder } from './captionText';
 import { formatCensoredText, groupWordsIntoLines } from './harfiyenEngine';
@@ -233,6 +234,8 @@ export interface CompositorInput {
   mediaElements: Map<string, HTMLVideoElement | HTMLImageElement>;
   /** Optional zero-copy VideoFrame or canvas overrides (used by fast mediabunny export). */
   frameOverrides?: Map<string, VideoFrame | HTMLCanvasElement | OffscreenCanvas>;
+  /** Last pictures of clips a transition holds under the next one. */
+  seamFrames?: SeamFrameSource;
   captions: CaptionWord[];
   translatedCaptions?: CaptionWord[];
   speakers?: SpeakerProfile[];
@@ -315,6 +318,23 @@ function recordLayerBox(
   });
 }
 
+let seamMixCanvas: HTMLCanvasElement | null = null;
+
+/** Copies what is on the canvas so far: the scene a transition fades away from. */
+function copyForSeamMix(ctx: CanvasRenderingContext2D, width: number, height: number): HTMLCanvasElement {
+  seamMixCanvas ??= document.createElement('canvas');
+  if (seamMixCanvas.width !== width || seamMixCanvas.height !== height) {
+    seamMixCanvas.width = width;
+    seamMixCanvas.height = height;
+  }
+  const copy = seamMixCanvas.getContext('2d');
+  if (copy) {
+    copy.globalCompositeOperation = 'copy';
+    copy.drawImage(ctx.canvas, 0, 0, width, height);
+  }
+  return seamMixCanvas;
+}
+
 function drawVisualLayersPass(
   input: CompositorInput,
   applyColorGrade: boolean,
@@ -381,10 +401,35 @@ function drawVisualLayersPass(
   let activeCustomLut: CustomLut | undefined;
   let primaryMediaRect: MediaDrawRect | null = null;
 
+  // Inside a blend transition the outgoing clip's last picture stays under the
+  // incoming one, and its own exit is left out: the seam plays only once.
+  const seams = findClipSeams(clips);
+  const activeSeams = seams.filter(
+    (s) => currentTime >= s.incoming.startTime && currentTime < s.incoming.startTime + s.durationSec
+  );
+  const outgoingIds = new Set(seams.map((s) => s.outgoing.id));
+  const layers: Array<{ clip: TimelineClip; at: number; seam?: ClipSeam; held?: boolean }> = [];
   for (const clip of visibleClips) {
-    const localTime = currentTime - clip.startTime;
+    if (activeSeams.some((s) => s.outgoing.id === clip.id)) continue;
+    const seam = activeSeams.find((s) => s.incoming.id === clip.id);
+    if (seam) {
+      layers.push({
+        clip: { ...seam.outgoing, transitionIn: 'none', transitionOut: 'none', fadeIn: 0 },
+        at: heldClipTime(seam.outgoing),
+        seam,
+        held: true,
+      });
+    }
+    layers.push({ clip, at: currentTime, seam });
+  }
+
+  for (const { clip, at, seam, held } of layers) {
+    const localTime = at - clip.startTime;
     const remaining = clip.duration - localTime;
-    const transDur = Math.max(0.15, Math.min(clip.duration * 0.48, clip.transitionDuration ?? 0.55));
+    const transDur = transitionSeconds(clip);
+    const transInDur = seam ? seam.durationSec : transDur;
+    const transitionIn = seam && !held ? seam.type : clip.transitionIn;
+    const transitionOut = outgoingIds.has(clip.id) ? 'none' : clip.transitionOut;
     const curve: FadeCurve = clip.fadeCurve ?? 'ease_in_out';
 
     const animatedTransform = evaluateClipTransformAt(clip, localTime);
@@ -411,10 +456,12 @@ function drawVisualLayersPass(
     }
 
     // Advanced ClipCut Transition-IN Engine (18 types)
-    if (clip.transitionIn !== 'none' && localTime < transDur) {
-      const p = computeFadeCurve(localTime / transDur, curve);
+    let seamMix = 1;
+    if (transitionIn !== 'none' && localTime < transInDur) {
+      const alphaBefore = alpha;
+      const p = computeFadeCurve(localTime / transInDur, curve);
       const inv = 1 - p;
-      switch (clip.transitionIn) {
+      switch (transitionIn) {
         case 'cross_dissolve':
           alpha *= p;
           break;
@@ -479,13 +526,18 @@ function drawVisualLayersPass(
           irisRadiusRatio = p;
           break;
       }
+      if (seam && !held) {
+        // Between two scenes the fade is a mix of both finished pictures (see below).
+        seamMix = alphaBefore > 0 ? Math.min(1, alpha / alphaBefore) : 1;
+        alpha = alphaBefore;
+      }
     }
 
     // Advanced ClipCut Transition-OUT Engine (18 types)
-    if (clip.transitionOut !== 'none' && remaining < transDur) {
+    if (transitionOut !== 'none' && remaining < transDur) {
       const p = computeFadeCurve(remaining / transDur, curve);
       const inv = 1 - p;
-      switch (clip.transitionOut) {
+      switch (transitionOut) {
         case 'cross_dissolve':
           alpha *= p;
           break;
@@ -606,6 +658,8 @@ function drawVisualLayersPass(
       fxOffsetX = Math.sin(localTime * 29) > 0.9 ? Math.sin(localTime * 110) * 6 * fxInt : 0;
     }
 
+    const outgoingPicture = seamMix < 1 ? copyForSeamMix(ctx, width, height) : null;
+
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
 
@@ -632,8 +686,20 @@ function drawVisualLayersPass(
       ctx.clip();
     }
 
+    // On the bottom layer the new scene brings its own black bars along, so the
+    // old one does not show beside it until the transition ends.
+    if (seam && !held && layers[1]?.clip === clip) {
+      ctx.save();
+      ctx.translate(width / 2 + slideOffsetX, height / 2 + slideOffsetY);
+      ctx.rotate((transRotationDeg * Math.PI) / 180);
+      ctx.scale(transScale, transScale);
+      ctx.fillStyle = '#050507';
+      ctx.fillRect(-width / 2, -height / 2, width, height);
+      ctx.restore();
+    }
+
     // Pixel-Perfect MediaPipe Face/Speaker Camera Track + Interactive Crop Focal Pan/Zoom
-    const evaluatedCrop = evaluateCropFocalAtTime(cropFrame, currentTime);
+    const evaluatedCrop = evaluateCropFocalAtTime(cropFrame, at);
     const isMediaClip = clip.type === 'video' || clip.type === 'image';
     const effFocalX = isMediaClip ? evaluatedCrop.focalX : 0;
     const effFocalY = isMediaClip ? evaluatedCrop.focalY : 0;
@@ -648,13 +714,14 @@ function drawVisualLayersPass(
 
     const clipAsset = isMediaClip ? assets.get(clip.assetId) : undefined;
     const overrideFrame = clipAsset ? frameOverrides?.get(clipAsset.id) : undefined;
-    const clipMediaEl = overrideFrame ?? (clipAsset ? mediaElements.get(clipAsset.id) : undefined);
+    const heldFrame = held && clipAsset ? input.seamFrames?.get(clip, clipAsset) : undefined;
+    const clipMediaEl = heldFrame ?? overrideFrame ?? (clipAsset ? mediaElements.get(clipAsset.id) : undefined);
     const useOverflowPan = Boolean(
       isMediaClip && clipAsset && clipMediaEl && cropFrame.fitMode === 'fill'
     );
 
     const glitchJitterX =
-      glitchIntensity > 0.05 ? Math.sin(currentTime * 190) * glitchIntensity * 28 : 0;
+      glitchIntensity > 0.05 ? Math.sin(at * 190) * glitchIntensity * 28 : 0;
 
     const panX = useOverflowPan || isCustomVerticalLayout ? 0 : effFocalX * width * 0.35;
     const panY = useOverflowPan || isCustomVerticalLayout ? 0 : effFocalY * height * 0.35;
@@ -677,7 +744,7 @@ function drawVisualLayersPass(
     const blurPart = totalBlurPx > 0.3 ? ` blur(${totalBlurPx.toFixed(1)}px)` : '';
     const glitchPart =
       glitchIntensity > 0.05
-        ? ` hue-rotate(${Math.round(Math.sin(currentTime * 140) * glitchIntensity * 75)}deg) contrast(${(1 + glitchIntensity * 0.45).toFixed(2)})`
+        ? ` hue-rotate(${Math.round(Math.sin(at * 140) * glitchIntensity * 75)}deg) contrast(${(1 + glitchIntensity * 0.45).toFixed(2)})`
         : '';
     const nextClipFilter =
       baseFilter === 'none'
@@ -686,7 +753,8 @@ function drawVisualLayersPass(
     setCanvasFilter(ctx, nextClipFilter);
 
     if (applyColorGrade && clip.color.lut === 'custom' && clip.color.customLutId && customLuts) {
-      activeCustomLut = customLuts.get(clip.color.customLutId);
+      // The LUT covers the whole frame, so the scene that stays decides it.
+      if (!held) activeCustomLut = customLuts.get(clip.color.customLutId);
     }
 
     if (clip.type === 'solid' && clip.solidConfig) {
@@ -863,7 +931,7 @@ function drawVisualLayersPass(
       const drawX = (width - drawW) / 2 + mediaPanX;
       const drawY = (height - drawH) / 2 + mediaPanY;
 
-      if (clip.trackId === 'V1') {
+      if (clip.trackId === 'V1' && !held) {
         primaryMediaRect = { drawX, drawY, drawW, drawH, effZoom };
       }
 
@@ -1153,7 +1221,7 @@ function drawVisualLayersPass(
           ctx.globalCompositeOperation = 'screen';
           const sliceH = Math.max(12, Math.round(height * 0.09));
           for (let s = 0; s < 4; s++) {
-            const sy = ((Math.floor(currentTime * 60) * 97 + s * 131) % Math.max(1, height - sliceH));
+            const sy = ((Math.floor(at * 60) * 97 + s * 131) % Math.max(1, height - sliceH));
             const shift = ((s % 2 === 0 ? 1 : -1) * glitchIntensity * 34);
             ctx.drawImage(
               clipMediaEl,
@@ -1294,6 +1362,13 @@ function drawVisualLayersPass(
     }
 
     ctx.restore();
+
+    if (outgoingPicture) {
+      ctx.save();
+      ctx.globalAlpha = 1 - seamMix;
+      ctx.drawImage(outgoingPicture, 0, 0, width, height);
+      ctx.restore();
+    }
   }
 
   if (applyColorGrade && activeCustomLut) {

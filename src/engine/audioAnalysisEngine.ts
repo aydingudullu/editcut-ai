@@ -1,11 +1,12 @@
 import { CaptionStyle, CaptionWord, DubTrack, MediaAsset, TimelineClip, TimelineTrack } from '../types/studio';
+import { trackBeats } from './beatTracker';
+import { clipFadeGain } from './audioMixTools';
 import { dubAwareVolume, dubSpeechWindows } from './dubMix';
+import { voiceClarityParams } from './voiceClarity';
 
 // Web Audio Beat Onset Detector for ClipCut "Cut to the Beat"
-export async function detectBeatsFromBlob(
-  blob: Blob,
-  clipStartTime = 0
-): Promise<{ bpm: number; beatTimes: number[] }> {
+// Beat times are positions in the file. Empty when it has no clear beat.
+export async function detectBeatsFromBlob(blob: Blob): Promise<{ bpm: number; beatTimes: number[] }> {
   const arr = await blob.arrayBuffer();
   const Ctx =
     window.AudioContext ||
@@ -14,90 +15,12 @@ export async function detectBeatsFromBlob(
   const audioBuffer = await ctx.decodeAudioData(arr.slice(0));
   await ctx.close();
 
-  const ch = audioBuffer.getChannelData(0);
-  const sr = audioBuffer.sampleRate;
-  const winSize = Math.floor(sr * 0.04); // 40ms frames
-  const energies: number[] = [];
-
-  for (let i = 0; i < ch.length; i += winSize) {
-    let sum = 0;
-    const end = Math.min(ch.length, i + winSize);
-    for (let j = i; j < end; j++) {
-      sum += ch[j] * ch[j];
-    }
-    energies.push(Math.sqrt(sum / Math.max(1, end - i)));
+  const mono = new Float32Array(audioBuffer.getChannelData(0));
+  if (audioBuffer.numberOfChannels > 1) {
+    const other = audioBuffer.getChannelData(1);
+    for (let i = 0; i < mono.length; i++) mono[i] = (mono[i] + other[i]) / 2;
   }
-
-  // Local moving average onset peak picking
-  const localWindow = 14;
-  const beatTimes: number[] = [];
-  let lastBeat = -0.35;
-
-  for (let i = 1; i < energies.length - 1; i++) {
-    let avg = 0;
-    let count = 0;
-    for (let k = Math.max(0, i - localWindow); k <= Math.min(energies.length - 1, i + localWindow); k++) {
-      avg += energies[k];
-      count++;
-    }
-    avg /= Math.max(1, count);
-
-    const time = (i * winSize) / sr;
-    const isPeak = energies[i] > energies[i - 1] && energies[i] >= energies[i + 1];
-    if (isPeak && energies[i] > avg * 1.32 && energies[i] > 0.04 && time - lastBeat >= 0.34) {
-      beatTimes.push(Number((clipStartTime + time).toFixed(2)));
-      lastBeat = time;
-    }
-  }
-
-  // Fallback rhythmic grid if track is ambient / flat
-  if (beatTimes.length < 3) {
-    const dur = audioBuffer.duration;
-    const fallback: number[] = [];
-    for (let t = 0.5; t < dur; t += 0.5) {
-      fallback.push(Number((clipStartTime + t).toFixed(2)));
-    }
-    return { bpm: 120, beatTimes: fallback };
-  }
-
-  const intervals: number[] = [];
-  for (let i = 1; i < beatTimes.length; i++) {
-    const diff = beatTimes[i] - beatTimes[i - 1];
-    if (diff >= 0.3 && diff <= 1.2) intervals.push(diff);
-  }
-  const avgInterval =
-    intervals.length > 0
-      ? intervals.reduce((a, b) => a + b, 0) / intervals.length
-      : 0.5;
-  const bpm = Math.round(Math.max(60, Math.min(180, 60 / avgInterval)));
-
-  return { bpm, beatTimes };
-}
-
-// Compute RMS loudness in dBFS for ClipCut Auto-Level Balancing across clips
-export async function computeAssetRmsDb(blob: Blob): Promise<number> {
-  try {
-    const arr = await blob.arrayBuffer();
-    const Ctx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new Ctx();
-    const audioBuffer = await ctx.decodeAudioData(arr.slice(0));
-    await ctx.close();
-
-    const ch = audioBuffer.getChannelData(0);
-    let sumSq = 0;
-    const stride = Math.max(1, Math.floor(ch.length / 80000));
-    let count = 0;
-    for (let i = 0; i < ch.length; i += stride) {
-      sumSq += ch[i] * ch[i];
-      count++;
-    }
-    const rms = Math.sqrt(sumSq / Math.max(1, count));
-    return rms > 0.0001 ? 20 * Math.log10(rms) : -48;
-  } catch {
-    return -18;
-  }
+  return trackBeats(mono, audioBuffer.sampleRate);
 }
 
 // Offline Stereo PCM Audio + ClipCut Bleep Mixer (used by WebCodecs MP4 Export & Audio-Only WAV Export)
@@ -177,13 +100,8 @@ export async function mixTimelineAudioToStereoPcm(params: {
       const outStartIdx = Math.floor((overlapStart - startSec) * sampleRate);
       const outEndIdx = Math.min(totalSamples, Math.floor((overlapEnd - startSec) * sampleRate));
 
-      const enhanceMode = clip.speechEnhance ?? 'off';
-      const enhanceActive = enhanceMode !== 'off';
-      // 1st-order high-pass (~90Hz) removes mic rumble; subtle presence boost (~3.2kHz) improves phone clarity
-      const hpAlpha = Math.exp((-2 * Math.PI * 90) / sampleRate);
-      const presAlpha = Math.exp((-2 * Math.PI * 2600) / sampleRate);
-      const presGain = enhanceMode === 'studio' ? 0.34 : enhanceMode === 'podcast' ? 0.24 : 0.16;
-      const drive = enhanceMode === 'podcast' ? 1.28 : enhanceMode === 'studio' ? 1.2 : 1.08;
+      const clarity = voiceClarityParams(clip.speechEnhance, sampleRate);
+      const fades = clip.audioFadeIn > 0 || clip.audioFadeOut > 0;
       let hpPrevInL = 0;
       let hpPrevOutL = 0;
       let hpPrevInR = 0;
@@ -194,19 +112,13 @@ export async function mixTimelineAudioToStereoPcm(params: {
       for (let i = outStartIdx; i < outEndIdx; i++) {
         const timelineT = startSec + i / sampleRate;
         const localT = timelineT - clip.startTime;
-        const remaining = clip.duration - localT;
 
         // Every 128 samples (under 3 ms) is smooth enough for a 0.3 s ramp.
         if (ducked && (i - outStartIdx) % 128 === 0) {
           baseGain = track.volume * dubAwareVolume(clip, timelineT, dubWindows);
         }
         let env = baseGain;
-        if (clip.audioFadeIn > 0 && localT < clip.audioFadeIn) {
-          env *= Math.max(0, localT / clip.audioFadeIn);
-        }
-        if (clip.audioFadeOut > 0 && remaining < clip.audioFadeOut) {
-          env *= Math.max(0, remaining / clip.audioFadeOut);
-        }
+        if (fades) env *= clipFadeGain(clip, localT);
 
         const srcT = clip.reversed
           ? Math.max(0, clip.sourceOffset + (clip.duration - localT) * clip.speed)
@@ -215,21 +127,22 @@ export async function mixTimelineAudioToStereoPcm(params: {
         if (srcIdx >= 0 && srcIdx < srcL.length) {
           let sL = srcL[srcIdx];
           let sR = srcR[srcIdx];
-          if (enhanceActive) {
-            const hpL = hpAlpha * (hpPrevOutL + sL - hpPrevInL);
+          if (clarity) {
+            const { lowCut, presenceSplit, presenceGain, drive } = clarity;
+            const hpL = lowCut * (hpPrevOutL + sL - hpPrevInL);
             hpPrevInL = sL;
             hpPrevOutL = hpL;
-            const hpR = hpAlpha * (hpPrevOutR + sR - hpPrevInR);
+            const hpR = lowCut * (hpPrevOutR + sR - hpPrevInR);
             hpPrevInR = sR;
             hpPrevOutR = hpR;
 
-            lpPresL = presAlpha * lpPresL + (1 - presAlpha) * hpL;
-            lpPresR = presAlpha * lpPresR + (1 - presAlpha) * hpR;
+            lpPresL = presenceSplit * lpPresL + (1 - presenceSplit) * hpL;
+            lpPresR = presenceSplit * lpPresR + (1 - presenceSplit) * hpR;
             const highL = hpL - lpPresL;
             const highR = hpR - lpPresR;
 
-            sL = Math.tanh((hpL + highL * presGain) * drive) / drive;
-            sR = Math.tanh((hpR + highR * presGain) * drive) / drive;
+            sL = Math.tanh((hpL + highL * presenceGain) * drive) / drive;
+            sR = Math.tanh((hpR + highR * presenceGain) * drive) / drive;
           }
           left[i] += sL * env * panL;
           right[i] += sR * env * panR;
