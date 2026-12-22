@@ -9,6 +9,17 @@ import { ALLOWED_MCP_ACTION_TYPES, MAGIC_ACTION_CATALOG } from './server/actionC
 import { callClaude, claudeModel } from './server/claudeMessages';
 import { registerChatEditRoute } from './server/chatEdit';
 import { registerChatAgentRoute } from './server/chatAgent';
+import {
+  DEFAULT_OLLAMA_MODEL,
+  fetchOllamaCapabilities,
+  mergeWithRecommended,
+  OllamaRequestError,
+  parseOllamaTags,
+  RECOMMENDED_OLLAMA_MODELS,
+  requestOllamaChat,
+  type OllamaChatRequest,
+  type OllamaChatResult,
+} from './src/engine/ollamaProtocol';
 import { generateGeminiWithFallback } from './server/geminiRetry';
 import { createAuthService, resolveAuthConfig, resolveTrustProxy } from './server/auth';
 import {
@@ -151,7 +162,7 @@ function getProviderStatuses() {
       id: 'ollama' as AiProviderId,
       name: 'Local Ollama (On-Device)',
       configured: Boolean(ollamaUrl),
-      defaultModel: process.env.OLLAMA_MODEL || 'llama3.2-vision',
+      defaultModel: process.env.OLLAMA_MODEL || DEFAULT_OLLAMA_MODEL,
       supportsVision: true,
       envVar: 'OLLAMA_BASE_URL',
     },
@@ -486,6 +497,28 @@ async function resolveOllamaBaseUrl(raw?: string): Promise<string> {
   return safe ? baseUrl : fallback;
 }
 
+/** Generous, because a local model may first have to load and then run on the CPU. */
+const OLLAMA_TIMEOUT_MS = 280_000;
+
+async function callOllamaFromServer(req: Omit<OllamaChatRequest, 'signal' | 'init'>): Promise<OllamaChatResult> {
+  try {
+    return await requestOllamaChat({
+      ...req,
+      signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS),
+      init: { redirect: 'error', headers: { 'ngrok-skip-browser-warning': 'true' } },
+    });
+  } catch (err) {
+    if (err instanceof OllamaRequestError) throw err;
+    if ((err as { name?: string })?.name === 'TimeoutError') {
+      throw new OllamaRequestError(`Ollama (${req.model}) ${OLLAMA_TIMEOUT_MS / 1000} saniye içinde yanıt vermedi.`, 504);
+    }
+    throw new OllamaRequestError(
+      `Ollama (${req.baseUrl}) erişilemiyor. Ollama'nın çalıştığını ve adresin doğru olduğunu kontrol edin.`,
+      502
+    );
+  }
+}
+
 function probeTcpPort(host: string, port: number, timeoutMs = 2200): Promise<{ open: boolean; latencyMs: number; error?: string }> {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -512,12 +545,6 @@ function probeTcpPort(host: string, port: number, timeoutMs = 2200): Promise<{ o
   });
 }
 
-function isVisionOllamaModelName(name: string, family = ''): boolean {
-  return /(vision|vl\b|vl:|qwen2\.?5?-?vl|qwen3-?vl|llava|gemma-?3|llama-?4|bakllava|minicpm-v|moondream|pixtral|mistral-small3|granite3\.2-vision|internvl|molmo|phi4-?multimodal|kimi-vl|deepseek-vl)/i.test(
-    `${name} ${family}`
-  );
-}
-
 interface MultiProviderRequest {
   provider: AiProviderId;
   ollamaModel?: string;
@@ -525,6 +552,10 @@ interface MultiProviderRequest {
   systemPrompt: string;
   userPrompt: string;
   imagesBase64?: Array<{ mimeType: string; data: string; label?: string }>;
+  /** Ollama only: fail when the model cannot read images, instead of answering without them. */
+  imagesRequired?: boolean;
+  /** Ollama only: JSON schema the answer must follow. */
+  jsonSchema?: Record<string, unknown>;
   allowJsonFallback?: boolean;
   fallbackJson?: Record<string, unknown>;
 }
@@ -544,6 +575,8 @@ async function runMultiProviderJson(
     systemPrompt,
     userPrompt,
     imagesBase64 = [],
+    imagesRequired = false,
+    jsonSchema,
     allowJsonFallback = false,
     fallbackJson = { events: [] },
   } = req;
@@ -643,136 +676,18 @@ async function runMultiProviderJson(
 
   if (provider === 'ollama') {
     const baseUrl = await resolveOllamaBaseUrl(ollamaBaseUrl);
-    const model = (ollamaModel || process.env.OLLAMA_MODEL || 'llama3.2-vision').trim();
-    const supportsVision = isVisionOllamaModelName(model);
-
-    // Fast pre-flight reachability check (strictly user-controlled: NEVER silently spend Gemini quota!)
-    let ollamaReachableFromServer = true;
-    const probeController = new AbortController();
-    const probeTimer = setTimeout(() => probeController.abort(), 1800);
-    try {
-      const probe = await fetch(`${baseUrl}/api/version`, {
-        redirect: 'error',
-        headers: { 'ngrok-skip-browser-warning': 'true' },
-        signal: probeController.signal,
-      });
-      if (!probe.ok) ollamaReachableFromServer = false;
-    } catch {
-      ollamaReachableFromServer = false;
-    } finally {
-      clearTimeout(probeTimer);
-    }
-
-    if (!ollamaReachableFromServer) {
-      throw new Error(
-        `Ollama (${baseUrl}) erişilemiyor. Yerel PC'nize bağlanmak için "cloudflared tunnel --url http://localhost:11434" tünel URL'si girin veya üst menüden tercihen Gemini seçin.`
-      );
-    }
-
-    const sendOllamaChat = async (
-      sysText: string,
-      usrText: string,
-      imgs: string[],
-      options: Record<string, number>,
-      signal: AbortSignal
-    ) => {
-      const msg: Record<string, unknown> = { role: 'user', content: usrText };
-      if (imgs.length > 0) msg.images = imgs;
-      return fetch(`${baseUrl}/api/chat`, {
-        redirect: 'error',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'ngrok-skip-browser-warning': 'true',
-        },
-        signal,
-        body: JSON.stringify({
-          model,
-          stream: false,
-          format: 'json',
-          options,
-          messages: [
-            { role: 'system', content: sysText },
-            msg,
-          ],
-        }),
-      });
-    };
-
-    const rawImages = supportsVision && imagesBase64.length > 0
-      ? imagesBase64.slice(0, 6).map((img) => img.data)
-      : [];
-    const estTokens =
-      Math.ceil((systemPrompt.length + userPrompt.length) / 3.2) + rawImages.length * 512 + 1200;
-    const desiredCtx = Math.min(16384, Math.max(4096, Math.ceil(estTokens / 1024) * 1024));
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 150000);
-    try {
-      let resp = await sendOllamaChat(
-        systemPrompt,
-        userPrompt,
-        rawImages,
-        { num_predict: 2048, num_ctx: desiredCtx },
-        controller.signal
-      );
-
-      if (!resp.ok && resp.status === 400) {
-        const firstErr = await resp.text().catch(() => '');
-        if (/context length|prompt is longer|num_ctx/i.test(firstErr)) {
-          // Server/model enforces a tighter context window: retry with compact trimmed prompt
-          const compactSys =
-            systemPrompt.length > 3000
-              ? `${systemPrompt.slice(0, 2200)}\n...\n${systemPrompt.slice(-700)}`
-              : systemPrompt;
-          const compactUsr =
-            userPrompt.length > 2000
-              ? `...${userPrompt.slice(-2000)}`
-              : userPrompt;
-          resp = await sendOllamaChat(
-            compactSys,
-            compactUsr,
-            rawImages.slice(0, 2),
-            { num_predict: 1024 },
-            controller.signal
-          );
-        } else {
-          clearTimeout(timer);
-          throw new Error(
-            `Ollama yanıt vermedi (${baseUrl}, HTTP ${resp.status}): ${firstErr.slice(0, 160)}`
-          );
-        }
-      }
-
-      clearTimeout(timer);
-      if (!resp.ok) {
-        const errBody = await resp.text().catch(() => '');
-        if (resp.status === 404 || /not found/i.test(errBody)) {
-          throw new Error(
-            `Ollama'da "${model}" modeli bulunamadı. "ollama pull ${model}" ile indirin veya Yerel AI sekmesinden yüklü bir model seçin.`
-          );
-        }
-        throw new Error(
-          `Ollama yanıt vermedi (${baseUrl}, HTTP ${resp.status}): ${errBody.slice(0, 160)}`
-        );
-      }
-      const data = (await resp.json()) as { message?: { content?: string } };
-      const parsed = parseProviderContent(data.message?.content, 'ollama');
-      return {
-        providerUsed: 'ollama',
-        modelUsed: model,
-        ...parsed,
-      };
-    } catch (err) {
-      clearTimeout(timer);
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      if (/fetch failed|ECONNREFUSED|ENOTFOUND|AbortError/i.test(rawMsg)) {
-        throw new Error(
-          `Ollama (${baseUrl}) erişilemiyor. Yerel PC'nize bağlanmak için tünel URL'si girin veya üst menüden tercihen Gemini seçin.`
-        );
-      }
-      throw err;
-    }
+    const model = (ollamaModel || process.env.OLLAMA_MODEL || DEFAULT_OLLAMA_MODEL).trim();
+    const answer = await callOllamaFromServer({
+      baseUrl,
+      model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt, images: imagesBase64.map((img) => img.data) },
+      ],
+      format: jsonSchema ?? 'json',
+      imagesRequired,
+    });
+    return { providerUsed: 'ollama', modelUsed: model, ...parseProviderContent(answer.content, 'ollama') };
   }
 
   // Explicitly selected: Google Gemini (gemini-4-hydrogen)
@@ -1115,25 +1030,6 @@ async function startServer() {
   app.get('/api/ollama/models', async (req, res) => {
     const queryBaseUrl = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : undefined;
     const baseUrl = await resolveOllamaBaseUrl(queryBaseUrl);
-    const recommendedPresets = [
-      { name: 'llama3.2-vision', sizeLabel: '7.9 GB', supportsVision: true, installed: false, family: 'llama' },
-      { name: 'qwen2.5vl:7b', sizeLabel: '6.0 GB', supportsVision: true, installed: false, family: 'qwen2.5vl' },
-      { name: 'gemma3:12b', sizeLabel: '8.1 GB', supportsVision: true, installed: false, family: 'gemma3' },
-      { name: 'llava:13b', sizeLabel: '8.0 GB', supportsVision: true, installed: false, family: 'llava' },
-      { name: 'mistral-small3.1', sizeLabel: '15 GB', supportsVision: true, installed: false, family: 'mistral' },
-      { name: 'llama3.1:8b', sizeLabel: '4.9 GB', supportsVision: false, installed: false, family: 'llama' },
-      { name: 'qwen2.5:14b', sizeLabel: '9.0 GB', supportsVision: false, installed: false, family: 'qwen2.5' },
-    ];
-
-    const isVisionModelName = isVisionOllamaModelName;
-
-    const formatBytes = (bytes?: number) => {
-      if (!bytes || !Number.isFinite(bytes)) return '';
-      const gb = bytes / (1024 * 1024 * 1024);
-      if (gb >= 1) return `${gb.toFixed(1)} GB`;
-      return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;
-    };
-
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2500);
 
@@ -1147,38 +1043,13 @@ async function startServer() {
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
-      const data = (await resp.json()) as {
-        models?: Array<{
-          name?: string;
-          size?: number;
-          details?: { parameter_size?: string; family?: string };
-        }>;
-      };
-      const installedModels = (Array.isArray(data.models) ? data.models : [])
-        .filter((m) => typeof m.name === 'string' && m.name.trim().length > 0)
-        .map((m) => {
-          const name = m.name!.trim();
-          const family = m.details?.family || '';
-          return {
-            name,
-            sizeLabel: m.details?.parameter_size || formatBytes(m.size) || 'Local',
-            supportsVision: isVisionModelName(name, family),
-            installed: true,
-            family,
-          };
-        });
-
-      const seen = new Set(installedModels.map((m) => m.name.toLowerCase()));
-      const merged = [
-        ...installedModels,
-        ...recommendedPresets.filter((p) => !seen.has(p.name.toLowerCase())),
-      ];
+      const installedModels = parseOllamaTags(await resp.json());
 
       res.json({
         reachable: true,
         baseUrl,
         installedCount: installedModels.length,
-        models: merged,
+        models: mergeWithRecommended(installedModels),
       });
     } catch (err) {
       clearTimeout(timer);
@@ -1190,7 +1061,7 @@ async function startServer() {
         reachable: false,
         baseUrl,
         installedCount: 0,
-        models: recommendedPresets,
+        models: RECOMMENDED_OLLAMA_MODELS,
         error: errMsg,
       });
     }
@@ -1376,34 +1247,7 @@ async function startServer() {
         return;
       }
 
-      const data = (await tagsResp.json().catch(() => ({}))) as {
-        models?: Array<{
-          name?: string;
-          size?: number;
-          details?: { parameter_size?: string; family?: string };
-        }>;
-      };
-      const installed = (Array.isArray(data.models) ? data.models : [])
-        .filter((m) => typeof m.name === 'string' && m.name.trim().length > 0)
-        .map((m) => {
-          const name = m.name!.trim();
-          const family = m.details?.family || '';
-          const sizeBytes = m.size;
-          const sizeLabel =
-            m.details?.parameter_size ||
-            (sizeBytes && Number.isFinite(sizeBytes)
-              ? sizeBytes >= 1024 * 1024 * 1024
-                ? `${(sizeBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
-                : `${Math.max(1, Math.round(sizeBytes / (1024 * 1024)))} MB`
-              : 'Local');
-          return {
-            name,
-            sizeLabel,
-            supportsVision: isVisionOllamaModelName(name, family),
-            installed: true,
-            family,
-          };
-        });
+      const installed = parseOllamaTags(await tagsResp.json());
 
       res.json({
         tcpOpen: true,
@@ -1444,123 +1288,41 @@ async function startServer() {
         systemPrompt = '',
         userPrompt = '',
         imagesBase64 = [],
+        imagesRequired = false,
       } = req.body as {
         baseUrl?: string;
         model?: string;
         systemPrompt?: string;
         userPrompt?: string;
         imagesBase64?: string[];
+        imagesRequired?: boolean;
       };
 
       const baseUrl = await resolveOllamaBaseUrl(rawBaseUrl);
-      const model = (rawModel || 'llama3.2-vision').trim();
+      const model = (rawModel || DEFAULT_OLLAMA_MODEL).trim();
       if (!userPrompt || typeof userPrompt !== 'string') {
         res.status(400).json({ error: 'userPrompt zorunludur.' });
         return;
       }
 
-      const canUseVision = isVisionOllamaModelName(model);
-      const cleanImages = canUseVision && Array.isArray(imagesBase64)
-        ? imagesBase64
-            .filter((img): img is string => typeof img === 'string')
-            .map((img) => img.replace(/^data:image\/\w+;base64,/, ''))
-            .filter((s) => s.length > 20)
-            .slice(0, 6)
-        : [];
-
-      const sysStr = String(systemPrompt || '');
-      const usrStr = String(userPrompt || '');
-      const estTokens =
-        Math.ceil((sysStr.length + usrStr.length) / 3.2) + cleanImages.length * 512 + 1200;
-      const desiredCtx = Math.min(16384, Math.max(4096, Math.ceil(estTokens / 1024) * 1024));
-
-      const postProxyChat = (
-        sText: string,
-        uText: string,
-        imgs: string[],
-        options: Record<string, number>,
-        signal: AbortSignal
-      ) => {
-        const msg: Record<string, unknown> = { role: 'user', content: uText };
-        if (imgs.length > 0) msg.images = imgs;
-        return fetch(`${baseUrl}/api/chat`, {
-          method: 'POST',
-          redirect: 'error',
-          headers: {
-            'Content-Type': 'application/json',
-            'ngrok-skip-browser-warning': 'true',
-          },
-          signal,
-          body: JSON.stringify({
-            model,
-            stream: false,
-            format: 'json',
-            options,
-            messages: [
-              { role: 'system', content: sText },
-              msg,
-            ],
-          }),
-        });
-      };
-
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 90000);
-      try {
-        let resp = await postProxyChat(
-          sysStr,
-          usrStr,
-          cleanImages,
-          { num_predict: 2048, num_ctx: desiredCtx },
-          ctrl.signal
-        );
-
-        if (!resp.ok && resp.status === 400) {
-          const firstErr = await resp.text().catch(() => '');
-          if (/context length|prompt is longer|num_ctx/i.test(firstErr)) {
-            const compactSys =
-              sysStr.length > 3000 ? `${sysStr.slice(0, 2200)}\n...\n${sysStr.slice(-700)}` : sysStr;
-            const compactUsr = usrStr.length > 2000 ? `...${usrStr.slice(-2000)}` : usrStr;
-            resp = await postProxyChat(
-              compactSys,
-              compactUsr,
-              cleanImages.slice(0, 2),
-              { num_predict: 1024 },
-              ctrl.signal
-            );
-          } else {
-            clearTimeout(timer);
-            res.status(resp.status).json({
-              error: `Ollama HTTP ${resp.status}: ${firstErr.slice(0, 160)}`,
-            });
-            return;
-          }
-        }
-        clearTimeout(timer);
-
-        if (!resp.ok) {
-          const errText = await resp.text().catch(() => '');
-          res.status(resp.status).json({
-            error:
-              resp.status === 404 || /not found/i.test(errText)
-                ? `Ollama'da "${model}" modeli yüklü değil (ollama pull ${model}).`
-                : `Ollama HTTP ${resp.status}: ${errText.slice(0, 160)}`,
-          });
-          return;
-        }
-
-        const data = (await resp.json()) as { message?: { content?: string } };
-        res.json({
-          modelUsed: model,
-          content: data.message?.content ?? '{}',
-          via: 'server',
-        });
-      } finally {
-        clearTimeout(timer);
-      }
+      const images = (Array.isArray(imagesBase64) ? imagesBase64 : [])
+        .filter((img): img is string => typeof img === 'string')
+        .map((img) => img.replace(/^data:image\/\w+;base64,/, ''))
+        .filter((img) => img.length > 20);
+      const answer = await callOllamaFromServer({
+        baseUrl,
+        model,
+        messages: [
+          { role: 'system', content: String(systemPrompt || '') },
+          { role: 'user', content: userPrompt, images },
+        ],
+        format: 'json',
+        imagesRequired: imagesRequired === true,
+      });
+      res.json({ modelUsed: model, content: answer.content, via: 'server' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(502).json({ error: `Ollama sunucu proxy hatası: ${msg}` });
+      const status = err instanceof OllamaRequestError ? err.status : 502;
+      res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
@@ -1893,6 +1655,7 @@ Return a strict JSON object with this exact shape:
         systemPrompt,
         userPrompt,
         imagesBase64: images,
+        imagesRequired: images.length > 0,
       });
 
       res.json({
@@ -2727,6 +2490,19 @@ For EACH candidate id, return strictly valid JSON:
     hasRealKey,
     getGeminiClient,
     runMultiProviderJson,
+    callOllama: async ({ model, baseUrl, ...req }) => {
+      const usedModel = (model || process.env.OLLAMA_MODEL || DEFAULT_OLLAMA_MODEL).trim();
+      const answer = await callOllamaFromServer({ ...req, model: usedModel, baseUrl: await resolveOllamaBaseUrl(baseUrl) });
+      return { ...answer, modelUsed: usedModel };
+    },
+    ollamaCanCallTools: async (model, baseUrl) =>
+      (
+        await fetchOllamaCapabilities(
+          await resolveOllamaBaseUrl(baseUrl),
+          (model || process.env.OLLAMA_MODEL || DEFAULT_OLLAMA_MODEL).trim(),
+          { redirect: 'error', headers: { 'ngrok-skip-browser-warning': 'true' }, signal: AbortSignal.timeout(5000) }
+        )
+      ).includes('tools'),
   });
 
   app.post('/api/magic-edit', async (req, res) => {
@@ -2947,6 +2723,7 @@ Respond strictly with valid JSON matching the requested schema.`;
         provider: safeProvider,
         ollamaModel,
         ollamaBaseUrl,
+        imagesRequired: true,
         systemPrompt,
         userPrompt: `Read the ${safeCorner} scoreboard in each of the ${sanitizedFrames.length} frames below and return JSON { "readings": [ { "frameIndex": 0, "timeSec": 0, "visible": true, "homeTeam": "GS", "awayTeam": "FB", "homeScore": 1, "awayScore": 0, "minute": "34'", "eventType": "none"|"goal"|"penalty"|"var"|"red_card", "rawText": "GS 1-0 FB 34'", "confidence": 0.9 } ] }.\n${frameIndexText}`,
         imagesBase64: sanitizedFrames.map((f, idx) => ({

@@ -193,6 +193,10 @@ describe('runAgentStep', () => {
     runMultiProviderJson: async () => {
       throw new Error('not used');
     },
+    callOllama: async () => {
+      throw new Error('not used');
+    },
+    ollamaCanCallTools: async () => false,
   };
 
   it('returns Claude tool calls and filters unknown actions', async () => {

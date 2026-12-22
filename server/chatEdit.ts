@@ -29,6 +29,7 @@ export interface ChatEditDeps {
     ollamaBaseUrl?: string;
     systemPrompt: string;
     userPrompt: string;
+    jsonSchema?: Record<string, unknown>;
     allowJsonFallback?: boolean;
     fallbackJson?: Record<string, unknown>;
   }) => Promise<{ providerUsed: ChatProviderId; modelUsed: string; json: Record<string, unknown> }>;
@@ -289,7 +290,7 @@ ${JSON.stringify(timelineSummary ?? {}, null, 1).slice(0, 24000)}`;
 }
 
 // Compact action catalog for local Ollama models with tighter context windows (4K–8K tokens).
-const COMPACT_OLLAMA_ACTION_CATALOG = `Actions ("type" + fields):
+export const COMPACT_OLLAMA_ACTION_CATALOG = `Actions ("type" + fields):
 - assemble_match_highlights: {targetDurationSec?, pacing?, includeReplays?, includeTitleCards?, homeTeam?, awayTeam?, prompt?} (football/sports match highlights)
 - assemble_auto_edit: {templateId: "trailer"|"teaser"|"movie_summary"|"video_summary"|"reels"|"music_montage"|"documentary"|"product_promo"|"match_highlights", targetDurationSec?, pacing?, includeTitleCards?, prompt?}
 - transcribe_media: {transcriptionLang?: "auto"|"tr"|"en"|"de"|"fr"|"es"|"ar"|"ru"|"ja"|"ko"|"zh"|"pt"|"it", showCaptions?} (built-in STT on loaded media; NEVER ask user to paste text)
@@ -329,7 +330,7 @@ function buildOllamaSystemPrompt(language: 'tr' | 'en', timelineSummary: unknown
         ? `STATUS: ${pre.mediaCount} media loaded, 0 timeline clips, ${pre.existingCaptionsCount} captions.`
         : `STATUS: ${pre.mediaCount} media, ${pre.clipsCount} clips, ${pre.existingCaptionsCount} captions.`;
 
-  const compactState = JSON.stringify(timelineSummary ?? {}).slice(0, 2600);
+  const compactState = JSON.stringify(timelineSummary ?? {}).slice(0, 8000);
   return `You are ClipCut Studio's video editing assistant. Reply in ${langName} (1-2 short sentences) and return ONLY valid JSON: {"reply":"...","actions":[{"type":"..."}]}.
 Rules:
 - Use built-in transcribe_media / translate_captions when asked for transcript/subtitles on loaded media. Never ask the user to paste a transcript.
@@ -495,7 +496,7 @@ async function callOllama(
   system: string,
   turns: ChatTurn[],
   language: 'tr' | 'en',
-  timelineSummary: unknown,
+  toolSchema: Record<string, unknown>,
   ollamaModel?: string,
   ollamaBaseUrl?: string
 ): Promise<Omit<ChatEditResult, 'providerUsed'>> {
@@ -513,36 +514,18 @@ async function callOllama(
     ollamaBaseUrl,
     systemPrompt: system,
     userPrompt: `Conversation:\n${transcript}\n\nAnswer the last USER message. Return ONLY JSON: {"reply": "short ${language === 'tr' ? 'Turkish' : 'English'} reply", "actions": [ {"type": "..."} ]}. Use [] for pure questions.`,
+    jsonSchema: {
+      type: 'object',
+      properties: { reply: { type: 'string' }, ...(toolSchema.properties as Record<string, unknown>) },
+      required: ['reply', 'actions'],
+    },
     allowJsonFallback: true,
     fallbackJson: { reply: '', actions: [] },
   });
-  const rawActions = filterActions(result.json.actions, deps.allowedActionTypes);
-  // Single-shot Ollama has no retry turn: drop hallucinated clipIds that don't exist in the timeline
-  const knownClipIds = new Set<string>();
-  if (timelineSummary && typeof timelineSummary === 'object') {
-    const rawClips = (timelineSummary as { clips?: unknown }).clips;
-    if (Array.isArray(rawClips)) {
-      for (const item of rawClips) {
-        if (typeof item === 'string') {
-          const firstTok = item.trim().split(/\s+/)[0];
-          if (firstTok) knownClipIds.add(firstTok);
-        } else if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
-          knownClipIds.add((item as { id: string }).id);
-        }
-      }
-    }
-  }
-  const cleanedActions = rawActions.map((act) => {
-    if (typeof act.clipId === 'string' && knownClipIds.size > 0 && !knownClipIds.has(act.clipId)) {
-      const rest = { ...act };
-      delete rest.clipId;
-      return rest;
-    }
-    return act;
-  });
   return {
     reply: String(result.json.reply ?? result.json.summary ?? '').trim(),
-    actions: cleanedActions,
+    // An unknown clipId stays: the app then rejects the action. Without it, it would edit the selected clip.
+    actions: filterActions(result.json.actions, deps.allowedActionTypes),
     modelUsed: result.modelUsed,
   };
 }
@@ -1084,7 +1067,7 @@ export async function runChatEdit(
       system,
       turns,
       params.language,
-      params.timelineSummary,
+      toolSchema,
       params.ollamaModel,
       params.ollamaBaseUrl
     );

@@ -40,6 +40,7 @@ import { resolveBestMatchCaptions } from './matchCaptions';
 
 export { resolveBestMatchCaptions };
 import { callOllamaDirectJson } from './ollamaClient';
+import { DEFAULT_OLLAMA_MODEL } from './ollamaProtocol';
 
 export interface MatchTranscriptionConfig {
   selectedModel: LocalModelId;
@@ -922,7 +923,7 @@ async function requestSemanticTranscriptHighlights(params: {
           .join('\n');
         const directRes = await callOllamaDirectJson({
           baseUrl: params.ollamaBaseUrl || 'http://127.0.0.1:11434',
-          model: params.ollamaModel || 'llama3.2',
+          model: params.ollamaModel || DEFAULT_OLLAMA_MODEL,
           systemPrompt: buildMatchAnalystPrompt(params.lang, true),
           userPrompt: `Match Part ${partIdx + 1}/${chunks.length} (${formatMmSsLocal(chunkStart)}..${formatMmSsLocal(chunkEnd)} of ${params.totalDuration.toFixed(1)}s).
 Home="${params.homeTeam}", Away="${params.awayTeam}", Output language="${params.lang === 'tr' ? 'Turkish' : 'English'}".

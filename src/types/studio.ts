@@ -1234,7 +1234,7 @@ export type LeftRailTab =
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   theme: 'light',
   aiProvider: 'gemini',
-  ollamaModel: 'llama3.2-vision',
+  ollamaModel: 'qwen3-vl:4b-instruct',
   ollamaBaseUrl: 'http://127.0.0.1:11434',
   selectedModel: 'seda',
   computeDevice: 'auto',

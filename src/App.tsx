@@ -257,6 +257,7 @@ import {
   discoverOllamaModels,
   RECOMMENDED_OLLAMA_MODELS,
 } from './engine/ollamaClient';
+import { sameOllamaModel } from './engine/ollamaProtocol';
 import { MediaHarfiyenPanel } from './components/MediaHarfiyenPanel';
 import { CapCutLeftWorkspace } from './components/CapCutLeftWorkspace';
 import { ChatEditPanel } from './components/ChatEditPanel';
@@ -1081,7 +1082,7 @@ export default function App() {
         if (res.reachable && res.installedCount > 0) {
           const installed = res.models.filter((m) => m.installed);
           const cur = (settingsRef.current.ollamaModel || '').trim().toLowerCase();
-          const hasCurrent = installed.some((m) => m.name.toLowerCase() === cur);
+          const hasCurrent = installed.some((m) => sameOllamaModel(m.name, cur));
           if (!hasCurrent && installed[0]) {
             const preferred = installed.find((m) => m.supportsVision) ?? installed[0];
             handleUpdateSettings({ ollamaModel: preferred.name });
@@ -9290,6 +9291,7 @@ export default function App() {
                 extracted.map((e) => ({ assetId: e.assetId, assetName: e.assetName, duration: e.duration }))
               )}. Transcript: "${transcript.slice(0, 1400)}". Return JSON {"scenes":[{"assetId":"...","assetName":"...","summary":"...","mood":"...","energy":"medium","highlightTimeSec":1.2,"tags":["..."]}]}`,
               imagesBase64: extracted.flatMap((e) => e.framesBase64.slice(0, 1)).slice(0, 4),
+              imagesRequired: true,
             });
             if (Array.isArray(directRes.json.scenes) && directRes.json.scenes.length > 0) {
               rawScenes = directRes.json.scenes as Array<Partial<VideoSceneAnalysis>>;
