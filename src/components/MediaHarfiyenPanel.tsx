@@ -37,7 +37,9 @@ import {
   formatWhisperSpeedXrt,
   type WhisperTelemetry,
 } from '../engine/whisperHardware';
+import { wordsOfLine } from '../engine/captionRevision';
 import {
+  groupCaptionWordsIntoPhrases,
   HARFIYEN_MODEL_SPECS,
   SUPPORTED_LANGUAGES,
 } from '../engine/localModelCatalog';
@@ -226,6 +228,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
       ? sorted.filter((w) => w.text.toLocaleLowerCase('tr-TR').includes(normQuery))
       : sorted;
 
+    const lines = groupCaptionWordsIntoPhrases(captions);
     const groups: TranscriptPhraseGroup[] = [];
     let current: CaptionWord[] = [];
 
@@ -233,10 +236,7 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
       if (current.length === 0) return;
       const gStart = current[0].startTime;
       const gEnd = current[current.length - 1].endTime;
-      const matchedTr = translatedCaptions.filter((tw) => {
-        const mid = (tw.startTime + tw.endTime) / 2;
-        return mid >= gStart - 0.12 && mid <= gEnd + 0.12;
-      });
+      const matchedTr = wordsOfLine(translatedCaptions, gStart, gEnd, lines);
       groups.push({
         id: current[0].id,
         startTime: gStart,

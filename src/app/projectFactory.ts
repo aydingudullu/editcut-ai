@@ -1,6 +1,7 @@
 import {
   DEFAULT_CAPTION_STYLE,
   DEFAULT_CROP_FRAME,
+  DubTrack,
   Language,
   ProjectState,
   SMOOTHING_PRESET_PARAMS,
@@ -41,6 +42,18 @@ export function createEmptyProject(lang: Language): ProjectState {
     directorSceneCuts: [],
     updatedAt: Date.now(),
   };
+}
+
+function isDubTrack(v: unknown): v is DubTrack {
+  const t = v as DubTrack | undefined;
+  return Boolean(
+    t &&
+      typeof t.assetId === 'string' &&
+      typeof t.sampleRate === 'number' &&
+      Array.isArray(t.voices) &&
+      Array.isArray(t.lines) &&
+      t.lines.every((l) => typeof l?.text === 'string' && Boolean(t.voices[l.voice]))
+  );
 }
 
 export function normalizeLoadedProject(raw: Partial<ProjectState>, lang: Language): ProjectState {
@@ -107,6 +120,7 @@ export function normalizeLoadedProject(raw: Partial<ProjectState>, lang: Languag
         )
       : [],
     logoOverlay: raw.logoOverlay,
+    dubTrack: isDubTrack(raw.dubTrack) ? raw.dubTrack : undefined,
     matchScorebug: raw.matchScorebug,
     directorSceneCuts: Array.isArray(raw.directorSceneCuts) ? raw.directorSceneCuts : [],
   };
