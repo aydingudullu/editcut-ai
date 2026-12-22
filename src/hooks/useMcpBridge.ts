@@ -130,6 +130,9 @@ export function useMcpBridge({
     }
   }, []);
 
+  // One id per page load: the server sends commands to a single tab, the one the user touched last.
+  const [tabId] = useState(() => `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`);
+  const lastActiveRef = useRef(Date.now());
   const syncSnapshotRef = useRef<() => Promise<void>>(async () => {});
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   // Commands run strictly one after another: "transcribe, then translate" needs the transcript first.
@@ -150,7 +153,7 @@ export function useMcpBridge({
   // Real-time SSE channel for instant MCP commands & live external AI cursor updates
   useEffect(() => {
     if (typeof EventSource === 'undefined') return;
-    const es = new EventSource('/api/mcp/events');
+    const es = new EventSource(`/api/mcp/events?tab=${tabId}`);
     es.addEventListener('connected', (ev) => {
       setMcpConnected(true);
       try {
@@ -185,7 +188,26 @@ export function useMcpBridge({
         clearTimeout(agentCursorTimerRef.current);
       }
     };
-  }, [agentCursorTimerRef, enqueue, showExternalAgentCursor]);
+  }, [agentCursorTimerRef, enqueue, showExternalAgentCursor, tabId]);
+
+  useEffect(() => {
+    const touch = () => {
+      lastActiveRef.current = Date.now();
+    };
+    const onFocus = () => {
+      touch();
+      // Tell the server at once, so the next command already lands in this tab.
+      syncSnapshotRef.current().catch(() => {});
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('pointerdown', touch);
+    window.addEventListener('keydown', touch);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('pointerdown', touch);
+      window.removeEventListener('keydown', touch);
+    };
+  }, []);
 
   // Sync live snapshot to server every 2.5s (and poll pending queue as fallback when SSE is down)
   useEffect(() => {
@@ -195,6 +217,8 @@ export function useMcpBridge({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          tabId,
+          idleMs: Date.now() - lastActiveRef.current,
           projectName: proj.name,
           aspectRatio: proj.aspectRatio,
           fitMode: proj.cropFrame.fitMode,
@@ -266,7 +290,7 @@ export function useMcpBridge({
       }
     }, 2500);
     return () => clearInterval(timer);
-  }, [assets, currentTimeRef, enqueue, isPlayingRef, mcpConnected, projectRef, totalDuration]);
+  }, [assets, currentTimeRef, enqueue, tabId, isPlayingRef, mcpConnected, projectRef, totalDuration]);
 
   return {
     mcpConnected,

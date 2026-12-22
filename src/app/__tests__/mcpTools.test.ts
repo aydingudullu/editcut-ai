@@ -61,11 +61,39 @@ describe('MCP tools', () => {
 describe('MCP hub', () => {
   it('says "running" for long work and keeps the result for a later poll', async () => {
     const hub = new McpHub(ALLOWED_MCP_ACTION_TYPES);
-    hub.getRoom('r').sseClients.add({ write: vi.fn() } as never);
+    hub.connectTab('r', 'a', { write: vi.fn() } as never);
     const item = hub.enqueueToolCall('r', 'edit_timeline', { actions: [{ type: 'transcribe_media' }] }, 't');
     expect((await hub.waitForAck('r', item.id, 5)).status).toBe('running');
     hub.ackCommands('r', [item.id], 'applied', '', { summary: 'ok' });
     expect(await hub.waitForAck('r', item.id, 5)).toMatchObject({ status: 'applied', result: { summary: 'ok' } });
+  });
+
+  it('sends each command to one tab, the last one used, and waits for it to finish', () => {
+    const hub = new McpHub(ALLOWED_MCP_ACTION_TYPES);
+    const tabs = { a: { write: vi.fn() }, b: { write: vi.fn() } };
+    hub.connectTab('r', 'a', tabs.a as never);
+    hub.connectTab('r', 'b', tabs.b as never);
+    const commands = (id: 'a' | 'b') => tabs[id].write.mock.calls.filter(([m]) => m.startsWith('event: command')).length;
+    const undo = () => hub.enqueueToolCall('r', 'edit_timeline', { actions: [{ type: 'undo' }] }, 't');
+
+    hub.updateSnapshot('r', { projectName: 'A' }, 'a', 0);
+    hub.updateSnapshot('r', { projectName: 'B' }, 'b', 60_000);
+    expect(hub.getRoom('r').latestTimelineSnapshot.projectName).toBe('A');
+    const first = undo();
+    expect([commands('a'), commands('b')]).toEqual([1, 0]);
+
+    // The user moves to B while A still works: the next command stays behind the first one.
+    hub.updateSnapshot('r', { projectName: 'A' }, 'a', 60_000);
+    hub.updateSnapshot('r', { projectName: 'B' }, 'b', 0);
+    const second = undo();
+    expect([commands('a'), commands('b')]).toEqual([2, 0]);
+    hub.ackCommands('r', [first.id, second.id], 'applied');
+    undo();
+    expect([commands('a'), commands('b')]).toEqual([2, 1]);
+
+    hub.disconnectTab('r', 'b', tabs.b as never);
+    undo();
+    expect(commands('a')).toBe(3);
   });
 
   it('cancels a command that no tab picked up', async () => {

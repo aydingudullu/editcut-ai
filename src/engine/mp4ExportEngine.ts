@@ -647,6 +647,7 @@ export async function exportVideoWithWebCodecsMp4(params: {
         speakers: project.speakers,
         logoOverlay: project.logoOverlay,
         captionStyle: project.captionStyle,
+        aspectRatio: project.aspectRatio,
         cropFrame: project.cropFrame,
         customLuts: customLutMap,
         matchScorebug: project.matchScorebug,

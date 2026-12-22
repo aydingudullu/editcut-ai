@@ -28,6 +28,7 @@ export interface McpCommandRecord {
   actionType: string;
   status: 'queued' | 'dispatched' | McpCommandOutcome;
   detail?: string;
+  tabId?: string;
 }
 
 export interface McpAgentCursor {
@@ -50,7 +51,12 @@ export interface McpRoom {
   latestTimelineSnapshot: Record<string, unknown>;
   actionQueue: McpQueuedAction[];
   commandHistory: McpCommandRecord[];
-  sseClients: Set<express.Response>;
+  /** Open studio tabs by the id each one made up when it loaded. */
+  tabs: Map<string, express.Response>;
+  /** When the user last touched each tab. */
+  tabActivity: Map<string, number>;
+  /** The tab the agent's last tool call went to. */
+  agentTabId: string | null;
   /** One command can have several waiters: the call itself and later polls. */
   pendingAcks: Map<string, Set<(ack: McpAckResult) => void>>;
   /** Recent results, for agents that come back for a long job. */
@@ -92,7 +98,9 @@ export class McpHub {
         latestTimelineSnapshot: createInitialSnapshot(),
         actionQueue: [],
         commandHistory: [],
-        sseClients: new Set(),
+        tabs: new Map(),
+        tabActivity: new Map(),
+        agentTabId: null,
         pendingAcks: new Map(),
         results: new Map(),
         lastSyncAt: 0,
@@ -112,7 +120,7 @@ export class McpHub {
     const now = Date.now();
     for (const [id, room] of this.rooms.entries()) {
       if (
-        room.sseClients.size === 0 &&
+        room.tabs.size === 0 &&
         room.pendingAcks.size === 0 &&
         now - room.lastActivityAt > idleMs
       ) {
@@ -121,15 +129,45 @@ export class McpHub {
     }
   }
 
-  broadcast(room: McpRoom, event: string, data: unknown): void {
-    if (room.sseClients.size === 0) return;
-    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of room.sseClients) {
-      try {
-        client.write(payload);
-      } catch {
-        room.sseClients.delete(client);
-      }
+  connectTab(roomId: string, tabId: string, res: express.Response): void {
+    const room = this.getRoom(roomId);
+    room.tabs.set(tabId, res);
+    // A reconnect keeps its old activity; a tab we have not seen was just opened by the user.
+    if (!room.tabActivity.has(tabId)) room.tabActivity.set(tabId, Date.now());
+    if (room.tabActivity.size > 50) {
+      for (const id of room.tabActivity.keys()) if (!room.tabs.has(id)) room.tabActivity.delete(id);
+    }
+  }
+
+  disconnectTab(roomId: string, tabId: string, res: express.Response): void {
+    const room = this.getRoom(roomId);
+    if (room.tabs.get(tabId) === res) room.tabs.delete(tabId);
+  }
+
+  /**
+   * The one tab that gets commands: the tab still working on earlier ones, else the tab the user
+   * touched last. Each tab holds its own project, so a command must never run in two of them.
+   */
+  targetTab(room: McpRoom): string | null {
+    const busy = room.commandHistory.find(
+      (h) => h.status === 'dispatched' && h.tabId && room.tabs.has(h.tabId) && Date.now() - h.createdAt < 30 * 60_000
+    );
+    if (busy) return busy.tabId!;
+    let best: string | null = null;
+    for (const id of room.tabs.keys()) {
+      if (best === null || (room.tabActivity.get(id) ?? 0) > (room.tabActivity.get(best) ?? 0)) best = id;
+    }
+    return best;
+  }
+
+  private send(room: McpRoom, event: string, data: unknown): void {
+    const tabId = this.targetTab(room);
+    const res = tabId ? room.tabs.get(tabId) : undefined;
+    if (!tabId || !res) return;
+    try {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    } catch {
+      room.tabs.delete(tabId);
     }
   }
 
@@ -197,16 +235,18 @@ export class McpHub {
       action,
       ...call,
     };
+    const tabId = this.targetTab(room);
     this.recordHistory(room, {
       id: item.id,
       createdAt: item.createdAt,
       updatedAt: item.createdAt,
       source: safeSource,
       actionType: rawType,
-      status: room.sseClients.size > 0 ? 'dispatched' : 'queued',
+      status: tabId ? 'dispatched' : 'queued',
+      ...(tabId ? { tabId } : {}),
     });
 
-    if (room.sseClients.size > 0) {
+    if (tabId) {
       const { timeSec, clipId } = this.inferCursorTime(room, item.action);
       room.latestAgentCursor = {
         visible: true,
@@ -216,8 +256,8 @@ export class McpHub {
         clipId,
         updatedAt: Date.now(),
       };
-      this.broadcast(room, 'cursor', room.latestAgentCursor);
-      this.broadcast(room, 'command', item);
+      this.send(room, 'cursor', room.latestAgentCursor);
+      this.send(room, 'command', item);
     } else {
       room.actionQueue.push(item);
       if (room.actionQueue.length > 100) {
@@ -230,7 +270,7 @@ export class McpHub {
   /** True while a studio tab listens on SSE, or polled us a moment ago where SSE is blocked. */
   isStudioOnline(roomId: string): boolean {
     const room = this.getRoom(roomId);
-    return room.sseClients.size > 0 || Date.now() - room.lastSyncAt < 15_000;
+    return room.tabs.size > 0 || Date.now() - room.lastSyncAt < 15_000;
   }
 
   /** Resolves with the result, or with "running" when it takes longer than `timeoutMs`. */
@@ -297,9 +337,15 @@ export class McpHub {
     return pending;
   }
 
-  updateSnapshot(roomId: string, snapshot: Record<string, unknown>): void {
+  /** `idleMs`: how long ago the user last touched the tab that sends this. */
+  updateSnapshot(roomId: string, snapshot: Record<string, unknown>, tabId?: string, idleMs = 0): void {
     const room = this.getRoom(roomId);
     room.lastSyncAt = Date.now();
+    if (tabId && room.tabs.has(tabId)) {
+      room.tabActivity.set(tabId, Date.now() - Math.max(0, idleMs));
+      // Another tab's project must not pass for the one commands go to.
+      if (this.targetTab(room) !== tabId) return;
+    }
     room.latestTimelineSnapshot = {
       ...snapshot,
       updatedAt: Date.now(),
@@ -309,7 +355,7 @@ export class McpHub {
   updateCursor(roomId: string, cursor: McpAgentCursor): McpAgentCursor {
     const room = this.getRoom(roomId);
     room.latestAgentCursor = cursor;
-    this.broadcast(room, 'cursor', cursor);
+    this.send(room, 'cursor', cursor);
     return cursor;
   }
 
@@ -321,8 +367,8 @@ export class McpHub {
         : null;
     return {
       roomId: room.roomId,
-      connected: room.sseClients.size > 0,
-      clientCount: room.sseClients.size,
+      connected: room.tabs.size > 0,
+      clientCount: room.tabs.size,
       queuedCount: room.actionQueue.length,
       hasSnapshot:
         Array.isArray(room.latestTimelineSnapshot.clips) &&

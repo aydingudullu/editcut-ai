@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { CAPTION_LAYER_ID, mapCaptionYPercent, type LayerBox } from '../compositor';
+import { CAPTION_LAYER_ID, getCanvasResolution, layerOffsetScale, mapCaptionYPercent, type LayerBox } from '../compositor';
+import type { CropFrame } from '../../types/studio';
 import { layerAnimationState } from '../layerAnimation';
 import {
   canvasContentRect,
@@ -109,5 +110,16 @@ describe('text and solid entrance and exit animations', () => {
   it('fits both animations into a short clip', () => {
     const c = { type: 'text' as const, duration: 0.6, layerAnimIn: 'fade' as const, layerAnimOut: 'fade' as const };
     expect(layerAnimationState(c, 0.3).alpha).toBeCloseTo(1, 1);
+  });
+});
+
+describe('layer offsets', () => {
+  it('keep a layer at the same share of the frame in the player, its half-quality mode and every export', () => {
+    const crop = { freeWidthRatio: 1, freeHeightRatio: 1 } as CropFrame;
+    const full = getCanvasResolution('16:9', crop);
+    expect(layerOffsetScale('16:9', crop, full.width)).toBe(1);
+    for (const width of [getCanvasResolution('16:9', crop, 'half').width, 1280, 1920, 3840]) {
+      expect((260 * layerOffsetScale('16:9', crop, width)) / width).toBeCloseTo(260 / full.width);
+    }
   });
 });

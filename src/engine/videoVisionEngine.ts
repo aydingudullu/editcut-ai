@@ -98,6 +98,7 @@ export async function extractKeyframesForAssets(
           mediaElements,
           captions: [],
           captionStyle: DEFAULT_CAPTION_STYLE,
+          aspectRatio: '16:9',
           cropFrame: DEFAULT_CROP_FRAME,
           showSafeMargins: false,
         });

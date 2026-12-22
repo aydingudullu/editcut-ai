@@ -144,6 +144,7 @@ import {
 import {
   CAPTION_LAYER_ID,
   computeSpeedRampTime,
+  layerOffsetScale,
   getCanvasResolution,
   renderStudioFrame,
   type LayerBox,
@@ -438,7 +439,7 @@ const PLAYBACK_UI_SYNC_MS = 450;
 /** Longest the preview keeps showing the last frame while a video seeks. */
 const MAX_HOLD_FRAME_MS = 250;
 
-const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -300, center: 0, bottom: 300 };
+const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -200, center: 0, bottom: 200 };
 
 /** Loudness of the audio a silence cut will slice, laid out on the timeline. */
 async function jumpCutEnergyEnvelope(project: ProjectState, assets: Map<string, MediaAsset>) {
@@ -3812,6 +3813,7 @@ export default function App() {
         translatedCaptions: proj.translatedCaptions,
         speakers: proj.speakers,
         captionStyle: proj.captionStyle,
+        aspectRatio: proj.aspectRatio,
         cropFrame: proj.cropFrame,
         customLuts: customLutsMap,
         matchScorebug: proj.matchScorebug,
@@ -3966,7 +3968,8 @@ export default function App() {
       let patch: Partial<TimelineClip['transform']>;
       if (drag.mode === 'move') {
         const snapped = snapLayerMove(drag.box, rawDx, rawDy, width, height);
-        patch = { x: Math.round(drag.initX + snapped.dx), y: Math.round(drag.initY + snapped.dy) };
+        const k = layerOffsetScale(projectRef.current.aspectRatio, projectRef.current.cropFrame, width);
+        patch = { x: Math.round(drag.initX + snapped.dx / k), y: Math.round(drag.initY + snapped.dy / k) };
         setLayerDragGuides({ v: snapped.guideV, h: snapped.guideH });
       } else {
         const startDist = Math.hypot(drag.box.w / 2, drag.box.h / 2);
@@ -11419,6 +11422,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             translatedCaptions: exportProject.translatedCaptions,
             speakers: exportProject.speakers,
             captionStyle: exportProject.captionStyle,
+            aspectRatio: exportProject.aspectRatio,
             cropFrame: exportProject.cropFrame,
             customLuts: exportCustomLutMap,
             matchScorebug: exportProject.matchScorebug,
@@ -11568,6 +11572,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 translatedCaptions: exportProject.translatedCaptions,
                 speakers: exportProject.speakers,
                 captionStyle: exportProject.captionStyle,
+                aspectRatio: exportProject.aspectRatio,
                 cropFrame: exportProject.cropFrame,
                 customLuts: exportCustomLutMap,
                 matchScorebug: exportProject.matchScorebug,
@@ -11784,6 +11789,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       translatedCaptions: project.translatedCaptions,
       speakers: project.speakers,
       captionStyle: project.captionStyle,
+      aspectRatio: project.aspectRatio,
       cropFrame: project.cropFrame,
       customLuts: customLutsMap,
       matchScorebug: project.matchScorebug,
@@ -12122,7 +12128,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     setIsPlaying(false);
     await new Promise((resolve) => setTimeout(resolve, 60));
     await ensureFontsReady(collectProjectFontFamilies(live));
-    // Layer offsets are in output pixels, so draw at the default export size and shrink the picture after.
+    // Draw at the default export size and shrink after, so the frame matches the finished video.
     const full = getExportPixelDimensions(live.aspectRatio, '1080p', live.cropFrame);
     const shrink = Math.min(1, 960 / Math.max(full.width, full.height));
     const stage = document.createElement('canvas');
@@ -12159,6 +12165,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           translatedCaptions: live.translatedCaptions,
           speakers: live.speakers,
           captionStyle: live.captionStyle,
+          aspectRatio: live.aspectRatio,
           cropFrame: live.cropFrame,
           customLuts: customLutsMap,
           matchScorebug: live.matchScorebug,
