@@ -250,8 +250,9 @@ export async function scanTimelineForCursorTracking(params: {
   assets: Map<string, MediaAsset>;
   lang?: Language;
   onProgress?: (progress: number, statusLabel: string) => void;
+  signal?: AbortSignal;
 }): Promise<{ keyframes: CameraTrackKeyframe[]; rawKeyframes: CameraTrackKeyframe[]; samplesCount: number }> {
-  const { clips, assets, lang = 'tr', onProgress } = params;
+  const { clips, assets, lang = 'tr', onProgress, signal } = params;
   const videoClips = clips
     .filter((c) => c.type === 'video' && c.duration > 0)
     .sort((a, b) => a.startTime - b.startTime);
@@ -301,6 +302,7 @@ export async function scanTimelineForCursorTracking(params: {
 
   try {
     for (let step = 0; step <= totalSteps; step++) {
+      if (signal?.aborted) throw new DOMException('Cursor scan cancelled', 'AbortError');
       const t = Math.min(totalDur, step * sampleStep);
       const clip = videoClips.find((c) => t >= c.startTime && t <= c.startTime + c.duration);
       if (!clip) continue;

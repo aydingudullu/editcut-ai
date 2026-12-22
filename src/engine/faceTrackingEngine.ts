@@ -36,7 +36,7 @@ import { computeSpeedRampTime } from './compositor';
 import {
   buildFaceIndex,
   buildTrackToPersonIdMap,
-  clusterFaceTracks,
+  clusterFaceTracksInSlices,
   FaceTrackSummary,
   landmarkGeometry,
   linkSpeakersToFaces,
@@ -1762,11 +1762,15 @@ export interface FaceTrackingScanParams {
    * between painted frames, so the player keeps its own frame rate.
    */
   isPreviewPlaying?: () => boolean;
+  /** Stops the scan; the promise then rejects with an AbortError. */
+  signal?: AbortSignal;
 }
 
 export interface FaceTrackingScanResult {
   keyframes: CameraTrackKeyframe[];
   rawKeyframes: CameraTrackKeyframe[];
+  /** False when the framing follows the cursor instead of faces. */
+  tracksFaces: boolean;
   detectedFaceFrames: number;
   totalSampledFrames: number;
   maxSimultaneousFaces: number;
@@ -1786,6 +1790,10 @@ export interface FaceTrackingScanResult {
   extraSearchFrames: number;
   /** Wall-clock seconds the whole scan took. */
   scanSeconds: number;
+}
+
+function throwIfCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new DOMException('Face scan cancelled', 'AbortError');
 }
 
 export async function scanVideoForFaceAndSpeakerTracking(
@@ -1809,6 +1817,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     audioForAsset,
     denseScan = true,
     isPreviewPlaying,
+    signal,
   } = params;
   const pacer = createScanPacer({ isBusy: isPreviewPlaying });
   const scanStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1832,12 +1841,14 @@ export async function scanVideoForFaceAndSpeakerTracking(
       assets,
       lang,
       onProgress,
+      signal,
     });
     const scanSeconds =
       Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - scanStartedAt) / 100) / 10;
     return {
       keyframes: cursorRes.keyframes,
       rawKeyframes: cursorRes.rawKeyframes,
+      tracksFaces: false,
       detectedFaceFrames: 0,
       totalSampledFrames: cursorRes.samplesCount,
       maxSimultaneousFaces: 0,
@@ -1868,6 +1879,20 @@ export async function scanVideoForFaceAndSpeakerTracking(
   // the scan can look at 15 frames a second: enough to see lips form syllables.
   // Otherwise seek a hidden <video> at the old sparse spacing.
   const seqSources = new Map<string, SequentialFrameSource>();
+  let activeMlWorker: FaceAnalysisWorkerClient | null = null;
+  const ownedScanVideos: HTMLVideoElement[] = [];
+  const closeScanResources = () => {
+    activeMlWorker?.close();
+    activeMlWorker = null;
+    seqSources.forEach((src) => src.close());
+    ownedScanVideos.forEach(closeScanVideo);
+  };
+  /** For the setup steps, which run before the scan loop's own cleanup is in place. */
+  const stopSetupIfCancelled = () => {
+    if (!signal?.aborted) return;
+    closeScanResources();
+    throwIfCancelled(signal);
+  };
   if (denseScan) {
     const videoAssetIds = Array.from(
       new Set(v1Clips.filter((c) => c.type === 'video' && !c.reversed).map((c) => c.assetId))
@@ -1880,6 +1905,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
       onProgress?.(0.02, lang === 'tr' ? 'Video kod çözücü hazırlanıyor…' : 'Preparing the video decoder…');
       const source = await SequentialFrameSource.open(src).catch(() => null);
       if (source) seqSources.set(id, source);
+      stopSetupIfCancelled();
     }
   }
   const usesSequential = (clip: TimelineClip) => clip.type === 'video' && !clip.reversed && seqSources.has(clip.assetId);
@@ -1954,6 +1980,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
     trackingMode,
     needBlendshapes,
   }).catch(() => null);
+  activeMlWorker = mlWorker;
+  stopSetupIfCancelled();
 
   // Main-thread fallback ONLY if the background ML worker could not initialize
   const landmarkerObj = mlWorker
@@ -1981,7 +2009,6 @@ export async function scanVideoForFaceAndSpeakerTracking(
   // Skip opening duplicate <video> decoders for assets already decoded sequentially via WebCodecs;
   // lazily open on-demand only if a sequential frame ever fails.
   const scanVideos = new Map<string, HTMLVideoElement>();
-  const ownedScanVideos: HTMLVideoElement[] = [];
   const savedVideoTimes = new Map<HTMLVideoElement, number>();
   const ensureFallbackScanVideo = async (assetId: string): Promise<HTMLVideoElement | null> => {
     const existing = scanVideos.get(assetId);
@@ -2002,6 +2029,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
   for (const c of v1Clips) {
     if (usesSequential(c) || scanVideos.has(c.assetId)) continue;
     await ensureFallbackScanVideo(c.assetId);
+    stopSetupIfCancelled();
   }
   const usedHiddenScanVideo =
     (ownedScanVideos.length > 0 || seqSources.size > 0) && savedVideoTimes.size === 0;
@@ -2074,7 +2102,10 @@ export async function scanVideoForFaceAndSpeakerTracking(
   }
   const plan: ScanPlanEntry[] = [];
   for (const tSec of sampleTimes) {
-    const clip = v1Clips.find((c) => tSec >= c.startTime && tSec <= c.startTime + c.duration);
+    // Where two clips touch, the time belongs to the one that starts there.
+    const clip =
+      v1Clips.find((c) => tSec >= c.startTime && tSec < c.startTime + c.duration) ??
+      v1Clips.find((c) => tSec >= c.startTime && tSec <= c.startTime + c.duration);
     if (!clip) continue;
     const asset = assets.get(clip.assetId);
     if (!asset) continue;
@@ -2119,14 +2150,45 @@ export async function scanVideoForFaceAndSpeakerTracking(
   let lastSearchAdded = 0;
   let searchRuns = 0;
   let steadySingleFaceChecks = 0;
-  let activeMlWorker: FaceAnalysisWorkerClient | null = mlWorker;
+  let mlWorkerReopened = false;
   let workerVideoTsMs = 0;
 
   const scanVideoBaseTsMs = lastFaceLandmarkerVideoTsMs + 1000;
 
+  // Cancelling closes the workers, which answers any frame being waited for.
+  const onCancel = () => {
+    activeMlWorker?.close();
+    seqSources.forEach((src) => src.close());
+  };
+  signal?.addEventListener('abort', onCancel, { once: true });
+
   try {
     for (let i = 0; i < plan.length; i++) {
+      throwIfCancelled(signal);
       const { tSec, clip, asset, mediaEl, srcTime } = plan[i];
+
+      // A face model that crashed or stopped answering is replaced once, on the
+      // CPU. Carrying on without it would save "no faces" as the result.
+      if (activeMlWorker?.broken) {
+        activeMlWorker.close();
+        activeMlWorker = null;
+        if (!mlWorkerReopened) {
+          mlWorkerReopened = true;
+          activeMlWorker = await FaceAnalysisWorkerClient.open({
+            preferGpu: false,
+            trackingMode,
+            needBlendshapes,
+          }).catch(() => null);
+          throwIfCancelled(signal);
+        }
+        if (!activeMlWorker) {
+          throw new Error(
+            lang === 'tr'
+              ? 'Yüz algılama modeli yanıt vermeyi bıraktı. Sayfayı yenileyip yeniden dene.'
+              : 'The face model stopped responding. Reload the page and try again.'
+          );
+        }
+      }
       if (!activeMlWorker) {
         await pacer.checkpoint();
       }
@@ -2160,6 +2222,10 @@ export async function scanVideoForFaceAndSpeakerTracking(
       let drewSequential = false;
       if (plan[i].sequential) {
         const fr = await seqSources.get(asset.id)!.take();
+        if (signal?.aborted) {
+          fr.bitmap?.close();
+          throwIfCancelled(signal);
+        }
         if (fr.bitmap) {
           drewSequential = true;
           sequentialFrames++;
@@ -2746,7 +2812,9 @@ export async function scanVideoForFaceAndSpeakerTracking(
       }
 
       frames.push({
-        time: tSec,
+        // A clip's framing starts with the clip, not at the first frame looked at
+        // in it: until then the previous clip's framing would stay on screen.
+        time: clipChanged ? Math.min(tSec, clip.startTime) : tSec,
         clipId: clip.id,
         isVisualCut,
         speechActive,
@@ -2786,10 +2854,9 @@ export async function scanVideoForFaceAndSpeakerTracking(
   } finally {
     // Release ALL workers, video decoders, canvases, and GPU/WASM ML models immediately
     // so RAM & VRAM return to the 60fps player the instant scanning finishes!
-    activeMlWorker?.close();
-    activeMlWorker = null;
+    signal?.removeEventListener('abort', onCancel);
+    closeScanResources();
     disposeFaceTrackingModels();
-    seqSources.forEach((src) => src.close());
     savedVideoTimes.forEach((origTime, vid) => {
       try {
         vid.currentTime = origTime;
@@ -2797,8 +2864,19 @@ export async function scanVideoForFaceAndSpeakerTracking(
         // Ignore seek errors
       }
     });
-    ownedScanVideos.forEach(closeScanVideo);
   }
+
+  // The rest runs on the main thread: show the step and leave room to draw and cancel.
+  onProgress?.(
+    0.95,
+    lang === 'tr' ? 'Aynı kişiye ait yüzler gruplanıyor…' : 'Grouping faces that belong to the same person…'
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const pause = async () => {
+    // Browsers slow timers down to one a second in a hidden tab, and nobody is watching.
+    if (!document.hidden) await pacer.checkpoint();
+    throwIfCancelled(signal);
+  };
 
   // Talking-face score per track, per shot: lips moving in step with the sound.
   // Needs dense frames (the dense scan); sparse scans leave it unset.
@@ -2844,7 +2922,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
     const geometry = info.geoSum && info.geoN > 0 ? info.geoSum.map((g) => g / info.geoN) : undefined;
     summaries.push({ trackId, frames: info.frames, appearance, geometry });
   });
-  const personOfTrack = clusterFaceTracks(summaries);
+  const personOfTrack = await clusterFaceTracksInSlices(summaries, pause);
   const trackPerson = new Map<number, number>(summaries.map((t, i) => [t.trackId, personOfTrack[i]]));
   const thumbs = new Map<number, string>();
   trackInfo.forEach((info, id) => info.thumb && thumbs.set(id, info.thumb));
@@ -2870,6 +2948,8 @@ export async function scanVideoForFaceAndSpeakerTracking(
   //   - Clean broadcast cut (`isSceneCut = true`) when switching far speakers
   // =========================================================================
   onProgress?.(0.96, 'Anti-Flip-Flop kamera yörüngesi optimize ediliyor...');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  throwIfCancelled(signal);
 
   // Split frames into continuous visual shots
   const shotRanges: Array<{ start: number; end: number }> = [];
@@ -3475,11 +3555,13 @@ export async function scanVideoForFaceAndSpeakerTracking(
         assets,
         lang,
         onProgress,
+        signal,
       });
       if (cursorRes.keyframes.length > 0) {
         return {
           keyframes: cursorRes.keyframes,
           rawKeyframes: cursorRes.rawKeyframes,
+          tracksFaces: false,
           detectedFaceFrames: 0,
           totalSampledFrames: cursorRes.samplesCount,
           maxSimultaneousFaces: 0,
@@ -3515,6 +3597,7 @@ export async function scanVideoForFaceAndSpeakerTracking(
   return {
     keyframes: editableKeyframes,
     rawKeyframes: compactRaw,
+    tracksFaces: true,
     detectedFaceFrames,
     totalSampledFrames: plan.length,
     maxSimultaneousFaces,

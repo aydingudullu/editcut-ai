@@ -242,6 +242,7 @@ import {
   type FaceScanTelemetry,
 } from './engine/faceTrackingEngine';
 import { applySpeakerFaceLinks, linkSpeakersToFaces } from './engine/faceIdentity';
+import { moveFramingWithClips } from './engine/tracking/framingRetime';
 import {
   buildUnifiedDirectorCuts,
   computeRoiDelta,
@@ -515,6 +516,9 @@ function captionsOnFileClock(captions: CaptionWord[], clips: TimelineClip[], ass
 }
 
 /** Matches diarized voices to on-screen people by lip movement and writes the links both ways. */
+/** How a face scan ended. Anything but `ok` left the project as it was. */
+type FaceTrackingOutcome = { ok: true } | { ok: false; message: string };
+
 function linkVoicesAndFaces(captions: CaptionWord[], speakers: SpeakerProfile[], faceIndex: FaceIndex) {
   const links = linkSpeakersToFaces(captions, speakers, faceIndex);
   const applied = applySpeakerFaceLinks(speakers, faceIndex, links);
@@ -707,6 +711,7 @@ export default function App() {
   // Harfiyen Vertical Face / Active Speaker Camera Tracking States
   const [isScanningFaceTrack, setIsScanningFaceTrack] = useState(false);
   const [faceTrackProgress, setFaceTrackProgress] = useState(0);
+  const faceTrackAbortRef = useRef<AbortController | null>(null);
   const [faceTrackStage, setFaceTrackStage] = useState('');
   const [faceTrackTelemetry, setFaceTrackTelemetry] = useState<FaceScanTelemetry | null>(null);
   const [agentCursor, setAgentCursor] = useState<AgentCursorState | null>(null);
@@ -2655,7 +2660,7 @@ export default function App() {
           }
           return c;
         });
-        return { ...prev, clips: shifted };
+        return { ...prev, clips: shifted, cropFrame: moveFramingWithClips(prev.cropFrame, prev.clips, shifted) };
       });
       setSelectedClipId(null);
       setSelectedClipIds([]);
@@ -2786,7 +2791,7 @@ export default function App() {
           }
           return c;
         });
-        return { ...prev, clips: shifted };
+        return { ...prev, clips: shifted, cropFrame: moveFramingWithClips(prev.cropFrame, prev.clips, shifted) };
       });
       setSelectedClipId(null);
       setSelectedClipIds([]);
@@ -3010,7 +3015,11 @@ export default function App() {
           cursor += c.duration;
         }
       }
-      return { ...prev, clips: nextClips };
+      return {
+        ...prev,
+        clips: nextClips,
+        cropFrame: moveFramingWithClips(prev.cropFrame, prev.clips, nextClips),
+      };
     });
     showToast(lang === 'tr' ? 'Tüm kanallardaki boşluklar kapatıldı.' : 'Closed gaps across all tracks.');
   }, [commitProject, lang, showToast]);
@@ -6037,7 +6046,7 @@ export default function App() {
     diarize?: (speakerCount: number) => Promise<string | null>;
     scanViral?: (signal?: AbortSignal) => Promise<ViralClipCandidate[]>;
     applyViralClip?: (clip: ViralClipCandidate) => void;
-    runFaceTracking?: (mode?: Exclude<CameraTrackMode, 'off'>) => Promise<void>;
+    runFaceTracking?: (mode?: Exclude<CameraTrackMode, 'off'>) => Promise<FaceTrackingOutcome>;
     openExport?: () => void;
     dubProject?: (opts: {
       targetLang?: TargetLangCode;
@@ -6633,6 +6642,7 @@ export default function App() {
               const id = resolveTargetClipIds(act.clipId)[0];
               const target = next.clips.find((c) => c.id === id);
               if (target) {
+                const before = next.clips;
                 next.clips = next.clips
                   .filter((c) => c.id !== id)
                   .map((c) =>
@@ -6640,6 +6650,7 @@ export default function App() {
                       ? { ...c, startTime: Math.max(0, c.startTime - target.duration) }
                       : c
                   );
+                next.cropFrame = moveFramingWithClips(next.cropFrame, before, next.clips);
               }
             } else if (act.type === 'close_gaps') {
               const compacted: TimelineClip[] = [];
@@ -6652,6 +6663,7 @@ export default function App() {
                   cursor += c.duration;
                 }
               }
+              next.cropFrame = moveFramingWithClips(next.cropFrame, next.clips, compacted);
               next.clips = compacted;
             } else if (act.type === 'seek' && typeof act.timeSec === 'number') {
               handleSeek(act.timeSec);
@@ -6939,7 +6951,8 @@ export default function App() {
             });
             await new Promise((resolve) => setTimeout(resolve, 40));
           }
-          await studioToolRefs.current.runFaceTracking?.(mode);
+          const tracked = await studioToolRefs.current.runFaceTracking?.(mode);
+          if (tracked && !tracked.ok) throw new Error(tracked.message);
           asyncSummaries.push(
             lang === 'tr' ? 'Aktif konuşmacı yüz takibi tamamlandı.' : 'Active-speaker face tracking completed.'
           );
@@ -6963,14 +6976,23 @@ export default function App() {
             await studioToolRefs.current.transcribe?.({ language: 'auto', showCaptions: true });
             await new Promise((resolve) => setTimeout(resolve, 60));
           }
-          if (act.startFaceTracking !== false) {
-            await studioToolRefs.current.runFaceTracking?.('active_speaker');
+          const tracked =
+            act.startFaceTracking !== false
+              ? await studioToolRefs.current.runFaceTracking?.('active_speaker')
+              : undefined;
+          if (tracked && !tracked.ok) {
+            asyncSummaries.push(
+              lang === 'tr'
+                ? `Video 9:16 formatına dönüştürüldü ama yüz takibi yapılamadı: ${tracked.message}`
+                : `Converted to 9:16, but face tracking did not run: ${tracked.message}`
+            );
+          } else {
+            asyncSummaries.push(
+              lang === 'tr'
+                ? 'Video 9:16 Shorts/Reels formatına dönüştürüldü (dikey kadraj + yüz takibi + altyazı).'
+                : 'Converted to 9:16 Shorts/Reels (vertical framing + face tracking + captions).'
+            );
           }
-          asyncSummaries.push(
-            lang === 'tr'
-              ? 'Video 9:16 Shorts/Reels formatına dönüştürüldü (dikey kadraj + yüz takibi + altyazı).'
-              : 'Converted to 9:16 Shorts/Reels (vertical framing + face tracking + captions).'
-          );
         } else if (act.type === 'auto_broll') {
           asyncSummaries.push(await handleAutoBroll({ maxInserts: act.maxInserts, durationSec: act.durationSec }));
         } else if (act.type === 'open_export') {
@@ -7341,7 +7363,23 @@ export default function App() {
 
   // Harfiyen Vertical Face Detection, Active Speaker Detection & Smooth Camera Tracking
   const handleRunFaceTracking = useCallback(
-    async (modeOverride?: Exclude<CameraTrackMode, 'off'>, openCropOverlay = true) => {
+    async (
+      modeOverride?: Exclude<CameraTrackMode, 'off'>,
+      openCropOverlay = true
+    ): Promise<FaceTrackingOutcome> => {
+      const stopWith = (message: string): FaceTrackingOutcome => {
+        showToast(message);
+        return { ok: false, message };
+      };
+      if (faceTrackAbortRef.current) {
+        return stopWith(
+          lang === 'tr'
+            ? 'Yüz takibi zaten çalışıyor. Bitmesini bekle ya da iptal et.'
+            : 'Face tracking is already running. Wait for it to finish or cancel it.'
+        );
+      }
+      const abort = new AbortController();
+      faceTrackAbortRef.current = abort;
       const mode: Exclude<CameraTrackMode, 'off'> =
         modeOverride ??
         (projectRef.current.cropFrame.trackingMode === 'off'
@@ -7377,12 +7415,22 @@ export default function App() {
           autoSplitWideDuo: Boolean(projectRef.current.cropFrame.autoSplitWideDuo),
           lang,
           isPreviewPlaying: () => isPlayingRef.current,
+          signal: abort.signal,
           onProgress: (pct, stage, telemetry) => {
             setFaceTrackProgress(pct);
             setFaceTrackStage(stage);
             if (telemetry) setFaceTrackTelemetry(telemetry);
           },
         });
+
+        // Cursor tracking follows the screen, so only an empty face scan has nothing to save.
+        if (result.keyframes.length === 0 || (result.detectedFaceFrames === 0 && result.tracksFaces)) {
+          return stopWith(
+            lang === 'tr'
+              ? 'Videoda yüz bulunamadı. Mevcut kadraj değiştirilmedi.'
+              : 'No faces found in the video. The current framing was left as it was.'
+          );
+        }
 
         let linkedCount = 0;
         commitProject((prev) => ({
@@ -7423,8 +7471,14 @@ export default function App() {
             ? `${result.engineLabel}: ${result.keyframes.length} düzenlenebilir keyframe (${result.detectedFaceFrames}/${result.totalSampledFrames} karede yüz${splitNoteTr}${peopleTr}${fpsTr}).`
             : `${result.engineLabel}: ${result.keyframes.length} editable keyframes (faces in ${result.detectedFaceFrames}/${result.totalSampledFrames} frames${splitNoteEn}${peopleEn}${fpsEn}).`
         );
+        return { ok: true };
       } catch (err: unknown) {
-        showToast(
+        if (abort.signal.aborted) {
+          return stopWith(
+            lang === 'tr' ? 'Yüz takibi iptal edildi.' : 'Face tracking cancelled.'
+          );
+        }
+        return stopWith(
           err instanceof Error
             ? err.message
             : lang === 'tr'
@@ -7432,6 +7486,7 @@ export default function App() {
               : 'Face tracking scan failed.'
         );
       } finally {
+        faceTrackAbortRef.current = null;
         setIsScanningFaceTrack(false);
         setFaceTrackProgress(0);
         setFaceTrackStage('');
@@ -7440,6 +7495,8 @@ export default function App() {
     },
     [assetsMap, commitProject, lang, showToast]
   );
+
+  const handleCancelFaceTracking = useCallback(() => faceTrackAbortRef.current?.abort(), []);
 
   const handleClearFaceTracking = useCallback(() => {
     commitProject((prev) => ({
@@ -14241,6 +14298,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           faceTrackStage={faceTrackStage}
           faceTrackTelemetry={faceTrackTelemetry}
           onRunFaceTracking={(modeOverride) => void handleRunFaceTracking(modeOverride)}
+          onCancelFaceTracking={handleCancelFaceTracking}
           onClearFaceTracking={handleClearFaceTracking}
           currentTime={currentTime}
           captions={project.captions}
@@ -14674,6 +14732,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         }
         isScanningFaceTrack={isScanningFaceTrack}
         faceTrackProgress={faceTrackProgress}
+        onCancelFaceTrack={handleCancelFaceTracking}
         onQuickFaceTrack={() => {
           setInspectorTab('appearance');
           void handleRunFaceTracking('active_speaker');

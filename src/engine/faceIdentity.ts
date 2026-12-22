@@ -65,53 +65,122 @@ export function trackSimilarity(a: FaceTrackSummary, b: FaceTrackSummary): numbe
   return parts.reduce((s, p) => s + p[0] * p[1], 0) / w;
 }
 
+/** Do two ascending frame lists share a frame? */
+function sharesFrame(a: number[], b: number[]): boolean {
+  if (!a.length || !b.length || a[a.length - 1] < b[0] || b[b.length - 1] < a[0]) return false;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) return true;
+    if (a[i] < b[j]) i++;
+    else j++;
+  }
+  return false;
+}
+
+/**
+ * The grouping behind clusterFaceTracks, pausing (yield) after each row or
+ * merge so a caller on the main thread can let the app draw in between.
+ *
+ * Group-to-group sums are kept and added up on each merge, and every group
+ * remembers its best partner, so the work grows with the square of the number
+ * of tracks. A film or a match can have thousands of them.
+ */
+function* clusterSteps(tracks: FaceTrackSummary[], minSimilarity: number): Generator<void, number[]> {
+  const n = tracks.length;
+  const frames = tracks.map((t) => [...t.frames].sort((a, b) => a - b));
+  // sums[a * n + b]: total similarity between the members of groups a and b.
+  const sums = new Float32Array(n * n);
+  const apart = new Uint8Array(n * n);
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      if (sharesFrame(frames[i], frames[j])) apart[i * n + j] = apart[j * n + i] = 1;
+      sums[i * n + j] = sums[j * n + i] = trackSimilarity(tracks[i], tracks[j]);
+    }
+    yield;
+  }
+
+  const groups: Array<number[] | null> = tracks.map((_, i) => [i]);
+  const partner = new Int32Array(n).fill(-1);
+  const partnerSim = new Float64Array(n);
+  const findPartner = (a: number) => {
+    partner[a] = -1;
+    partnerSim[a] = minSimilarity;
+    const size = groups[a]!.length;
+    for (let b = a + 1; b < n; b++) {
+      const other = groups[b];
+      if (!other || apart[a * n + b]) continue;
+      const s = sums[a * n + b] / (size * other.length);
+      if (s > partnerSim[a]) {
+        partnerSim[a] = s;
+        partner[a] = b;
+      }
+    }
+  };
+  for (let a = 0; a < n; a++) findPartner(a);
+
+  for (;;) {
+    let best = -1;
+    for (let a = 0; a < n; a++) {
+      if (groups[a] && partner[a] >= 0 && (best < 0 || partnerSim[a] > partnerSim[best])) best = a;
+    }
+    if (best < 0) break;
+    const gone = partner[best];
+    groups[best] = groups[best]!.concat(groups[gone]!);
+    groups[gone] = null;
+    for (let c = 0; c < n; c++) {
+      if (!groups[c] || c === best) continue;
+      sums[best * n + c] += sums[gone * n + c];
+      sums[c * n + best] = sums[best * n + c];
+      if (apart[gone * n + c]) apart[best * n + c] = apart[c * n + best] = 1;
+    }
+    findPartner(best);
+    for (let c = 0; c < best; c++) {
+      if (!groups[c]) continue;
+      if (partner[c] === best || partner[c] === gone) {
+        findPartner(c);
+      } else if (!apart[c * n + best]) {
+        const s = sums[c * n + best] / (groups[c]!.length * groups[best]!.length);
+        if (s > partnerSim[c]) {
+          partnerSim[c] = s;
+          partner[c] = best;
+        }
+      }
+    }
+    for (let c = best + 1; c < gone; c++) if (groups[c] && partner[c] === gone) findPartner(c);
+    yield;
+  }
+
+  const out = new Array<number>(n).fill(0);
+  groups.filter((g): g is number[] => g != null).forEach((g, gi) => g.forEach((i) => (out[i] = gi)));
+  return out;
+}
+
 /**
  * Groups face tracks from different shots into people. Average linkage on the
  * combined similarity; two tracks seen in the same frame are never merged.
  * Returns a person index per track.
  */
 export function clusterFaceTracks(tracks: FaceTrackSummary[], minSimilarity = 0.72): number[] {
-  const n = tracks.length;
-  const sim: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
-  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) sim[i][j] = sim[j][i] = trackSimilarity(tracks[i], tracks[j]);
-  const frameSets = tracks.map((t) => new Set(t.frames));
-
-  let groups: number[][] = tracks.map((_, i) => [i]);
-  const groupFrames: Set<number>[] = frameSets.map((s) => new Set(s));
+  const steps = clusterSteps(tracks, minSimilarity);
   for (;;) {
-    let best = -1;
-    let bestJ = -1;
-    let bestS = minSimilarity;
-    for (let a = 0; a < groups.length; a++) {
-      for (let b = a + 1; b < groups.length; b++) {
-        let overlap = false;
-        const [small, big] = groupFrames[a].size < groupFrames[b].size ? [groupFrames[a], groupFrames[b]] : [groupFrames[b], groupFrames[a]];
-        for (const f of small) {
-          if (big.has(f)) {
-            overlap = true;
-            break;
-          }
-        }
-        if (overlap) continue;
-        let s = 0;
-        for (const i of groups[a]) for (const j of groups[b]) s += sim[i][j];
-        s /= groups[a].length * groups[b].length;
-        if (s > bestS) {
-          bestS = s;
-          best = a;
-          bestJ = b;
-        }
-      }
-    }
-    if (best < 0) break;
-    groups[best] = groups[best].concat(groups[bestJ]);
-    groupFrames[bestJ].forEach((f) => groupFrames[best].add(f));
-    groups = groups.filter((_, i) => i !== bestJ);
-    groupFrames.splice(bestJ, 1);
+    const s = steps.next();
+    if (s.done) return s.value;
   }
-  const out = new Array<number>(n).fill(0);
-  groups.forEach((g, gi) => g.forEach((i) => (out[i] = gi)));
-  return out;
+}
+
+/** clusterFaceTracks for the main thread: waits on `pause` between steps. */
+export async function clusterFaceTracksInSlices(
+  tracks: FaceTrackSummary[],
+  pause: () => Promise<void>,
+  minSimilarity = 0.72
+): Promise<number[]> {
+  const steps = clusterSteps(tracks, minSimilarity);
+  for (;;) {
+    const s = steps.next();
+    if (s.done) return s.value;
+    await pause();
+  }
 }
 
 export function positionOf(cx: number): FacePerson['position'] {

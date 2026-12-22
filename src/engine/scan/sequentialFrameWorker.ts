@@ -37,6 +37,8 @@ export type SequentialFrameOutMsg =
     }
   | { type: 'opened'; ok: false; reason: string }
   | { type: 'frame'; time: number; pts: number | null; bitmap: ImageBitmap | null }
+  /** Still decoding; sent now and then so a long seek is not taken for a hang. */
+  | { type: 'alive' }
   | { type: 'error'; message: string };
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
@@ -59,7 +61,20 @@ let triedSoftwareFallback = false;
 let closed = false;
 
 const cursor: DecodeCursor = { started: false, nextSample: 0, lastPts: null };
-let flushed = false;
+/** Longest wait for a decoder that neither takes input nor gives a frame. */
+const DECODER_STALL_MS = 8000;
+class DecoderStalledError extends Error {
+  constructor() {
+    super('Video decoder stopped responding');
+  }
+}
+let flushState: 'idle' | 'pending' | 'done' = 'idle';
+/** Goes up on every restart, so a flush from before it is ignored. */
+let decodeSession = 0;
+let lastActivityAt = 0;
+let lastAlivePostAt = 0;
+/** Set once the software decoder stalled too: the rest is answered empty at once. */
+let gaveUp = false;
 let decodeError: Error | null = null;
 const decoded: VideoFrame[] = [];
 let held: VideoFrame | null = null;
@@ -179,6 +194,7 @@ async function negotiateConfig(base: VideoDecoderConfig): Promise<{
 }
 
 async function seekTo(t: number) {
+  decodeSession++;
   dropFrames();
   if (decoder && decoder.state !== 'closed') {
     try {
@@ -190,7 +206,7 @@ async function seekTo(t: number) {
   }
   if (!decoder || decoder.state === 'closed') decoder = makeDecoder();
   decodeError = null;
-  flushed = false;
+  flushState = 'idle';
   cursor.started = true;
   cursor.lastPts = null;
 
@@ -212,14 +228,15 @@ async function seekTo(t: number) {
   }
 }
 
-async function feedSome(): Promise<void> {
+/** Hands the decoder more input; returns how many chunks it took. */
+async function feedSome(): Promise<number> {
   const d = decoder!;
+  let fed = 0;
   if (demuxerMode === 'mp4-index' && index) {
-    let fed = 0;
     while (cursor.nextSample < index.samples.length && d.decodeQueueSize < 12 && decoded.length < 6 && fed < 16) {
       const s = index.samples[cursor.nextSample];
       const data = await readSampleBytes(s.offset, s.size);
-      if (closed || decoder !== d) return;
+      if (closed || decoder !== d) return fed;
       d.decode(
         new EncodedVideoChunk({
           type: s.isKey ? 'key' : 'delta',
@@ -231,14 +248,13 @@ async function feedSome(): Promise<void> {
       cursor.nextSample++;
       fed++;
     }
-    return;
+    return fed;
   }
 
   if (mbIter && !mbEof) {
-    let fed = 0;
     while (d.decodeQueueSize < 12 && decoded.length < 6 && fed < 16 && !mbEof) {
       const next = await mbIter.next();
-      if (closed || decoder !== d) return;
+      if (closed || decoder !== d) return fed;
       if (next.done || !next.value) {
         mbEof = true;
         break;
@@ -247,30 +263,64 @@ async function feedSome(): Promise<void> {
       fed++;
     }
   }
+  return fed;
+}
+
+/** Records that the decoder is making progress and lets the main thread know, at most every 2 s. */
+function noteActivity() {
+  lastActivityAt = performance.now();
+  if (lastActivityAt - lastAlivePostAt > 2000) {
+    lastAlivePostAt = lastActivityAt;
+    post({ type: 'alive' });
+  }
+}
+
+/**
+ * Ask for the frames still inside the decoder. Never awaited: a hardware
+ * decoder has few output surfaces, and it can only finish the flush while the
+ * caller keeps taking and closing the frames it hands out.
+ */
+function startFlush() {
+  const d = decoder!;
+  const session = decodeSession;
+  flushState = 'pending';
+  d.flush().then(
+    () => {
+      if (session !== decodeSession) return;
+      flushState = 'done';
+      notify();
+    },
+    (e) => {
+      if (session !== decodeSession) return;
+      decodeError = e instanceof Error ? e : new Error(String(e));
+      notify();
+    }
+  );
 }
 
 /** Next frame out of the decoder in presentation order, or null at the end of the file. */
 async function nextDecodedFrame(): Promise<VideoFrame | null> {
-  for (let guard = 0; guard < 100_000; guard++) {
+  noteActivity();
+  while (!closed) {
     if (decodeError) throw decodeError;
-    if (decoded.length) return decoded.shift()!;
+    if (decoded.length) {
+      noteActivity();
+      return decoded.shift()!;
+    }
     const hasMore =
       demuxerMode === 'mp4-index' && index
         ? cursor.nextSample < index.samples.length
         : Boolean(mbIter && !mbEof);
     if (hasMore) {
-      await feedSome();
-      if (!decoded.length) await waitForChange();
-      continue;
+      if ((await feedSome()) > 0) noteActivity();
+    } else if (flushState === 'idle') {
+      startFlush();
+    } else if (flushState === 'done') {
+      return null;
     }
-    if (!flushed) {
-      flushed = true;
-      await decoder!.flush().catch((e) => {
-        decodeError = e instanceof Error ? e : new Error(String(e));
-      });
-      continue;
-    }
-    return null;
+    if (decoded.length || decodeError || closed) continue;
+    if (performance.now() - lastActivityAt > DECODER_STALL_MS) throw new DecoderStalledError();
+    await waitForChange();
   }
   return null;
 }
@@ -373,17 +423,23 @@ async function pump() {
   try {
     while (requests.length && !closed) {
       const req = requests.shift()!;
+      if (gaveUp) {
+        post({ type: 'frame', time: req.t, pts: null, bitmap: null });
+        continue;
+      }
       try {
         await serve(req);
-      } catch (e) {
+      } catch (err) {
+        let e: unknown = err;
         if (await trySoftwareFallback(req.t)) {
           try {
             await serve(req);
             continue;
-          } catch {
-            // fall through to emit empty frame
+          } catch (again) {
+            e = again; // fall through to emit empty frame
           }
         }
+        if (e instanceof DecoderStalledError) gaveUp = true;
         // A broken stretch of the file: answer this request empty and restart cleanly at the next.
         cursor.started = false;
         if (credits > 0) credits--;
