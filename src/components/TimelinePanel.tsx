@@ -4068,8 +4068,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         const isDraggingThisVol =
                           drag?.kind === 'volume' && drag.clipId === clip.id;
 
-                        const fadeInPx = Math.min(width * 0.45, (clip.fadeIn || clip.audioFadeIn || 0) * pxPerSec);
-                        const fadeOutPx = Math.min(width * 0.45, (clip.fadeOut || clip.audioFadeOut || 0) * pxPerSec);
+                        const fadeInPx = Math.min(width * 0.45, (clip.fadeIn || (clip.audioFadeInFrom ? 0 : clip.audioFadeIn) || 0) * pxPerSec);
+                        const fadeOutPx = Math.min(width * 0.45, (clip.fadeOut || (clip.audioFadeOutTo ? 0 : clip.audioFadeOut) || 0) * pxPerSec);
 
                         const isClipFxDropHover =
                           clipDropTarget?.clipId === clip.id && clipDropTarget.kind === 'effect';

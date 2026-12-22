@@ -167,10 +167,12 @@ export const AudioPeaksLayer: React.FC<AudioPeaksLayerProps> = ({
 
       let env = 1;
       if (fadeInSec > 0.01 && localSec < fadeInSec) {
-        env *= Math.max(0.05, localSec / fadeInSec);
+        const from = clip.audioFadeIn ? (clip.audioFadeInFrom ?? 0) : 0;
+        env *= Math.max(0.05, from + (1 - from) * (localSec / fadeInSec));
       }
       if (fadeOutSec > 0.01 && clip.duration - localSec < fadeOutSec) {
-        env *= Math.max(0.05, (clip.duration - localSec) / fadeOutSec);
+        const to = clip.audioFadeOut ? (clip.audioFadeOutTo ?? 0) : 0;
+        env *= Math.max(0.05, to + (1 - to) * ((clip.duration - localSec) / fadeOutSec));
       }
 
       const rawPeak = samplePeakLinear(waveform, srcFrac);
@@ -215,6 +217,8 @@ export const AudioPeaksLayer: React.FC<AudioPeaksLayerProps> = ({
   }, [
     clip.audioFadeIn,
     clip.audioFadeOut,
+    clip.audioFadeInFrom,
+    clip.audioFadeOutTo,
     clip.duration,
     clip.fadeIn,
     clip.fadeOut,

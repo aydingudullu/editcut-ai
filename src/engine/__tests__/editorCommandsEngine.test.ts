@@ -169,7 +169,7 @@ describe('editorCommandsEngine pro commands', () => {
     const proj = makeProject({
       clips: [
         makeClip({ id: 'v1', trackId: 'V1', startTime: 0, duration: 20 }),
-        makeClip({ id: 'm1', trackId: 'A2', type: 'audio', startTime: 0, duration: 20, volume: 0.9 }),
+        makeClip({ id: 'm1', assetId: 'music', trackId: 'A2', type: 'audio', startTime: 0, duration: 20, volume: 0.9 }),
       ],
       captions: [
         { id: 'w1', text: 'Konuşma', startTime: 5, endTime: 10, censored: false },
@@ -180,7 +180,7 @@ describe('editorCommandsEngine pro commands', () => {
     const a2 = res.project.clips.filter((c) => c.trackId === 'A2').sort((a, b) => a.startTime - b.startTime);
     expect(a2.length).toBe(3);
     expect(a2[0].volume).toBeCloseTo(0.9, 2);
-    expect(a2[1].volume).toBeCloseTo(0.2, 2);
+    expect(a2[1].volume).toBeCloseTo(0.18, 2);
     expect(a2[2].volume).toBeCloseTo(0.9, 2);
   });
 

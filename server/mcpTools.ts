@@ -333,7 +333,7 @@ const SHORTCUT_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        duckLevel: { type: 'number', description: 'Music volume multiplier during speech (0.05..0.8, default 0.25)' },
+        duckLevel: { type: 'number', description: 'Share of the music volume during speech (0.05..0.8, default 0.25)' },
       },
     },
   },

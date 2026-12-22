@@ -690,6 +690,15 @@ export interface TimelineClip {
   volume: number;
   audioFadeIn: number;
   audioFadeOut: number;
+  /** Where the audio fade-in starts and the fade-out ends, as a share of the volume (default 0, silence). */
+  audioFadeInFrom?: number;
+  audioFadeOutTo?: number;
+  /** Pieces that auto-duck cut from one music clip, so ducking again starts from the whole clip. */
+  duckGroupId?: string;
+  /** Volume before auto-duck turned this piece down. */
+  preDuckVolume?: number;
+  /** Volume before Voice Clarity raised it. */
+  preEnhanceVolume?: number;
   speechEnhance?: 'off' | 'studio' | 'podcast' | 'broadcast';
   /** 'dub' marks generated dubbing audio, so export can leave it out or keep only it. */
   dubRole?: 'dub';
@@ -961,6 +970,8 @@ export interface ProjectState {
   cropFrame: CropFrame;
   fps: 24 | 25 | 30 | 60;
   targetLufs: -23 | -16 | -14;
+  /** Loudness target before Voice Clarity changed it. */
+  preEnhanceLufs?: -23 | -16 | -14;
   tracks: TimelineTrack[];
   clips: TimelineClip[];
   markers: TimelineMarker[];

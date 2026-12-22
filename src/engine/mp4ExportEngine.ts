@@ -8,6 +8,7 @@ import {
 import { computeSpeedRampTime, renderStudioFrame } from './compositor';
 import { mixTimelineAudioToStereoPcm } from './audioAnalysisEngine';
 import { collectProjectFontFamilies, ensureFontsReady } from './fontLoader';
+import { SeamFrameCache } from './clipSeams';
 import { seekVideoAndWait, videoClipsByAssetAt, videoFrameReady } from './playbackSync';
 import {
   AssetFastDecoder,
@@ -449,10 +450,12 @@ export async function exportVideoWithWebCodecsMp4(params: {
   let audioEncoderError: Error | null = null;
   const fastDecoders = new Map<string, AssetFastDecoder>();
   const failedFastAssets = new Set<string>();
+  const seamFrames = new SeamFrameCache(Math.max(width, height), 8);
   let usedFastPath = false;
   let usedLegacyPath = false;
 
   const disposeFastDecoders = async () => {
+    seamFrames.dispose();
     const entries = [...fastDecoders.values()];
     fastDecoders.clear();
     await Promise.all(entries.map((d) => d.dispose().catch(() => {})));
@@ -632,6 +635,7 @@ export async function exportVideoWithWebCodecsMp4(params: {
         }
       }
 
+      await seamFrames.prepare(project.clips, assets, tSec, tSec);
       renderStudioFrame({
         ctx,
         width,
@@ -642,6 +646,7 @@ export async function exportVideoWithWebCodecsMp4(params: {
         assets,
         mediaElements,
         frameOverrides: frameOverrides.size > 0 ? frameOverrides : undefined,
+        seamFrames,
         captions: project.captions,
         translatedCaptions: project.translatedCaptions,
         speakers: project.speakers,
