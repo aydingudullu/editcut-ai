@@ -14,6 +14,7 @@ import {
   swapDubClips,
   withDubVoice,
 } from '../dubRevision';
+import { MAX_CATCHUP_SPEEDUP } from '../dubNaturalness';
 import { encodeMonoWavBlob } from '../transcriptDubbingEngine';
 
 const tone = (sec: number, level: number) => new Float32Array(Math.round(sec * SR)).fill(level);
@@ -91,8 +92,8 @@ describe('correcting one line of a dub', () => {
 
   it('speeds a long reading up, then moves the next line instead of talking over it', () => {
     const { track, samples } = makeDub();
-    const res = replaceDubLine({ track, samples, lineId: 'dl_1', piece: tone(5, 0.5), patch });
-    expect(res.lines[1].speedup).toBeCloseTo(1.25);
+    const res = replaceDubLine({ track, samples, lineId: 'dl_1', piece: tone(6, 0.5), patch });
+    expect(res.lines[1].speedup).toBeCloseTo(MAX_CATCHUP_SPEEDUP);
     expect(res.lines[2].placedStart).toBeGreaterThan(6.9);
     expect(res.lines[2].placedStart).toBeGreaterThanOrEqual(res.lines[1].placedEnd);
     expect(res.movedLines).toBe(1);
@@ -108,7 +109,7 @@ describe('correcting one line of a dub', () => {
 
   it('never speeds a line past the limit over several corrections', () => {
     const { track, samples } = makeDub();
-    let state = replaceDubLine({ track, samples, lineId: 'dl_1', piece: tone(5, 0.5), patch });
+    let state = replaceDubLine({ track, samples, lineId: 'dl_1', piece: tone(6, 0.5), patch });
     for (let i = 0; i < 3; i++) {
       state = replaceDubLine({
         track: { ...track, lines: state.lines },
@@ -118,7 +119,7 @@ describe('correcting one line of a dub', () => {
         patch,
       });
     }
-    expect(state.lines[1].speedup).toBeLessThanOrEqual(1.2501);
+    expect(state.lines[1].speedup).toBeLessThanOrEqual(MAX_CATCHUP_SPEEDUP + 0.0001);
   });
 
   it('reads back the WAV it wrote, sample for sample', async () => {

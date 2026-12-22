@@ -1,4 +1,5 @@
-import { CaptionStyle, CaptionWord, MediaAsset, TimelineClip, TimelineTrack } from '../types/studio';
+import { CaptionStyle, CaptionWord, DubTrack, MediaAsset, TimelineClip, TimelineTrack } from '../types/studio';
+import { dubAwareVolume, dubSpeechWindows } from './dubMix';
 
 // Web Audio Beat Onset Detector for ClipCut "Cut to the Beat"
 export async function detectBeatsFromBlob(
@@ -110,6 +111,8 @@ export async function mixTimelineAudioToStereoPcm(params: {
   captions: CaptionWord[];
   captionStyle: CaptionStyle;
   targetLufs: -23 | -16 | -14;
+  /** Lets clips a dub ducked come back up between the dubbed lines. */
+  dubTrack?: DubTrack;
 }): Promise<{ left: Float32Array; right: Float32Array; sampleRate: number }> {
   const {
     startSec,
@@ -121,7 +124,9 @@ export async function mixTimelineAudioToStereoPcm(params: {
     captions,
     captionStyle,
     targetLufs,
+    dubTrack,
   } = params;
+  const dubWindows = dubSpeechWindows(clips, dubTrack);
 
   const duration = Math.max(0.2, endSec - startSec);
   const totalSamples = Math.ceil(duration * sampleRate);
@@ -162,7 +167,8 @@ export async function mixTimelineAudioToStereoPcm(params: {
       const srcL = buf.getChannelData(0);
       const srcR = buf.numberOfChannels > 1 ? buf.getChannelData(1) : srcL;
       const srcRate = buf.sampleRate;
-      const baseGain = track.volume * clip.volume;
+      const ducked = clip.preDubVolume !== undefined;
+      let baseGain = track.volume * clip.volume;
       const panL = Math.min(1, 1 - Math.max(0, track.pan));
       const panR = Math.min(1, 1 + Math.min(0, track.pan));
 
@@ -190,6 +196,10 @@ export async function mixTimelineAudioToStereoPcm(params: {
         const localT = timelineT - clip.startTime;
         const remaining = clip.duration - localT;
 
+        // Every 128 samples (under 3 ms) is smooth enough for a 0.3 s ramp.
+        if (ducked && (i - outStartIdx) % 128 === 0) {
+          baseGain = track.volume * dubAwareVolume(clip, timelineT, dubWindows);
+        }
         let env = baseGain;
         if (clip.audioFadeIn > 0 && localT < clip.audioFadeIn) {
           env *= Math.max(0, localT / clip.audioFadeIn);

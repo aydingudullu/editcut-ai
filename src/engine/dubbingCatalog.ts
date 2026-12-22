@@ -1,5 +1,7 @@
 import { CaptionWord, Language, SpeakerProfile } from '../types/studio';
 import { BROWSER_TTS_MODELS, isBrowserTtsModel } from './browserTts/models';
+import { joinCaptionTexts, SENTENCE_END } from './captionText';
+import type { DubCorrection } from './dubRevision';
 
 // Dubbing provider/voice catalog and option types. Kept separate from
 // transcriptDubbingEngine so the Inspector UI can render them without loading the
@@ -457,6 +459,10 @@ export interface DubFullTranscriptParams extends DubSynthesisOptions {
    * provider. With auto multi-speaker on, each speaker gets the next one.
    */
   genericVoicePool?: string[];
+  /** What the provider says about the gender of those voices, by voice id. */
+  genericVoiceGenders?: Record<string, string | undefined>;
+  /** Lines of the last dub the user corrected; they are kept where the subtitle is the same. */
+  corrections?: DubCorrection[];
   lang: Language;
   signal?: AbortSignal;
   onProgress?: (progress: DubbingProgress) => void;
@@ -473,6 +479,13 @@ export interface DubFullTranscriptResult {
   segments: DubbingSegment[];
   placements: Array<{ start: number; end: number; speedup: number }>;
   options: DubSynthesisOptions[];
+  /** Corrections that were carried over, by line. */
+  readings: Array<{ text: string; take: number } | undefined>;
+  /** Lines the voice service refused; they are silent and can be read again one by one. */
+  failedLines: number[];
+  failureReason?: string;
+  /** Lines that had to be read audibly fast or start late. */
+  rushedLines: number[];
 }
 
 /**
@@ -494,9 +507,7 @@ export function groupCaptionWordsForDubbing(words: CaptionWord[]): DubbingSegmen
 
   const flush = () => {
     if (bucket.length === 0) return;
-    const text = bucket
-      .map((w) => w.text.trim())
-      .join(' ')
+    const text = joinCaptionTexts(bucket.map((w) => w.text))
       .replace(/\s+([.,!?;:])/g, '$1')
       .trim();
     if (text) {
@@ -519,7 +530,7 @@ export function groupCaptionWordsForDubbing(words: CaptionWord[]): DubbingSegmen
       const gap = w.startTime - prev.endTime;
       const speakerChanged =
         Boolean(w.speakerId && prev.speakerId && w.speakerId !== prev.speakerId);
-      const sentenceEnded = /[.!?…]$/.test(prev.text.trim());
+      const sentenceEnded = SENTENCE_END.test(prev.text.trim());
       const tooLong = bucket.length >= 22 || charCount + w.text.length > 220;
 
       if (

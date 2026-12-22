@@ -13,8 +13,11 @@ import {
   SpeakerProfile,
 } from '../types/studio';
 import { extractTopicFromShortVideoPrompt } from './editorCommandsEngine';
+import { joinCaptionTexts, SENTENCE_END, textWidth, tokenizeCaptionText } from './captionText';
+import { buildSubtitleCues, wrapCueText } from './subtitleCues';
 import { semanticLineBreak, type SemanticBreakOptions } from './captionLayout';
 import { detectCaptionLocale } from './captionLocale';
+import { genderFromPitches, type VoiceGender } from './speakerVoices';
 
 // Curated Turkish & English profanity / sensitive dictionary tiered by sensitivity (low / medium / high)
 const PROFANITY_LOW_CORE = new Set([
@@ -170,7 +173,7 @@ export function groupWordsIntoLines(words: CaptionWord[], wordsPerLine: number):
   for (const w of sorted) {
     const gap = current.length > 0 ? w.startTime - current[current.length - 1].endTime : 0;
     const prevEndsSentence =
-      current.length > 0 && /[.!?…]$/.test(current[current.length - 1].text);
+      current.length > 0 && SENTENCE_END.test(current[current.length - 1].text.trim());
     if (current.length >= limit || gap > 1.1 || (prevEndsSentence && current.length >= 2)) {
       lines.push(current);
       current = [];
@@ -189,40 +192,54 @@ function groupForExport(words: CaptionWord[], grouping: SubtitleGrouping): Capti
   return semanticLineBreak(words, grouping, detectCaptionLocale(words));
 }
 
+function exportedWord(w: CaptionWord, censorMode: CensorMode): string {
+  if (!w.censored) return w.text;
+  return formatCensoredText(w.text, censorMode === 'blur' || censorMode === 'bar' ? 'stars' : censorMode);
+}
+
+const exportedText = (words: CaptionWord[], censorMode: CensorMode): string =>
+  joinCaptionTexts(words.map((w) => exportedWord(w, censorMode)));
+
+function exportCues(
+  words: CaptionWord[],
+  secondaryWords: CaptionWord[],
+  format: 'srt' | 'vtt',
+  grouping: SubtitleGrouping,
+  censorMode: CensorMode,
+  speakers: SpeakerProfile[]
+): string {
+  const activeWords = words.filter((w) => !w.cut);
+  const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
+  const cues = buildSubtitleCues(
+    groupForExport(activeWords, grouping),
+    secondaryWords.filter((w) => !w.cut),
+    detectCaptionLocale(activeWords)
+  );
+  let lastSpeakerId: string | undefined;
+  const blocks = cues.map((cue, idx) => {
+    const spkId = cue.words[0].speakerId;
+    const spkName = spkId ? speakerMap.get(spkId) : undefined;
+    const top = exportedText(cue.words, censorMode);
+    const bottom = wrapCueText(exportedText(cue.secondary, censorMode));
+    if (format === 'vtt') {
+      const first = `${spkName ? `<v ${spkName}>` : ''}${wrapCueText(top)}`;
+      return `${formatVttTimestamp(cue.startTime)} --> ${formatVttTimestamp(cue.endTime)}\n${bottom ? `${first}\n${bottom}` : first}\n`;
+    }
+    const prefix = spkName && spkId !== lastSpeakerId ? `${spkName}: ` : '';
+    if (spkId) lastSpeakerId = spkId;
+    const first = wrapCueText(`${prefix}${top}`);
+    return `${idx + 1}\n${formatSrtTimestamp(cue.startTime)} --> ${formatSrtTimestamp(cue.endTime)}\n${bottom ? `${first}\n${bottom}` : first}\n`;
+  });
+  return format === 'vtt' ? `WEBVTT\n\n${blocks.join('\n')}` : blocks.join('\n');
+}
+
 export function exportToSRT(
   words: CaptionWord[],
   wordsPerLine: SubtitleGrouping,
   censorMode: CensorMode,
   speakers: SpeakerProfile[] = []
 ): string {
-  const activeWords = words.filter((w) => !w.cut);
-  const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
-  const lines = groupForExport(activeWords, wordsPerLine);
-  let lastSpeakerId: string | undefined;
-  return lines
-    .map((line, idx) => {
-      const start = line[0].startTime;
-      const end = line[line.length - 1].endTime;
-      const spkId = line[0].speakerId;
-      const prefix =
-        spkId && spkId !== lastSpeakerId && speakerMap.has(spkId)
-          ? `${speakerMap.get(spkId)}: `
-          : '';
-      if (spkId) lastSpeakerId = spkId;
-      const text = line
-        .map((w) =>
-          w.censored
-            ? formatCensoredText(
-                w.text,
-                censorMode === 'blur' || censorMode === 'bar' ? 'stars' : censorMode
-              )
-            : w.text
-        )
-        .filter(Boolean)
-        .join(' ');
-      return `${idx + 1}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${prefix}${text}\n`;
-    })
-    .join('\n');
+  return exportCues(words, [], 'srt', wordsPerLine, censorMode, speakers);
 }
 
 export function exportToVTT(
@@ -231,31 +248,7 @@ export function exportToVTT(
   censorMode: CensorMode,
   speakers: SpeakerProfile[] = []
 ): string {
-  const activeWords = words.filter((w) => !w.cut);
-  const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
-  const lines = groupForExport(activeWords, wordsPerLine);
-  const body = lines
-    .map((line) => {
-      const start = line[0].startTime;
-      const end = line[line.length - 1].endTime;
-      const spkId = line[0].speakerId;
-      const spkName = spkId ? speakerMap.get(spkId) : undefined;
-      const text = line
-        .map((w) =>
-          w.censored
-            ? formatCensoredText(
-                w.text,
-                censorMode === 'blur' || censorMode === 'bar' ? 'stars' : censorMode
-              )
-            : w.text
-        )
-        .filter(Boolean)
-        .join(' ');
-      const lineBody = spkName ? `<v ${spkName}>${text}` : text;
-      return `${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)}\n${lineBody}\n`;
-    })
-    .join('\n');
-  return `WEBVTT\n\n${body}`;
+  return exportCues(words, [], 'vtt', wordsPerLine, censorMode, speakers);
 }
 
 export function exportToPlainText(
@@ -265,22 +258,19 @@ export function exportToPlainText(
 ): string {
   const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
   const sorted = [...words].filter((w) => !w.cut).sort((a, b) => a.startTime - b.startTime);
-  const chunks: string[] = [];
+  const paragraphs: Array<{ name?: string; texts: string[] }> = [{ texts: [] }];
   let lastSpeaker: string | undefined;
   for (const w of sorted) {
     if (w.speakerId && w.speakerId !== lastSpeaker && speakerMap.has(w.speakerId)) {
-      chunks.push(`\n${speakerMap.get(w.speakerId)}:`);
+      paragraphs.push({ name: speakerMap.get(w.speakerId), texts: [] });
       lastSpeaker = w.speakerId;
     }
-    const token = w.censored
-      ? formatCensoredText(
-          w.text,
-          censorMode === 'blur' || censorMode === 'bar' ? 'stars' : censorMode
-        )
-      : w.text;
-    if (token) chunks.push(token);
+    paragraphs[paragraphs.length - 1].texts.push(exportedWord(w, censorMode));
   }
-  return chunks.join(' ').replace(/\s+\n/g, '\n').trim();
+  return paragraphs
+    .map((p) => `${p.name ? `${p.name}: ` : ''}${joinCaptionTexts(p.texts)}`.trim())
+    .filter(Boolean)
+    .join('\n');
 }
 
 export function exportDualSubtitles(
@@ -291,65 +281,22 @@ export function exportDualSubtitles(
   censorMode: CensorMode,
   speakers: SpeakerProfile[] = []
 ): string {
-  const activePrimary = primaryWords.filter((w) => !w.cut);
-  const activeSecondary = secondaryWords.filter((w) => !w.cut);
-  const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
-  const primaryLines = groupWordsIntoLines(activePrimary, wordsPerLine);
-
-  const renderWord = (w: CaptionWord) =>
-    w.censored
-      ? formatCensoredText(
-          w.text,
-          censorMode === 'blur' || censorMode === 'bar' ? 'stars' : censorMode
-        )
-      : w.text;
-
-  const findOverlappingSecondary = (start: number, end: number): string => {
-    const matched = activeSecondary.filter((w) => {
-      const mid = (w.startTime + w.endTime) * 0.5;
-      return mid >= start - 0.15 && mid <= end + 0.15;
-    });
-    return matched.map(renderWord).filter(Boolean).join(' ').trim();
-  };
-
-  if (format === 'txt') {
-    return primaryLines
-      .map((line) => {
-        const start = line[0].startTime;
-        const end = line[line.length - 1].endTime;
-        const spkName = line[0].speakerId ? speakerMap.get(line[0].speakerId) : undefined;
-        const top = line.map(renderWord).filter(Boolean).join(' ');
-        const bottom = findOverlappingSecondary(start, end);
-        const head = spkName ? `${spkName}: ` : '';
-        return bottom ? `${head}${top}\n${bottom}` : `${head}${top}`;
-      })
-      .join('\n\n')
-      .trim();
+  if (format !== 'txt') {
+    return exportCues(primaryWords, secondaryWords, format, wordsPerLine, censorMode, speakers);
   }
-
-  let lastSpeakerId: string | undefined;
-  const cues = primaryLines.map((line, idx) => {
-    const start = line[0].startTime;
-    const end = line[line.length - 1].endTime;
-    const spkId = line[0].speakerId;
-    const spkName = spkId ? speakerMap.get(spkId) : undefined;
-    const top = line.map(renderWord).filter(Boolean).join(' ');
-    const bottom = findOverlappingSecondary(start, end);
-
-    if (format === 'vtt') {
-      const firstLine = spkName ? `<v ${spkName}>${top}` : top;
-      const body = bottom ? `${firstLine}\n${bottom}` : firstLine;
-      return `${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)}\n${body}\n`;
-    }
-
-    const prefix =
-      spkId && spkId !== lastSpeakerId && spkName ? `${spkName}: ` : '';
-    if (spkId) lastSpeakerId = spkId;
-    const body = bottom ? `${prefix}${top}\n${bottom}` : `${prefix}${top}`;
-    return `${idx + 1}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${body}\n`;
-  });
-
-  return format === 'vtt' ? `WEBVTT\n\n${cues.join('\n')}` : cues.join('\n');
+  const speakerMap = new Map(speakers.map((s) => [s.id, s.name]));
+  return buildSubtitleCues(
+    groupWordsIntoLines(primaryWords.filter((w) => !w.cut), wordsPerLine),
+    secondaryWords.filter((w) => !w.cut)
+  )
+    .map((cue) => {
+      const spkName = cue.words[0].speakerId ? speakerMap.get(cue.words[0].speakerId) : undefined;
+      const top = `${spkName ? `${spkName}: ` : ''}${exportedText(cue.words, censorMode)}`;
+      const bottom = exportedText(cue.secondary, censorMode);
+      return bottom ? `${top}\n${bottom}` : top;
+    })
+    .join('\n\n')
+    .trim();
 }
 
 function parseTimestampToSec(raw: string): number {
@@ -433,14 +380,14 @@ export function parseSrtOrVttBuffer(
     }
 
     rawLineText = rawLineText.replace(/<[^>]+>/g, '').trim();
-    const tokens = rawLineText.split(/\s+/).filter(Boolean);
+    const tokens = tokenizeCaptionText(rawLineText);
     if (tokens.length === 0) continue;
 
-    const totalChars = Math.max(1, tokens.reduce((s, tk) => s + Math.max(2, tk.length), 0));
+    const totalChars = Math.max(1, tokens.reduce((s, tk) => s + Math.max(2, textWidth(tk)), 0));
     const dur = endSec - startSec;
     let cursor = startSec;
     for (const tk of tokens) {
-      const share = (Math.max(2, tk.length) / totalChars) * dur;
+      const share = (Math.max(2, textWidth(tk)) / totalChars) * dur;
       const wStart = Number(cursor.toFixed(2));
       const wEnd = Number(Math.min(endSec, Math.max(cursor + 0.08, cursor + share)).toFixed(2));
       words.push({
@@ -475,17 +422,17 @@ export function alignTextToCaptions(
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !/^(\[.*\]|\(.*\))$/.test(l));
 
-  const targetTokens = cleanedLines.join(' ').split(/\s+/).filter(Boolean);
+  const targetTokens = tokenizeCaptionText(cleanedLines.join(' '));
   if (targetTokens.length === 0) return existingCaptions;
 
   const sortedExisting = [...existingCaptions].sort((a, b) => a.startTime - b.startTime);
   if (sortedExisting.length === 0) {
     const dur = Math.max(3, fallbackDurationSec);
-    const totalChars = Math.max(1, targetTokens.reduce((s, tk) => s + Math.max(2, tk.length), 0));
+    const totalChars = Math.max(1, targetTokens.reduce((s, tk) => s + Math.max(2, textWidth(tk)), 0));
     let cursor = 0.2;
     const span = Math.max(1, dur - 0.4);
     return targetTokens.map((tk, idx) => {
-      const wDur = (Math.max(2, tk.length) / totalChars) * span;
+      const wDur = (Math.max(2, textWidth(tk)) / totalChars) * span;
       const start = Number(cursor.toFixed(2));
       const end = Number(Math.max(start + 0.08, cursor + wDur).toFixed(2));
       cursor = end;
@@ -561,7 +508,7 @@ export function alignTextToCaptions(
     const nextAnchor = nextIdx < targetTokens.length ? getAnchorTime(nextIdx) : null;
     const segEnd = nextAnchor ? Math.max(prevEnd + 0.15 * (nextIdx - idx), nextAnchor.start) : Math.max(prevEnd + 0.25 * (nextIdx - idx), maxT);
     const slice = targetTokens.slice(idx, nextIdx);
-    const chars = Math.max(1, slice.reduce((s, tk) => s + Math.max(2, tk.length), 0));
+    const chars = Math.max(1, slice.reduce((s, tk) => s + Math.max(2, textWidth(tk)), 0));
     let cur = prevEnd;
     for (let k = 0; k < slice.length; k++) {
       const share = (Math.max(2, slice[k].length) / chars) * (segEnd - prevEnd);
@@ -735,7 +682,7 @@ function estimatePitchF0Hz(pcm: Float32Array, start: number, end: number, sr: nu
  * - Extracts 6D acoustic voice timbre vector per utterance:
  *   [Pitch F0 (75-340Hz), Band1 (100-350Hz), Band2 (350-1000Hz), Band3 (1-2.5kHz), Band4 (2.5-5kHz), ZCR]
  * - Auto-selects speaker count k ∈ {2, 3, 4} via silhouette score when requestedSpeakers === 0
- * - Applies turn-coherence smoothing & assigns pitch-matched default Turkish neural voices!
+ * - Applies turn-coherence smoothing & notes each speaker's voice gender from their pitch
  */
 export async function diarizeCaptionsFromAudio(
   words: CaptionWord[],
@@ -948,7 +895,7 @@ export async function diarizeCaptionsFromAudio(
 
   let chosenK = Math.max(2, Math.min(6, requestedSpeakers > 0 ? requestedSpeakers : 2));
   const phraseSpeakerIds: string[] = [];
-  const clusterAvgPitch = new Map<number, number>();
+  const clusterGender = new Map<number, VoiceGender | undefined>();
 
   if (features && features.length >= 2) {
     const dims = features[0].length;
@@ -1010,16 +957,11 @@ export async function diarizeCaptionsFromAudio(
     });
     chosenK = Math.max(1, nextNew);
 
-    // Compute average pitch per speaker for smart default Turkish neural voice assignment
     if (rawPitches) {
-      const pitchSums = new Array<number>(chosenK).fill(0);
-      const pitchCnts = new Array<number>(chosenK).fill(0);
-      remapped.forEach((c, idx) => {
-        pitchSums[c] += rawPitches![idx];
-        pitchCnts[c]++;
-      });
       for (let c = 0; c < chosenK; c++) {
-        clusterAvgPitch.set(c, pitchCnts[c] > 0 ? pitchSums[c] / pitchCnts[c] : 150);
+        // 155 is what the estimator answers when it hears no pitch.
+        const heard = rawPitches.filter((p, idx) => remapped[idx] === c && p !== 155);
+        clusterGender.set(c, genderFromPitches(heard));
       }
     }
 
@@ -1029,6 +971,7 @@ export async function diarizeCaptionsFromAudio(
   } else if (features) {
     // A single phrase: one speaker.
     chosenK = 1;
+    clusterGender.set(0, genderFromPitches((rawPitches ?? []).filter((p) => p !== 155)));
     for (let p = 0; p < phrases.length; p++) phraseSpeakerIds.push('spk_1');
   } else {
     // Without audio we cannot tell voices apart; inventing speakers from pauses
@@ -1040,23 +983,15 @@ export async function diarizeCaptionsFromAudio(
     );
   }
 
-  const defaultMaleVoices = ['tr-TR-AhmetNeural', 'en-US-AndrewMultilingualNeural'];
-  const defaultFemaleVoices = ['tr-TR-EmelNeural', 'en-US-AvaMultilingualNeural'];
-  let mIdx = 0;
-  let fIdx = 0;
-
+  // No voice is fixed here: a fixed one would win over the voice service and language the
+  // user picks for the dub. The gender lets the dub choose a matching voice from any of them.
   const speakers: SpeakerProfile[] = Array.from({ length: chosenK }, (_, idx) => {
-    const avgF0 = clusterAvgPitch.get(idx) ?? (idx % 2 === 0 ? 128 : 205);
-    const isHigherPitch = avgF0 >= 165;
-    const suggestedEdgeVoice = isHigherPitch
-      ? defaultFemaleVoices[fIdx++ % defaultFemaleVoices.length]
-      : defaultMaleVoices[mIdx++ % defaultMaleVoices.length];
+    const voiceGender = clusterGender.get(idx);
     return {
       id: `spk_${idx + 1}`,
       name: lang === 'tr' ? `Konuşmacı ${idx + 1}` : `Speaker ${idx + 1}`,
       color: palette[idx % palette.length],
-      dubProvider: 'edge',
-      dubVoiceId: suggestedEdgeVoice,
+      ...(voiceGender ? { voiceGender } : {}),
     };
   });
 

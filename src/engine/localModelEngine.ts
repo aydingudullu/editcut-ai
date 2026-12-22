@@ -12,10 +12,8 @@ import { isProfaneWord } from './harfiyenEngine';
 import { extractMp4AudioTrackTo16kPcm } from './mp4AudioStreamExtractor';
 import {
   getLanguageSpec,
-  groupCaptionWordsIntoPhrases,
   HARFIYEN_MODEL_SPECS,
   HARFIYEN_TRANSLATION_MODELS,
-  redistributeTranslatedPhrasesToWords,
   SUPPORTED_LANGUAGES,
 } from './localModelCatalog';
 import {
@@ -24,6 +22,8 @@ import {
   type AlignedToken,
   type TimedToken,
 } from './wordAlignment';
+import { tokenizeCaptionText } from './captionText';
+import { groupCaptionWordsIntoSentences, spreadTranslationOverSentences } from './translationSentences';
 import {
   detectWhisperHardware,
   planWhisperExecution,
@@ -1568,7 +1568,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
         const t1 = Math.max(t0 + 0.08, Math.min(segDur, t1Raw));
         lastEndLocal = t1;
 
-        const chunkTokens = rawText.split(/\s+/).filter(Boolean);
+        const chunkTokens = tokenizeCaptionText(rawText);
         if (chunkTokens.length === 1) {
           const tok = autoPunctuate ? chunkTokens[0] : chunkTokens[0].replace(/[.,!?;:]/g, '');
           if (tok) {
@@ -1601,7 +1601,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
       }
     } else if (output.text && output.text.trim()) {
       const segWords = distributeTokensIntoSpan({
-        tokens: output.text.trim().split(/\s+/).filter(Boolean),
+        tokens: tokenizeCaptionText(output.text),
         spanStartSec: seg.startSec,
         spanEndSec: Math.min(duration, seg.endSec),
         timeOffsetSec,
@@ -2278,7 +2278,7 @@ export async function translateCaptionsWithLocalOnnx(params: {
     onProgress,
   } = params;
 
-  const phrases = groupCaptionWordsIntoPhrases(words);
+  const phrases = groupCaptionWordsIntoSentences(words);
   if (phrases.length === 0) return [];
 
   const resolvedSourceCode: TargetLangCode =
@@ -2296,7 +2296,7 @@ export async function translateCaptionsWithLocalOnnx(params: {
     computeDevice
   );
 
-  const translatedSegments: typeof phrases = [];
+  const translatedTexts: string[] = [];
 
   for (let i = 0; i < phrases.length; i++) {
     const ph = phrases[i];
@@ -2309,13 +2309,10 @@ export async function translateCaptionsWithLocalOnnx(params: {
         : { src_lang: srcSpec.nllbCode, tgt_lang: tgtSpec.nllbCode, max_new_tokens: 128 };
 
     const res = await translator(ph.text, opts);
-    const outText = Array.isArray(res)
-      ? res[0]?.translation_text ?? ph.text
-      : res?.translation_text ?? ph.text;
-
-    translatedSegments.push({ ...ph, text: outText.trim() || ph.text });
+    const outText = (Array.isArray(res) ? res[0]?.translation_text : res?.translation_text) ?? '';
+    translatedTexts.push(outText.trim());
   }
 
   onProgress?.(100, 'Çeviri tamamlandı');
-  return redistributeTranslatedPhrasesToWords(translatedSegments, customProfanity);
+  return spreadTranslationOverSentences(phrases, translatedTexts, customProfanity);
 }

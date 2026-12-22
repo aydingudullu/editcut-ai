@@ -1,5 +1,5 @@
 import { CaptionWord, LocalModelId, TargetLangCode, TranslationModelId } from '../types/studio';
-import { isProfaneWord } from './harfiyenEngine';
+import { joinCaptionTexts, SENTENCE_END } from './captionText';
 
 // Lightweight model/language catalog and pure caption helpers. Kept separate from
 // localModelEngine so UI code can use them without pulling the ONNX/ASR runtime
@@ -191,7 +191,7 @@ export interface CaptionPhraseSegment {
   speakerId?: string;
 }
 
-/** Phrases to translate: words cut from the edit are left out and speakers are never mixed. */
+/** Subtitle rows to show and correct: words cut from the edit are left out and speakers are never mixed. */
 export function groupCaptionWordsIntoPhrases(words: CaptionWord[]): CaptionPhraseSegment[] {
   const sorted = words.filter((w) => !w.cut).sort((a, b) => a.startTime - b.startTime);
   const phrases: CaptionPhraseSegment[] = [];
@@ -201,7 +201,7 @@ export function groupCaptionWordsIntoPhrases(words: CaptionWord[]): CaptionPhras
     if (bucket.length === 0) return;
     const speakerId = bucket.find((w) => w.speakerId)?.speakerId;
     phrases.push({
-      text: bucket.map((w) => w.text).join(' '),
+      text: joinCaptionTexts(bucket.map((w) => w.text)),
       startTime: bucket[0].startTime,
       endTime: bucket[bucket.length - 1].endTime,
       ...(speakerId ? { speakerId } : {}),
@@ -217,43 +217,12 @@ export function groupCaptionWordsIntoPhrases(words: CaptionWord[]): CaptionPhras
       flush();
     }
     bucket.push(w);
-    if (/[.!?]$/.test(w.text) || bucket.length >= 10) {
+    if (SENTENCE_END.test(w.text) || bucket.length >= 10) {
       flush();
     }
   }
   flush();
   return phrases;
-}
-
-export function redistributeTranslatedPhrasesToWords(
-  segments: CaptionPhraseSegment[],
-  customProfanity: string[]
-): CaptionWord[] {
-  const words: CaptionWord[] = [];
-  segments.forEach((seg, segIdx) => {
-    const tokens = (seg.text || '').trim().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return;
-    const totalChars = tokens.reduce((sum, tok) => sum + Math.max(2, tok.length), 0);
-    const span = Math.max(0.25, seg.endTime - seg.startTime);
-    let cursor = seg.startTime;
-
-    tokens.forEach((tok, tokIdx) => {
-      const weight = Math.max(2, tok.length) / Math.max(1, totalChars);
-      const wDur = Math.max(0.12, span * weight);
-      const wStart = cursor;
-      const wEnd = Math.min(seg.endTime, cursor + wDur);
-      cursor += wDur;
-      words.push({
-        id: `w_tr_${Date.now()}_${segIdx}_${tokIdx}`,
-        text: tok,
-        startTime: Number(wStart.toFixed(2)),
-        endTime: Number(Math.max(wEnd, wStart + 0.12).toFixed(2)),
-        censored: isProfaneWord(tok, customProfanity),
-        ...(seg.speakerId ? { speakerId: seg.speakerId } : {}),
-      });
-    });
-  });
-  return words;
 }
 
 /**

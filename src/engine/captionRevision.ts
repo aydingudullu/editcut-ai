@@ -2,6 +2,7 @@
 // losing the timing and look of the words that did not change, and which stretch of
 // the recording to listen to again.
 import type { CaptionWord, TimelineClip } from '../types/studio';
+import { tokenizeCaptionText } from './captionText';
 import { isDubClip } from './dubMix';
 import { clipEditList, editListForAsset, type EditSegment } from './editList';
 import { isProfaneWord } from './harfiyenEngine';
@@ -41,7 +42,7 @@ export function rewriteLineWords(
   line: { startTime: number; endTime: number; speakerId?: string },
   customProfanity: string[]
 ): CaptionWord[] {
-  const tokens = newText.trim().split(/\s+/).filter(Boolean);
+  const tokens = tokenizeCaptionText(newText);
   if (tokens.length === 0) return [];
   const before = [...old].sort((a, b) => a.startTime - b.startTime);
   const speakerId = before.find((w) => w.speakerId)?.speakerId ?? line.speakerId;

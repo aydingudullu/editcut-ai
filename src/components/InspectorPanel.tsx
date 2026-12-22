@@ -153,6 +153,7 @@ import { cloneTtsVoice, listTtsVoices, mergeProviderStatus, refreshTtsCatalog } 
 import { ElevenLabsVoiceLab } from './dubbing/ElevenLabsVoiceLab';
 import { DubLineEditor, type ReadDubLineRequest } from './dubbing/DubLineEditor';
 import { type DubLineReading, dubLineViews } from '../engine/dubRevision';
+import { joinCaptionTexts } from '../engine/captionText';
 import { wordsOfLine } from '../engine/captionRevision';
 import { DEFAULT_LAYER_ANIM_DURATION, LAYER_ANIMATIONS } from '../engine/layerAnimation';
 
@@ -278,6 +279,7 @@ interface InspectorPanelProps {
       originalAudioHandling: OriginalAudioHandling;
       segmentOverrides?: Record<number, DubSegmentOverride>;
       genericVoicePool?: string[];
+      genericVoiceGenders?: Record<string, string | undefined>;
     }
   ) => void;
   onCancelFullTranscriptDub?: () => void;
@@ -1341,6 +1343,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             >
               <option value="auto">
                 {lang === 'tr' ? 'Ses: Otomatik (Seçili Motor)' : 'Voice: Auto (Selected Engine)'}
+                {spk.voiceGender
+                  ? lang === 'tr'
+                    ? ` · ${spk.voiceGender === 'male' ? 'Erkek' : 'Kadın'} sesi`
+                    : ` · ${spk.voiceGender} voice`
+                  : ''}
               </option>
               {spk.cloneRefAudioBase64 && (
                 <option value="voxcpm2:clone">
@@ -1541,7 +1548,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onUpdateSpeaker(spk.id, {
                   cloneRefAudioBase64: undefined,
                   cloneRefAudioName: undefined,
-                  dubProvider: 'edge',
+                  dubProvider: undefined,
                 })
               }
               title={lang === 'tr' ? 'Klonu Kaldır' : 'Clear Clone'}
@@ -3514,7 +3521,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     seg.endTime,
                     phraseSegments
                   );
-                  const trText = matchedTrWords.map((w) => w.text).join(' ').trim();
+                  const trText = joinCaptionTexts(matchedTrWords.map((w) => w.text));
                   return {
                     key: `${idx}_${seg.startTime.toFixed(2)}_${seg.endTime.toFixed(2)}`,
                     index: idx,
@@ -3743,7 +3750,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             {lang === 'tr' ? 'Kayıtta duyulan' : 'Heard in the recording'}
                           </p>
                           <p className="text-[11px] text-cc-text leading-snug">
-                            {heardSegment.words.map((w) => w.text).join(' ')}
+                            {joinCaptionTexts(heardSegment.words.map((w) => w.text))}
                           </p>
                           <div className="flex gap-1">
                             <button
@@ -5213,8 +5220,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onDubFullTranscript({
                         ...buildCurrentDubOptions(),
                         genericVoicePool: isGenericVoiceProvider(dubProvider)
-                          ? (cloudVoices[dubProvider] ?? []).slice(0, 8).map((v) => v.id)
+                          ? (cloudVoices[dubProvider] ?? []).slice(0, 40).map((v) => v.id)
                           : undefined,
+                        genericVoiceGenders: Object.fromEntries(
+                          (cloudVoices[dubProvider] ?? []).map((v) => [v.id, v.gender])
+                        ),
                         source: dubSource,
                         autoMultiSpeaker: dubAutoMultiSpeaker,
                         originalAudioHandling: dubOriginalAudio,

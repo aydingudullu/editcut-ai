@@ -56,6 +56,8 @@ export interface SpeakerProfile {
   dubVoiceId?: string;
   /** Display name of dubVoiceId (e.g. a cloned voice), so the card reads well before voices load. */
   dubVoiceName?: string;
+  /** From the voice's pitch when speakers are detected; picks a matching voice when none is set. */
+  voiceGender?: 'male' | 'female';
   dubEmotion?: string;
   dubTone?: 'deep' | 'normal' | 'bright';
   /** Browser voices only: pitch change in semitones (-3..3), length unchanged. */

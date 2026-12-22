@@ -89,7 +89,12 @@ Kotalar her kullanıcı için ayrı sayılır ve her gün UTC 00:00'da yenilenir
 ## Çeviri ve dublaj
 
 - Çeviri konuşmacıları korur; kurgudan silinen kelimeler çevrilmez ve seslendirilmez.
-- Bir sonraki cümleye taşan dublaj cümlesi, perdesi değişmeden en fazla %25 hızlandırılır. Çeviri özgün metinden çok uzunsa dublaj yine de geride kalabilir; o cümleyi kısaltın.
+- Çeviri tam cümlelerle yapılır ve modele her cümle için süresine sığacak uzunluk söylenir. Çevrilemeyen cümle boş kalır ve zamanı bildirilir.
+- Bir sonraki cümleye taşan dublaj cümlesi, perdesi değişmeden hızlandırılır: normalde en fazla %25, dublaj görüntüden geri kalacaksa en fazla %50. Hızlı okunan cümleler dublajın sonunda listelenir; metnini kısaltıp yeniden okutun.
+- Bir satır üretilemezse dublaj yine teslim edilir, o satır sessiz kalır ve listede işaretlenir. Servis tamamen durursa üretilen satırlar sayfa açık kaldıkça saklanır ve yeniden denemede kullanılır.
+- "Tümünü Dublajla" elle düzelttiğiniz satırları korur. Sesi değiştirdiyseniz düzeltilmiş metin yeni sesle okunur.
+- Özgün ses kısılırken ya da kapatılırken ayrı kanaldaki müzik ve efektlere dokunulmaz. Kısılan ses dublajın sustuğu uzun aralarda eski seviyesine döner.
+- SRT ve VTT dosyalarında altyazılar okunabilecek kadar ekranda kalır ve uzun satırlar bölünür.
 - **Hatalı dublaj satırı:** Dublaj sekmesindeki "Dublaj satırlarını düzelt" listesinde metni, sesi ya da duyguyu değiştirip yalnızca o satırı yeniden okutun, dinleyin ve uygulayın. Altyazısı sonradan değişen satırlar işaretlenir ve tek düğmeyle yeniden okutulur.
 - **Hatalı altyazı satırı:** Metin sekmesinde satırı elle düzeltin ya da "Yeniden dinle" ile o aralığı kayıttan tekrar yazıya dökün. Değişmeyen kelimelerin zamanı ve vurgusu korunur.
 

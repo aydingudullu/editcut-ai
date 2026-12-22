@@ -8,6 +8,7 @@
  * and moves their times across. Words that the timing model heard differently get
  * times interpolated inside the gap between their matched neighbours.
  */
+import { tokenizeCaptionText } from './captionText';
 
 export interface TimedToken {
   text: string;
@@ -323,10 +324,5 @@ export function alignmentCoverage(aligned: AlignedToken[]): number {
 
 /** Splits transcript text into the words captions will show (keeps punctuation on the word). */
 export function tokenizeTranscript(text: string): string[] {
-  return text
-    .replace(/\s+/g, ' ')
-    .trim()
-    .split(' ')
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t));
+  return tokenizeCaptionText(text).filter((t) => /[\p{L}\p{N}]/u.test(t));
 }
