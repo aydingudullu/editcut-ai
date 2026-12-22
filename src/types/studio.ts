@@ -1,3 +1,5 @@
+import type { DubSynthesisOptions } from '../engine/dubbingCatalog';
+
 export type Language = 'tr' | 'en';
 
 export type AspectRatio = '16:9' | '9:16' | '4:5' | '1:1' | 'free';
@@ -920,6 +922,36 @@ export interface StudioSettings {
   shortcuts: ShortcutMap;
 }
 
+/** One line of a generated dub, on the dub file's own clock. */
+export interface DubTrackLine {
+  id: string;
+  /** What the voice read. Can differ from the subtitle, e.g. a spelling that fixes pronunciation. */
+  text: string;
+  /** The subtitle text when the line was read, to notice later subtitle edits. */
+  captionText: string;
+  /** Where the line belongs, from the subtitle. */
+  startTime: number;
+  endTime: number;
+  speakerId?: string;
+  /** Where its audio sits in the file. */
+  placedStart: number;
+  placedEnd: number;
+  speedup: number;
+  /** Position in DubTrack.voices. */
+  voice: number;
+  /** Counts re-readings, so each one uses another seed. */
+  take: number;
+}
+
+/** What is needed to read single lines of the dub on the timeline again. */
+export interface DubTrack {
+  assetId: string;
+  source: 'original' | 'translation';
+  sampleRate: number;
+  voices: Array<Omit<DubSynthesisOptions, 'refAudioBase64'>>;
+  lines: DubTrackLine[];
+}
+
 export interface ProjectState {
   id: string;
   name: string;
@@ -938,6 +970,7 @@ export interface ProjectState {
   speakers?: SpeakerProfile[];
   /** People found by the face scan (identity across shots, voice links). */
   faceIndex?: FaceIndex;
+  dubTrack?: DubTrack;
   logoOverlay?: LogoOverlayConfig;
   captionStyle: CaptionStyle;
   customFonts: string[];

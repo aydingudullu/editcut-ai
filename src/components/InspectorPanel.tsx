@@ -55,6 +55,7 @@ import {
   CaptionDisplayMode,
   CaptionStyle,
   CaptionWord,
+  DubTrack,
   CensorMode,
   ColorGrade,
   CropFrame,
@@ -150,6 +151,9 @@ import { BROWSER_TTS_MODELS, isBrowserTtsModel } from '../engine/browserTts/mode
 import { loadTranscriptDubbingEngine } from '../engine/lazyEngines';
 import { cloneTtsVoice, listTtsVoices, mergeProviderStatus, refreshTtsCatalog } from '../engine/ttsStudioApi';
 import { ElevenLabsVoiceLab } from './dubbing/ElevenLabsVoiceLab';
+import { DubLineEditor, type ReadDubLineRequest } from './dubbing/DubLineEditor';
+import { type DubLineReading, dubLineViews } from '../engine/dubRevision';
+import { wordsOfLine } from '../engine/captionRevision';
 import { DEFAULT_LAYER_ANIM_DURATION, LAYER_ANIMATIONS } from '../engine/layerAnimation';
 
 export type InspectorTab =
@@ -187,8 +191,11 @@ interface InspectorPanelProps {
   translatedCaptionsCount: number;
   existingTranscriptText: string;
   existingTranslationText: string;
-  onUpdateOriginalSegment?: (startTime: number, endTime: number, newText: string) => void;
-  onUpdateTranslatedSegment?: (startTime: number, endTime: number, newText: string) => void;
+  onUpdateOriginalSegment?: (startTime: number, endTime: number, newText: string, recordHistory?: boolean) => void;
+  onUpdateTranslatedSegment?: (startTime: number, endTime: number, newText: string, recordHistory?: boolean) => void;
+  /** Listens to one subtitle line again in the recording; nothing changes until it is applied. */
+  onRelistenSegment?: (startTime: number, endTime: number) => Promise<CaptionWord[]>;
+  onApplyHeardSegment?: (startTime: number, endTime: number, heard: CaptionWord[]) => void;
   onRetranslateSegment?: (segment: {
     startTime: number;
     endTime: number;
@@ -274,6 +281,12 @@ interface InspectorPanelProps {
     }
   ) => void;
   onCancelFullTranscriptDub?: () => void;
+  /** Line map of the dub on the timeline, for correcting single lines. */
+  dubTrack?: DubTrack;
+  clips?: TimelineClip[];
+  onReadDubLine?: (req: ReadDubLineRequest) => Promise<DubLineReading>;
+  onApplyDubReadings?: (readings: DubLineReading[], opts: { updateCaptions: boolean }) => Promise<void>;
+  onOpenDubbing?: () => void;
   // Media Bin, Color/LUT, Transitions, Speed/Transform (Edit tab)
   assets: MediaAsset[];
   mountedFolderName: string | null;
@@ -599,6 +612,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateOriginalSegment,
   onUpdateTranslatedSegment,
   onRetranslateSegment,
+  onRelistenSegment,
+  onApplyHeardSegment,
   captionStyle,
   onUpdateCaptionStyle,
   customFonts,
@@ -657,6 +672,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   dubbedMeta = '',
   onDubFullTranscript,
   onCancelFullTranscriptDub,
+  dubTrack,
+  clips,
+  onReadDubLine,
+  onApplyDubReadings,
+  onOpenDubbing,
   assets,
   mountedFolderName,
   onImportFiles,
@@ -718,6 +738,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [trSegmentDrafts, setTrSegmentDrafts] = useState<Record<string, string>>({});
   const [retranslatingSegKey, setRetranslatingSegKey] = useState<string | null>(null);
   const segDebounceRef = useRef<Record<string, number>>({});
+  // Typing in a line saves often; only the first save after focus becomes an undo step.
+  const segHistoryOpenRef = useRef(false);
+  const [listeningSegKey, setListeningSegKey] = useState<string | null>(null);
+  const [heardSegment, setHeardSegment] = useState<{ key: string; words: CaptionWord[] } | null>(null);
+  const [relistenError, setRelistenError] = useState<{ key: string; message: string } | null>(null);
   const [editSubSection, setEditSubSection] = useState<'color' | 'speed' | 'media'>('color');
   const [fineColorOpen, setFineColorOpen] = useState(false);
   // A text or solid layer's own settings (content, colours, animation) live
@@ -815,6 +840,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         dubSource === 'translation' ? (translatedCaptions ?? []) : (captions ?? [])
       ),
     [dubSource, captions, translatedCaptions]
+  );
+
+  const dubTrackCaptions = dubTrack?.source === 'translation' ? translatedCaptions : captions;
+  const staleDubLines = useMemo(
+    () =>
+      dubTrack && clips ? dubLineViews(dubTrack, clips, dubTrackCaptions).filter((v) => v.stale).length : 0,
+    [dubTrack, clips, dubTrackCaptions]
   );
 
   const dubOverrideCount = useMemo(
@@ -1151,6 +1183,42 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       </option>
     );
   };
+
+  /** Voice choices for a single dub line. */
+  const renderLineVoiceOptions = (selectedKey: string) => (
+    <>
+      <optgroup label="Edge TR">
+        {EDGE_VOICE_PRESETS.slice(0, 4).map((v) => (
+          <option key={`edge:${v.id}`} value={`edge:${v.id}`}>
+            {v.tr.split(' · ')[0]}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="Gemini">
+        {VOICES.map((v) => (
+          <option key={`gemini:${v.id}`} value={`gemini:${v.id}`}>
+            {v.id}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="OpenAI">
+        {OPENAI_VOICE_PRESETS.slice(0, 5).map((v) => (
+          <option key={`openai:${v.id}`} value={`openai:${v.id}`}>
+            {v.id}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="ElevenLabs">
+        {ELEVENLABS_VOICE_PRESETS.slice(0, 5).map((v) => (
+          <option key={`elevenlabs:${v.id}`} value={`elevenlabs:${v.id}`}>
+            {v.tr.split(' · ')[0]}
+          </option>
+        ))}
+      </optgroup>
+      {renderLoadedVoiceGroups(true)}
+      {renderUnlistedVoiceOption(selectedKey)}
+    </>
+  );
 
   const getSpeakerVoiceKey = (spk: SpeakerProfile): string => {
     if (spk.dubProvider === 'voxcpm2' && spk.cloneRefAudioBase64) return 'voxcpm2:clone';
@@ -3440,11 +3508,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 if (phraseSegments.length === 0) return null;
 
                 const allSegments = phraseSegments.map((seg, idx) => {
-                  const matchedTrWords = translatedCaptions.filter((tw) => {
-                    if (tw.cut) return false;
-                    const mid = (tw.startTime + tw.endTime) * 0.5;
-                    return mid >= seg.startTime - 0.12 && mid <= seg.endTime + 0.12;
-                  });
+                  const matchedTrWords = wordsOfLine(
+                    translatedCaptions,
+                    seg.startTime,
+                    seg.endTime,
+                    phraseSegments
+                  );
                   const trText = matchedTrWords.map((w) => w.text).join(' ').trim();
                   return {
                     key: `${idx}_${seg.startTime.toFixed(2)}_${seg.endTime.toFixed(2)}`,
@@ -3479,6 +3548,38 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     delete segDebounceRef.current[timerKey];
                     fn();
                   }, delayMs);
+                };
+
+                const cancelAutoCommit = (timerKey: string) => {
+                  window.clearTimeout(segDebounceRef.current[timerKey]);
+                  delete segDebounceRef.current[timerKey];
+                };
+
+                const takeHistoryStep = () => {
+                  const first = segHistoryOpenRef.current;
+                  segHistoryOpenRef.current = false;
+                  return first;
+                };
+
+                const beginLineEdit = () => {
+                  // Stay on this line while the video plays on.
+                  setSelectedSegIdx(activeIdx);
+                  segHistoryOpenRef.current = true;
+                };
+
+                const listenAgain = async (seg: (typeof allSegments)[number]) => {
+                  if (!onRelistenSegment) return;
+                  setSelectedSegIdx(seg.index);
+                  setHeardSegment(null);
+                  setRelistenError(null);
+                  setListeningSegKey(seg.key);
+                  try {
+                    setHeardSegment({ key: seg.key, words: await onRelistenSegment(seg.startTime, seg.endTime) });
+                  } catch (err) {
+                    setRelistenError({ key: seg.key, message: err instanceof Error ? err.message : String(err) });
+                  } finally {
+                    setListeningSegKey(null);
+                  }
                 };
 
                 const triggerAiRefresh = async (seg: (typeof allSegments)[number]) => {
@@ -3567,22 +3668,60 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       {/* T1 Transcript Live Textarea */}
                       {onUpdateOriginalSegment && (
                         <div className="space-y-0.5">
-                          <span className="text-[9.5px] font-mono text-cc-muted">
-                            {lang === 'tr'
-                              ? `T1 · Transkript (${transcriptionLang === 'auto' ? 'OTO' : transcriptionLang.toUpperCase()})`
-                              : `T1 · Transcript (${transcriptionLang.toUpperCase()})`}
-                          </span>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[9.5px] font-mono text-cc-muted">
+                              {lang === 'tr'
+                                ? `T1 · Transkript (${transcriptionLang === 'auto' ? 'OTO' : transcriptionLang.toUpperCase()})`
+                                : `T1 · Transcript (${transcriptionLang.toUpperCase()})`}
+                            </span>
+                            {onRelistenSegment && (
+                              <button
+                                type="button"
+                                disabled={listeningSegKey !== null}
+                                onClick={() => void listenAgain(activeSeg)}
+                                title={
+                                  lang === 'tr'
+                                    ? 'Bu satırı kayıttan yeniden dinle ve yazıya dök'
+                                    : 'Listen to this line in the recording again and transcribe it'
+                                }
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[9.5px] text-cc-secondary hover:text-cc-text hover:bg-cc-hover border border-cc-strong rounded transition-colors disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`w-2.5 h-2.5 ${listeningSegKey === activeSeg.key ? 'animate-spin' : ''}`}
+                                />
+                                {listeningSegKey === activeSeg.key
+                                  ? lang === 'tr'
+                                    ? 'Dinleniyor...'
+                                    : 'Listening...'
+                                  : lang === 'tr'
+                                    ? 'Yeniden dinle'
+                                    : 'Listen again'}
+                              </button>
+                            )}
+                          </div>
                           <textarea
                             rows={2}
                             value={activeSrcVal}
                             onChange={(e) => {
                               const next = e.target.value;
                               setSrcSegmentDrafts((prev) => ({ ...prev, [activeSeg.key]: next }));
+                              // Clearing the box to retype must not delete the line; that waits for blur.
+                              if (!next.trim()) {
+                                cancelAutoCommit(`src_${activeSeg.key}`);
+                                return;
+                              }
                               scheduleAutoCommit(`src_${activeSeg.key}`, () => {
-                                onUpdateOriginalSegment(activeSeg.startTime, activeSeg.endTime, next);
+                                onUpdateOriginalSegment(
+                                  activeSeg.startTime,
+                                  activeSeg.endTime,
+                                  next,
+                                  takeHistoryStep()
+                                );
                               });
                             }}
+                            onFocus={beginLineEdit}
                             onBlur={() => {
+                              cancelAutoCommit(`src_${activeSeg.key}`);
                               const val = srcSegmentDrafts[activeSeg.key];
                               if (val !== undefined) {
                                 setSrcSegmentDrafts((prev) => {
@@ -3590,12 +3729,53 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                   delete c[activeSeg.key];
                                   return c;
                                 });
-                                onUpdateOriginalSegment(activeSeg.startTime, activeSeg.endTime, val);
+                                onUpdateOriginalSegment(activeSeg.startTime, activeSeg.endTime, val, takeHistoryStep());
                               }
                             }}
                             className="w-full resize-none bg-cc-canvas border border-[#2A2A34] focus:border-[#E5A93C] rounded px-2 py-1 text-[11px] text-cc-text focus:outline-none leading-snug"
                           />
                         </div>
+                      )}
+
+                      {heardSegment?.key === activeSeg.key && (
+                        <div className="space-y-1.5 border-l-2 border-cc-accent pl-2" data-testid="heard-segment">
+                          <p className="text-[10px] text-cc-muted">
+                            {lang === 'tr' ? 'Kayıtta duyulan' : 'Heard in the recording'}
+                          </p>
+                          <p className="text-[11px] text-cc-text leading-snug">
+                            {heardSegment.words.map((w) => w.text).join(' ')}
+                          </p>
+                          <div className="flex gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                cancelAutoCommit(`src_${activeSeg.key}`);
+                                setSrcSegmentDrafts((prev) => {
+                                  const c = { ...prev };
+                                  delete c[activeSeg.key];
+                                  return c;
+                                });
+                                onApplyHeardSegment?.(activeSeg.startTime, activeSeg.endTime, heardSegment.words);
+                                setHeardSegment(null);
+                              }}
+                              className="px-2 py-1 text-[10.5px] font-medium rounded bg-cc-text text-cc-surface hover:opacity-90"
+                            >
+                              {lang === 'tr' ? 'Altyazıya uygula' : 'Apply to subtitle'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setHeardSegment(null)}
+                              className="px-2 py-1 text-[10.5px] rounded text-cc-secondary hover:bg-cc-hover"
+                            >
+                              {lang === 'tr' ? 'Vazgeç' : 'Discard'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {relistenError?.key === activeSeg.key && (
+                        <p role="alert" className="text-[10.5px] text-rose-700 dark:text-rose-300 leading-snug">
+                          {relistenError.message}
+                        </p>
                       )}
 
                       {/* T2 Translation Live Textarea + AI Refresh Icon */}
@@ -3632,15 +3812,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             onChange={(e) => {
                               const next = e.target.value;
                               setTrSegmentDrafts((prev) => ({ ...prev, [activeSeg.key]: next }));
+                              if (!next.trim()) {
+                                cancelAutoCommit(`tr_${activeSeg.key}`);
+                                return;
+                              }
                               scheduleAutoCommit(`tr_${activeSeg.key}`, () => {
                                 onUpdateTranslatedSegment(
                                   activeSeg.startTime,
                                   activeSeg.endTime,
-                                  next
+                                  next,
+                                  takeHistoryStep()
                                 );
                               });
                             }}
+                            onFocus={beginLineEdit}
                             onBlur={() => {
+                              cancelAutoCommit(`tr_${activeSeg.key}`);
                               const val = trSegmentDrafts[activeSeg.key];
                               if (val !== undefined) {
                                 setTrSegmentDrafts((prev) => {
@@ -3651,7 +3838,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                 onUpdateTranslatedSegment(
                                   activeSeg.startTime,
                                   activeSeg.endTime,
-                                  val
+                                  val,
+                                  takeHistoryStep()
                                 );
                               }
                             }}
@@ -3665,6 +3853,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         </div>
                       )}
                     </div>
+
+                    {staleDubLines > 0 && onOpenDubbing && (
+                      <div className="flex items-center justify-between gap-2 text-[10.5px] text-cc-secondary">
+                        <span className="leading-snug">
+                          {lang === 'tr'
+                            ? `Dublaj ${staleDubLines} satırda eski metni okuyor.`
+                            : `The dub still reads the old text in ${staleDubLines} line(s).`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onOpenDubbing}
+                          className="shrink-0 text-cc-accent-ink hover:underline"
+                        >
+                          {lang === 'tr' ? 'Dublajı düzelt' : 'Correct the dub'}
+                        </button>
+                      </div>
+                    )}
 
                     {/* All Segments Quick List with Per-Segment AI Refresh */}
                     <div className="space-y-1.5">
@@ -4948,36 +5153,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                   <option value="default">
                                     {lang === 'tr' ? 'Ses: Vars.' : 'Voice: Def.'}
                                   </option>
-                                  <optgroup label="Edge TR">
-                                    {EDGE_VOICE_PRESETS.slice(0, 4).map((v) => (
-                                      <option key={`edge:${v.id}`} value={`edge:${v.id}`}>
-                                        {v.tr.split(' · ')[0]}
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                  <optgroup label="Gemini">
-                                    {VOICES.map((v) => (
-                                      <option key={`gemini:${v.id}`} value={`gemini:${v.id}`}>
-                                        {v.id}
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                  <optgroup label="OpenAI">
-                                    {OPENAI_VOICE_PRESETS.slice(0, 5).map((v) => (
-                                      <option key={`openai:${v.id}`} value={`openai:${v.id}`}>
-                                        {v.id}
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                  <optgroup label="ElevenLabs">
-                                    {ELEVENLABS_VOICE_PRESETS.slice(0, 5).map((v) => (
-                                      <option key={`elevenlabs:${v.id}`} value={`elevenlabs:${v.id}`}>
-                                        {v.tr.split(' · ')[0]}
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                  {renderLoadedVoiceGroups(true)}
-                                  {renderUnlistedVoiceOption(getSegmentVoiceKey(ov))}
+                                  {renderLineVoiceOptions(getSegmentVoiceKey(ov))}
                                 </select>
 
                                 <select
@@ -5126,6 +5302,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </div>
                     <audio src={dubbedPreviewUrl} controls className="w-full h-7" />
                   </div>
+                )}
+
+                {dubTrack && clips && onReadDubLine && onApplyDubReadings && (
+                  <DubLineEditor
+                    lang={lang}
+                    track={dubTrack}
+                    clips={clips}
+                    captions={dubTrackCaptions}
+                    speakers={speakers}
+                    dubUrl={assets.find((a) => a.id === dubTrack.assetId)?.url}
+                    disabled={isDubbingTranscript}
+                    fallbackRefAudio={refAudioBase64 || undefined}
+                    formatTime={(sec) => formatTimecode(sec, 30)}
+                    renderVoiceOptions={renderLineVoiceOptions}
+                    onSeek={onSeek}
+                    onRead={onReadDubLine}
+                    onApply={onApplyDubReadings}
+                  />
                 )}
               </div>
             )}

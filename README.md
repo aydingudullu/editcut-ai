@@ -90,6 +90,8 @@ Kotalar her kullanıcı için ayrı sayılır ve her gün UTC 00:00'da yenilenir
 
 - Çeviri konuşmacıları korur; kurgudan silinen kelimeler çevrilmez ve seslendirilmez.
 - Bir sonraki cümleye taşan dublaj cümlesi, perdesi değişmeden en fazla %25 hızlandırılır. Çeviri özgün metinden çok uzunsa dublaj yine de geride kalabilir; o cümleyi kısaltın.
+- **Hatalı dublaj satırı:** Dublaj sekmesindeki "Dublaj satırlarını düzelt" listesinde metni, sesi ya da duyguyu değiştirip yalnızca o satırı yeniden okutun, dinleyin ve uygulayın. Altyazısı sonradan değişen satırlar işaretlenir ve tek düğmeyle yeniden okutulur.
+- **Hatalı altyazı satırı:** Metin sekmesinde satırı elle düzeltin ya da "Yeniden dinle" ile o aralığı kayıttan tekrar yazıya dökün. Değişmeyen kelimelerin zamanı ve vurgusu korunur.
 
 ## Masaüstü uygulamasının adı
 

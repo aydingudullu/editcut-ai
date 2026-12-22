@@ -469,6 +469,10 @@ export interface DubFullTranscriptResult {
   spokenText: string;
   modelUsed: string;
   voiceSummary: string;
+  /** Per line: what was read, where it sits in the WAV and with which options. */
+  segments: DubbingSegment[];
+  placements: Array<{ start: number; end: number; speedup: number }>;
+  options: DubSynthesisOptions[];
 }
 
 /**

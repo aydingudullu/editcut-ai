@@ -38,6 +38,7 @@ import {
   DEFAULT_COLOR_GRADE,
   DEFAULT_STUDIO_SETTINGS,
   DEFAULT_TRANSFORM,
+  DubTrack,
   ExportFormat,
   ExportResolution,
   FadeCurve,
@@ -303,7 +304,26 @@ import { ComputeDeviceMenu } from './components/header/ComputeDeviceMenu';
 import { AsrModelMenu } from './components/header/AsrModelMenu';
 import { AiProviderMenu } from './components/header/AiProviderMenu';
 import { ProjectsMenu } from './components/header/ProjectsMenu';
-import { buildAutoDubOptions, planProjectDub } from './engine/projectDub';
+import { buildAutoDubOptions, guessCaptionLang, planProjectDub } from './engine/projectDub';
+import {
+  joinedAudioToTimeline,
+  mergeHeardWords,
+  replaceLine,
+  rewriteLineWords,
+  speechPiecesForLine,
+  wordsOfLine,
+} from './engine/captionRevision';
+import {
+  buildDubTrack,
+  dubLineOptions,
+  dubLineViews,
+  type DubLineReading,
+  joinCaptionText,
+  readMonoWav16,
+  replaceDubLine,
+  swapDubClips,
+  withDubVoice,
+} from './engine/dubRevision';
 import type {
   DubbingProgress,
   DubProviderStatusInfo,
@@ -7316,6 +7336,14 @@ export default function App() {
       };
     };
 
+    // A fresh dub stays selected, but speech work means the recording under it.
+    const recordingUnderDub =
+      selectedClip && isDubClip(selectedClip)
+        ? project.clips.find((c) => c.type === 'video' && Boolean(assetsMap.get(c.assetId)?.file))
+        : undefined;
+    if (recordingUnderDub) {
+      return applyInOutRange(recordingUnderDub, assetsMap.get(recordingUnderDub.assetId)!);
+    }
     if (selectedClip) {
       const selAsset = assetsMap.get(selectedClip.assetId);
       if (selAsset?.file) {
@@ -8273,80 +8301,190 @@ export default function App() {
     ]
   );
 
-  // Edit a full original transcript segment (auto-reflects into project.captions while preserving speaker & timing)
+  // Correct the text of one subtitle line. Words that did not change keep their timing and look.
   const handleUpdateOriginalSegment = useCallback(
-    (startTime: number, endTime: number, newText: string) => {
-      const cleaned = newText.trim();
-      const tol = 0.12;
-      commitProject(
-        (prev) => {
-          const matchedOld = prev.captions.filter((w) => {
-            if (w.cut) return false;
-            const mid = (w.startTime + w.endTime) * 0.5;
-            return mid >= startTime - tol && mid <= endTime + tol;
-          });
-          const inheritedSpeakerId = matchedOld.find((w) => w.speakerId)?.speakerId;
-          const remaining = prev.captions.filter((w) => {
-            if (w.cut) return true;
-            const mid = (w.startTime + w.endTime) * 0.5;
-            return mid < startTime - tol || mid > endTime + tol;
-          });
-          const replacement = cleaned
-            ? redistributeTranslatedPhrasesToWords(
-                [{ startTime, endTime: Math.max(endTime, startTime + 0.25), text: cleaned }],
-                prev.captionStyle.customProfanity
-              ).map((w, idx) => ({
-                ...w,
-                id: `w_ed_${Date.now()}_${idx}`,
-                ...(inheritedSpeakerId ? { speakerId: inheritedSpeakerId } : {}),
-              }))
-            : [];
-          return {
-            ...prev,
-            captions: [...remaining, ...replacement].sort((a, b) => a.startTime - b.startTime),
-          };
-        },
-        false
-      );
+    (startTime: number, endTime: number, newText: string, recordHistory = true) => {
+      const { captions } = projectRef.current;
+      const current = wordsOfLine(captions, startTime, endTime, groupCaptionWordsIntoPhrases(captions));
+      if (current.map((w) => w.text).join(' ') === newText.trim().replace(/\s+/g, ' ')) return;
+      commitProject((prev) => {
+        const old = wordsOfLine(prev.captions, startTime, endTime, groupCaptionWordsIntoPhrases(prev.captions));
+        const next = rewriteLineWords(old, newText, { startTime, endTime }, prev.captionStyle.customProfanity);
+        return { ...prev, captions: replaceLine(prev.captions, old, next) };
+      }, recordHistory);
     },
     [commitProject]
   );
 
-  // Edit a full translated subtitle segment (auto-reflects into project.translatedCaptions across [startTime, endTime])
+  // Correct the text of one translated line.
   const handleUpdateTranslatedSegment = useCallback(
-    (startTime: number, endTime: number, newText: string) => {
-      const cleaned = newText.trim();
-      const tol = 0.12;
-      commitProject(
-        (prev) => {
-          const isInside = (tw: CaptionWord) => {
-            const mid = (tw.startTime + tw.endTime) * 0.5;
-            return mid >= startTime - tol && mid <= endTime + tol;
-          };
-          const remaining = prev.translatedCaptions.filter((tw) => !isInside(tw));
-          const speakerId = prev.translatedCaptions.find((tw) => tw.speakerId && isInside(tw))?.speakerId;
-          const replacement = cleaned
-            ? redistributeTranslatedPhrasesToWords(
-                [{ startTime, endTime: Math.max(endTime, startTime + 0.25), text: cleaned, speakerId }],
-                prev.captionStyle.customProfanity
-              )
-            : [];
-          const nextTranslated = [...remaining, ...replacement].sort(
-            (a, b) => a.startTime - b.startTime
-          );
-          return {
-            ...prev,
-            translatedCaptions: nextTranslated,
-            captionStyle:
-              cleaned && prev.captionStyle.displayMode === 'original'
-                ? { ...prev.captionStyle, displayMode: 'dual' }
-                : prev.captionStyle,
-          };
-        },
-        false
-      );
+    (startTime: number, endTime: number, newText: string, recordHistory = true) => {
+      const { captions, translatedCaptions } = projectRef.current;
+      const current = wordsOfLine(translatedCaptions, startTime, endTime, groupCaptionWordsIntoPhrases(captions));
+      if (current.map((w) => w.text).join(' ') === newText.trim().replace(/\s+/g, ' ')) return;
+      commitProject((prev) => {
+        const old = wordsOfLine(
+          prev.translatedCaptions,
+          startTime,
+          endTime,
+          groupCaptionWordsIntoPhrases(prev.captions)
+        );
+        const next = rewriteLineWords(old, newText, { startTime, endTime }, prev.captionStyle.customProfanity);
+        return {
+          ...prev,
+          translatedCaptions: replaceLine(prev.translatedCaptions, old, next),
+          captionStyle:
+            next.length > 0 && prev.captionStyle.displayMode === 'original'
+              ? { ...prev.captionStyle, displayMode: 'dual' }
+              : prev.captionStyle,
+        };
+      }, recordHistory);
     },
     [commitProject]
+  );
+
+  // Listen to one subtitle line again in the recording. Returns what was heard; nothing changes yet.
+  const handleRelistenSegment = useCallback(
+    async (startTime: number, endTime: number): Promise<CaptionWord[]> => {
+      const { captions, clips, captionStyle } = projectRef.current;
+      // Give the model a little air, but never the neighbouring words.
+      const others = captions.filter((w) => !w.cut);
+      const prevEnd = Math.max(0, ...others.filter((w) => w.endTime <= startTime + 0.01).map((w) => w.endTime));
+      const nextStart = Math.min(
+        Number.POSITIVE_INFINITY,
+        ...others.filter((w) => w.startTime >= endTime - 0.01).map((w) => w.startTime)
+      );
+      const from = Math.max(0, startTime - Math.min(0.25, Math.max(0, startTime - prevEnd) / 2));
+      const to = endTime + Math.min(0.25, Math.max(0, nextStart - endTime) / 2);
+
+      const speech = speechPiecesForLine(clips, from, to, {
+        preferredAssetId: assets.find((a) => a.subtitleTrack === 'T1' && a.subtitleSource)?.subtitleSource?.assetId,
+        hasFile: (id) => Boolean(assetsMap.get(id)?.file),
+      });
+      if (!speech) {
+        throw new Error(
+          lang === 'tr'
+            ? 'Bu satırın altında dinlenecek özgün bir ses kaydı yok.'
+            : 'There is no original recording under this line to listen to.'
+        );
+      }
+      const asset = assetsMap.get(speech.assetId)!;
+      const engine = await loadLocalModelEngine();
+      const parts: Float32Array[] = [];
+      for (const piece of speech.pieces) {
+        const { pcm } = await engine.resampleTo16kMonoFloat32(asset.file!, {
+          startSec: piece.sourceStart,
+          durationSec: piece.sourceEnd - piece.sourceStart,
+          cacheKey: asset.id,
+          fallbackUrl: asset.url,
+        });
+        parts.push(pcm);
+      }
+      const pcm = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
+      parts.reduce((at, p) => {
+        pcm.set(p, at);
+        return at + p.length;
+      }, 0);
+
+      // Seconds of speech are too little to detect a language from; the transcript knows it.
+      const spokenLang: TranscriptionLangCode =
+        settings.transcriptionLang !== 'auto'
+          ? settings.transcriptionLang
+          : (guessCaptionLang(captions) ?? 'auto');
+      const hasWebGpu = gpuAvailable || capabilities.hasWebGPU;
+      let heard: CaptionWord[];
+      if (settings.selectedModel === 'gemini') {
+        const encoded = encodePcm16kToWavBase64(pcm, 120);
+        const resp = await fetch('/api/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: encoded.base64,
+            mimeType: 'audio/wav',
+            durationSec: encoded.encodedDurationSec,
+            language: spokenLang,
+            autoPunctuate: captionStyle.autoPunctuate,
+            detectProfanity: true,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          words?: Array<{ text?: string; censored?: boolean }>;
+          error?: string;
+        };
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        const raw = (data.words ?? []).filter((w) => typeof w.text === 'string' && w.text.trim());
+        const timing = await engine.timeTranscriptAgainstAudio({
+          tokens: raw.map((w) => w.text!.trim()),
+          pcm,
+          language: spokenLang,
+          hasWebGpu,
+          computeDevice: settings.computeDevice,
+        });
+        heard = timing.words.map((w, i) => ({
+          id: `w_re_${Date.now()}_${i}`,
+          text: w.text,
+          startTime: w.start,
+          endTime: w.end,
+          timing: w.timing,
+          censored:
+            Boolean(raw[i]?.censored) ||
+            isProfaneWord(w.text, captionStyle.customProfanity, settings.profanitySensitivity),
+        }));
+      } else {
+        heard = await engine.transcribePcmWithLocalOnnxModel({
+          modelId: settings.selectedModel,
+          pcm,
+          hasWebGpu,
+          computeDevice: settings.computeDevice,
+          language: spokenLang,
+          accuracyMode: 'accurate',
+          autoPunctuate: captionStyle.autoPunctuate,
+          customProfanity: captionStyle.customProfanity,
+          profanitySensitivity: settings.profanitySensitivity,
+          timeOffsetSec: 0,
+          uiLang: lang,
+          vadMode: whisperVadMode,
+          enableCheckpoint: false,
+        });
+      }
+      if (heard.length === 0) {
+        throw new Error(
+          lang === 'tr' ? 'Bu aralıkta konuşma duyulmadı.' : 'No speech was heard in this range.'
+        );
+      }
+      return heard.map((w) => {
+        const start = joinedAudioToTimeline(w.startTime, speech.pieces);
+        const end = joinedAudioToTimeline(w.endTime, speech.pieces);
+        return {
+          ...w,
+          startTime: Number(start.toFixed(3)),
+          endTime: Number(Math.max(end, start + 0.04).toFixed(3)),
+        };
+      });
+    },
+    [
+      assets,
+      assetsMap,
+      capabilities.hasWebGPU,
+      gpuAvailable,
+      lang,
+      settings.computeDevice,
+      settings.profanitySensitivity,
+      settings.selectedModel,
+      settings.transcriptionLang,
+      whisperVadMode,
+    ]
+  );
+
+  const handleApplyHeardSegment = useCallback(
+    (startTime: number, endTime: number, heard: CaptionWord[]) => {
+      commitProject((prev) => {
+        const old = wordsOfLine(prev.captions, startTime, endTime, groupCaptionWordsIntoPhrases(prev.captions));
+        return { ...prev, captions: replaceLine(prev.captions, old, mergeHeardWords(old, heard)) };
+      });
+      showToast(lang === 'tr' ? 'Altyazı satırı düzeltildi (Ctrl+Z ile geri alınır).' : 'Subtitle line corrected (Ctrl+Z to undo).');
+    },
+    [commitProject, lang, showToast]
   );
 
   // AI-powered single-segment re-translation (triggered by the refresh icon on any segment)
@@ -8676,6 +8814,8 @@ export default function App() {
       originalAudioHandling?: OriginalAudioHandling;
       replacePreviousDub?: boolean;
       existingAssetId?: string;
+      /** Line map of a full dub, so single lines can be read again later. */
+      dubTrackFor?: (assetId: string) => DubTrack;
     }) => {
       const existingAsset = payload.existingAssetId
         ? assets.find((a) => a.id === payload.existingAssetId)
@@ -8784,6 +8924,7 @@ export default function App() {
           ...prev,
           clips: [...baseClips, nextClip],
           captions: nextCaptions,
+          ...(payload.dubTrackFor ? { dubTrack: payload.dubTrackFor(assetId) } : {}),
         };
       });
 
@@ -8888,6 +9029,14 @@ export default function App() {
           startTimeOverride: 0,
           originalAudioHandling: opts.originalAudioHandling,
           replacePreviousDub: true,
+          dubTrackFor: (assetId) =>
+            buildDubTrack({
+              assetId,
+              source: opts.source,
+              segments: result.segments,
+              placements: result.placements,
+              options: result.options,
+            }),
         });
 
         const okMsg =
@@ -8917,6 +9066,191 @@ export default function App() {
       }
     },
     [handleAddVoiceoverToTimeline, lang, showToast]
+  );
+
+  const loadDubSamples = useCallback(
+    async (track: DubTrack): Promise<Float32Array> => {
+      const file = assetsMap.get(track.assetId)?.file;
+      const wav = file ? readMonoWav16(await file.arrayBuffer()) : null;
+      if (!wav || wav.sampleRate !== track.sampleRate) {
+        throw new Error(
+          lang === 'tr'
+            ? 'Dublaj dosyası bulunamadı. Tümünü yeniden dublajlayın.'
+            : 'The dub file is missing. Dub the transcript again.'
+        );
+      }
+      return wav.samples;
+    },
+    [assetsMap, lang]
+  );
+
+  // Read one dub line again. The result can be heard first; the timeline is unchanged until it is applied.
+  const handleReadDubLine = useCallback(
+    async (req: {
+      lineId: string;
+      text: string;
+      override?: DubSegmentOverride;
+      attempt: number;
+      fallbackRefAudio?: string;
+      signal?: AbortSignal;
+      onStatus?: (label: string) => void;
+    }): Promise<DubLineReading> => {
+      const track = projectRef.current.dubTrack;
+      const index = track ? track.lines.findIndex((l) => l.id === req.lineId) : -1;
+      if (!track || index < 0) {
+        throw new Error(lang === 'tr' ? 'Bu dublaj satırı artık yok.' : 'This dub line no longer exists.');
+      }
+      const line = track.lines[index];
+      const take = line.take + req.attempt;
+      const options = dubLineOptions({
+        track,
+        line,
+        override: req.override,
+        speaker: projectRef.current.speakers?.find((sp) => sp.id === line.speakerId),
+        fallbackRefAudio: req.fallbackRefAudio,
+        take,
+      });
+      const samples = await loadDubSamples(track);
+      const sameSpeaker = (l: DubTrack['lines'][number]) => l.speakerId === line.speakerId;
+      const read = await (await loadTranscriptDubbingEngine()).synthesizeDubLine({
+        text: req.text.trim(),
+        options,
+        speakerId: line.speakerId,
+        take,
+        previousText: track.lines.slice(0, index).reverse().find(sameSpeaker)?.text,
+        nextText: track.lines.slice(index + 1).find(sameSpeaker)?.text,
+        signal: req.signal,
+        onLocalStatus: req.onStatus,
+      });
+      const { movedLines } = replaceDubLine({
+        track,
+        samples,
+        lineId: line.id,
+        piece: read.samples,
+        patch: { text: req.text.trim(), captionText: line.captionText, voice: line.voice, take },
+      });
+      return {
+        lineId: line.id,
+        baseAssetId: track.assetId,
+        text: req.text.trim(),
+        options,
+        take,
+        samples: read.samples,
+        wavBlob: read.wavBlob,
+        movedLines,
+      };
+    },
+    [lang, loadDubSamples]
+  );
+
+  // Put new readings into the dub on the timeline, as one undo step.
+  const handleApplyDubReadings = useCallback(
+    async (readings: DubLineReading[], opts: { updateCaptions: boolean }): Promise<void> => {
+      const base = projectRef.current.dubTrack;
+      const outdated = () =>
+        new Error(
+          lang === 'tr'
+            ? 'Dublaj bu arada değişti. Satırı yeniden okutun.'
+            : 'The dub changed in the meantime. Read the line again.'
+        );
+      if (!base || readings.length === 0 || readings.some((r) => r.baseAssetId !== base.assetId)) throw outdated();
+
+      const captionKey = base.source === 'translation' ? 'translatedCaptions' : 'captions';
+      const views = new Map(
+        dubLineViews(base, projectRef.current.clips, projectRef.current[captionKey]).map((v) => [v.line.id, v])
+      );
+      let samples = await loadDubSamples(base);
+      let track: DubTrack = base;
+      for (const r of readings) {
+        const view = views.get(r.lineId);
+        const { voices, index } = withDubVoice(track.voices, r.options);
+        const revised = replaceDubLine({
+          track,
+          samples,
+          lineId: r.lineId,
+          piece: r.samples,
+          patch: {
+            text: r.text,
+            captionText: opts.updateCaptions ? joinCaptionText([{ text: r.text }]) : (view?.captionText ?? r.text),
+            voice: index,
+            take: r.take,
+          },
+        });
+        samples = revised.samples;
+        track = { ...track, voices, lines: revised.lines };
+      }
+
+      const wavBlob = (await loadTranscriptDubbingEngine()).encodeMonoWavBlob(samples, track.sampleRate);
+      const oldName = assetsMap.get(base.assetId)?.name ?? `${DUB_CLIP_NAME_PREFIX}Transkript.wav`;
+      const revision = Number(/_v(\d+)\.wav$/.exec(oldName)?.[1] ?? 1) + 1;
+      const name = `${oldName.replace(/(_v\d+)?\.wav$/, '')}_v${revision}.wav`;
+      const file = new File([wavBlob], name, { type: 'audio/wav' });
+      const url = URL.createObjectURL(wavBlob);
+      const { peaks } = await extractWaveformPeaks(file, 96);
+      const duration = samples.length / track.sampleRate;
+      if (projectRef.current.dubTrack?.assetId !== base.assetId) {
+        URL.revokeObjectURL(url);
+        throw outdated();
+      }
+
+      const assetId = `asset_tts_${Date.now()}`;
+      const audio = new Audio(url);
+      audio.preload = 'auto';
+      audioElementsRef.current.set(assetId, audio);
+      setAssets((prev) => [
+        {
+          id: assetId,
+          name,
+          type: 'audio',
+          origin: 'generated',
+          url,
+          duration,
+          width: 0,
+          height: 0,
+          sizeBytes: file.size,
+          waveform: peaks,
+          file,
+        },
+        ...prev,
+      ]);
+      commitProject((prev) => {
+        let captions = prev[captionKey];
+        if (opts.updateCaptions) {
+          for (const r of readings) {
+            const view = views.get(r.lineId);
+            if (!view || view.captionText === joinCaptionText([{ text: r.text }])) continue;
+            const ids = new Set(view.captionWordIds);
+            const old = captions.filter((w) => ids.has(w.id));
+            if (old.length === 0) continue;
+            const line = {
+              startTime: Math.min(...old.map((w) => w.startTime)),
+              endTime: Math.max(...old.map((w) => w.endTime)),
+            };
+            captions = replaceLine(
+              captions,
+              old,
+              rewriteLineWords(old, r.text, line, prev.captionStyle.customProfanity)
+            );
+          }
+        }
+        return {
+          ...prev,
+          clips: swapDubClips(prev.clips, base.assetId, { assetId, name, duration }),
+          [captionKey]: captions,
+          dubTrack: { ...track, assetId },
+        };
+      });
+      setDubbedPreviewUrl((prevUrl) => {
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        return URL.createObjectURL(wavBlob);
+      });
+      showToast(
+        lang === 'tr'
+          ? `${readings.length} satır düzeltildi ve dublaja uygulandı (Ctrl+Z ile geri alınır).`
+          : `${readings.length} line(s) corrected in the dub (Ctrl+Z to undo).`
+      );
+    },
+    [assetsMap, commitProject, lang, loadDubSamples, showToast]
   );
 
   // Multimodal Video Understanding (Keyframe Sampler + Audio Transcript -> Gemini / OpenAI / Claude / Dual-Path Ollama)
@@ -13810,6 +14144,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           onUpdateOriginalSegment={handleUpdateOriginalSegment}
           onUpdateTranslatedSegment={handleUpdateTranslatedSegment}
           onRetranslateSegment={handleRetranslateSegment}
+          onRelistenSegment={handleRelistenSegment}
+          onApplyHeardSegment={handleApplyHeardSegment}
           captionStyle={project.captionStyle}
           onUpdateCaptionStyle={(patch: Partial<CaptionStyle>) =>
             commitProject((prev) => ({
@@ -13920,6 +14256,11 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           dubbedMeta={dubbedMeta}
           onDubFullTranscript={(opts) => void handleDubFullTranscript(opts)}
           onCancelFullTranscriptDub={handleCancelFullTranscriptDub}
+          dubTrack={project.dubTrack}
+          clips={project.clips}
+          onReadDubLine={handleReadDubLine}
+          onApplyDubReadings={handleApplyDubReadings}
+          onOpenDubbing={() => openInspectorTab('voiceover')}
           assets={assets}
           mountedFolderName={mountedFolderName}
           onImportFiles={handleImportFiles}
