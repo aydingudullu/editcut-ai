@@ -13,6 +13,8 @@ import {
   TransitionType,
   VideoSceneAnalysis,
 } from '../types/studio';
+import { findMusicClips } from './audioMixTools';
+import { isDubClip } from './dubMix';
 
 const r3 = (n: number): number => Number(n.toFixed(3));
 const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
@@ -857,113 +859,197 @@ export function applyAddZoomPunch(
   };
 }
 
+export interface AutoDuckResult {
+  project: ProjectState;
+  duckedCount: number;
+  /** Why nothing was ducked. */
+  reason?: 'no_music' | 'no_speech' | 'no_overlap';
+  /** False when there were no captions and whole speech clips were used instead. */
+  fromCaptions: boolean;
+}
+
+/** Puts the pieces an earlier auto-duck cut from a clip back together, at the clip's own volume. */
+function undoAutoDuck(clips: TimelineClip[], musicIds: Set<string>): TimelineClip[] {
+  const groups = new Map<string, TimelineClip[]>();
+  for (const c of clips) {
+    if (!c.duckGroupId || !musicIds.has(c.id)) continue;
+    const list = groups.get(c.duckGroupId);
+    if (list) list.push(c);
+    else groups.set(c.duckGroupId, [c]);
+  }
+  if (groups.size === 0) return clips;
+
+  const replaced = new Map<string, TimelineClip | null>();
+  for (const list of groups.values()) {
+    list.sort((a, b) => a.startTime - b.startTime);
+    let run: TimelineClip[] = [];
+    const flush = () => {
+      if (run.length === 0) return;
+      const first = run[0];
+      const last = run[run.length - 1];
+      const loud = run.find((c) => c.preDuckVolume === undefined);
+      const { duckGroupId: _group, preDuckVolume, audioFadeInFrom: _from, audioFadeOutTo: _to, ...rest } = first;
+      replaced.set(first.id, {
+        ...rest,
+        duration: r3(last.startTime + last.duration - first.startTime),
+        volume: loud?.volume ?? preDuckVolume ?? first.volume,
+        audioFadeIn: first.audioFadeInFrom === undefined ? first.audioFadeIn : 0,
+        audioFadeOut: last.audioFadeOutTo === undefined ? last.audioFadeOut : 0,
+      });
+      for (const c of run.slice(1)) replaced.set(c.id, null);
+      run = [];
+    };
+    for (const c of list) {
+      const prev = run[run.length - 1];
+      const continues =
+        prev &&
+        prev.trackId === c.trackId &&
+        prev.speed === c.speed &&
+        Math.abs(prev.startTime + prev.duration - c.startTime) < 0.02 &&
+        Math.abs(prev.sourceOffset + prev.duration * prev.speed - c.sourceOffset) < 0.05;
+      if (prev && !continues) flush();
+      run.push(c);
+    }
+    flush();
+  }
+  return clips.flatMap((c) => {
+    const r = replaced.get(c.id);
+    return r === undefined ? [c] : r === null ? [] : [r];
+  });
+}
+
 /**
- * Auto-duck background music clips on A2/A3 (or specified audio track) whenever dialogue
- * is active (from transcript captions or V1 video speech tracks), splitting music cleanly
- * into ducked vs full-volume segments with smooth audio fades.
+ * Turns background music down while someone speaks. `duckLevel` is a share of
+ * the music's own volume. The clip is cut into full and ducked pieces; the
+ * volume glides between them inside the full pieces and never drops to silence.
  */
 export function applyAutoDuckMusic(
   project: ProjectState,
   params?: { duckLevel?: number; trackId?: string }
-): { project: ProjectState; duckedCount: number } {
-  const duckVol = clamp(
-    Number(params?.duckLevel ?? 0.22) > 2
-      ? Number(params?.duckLevel) / 100
-      : Number(params?.duckLevel ?? 0.22),
-    0.05,
-    0.85
-  );
+): AutoDuckResult {
+  const rawLevel = Number(params?.duckLevel ?? 0.22);
+  const duckLevel = clamp(rawLevel > 2 ? rawLevel / 100 : rawLevel, 0.05, 0.85);
 
-  // Target background music clips: prefer specified trackId, else A2 / unlinked audio clips (excluding A3 SFX track)
-  const musicClips = project.clips.filter((c) => {
-    if (c.type !== 'audio') return false;
-    if (params?.trackId) return c.trackId === params.trackId;
-    if (c.trackId === 'A3') return false;
-    return c.trackId !== 'A1' || !c.linkGroupId;
-  });
+  const pickMusic = (clips: TimelineClip[]) =>
+    params?.trackId
+      ? clips.filter((c) => c.type === 'audio' && c.trackId === params.trackId && !isDubClip(c))
+      : findMusicClips(clips);
+  const clips = undoAutoDuck(project.clips, new Set(pickMusic(project.clips).map((c) => c.id)));
+  const musicIds = new Set(pickMusic(clips).map((c) => c.id));
 
-  if (musicClips.length === 0) {
-    return { project, duckedCount: 0 };
-  }
-
-  // Build speech windows from captions (primary), falling back to V1 video intervals
-  let speechWindows = mergeRanges(
+  // Speech comes from the captions; without them, from every clip that can carry a voice.
+  const captionWindows = mergeRanges(
     project.captions
       .filter((w) => !w.cut && w.text.trim())
       .map((w) => ({ start: Math.max(0, w.startTime - 0.2), end: w.endTime + 0.35 })),
     0.6
   );
+  const fromCaptions = captionWindows.length > 0;
+  if (musicIds.size === 0) return { project, duckedCount: 0, reason: 'no_music', fromCaptions };
 
-  if (speechWindows.length === 0) {
-    speechWindows = mergeRanges(
-      project.clips
-        .filter((c) => c.type === 'video' && c.trackId === 'V1' && !c.audioMuted)
-        .map((c) => ({ start: c.startTime, end: c.startTime + c.duration })),
-      0.3
-    );
-  }
+  const speechWindows = fromCaptions
+    ? captionWindows
+    : mergeRanges(
+        clips
+          .filter(
+            (c) =>
+              (c.type === 'video' || c.type === 'audio') &&
+              c.trackId !== 'A3' &&
+              !musicIds.has(c.id) &&
+              !c.audioMuted &&
+              c.volume > 0
+          )
+          .map((c) => ({ start: c.startTime, end: c.startTime + c.duration })),
+        0.3
+      );
+  if (speechWindows.length === 0) return { project, duckedCount: 0, reason: 'no_speech', fromCaptions };
 
-  if (speechWindows.length === 0) {
-    return { project, duckedCount: 0 };
-  }
-
-  const musicIds = new Set(musicClips.map((c) => c.id));
   const nextClips: TimelineClip[] = [];
   let duckedCount = 0;
 
-  for (const c of project.clips) {
-    if (!musicIds.has(c.id)) {
+  for (const c of clips) {
+    if (!musicIds.has(c.id) || c.volume <= 0) {
       nextClips.push(c);
       continue;
     }
-
     const cStart = c.startTime;
     const cEnd = c.startTime + c.duration;
-    const baseVol = c.volume > duckVol ? c.volume : 1;
-
-    // Intersect speechWindows with [cStart, cEnd]
-    const overlaps = speechWindows
-      .map((w) => ({ start: Math.max(cStart, w.start), end: Math.min(cEnd, w.end) }))
-      .filter((w) => w.end - w.start >= 0.25);
-
-    if (overlaps.length === 0) {
+    // A leftover too short to be its own piece joins the ducked one.
+    const edge = (from: number, to: number) => to - from < 0.2;
+    const parts: Array<{ start: number; end: number; ducked: boolean }> = [];
+    let cursor = cStart;
+    for (const w of speechWindows) {
+      const start = Math.max(cursor, w.start);
+      const end = Math.min(cEnd, w.end);
+      if (end - start < 0.25) continue;
+      const from = edge(cursor, start) ? cursor : start;
+      if (from > cursor) parts.push({ start: cursor, end: from, ducked: false });
+      const to = edge(end, cEnd) ? cEnd : end;
+      parts.push({ start: from, end: to, ducked: true });
+      cursor = to;
+    }
+    if (parts.length === 0) {
       nextClips.push(c);
       continue;
     }
+    if (cursor < cEnd) parts.push({ start: cursor, end: cEnd, ducked: false });
 
-    // Build contiguous pieces alternating normal and ducked
-    let cursor = cStart;
-    let partIdx = 0;
-    const pushPart = (pStart: number, pEnd: number, ducked: boolean) => {
-      const dur = r3(pEnd - pStart);
-      if (dur < 0.15) return;
-      nextClips.push({
+    const duckGroupId = uid('duck');
+    parts.forEach((part, i) => {
+      const duration = r3(part.end - part.start);
+      const isFirst = i === 0;
+      const isLast = i === parts.length - 1;
+      const glide = r3(Math.min(0.35, duration * 0.4));
+      const piece: TimelineClip = {
         ...c,
-        id: partIdx === 0 ? c.id : uid('clip_duck'),
-        startTime: r3(pStart),
-        duration: dur,
-        sourceOffset: r3(c.sourceOffset + (pStart - cStart) * c.speed),
-        volume: ducked ? r3(duckVol) : r3(baseVol),
-        audioFadeIn: partIdx === 0 ? c.audioFadeIn : Math.min(0.35, dur * 0.3),
-        audioFadeOut: Math.min(0.35, dur * 0.3),
-      });
-      partIdx++;
-      if (ducked) duckedCount++;
-    };
-
-    for (const ov of overlaps) {
-      if (ov.start > cursor + 0.2) {
-        pushPart(cursor, ov.start, false);
+        id: isFirst ? c.id : uid('clip_duck'),
+        duckGroupId,
+        startTime: r3(part.start),
+        duration,
+        sourceOffset: r3(c.sourceOffset + (part.start - cStart) * c.speed),
+        volume: part.ducked ? r3(c.volume * duckLevel) : c.volume,
+        audioFadeIn: isFirst ? c.audioFadeIn : part.ducked ? 0 : glide,
+        audioFadeOut: isLast ? c.audioFadeOut : part.ducked ? 0 : glide,
+      };
+      if (part.ducked) {
+        piece.preDuckVolume = c.volume;
+        duckedCount++;
+      } else {
+        if (!isFirst) piece.audioFadeInFrom = duckLevel;
+        if (!isLast) piece.audioFadeOutTo = duckLevel;
       }
-      pushPart(ov.start, ov.end, true);
-      cursor = ov.end;
-    }
-    if (cEnd > cursor + 0.2) {
-      pushPart(cursor, cEnd, false);
-    }
+      nextClips.push(piece);
+    });
   }
 
-  return { project: { ...project, clips: nextClips }, duckedCount };
+  if (duckedCount === 0) return { project, duckedCount, reason: 'no_overlap', fromCaptions };
+  return { project: { ...project, clips: nextClips }, duckedCount, fromCaptions };
+}
+
+/** What auto-duck did, for a toast or the chat. */
+export function autoDuckMessage(result: AutoDuckResult, lang: Language): string {
+  const tr = lang === 'tr';
+  if (result.duckedCount > 0) {
+    const done = tr
+      ? `Müzik ${result.duckedCount} konuşma bölümünde kısıldı.`
+      : `Music turned down under ${result.duckedCount} speech section(s).`;
+    if (result.fromCaptions) return done;
+    return tr
+      ? `${done} Altyazı olmadığı için sesli klipler boyunca kısıldı; altyazı oluşturursanız yalnızca konuşurken kısılır.`
+      : `${done} There are no captions, so it stays down for whole clips with sound; add captions to duck only under words.`;
+  }
+  switch (result.reason) {
+    case 'no_speech':
+      return tr
+        ? 'Zaman çizelgesinde konuşma bulunamadı: altyazı da sesli bir klip de yok.'
+        : 'No speech found on the timeline: there are no captions and no clip with a voice.';
+    case 'no_overlap':
+      return tr ? 'Müzik ile konuşma üst üste gelmiyor, kısılacak yer yok.' : 'Music and speech never overlap, so nothing was ducked.';
+    default:
+      return tr
+        ? 'Kısılacak müzik klibi bulunamadı. Önce zaman çizelgesine müzik ekleyin.'
+        : 'No music clip found to duck. Add music to the timeline first.';
+  }
 }
 
 /**
@@ -998,6 +1084,8 @@ export function applySetAudioFade(
           params.fadeOutSec !== undefined && Number.isFinite(Number(params.fadeOutSec))
             ? r3(clamp(Number(params.fadeOutSec), 0, maxFade))
             : c.audioFadeOut,
+        audioFadeInFrom: params.fadeInSec !== undefined ? undefined : c.audioFadeInFrom,
+        audioFadeOutTo: params.fadeOutSec !== undefined ? undefined : c.audioFadeOutTo,
       };
     }),
   };
@@ -1022,18 +1110,31 @@ export function applyEnhanceSpeech(
   }
 
   const targetLufs = preset === 'broadcast' ? -23 : preset === 'podcast' ? -16 : -14;
-  const volBoost = preset === 'off' ? 1 : preset === 'podcast' ? 1.18 : 1.12;
+  const raised = (volume: number, mode: TimelineClip['speechEnhance']) =>
+    r3(Math.min(volume * (mode === 'podcast' ? 1.18 : 1.12), Math.max(1.8, volume)));
 
+  const { preEnhanceLufs, ...base } = project;
+  const stillOn = project.clips.some((c) => !expanded.has(c.id) && c.speechEnhance && c.speechEnhance !== 'off');
   return {
-    ...project,
-    targetLufs: preset === 'off' ? project.targetLufs : targetLufs,
+    ...base,
+    ...(preset !== 'off'
+      ? { targetLufs, preEnhanceLufs: preEnhanceLufs ?? project.targetLufs }
+      : stillOn
+        ? { preEnhanceLufs }
+        : { targetLufs: preEnhanceLufs ?? project.targetLufs }),
     clips: project.clips.map((c) => {
       if (!expanded.has(c.id)) return c;
       if (c.type !== 'video' && c.type !== 'audio') return c;
+      const { preEnhanceVolume, ...clip } = c;
+      // A volume changed by hand since then stays as it is.
+      const untouched =
+        preEnhanceVolume !== undefined && Math.abs(c.volume - raised(preEnhanceVolume, c.speechEnhance)) < 0.002;
+      const original = untouched ? preEnhanceVolume : c.volume;
       return {
-        ...c,
+        ...clip,
         speechEnhance: preset,
-        volume: preset === 'off' ? 1 : r3(clamp(Math.max(c.volume, volBoost), 0.5, 1.8)),
+        volume: preset === 'off' ? original : raised(original, preset),
+        ...(preset === 'off' ? {} : { preEnhanceVolume: original }),
         audioFadeIn: preset === 'off' ? c.audioFadeIn : Math.max(c.audioFadeIn, 0.04),
         audioFadeOut: preset === 'off' ? c.audioFadeOut : Math.max(c.audioFadeOut, 0.04),
       };

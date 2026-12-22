@@ -2,6 +2,7 @@
 // Eliminates HTMLAudioElement MP4 demuxing, buffer eviction towards the end of
 // long videos, and AAC packet-flush crackle/digitalization on jump-cut seams.
 import type { TimelineClip } from '../types/studio';
+import { voiceClarityIir, voiceClarityParams, type VoiceClarityMode } from './voiceClarity';
 
 export interface ActiveWebAudioClip {
   clip: TimelineClip;
@@ -15,6 +16,7 @@ interface PlayingVoice {
   assetId: string;
   source: AudioBufferSourceNode;
   gain: GainNode;
+  clarity: VoiceClarityMode;
   /** AudioContext.currentTime when this voice was started. */
   ctxStartTime: number;
   /** Source-buffer offset (seconds) at ctxStartTime. */
@@ -28,6 +30,48 @@ interface PlayingVoice {
 const FADE_OUT_SEC = 0.012;
 const MIN_SEAM_FADE_IN_SEC = 0.014;
 const MAX_DRIFT_BEFORE_RESYNC_SEC = 0.06;
+/** Clip and track volume can each go up to 200%. */
+const MAX_VOICE_GAIN = 4;
+/** A WaveShaper only reads -1..1, so louder sound is scaled down into it. */
+const SHAPER_HEADROOM = 8;
+
+function shaperCurve(fn: (x: number) => number): Float32Array<ArrayBuffer> {
+  const n = 8193;
+  const curve = new Float32Array(n);
+  for (let i = 0; i < n; i++) curve[i] = fn(((2 * i) / (n - 1) - 1) * SHAPER_HEADROOM);
+  return curve;
+}
+
+/** Untouched up to 0.8, then bends towards full scale instead of clipping. */
+export function softLimit(x: number): number {
+  const knee = 0.8;
+  const level = Math.abs(x);
+  if (level <= knee) return x;
+  return Math.sign(x) * (knee + (1 - knee) * Math.tanh((level - knee) / (1 - knee)));
+}
+
+function createShaper(ctx: BaseAudioContext, fn: (x: number) => number): { input: AudioNode; output: AudioNode } {
+  const input = ctx.createGain();
+  input.gain.value = 1 / SHAPER_HEADROOM;
+  const shaper = ctx.createWaveShaper();
+  shaper.curve = shaperCurve(fn);
+  input.connect(shaper);
+  return { input, output: shaper };
+}
+
+/** The Voice Clarity filter as live nodes, matching what the export writes. */
+export function createVoiceClarityChain(
+  ctx: BaseAudioContext,
+  mode: VoiceClarityMode | undefined
+): { input: AudioNode; output: AudioNode } | null {
+  const params = voiceClarityParams(mode, ctx.sampleRate);
+  if (!params) return null;
+  const { feedforward, feedback } = voiceClarityIir(params);
+  const filter = ctx.createIIRFilter(feedforward, feedback);
+  const limit = createShaper(ctx, (x) => Math.tanh(x * params.drive) / params.drive);
+  filter.connect(limit.input);
+  return { input: filter, output: limit.output };
+}
 
 export function getAudioOutputLatencySec(ctx: AudioContext | null): number {
   if (!ctx || ctx.state !== 'running') return 0;
@@ -48,6 +92,17 @@ export function canUseWebAudioForClip(clip: TimelineClip, playbackRate: number):
 
 export class WebAudioTimelinePlayer {
   private voices = new Map<string, PlayingVoice>();
+  private master: { ctx: AudioContext; input: AudioNode } | null = null;
+
+  /** All voices meet here, so their sum is limited gently instead of clipping. */
+  private masterInput(ctx: AudioContext): AudioNode {
+    if (this.master?.ctx !== ctx) {
+      const limit = createShaper(ctx, softLimit);
+      limit.output.connect(ctx.destination);
+      this.master = { ctx, input: limit.input };
+    }
+    return this.master.input;
+  }
 
   /**
    * Synchronize playing Web Audio voices with the current timeline time.
@@ -88,8 +143,8 @@ export class WebAudioTimelinePlayer {
       if (existing && !existing.ended) {
         const expectedBufPos = existing.bufferStartOffset + (now - existing.ctxStartTime) * existing.rate;
         const drift = Math.abs(expectedBufPos - targetOffset);
-        if (drift <= MAX_DRIFT_BEFORE_RESYNC_SEC) {
-          existing.gain.gain.setTargetAtTime(Math.max(0, Math.min(1, finalVol)), now, 0.01);
+        if (drift <= MAX_DRIFT_BEFORE_RESYNC_SEC && existing.clarity === (clip.speechEnhance ?? 'off')) {
+          existing.gain.gain.setTargetAtTime(Math.max(0, Math.min(MAX_VOICE_GAIN, finalVol)), now, 0.01);
           continue;
         }
         // User scrubbed or jumped inside the same clip -> cleanly restart at new offset
@@ -105,23 +160,30 @@ export class WebAudioTimelinePlayer {
       source.playbackRate.value = rate;
 
       const gain = ctx.createGain();
-      const targetGain = Math.max(0, Math.min(1, finalVol));
+      const targetGain = Math.max(0, Math.min(MAX_VOICE_GAIN, finalVol));
       const fadeIn =
-        local < 0.08
+        local < 0.08 && clip.audioFadeInFrom === undefined
           ? Math.max(MIN_SEAM_FADE_IN_SEC, Math.min(0.06, clip.audioFadeIn || MIN_SEAM_FADE_IN_SEC))
           : MIN_SEAM_FADE_IN_SEC;
 
       gain.gain.setValueAtTime(0.0001, now);
       gain.gain.linearRampToValueAtTime(Math.max(0.0001, targetGain), now + fadeIn);
 
-      source.connect(gain);
-      gain.connect(ctx.destination);
+      const chain = createVoiceClarityChain(ctx, clip.speechEnhance);
+      if (chain) {
+        source.connect(chain.input);
+        chain.output.connect(gain);
+      } else {
+        source.connect(gain);
+      }
+      gain.connect(this.masterInput(ctx));
 
       const voice: PlayingVoice = {
         clipId: clip.id,
         assetId: clip.assetId,
         source,
         gain,
+        clarity: clip.speechEnhance ?? 'off',
         ctxStartTime: now,
         bufferStartOffset: targetOffset,
         rate,

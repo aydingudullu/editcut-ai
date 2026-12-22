@@ -1,4 +1,4 @@
-import React, { Suspense, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AccountMenu } from './auth/AccountMenu';
 import { ASYNC_ACTION_TYPES, splitActionBatches } from './app/actionBatches';
 import { buildViralScorePrompt } from './engine/analysisPrompts';
@@ -211,7 +211,6 @@ import {
   type FeedbackSummary,
 } from './engine/viralFeedback';
 import {
-  computeAssetRmsDb,
   detectBeatsFromBlob,
   encodeStereoPcmToWavBlob,
   mixTimelineAudioToStereoPcm,
@@ -273,6 +272,7 @@ import {
   applyAddMediaToTimeline,
   applyAddZoomPunch,
   applyAutoDuckMusic,
+  autoDuckMessage,
   applyBeatSnapCuts,
   applyCutByTranscript,
   applyCutRange,
@@ -378,6 +378,20 @@ import {
   videoClipsByAssetAt,
   videoFrameReady,
 } from './engine/playbackSync';
+import { MediaTrash, purgeTrashedMedia } from './app/mediaTrash';
+import { SeamFrameCache } from './engine/clipSeams';
+import {
+  applyBalance,
+  balanceGroups,
+  beatsOnTimeline,
+  clipFadeGain,
+  cutV1OnBeats,
+  detachClipAudio,
+  measureLufs,
+  pickBeatSource,
+  placeAddedMedia,
+  splitClipAt,
+} from './engine/audioMixTools';
 import {
   WebAudioTimelinePlayer,
   getAudioOutputLatencySec,
@@ -418,7 +432,6 @@ import { CommandPaletteModal, PaletteCommand } from './components/CommandPalette
 import {
   AutosaveRecord,
   clearAutosaveSnapshot,
-  deleteMediaFromVault,
   loadAutosaveSnapshot,
   loadMediaFromVault,
   matchFilesToMissingAssets,
@@ -440,6 +453,8 @@ function formatMmSs(sec: number): string {
 const PLAYBACK_UI_SYNC_MS = 450;
 /** Longest the preview keeps showing the last frame while a video seeks. */
 const MAX_HOLD_FRAME_MS = 250;
+/** How far ahead of the playhead the pictures for coming transitions are read. */
+const SEAM_FRAME_LOOKAHEAD_SEC = 6;
 
 const LAYER_POSITION_Y: Record<'top' | 'center' | 'bottom', number> = { top: -200, center: 0, bottom: 200 };
 
@@ -1110,6 +1125,8 @@ export default function App() {
     void refreshOllamaModels(false);
   }, [refreshAiProviders, refreshOllamaModels]);
 
+  const mediaTrashRef = useRef(new MediaTrash());
+
   const commitProject = useCallback(
     (updater: (prev: ProjectState) => ProjectState, recordHistory = true) => {
       setProject((prev) => {
@@ -1353,6 +1370,7 @@ export default function App() {
           }
         }
       });
+      mediaTrashRef.current.empty();
       mediaElementsRef.current.clear();
       audioElementsRef.current.clear();
       decodedAudioBuffersRef.current.clear();
@@ -1386,6 +1404,7 @@ export default function App() {
 
   // Clean Boot (ZERO mock data — load saved local projects list & check crash-recovery snapshot)
   useEffect(() => {
+    void purgeTrashedMedia();
     listLocalProjects()
       .then((rows) => setSavedProjects(rows.map((r) => normalizeLoadedProject(r, 'tr'))))
       .catch(() => {});
@@ -2107,7 +2126,6 @@ export default function App() {
       }
 
       const clipKind: 'video' | 'audio' | 'image' = asset.type;
-      const targetTrackId = clipKind === 'audio' ? 'A1' : 'V1';
       let replacedDemo = false;
       commitProject((prev) => {
         const isUserAsset = !asset.id.startsWith('asset_demo_');
@@ -2120,10 +2138,9 @@ export default function App() {
           replacedDemo = true;
         }
 
-        const trackClips = baseClips.filter((c) => c.trackId === targetTrackId);
-        const endOfTrack = trackClips.reduce(
-          (max, c) => Math.max(max, c.startTime + c.duration),
-          0
+        const { trackId: targetTrackId, startTime: endOfTrack } = placeAddedMedia(
+          { tracks: prev.tracks, clips: baseClips },
+          { id: asset.id, type: clipKind }
         );
         const hasEmbeddedAudio =
           clipKind === 'video' && asset.waveform.some((p) => p > 0.004);
@@ -2515,33 +2532,50 @@ export default function App() {
     [assets, commitProject, lang, showToast]
   );
 
+  // Undo brings the timeline clips back; their media comes back with them.
+  useLayoutEffect(() => {
+    const back = mediaTrashRef.current.takeNeeded(project);
+    if (back.length === 0) return;
+    for (const entry of back) {
+      if (entry.mediaEl) mediaElementsRef.current.set(entry.asset.id, entry.mediaEl);
+      if (entry.audioEl) audioElementsRef.current.set(entry.asset.id, entry.audioEl);
+    }
+    setAssets((prev) => {
+      const next = [...prev];
+      for (const { asset, index } of back) {
+        if (!next.some((a) => a.id === asset.id)) next.splice(Math.min(index, next.length), 0, asset);
+      }
+      return next;
+    });
+    setForceRenderTick((v) => v + 1);
+  }, [project]);
+
   const handleDeleteAsset = useCallback(
     (assetId: string) => {
       const target = assets.find((a) => a.id === assetId);
+      if (target) {
+        mediaTrashRef.current.put({
+          asset: target,
+          index: assets.indexOf(target),
+          mediaEl: mediaElementsRef.current.get(assetId),
+          audioEl: audioElementsRef.current.get(assetId),
+          deletedFrom: project.updatedAt,
+        });
+      }
       setAssets((prev) => prev.filter((a) => a.id !== assetId));
       const existingEl = mediaElementsRef.current.get(assetId);
       if (existingEl instanceof HTMLVideoElement) {
         existingEl.pause();
-        existingEl.src = '';
         existingEl.remove();
       }
       mediaElementsRef.current.delete(assetId);
       const existingAud = audioElementsRef.current.get(assetId);
       if (existingAud) {
         existingAud.pause();
-        existingAud.src = '';
       }
       audioElementsRef.current.delete(assetId);
       decodedAudioBuffersRef.current.delete(assetId);
       clearDynamicFilmstripCache(assetId);
-      void deleteMediaFromVault(assetId);
-      if (target?.url && target.url.startsWith('blob:')) {
-        try {
-          URL.revokeObjectURL(target.url);
-        } catch {
-          // ignore revoke errors
-        }
-      }
       if (target?.type === 'subtitle') {
         const track = target.subtitleTrack ?? 'T1';
         commitProject((prev) => ({
@@ -2551,8 +2585,8 @@ export default function App() {
         }));
         showToast(
           lang === 'tr'
-            ? `"${target.name}" medya havuzundan ve ${track} kanalından silindi.`
-            : `Deleted "${target.name}" from Media and ${track} lane.`
+            ? `"${target.name}" medya havuzundan ve ${track} kanalından silindi. Geri almak için Ctrl+Z.`
+            : `Deleted "${target.name}" from Media and ${track} lane. Ctrl+Z to undo.`
         );
       } else {
         commitProject((prev) => ({
@@ -2562,71 +2596,23 @@ export default function App() {
         if (target) {
           showToast(
             lang === 'tr'
-              ? `"${target.name}" medya havuzundan ve zaman çizelgesinden silindi.`
-              : `Deleted "${target.name}" from Media and timeline.`
+              ? `"${target.name}" medya havuzundan ve zaman çizelgesinden silindi. Geri almak için Ctrl+Z.`
+              : `Deleted "${target.name}" from Media and timeline. Ctrl+Z to undo.`
           );
         }
       }
     },
-    [assets, commitProject, lang, showToast]
+    [assets, commitProject, lang, project.updatedAt, showToast]
   );
 
   // Split clip cleanly into two clips (also splits linked A/V partner together if linked)
   const handleSplitClipAtTime = useCallback(
     (clipId: string, timeSec: number) => {
       commitProject((prev) => {
-        const target = prev.clips.find((c) => c.id === clipId);
-        if (!target) return prev;
-        const relTarget = timeSec - target.startTime;
-        if (relTarget <= 0.12 || relTarget >= target.duration - 0.12) return prev;
-
-        const targetIds = new Set<string>([target.id]);
-        if (target.linkGroupId) {
-          for (const c of prev.clips) {
-            if (
-              c.linkGroupId === target.linkGroupId &&
-              timeSec > c.startTime + 0.12 &&
-              timeSec < c.startTime + c.duration - 0.12
-            ) {
-              targetIds.add(c.id);
-            }
-          }
-        }
-
-        const rightLinkGroupId = target.linkGroupId
-          ? `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-          : undefined;
-        let nextSelectedId: string | null = null;
-        const nextClips: TimelineClip[] = [];
-
-        for (const c of prev.clips) {
-          if (!targetIds.has(c.id)) {
-            nextClips.push(c);
-            continue;
-          }
-          const rel = timeSec - c.startTime;
-          const leftClip: TimelineClip = {
-            ...c,
-            duration: Number(rel.toFixed(3)),
-            transitionOut: 'none',
-            fadeOut: 0,
-          };
-          const rightClip: TimelineClip = {
-            ...c,
-            id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            linkGroupId: rightLinkGroupId,
-            startTime: Number(timeSec.toFixed(3)),
-            duration: Number((c.duration - rel).toFixed(3)),
-            sourceOffset: Number((c.sourceOffset + rel * c.speed).toFixed(3)),
-            transitionIn: 'none',
-            fadeIn: 0,
-          };
-          if (c.id === target.id) nextSelectedId = rightClip.id;
-          nextClips.push(leftClip, rightClip);
-        }
-
-        if (nextSelectedId) setSelectedClipId(nextSelectedId);
-        return { ...prev, clips: nextClips };
+        const split = splitClipAt(prev.clips, clipId, timeSec);
+        if (!split) return prev;
+        setSelectedClipId(split.rightId);
+        return { ...prev, clips: split.clips };
       });
     },
     [commitProject]
@@ -3104,36 +3090,29 @@ export default function App() {
 
   // Detach Audio from Selected Video Clip
   const handleDetachAudio = useCallback(() => {
-    const target = projectRef.current.clips.find((c) => c.id === selectedClipId && c.type === 'video');
-    if (!target) return;
-    const asset = assetsMap.get(target.assetId);
-    if (asset?.url && !audioElementsRef.current.has(asset.id)) {
-      const aud = new Audio(asset.url);
-      aud.preload = 'auto';
-      audioElementsRef.current.set(asset.id, aud);
+    const { outcome } = detachClipAudio(projectRef.current, selectedClipId);
+    if (outcome === 'detached') {
+      const target = projectRef.current.clips.find((c) => c.id === selectedClipId);
+      const asset = target ? assetsMap.get(target.assetId) : undefined;
+      if (asset?.url && !audioElementsRef.current.has(asset.id)) {
+        const aud = new Audio(asset.url);
+        aud.preload = 'auto';
+        audioElementsRef.current.set(asset.id, aud);
+      }
     }
-    commitProject((prev) => {
-      const audioTrack =
-        prev.tracks.find((tr) => tr.type === 'audio' && tr.id === 'A2') ??
-        prev.tracks.find((tr) => tr.type === 'audio');
-      const detached: TimelineClip = {
-        ...target,
-        id: `clip_aud_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-        trackId: audioTrack?.id ?? 'A1',
-        name: `${target.name} (Audio)`,
-        type: 'audio',
-        audioMuted: false,
-        volume: target.volume || 1,
-      };
-      return {
-        ...prev,
-        clips: [
-          ...prev.clips.map((c) => (c.id === target.id ? { ...c, audioMuted: true } : c)),
-          detached,
-        ],
-      };
-    });
-    showToast(lang === 'tr' ? 'Ses kanala ayrıldı.' : 'Audio detached to audio track.');
+    if (outcome === 'detached' || outcome === 'unlinked') {
+      commitProject((prev) => detachClipAudio(prev, selectedClipId).project);
+    }
+    const messages = {
+      detached: ['Ses kendi kanalına ayrıldı.', 'Audio detached to its own track.'],
+      unlinked: [
+        'Bu videonun sesi zaten ayrı bir klipteydi; aralarındaki bağ çözüldü.',
+        'This video already had its sound on a separate clip; they are now unlinked.',
+      ],
+      already_separate: ['Bu klibin sesi zaten ayrı.', "This clip's sound is already separate."],
+      no_video: ['Önce zaman çizelgesinde bir video klibi seçin.', 'Select a video clip on the timeline first.'],
+    } as const;
+    showToast(messages[outcome][lang === 'tr' ? 0 : 1]);
   }, [assetsMap, commitProject, lang, selectedClipId, showToast]);
 
   // Import custom .cube 3D/1D LUT file
@@ -3175,95 +3154,90 @@ export default function App() {
 
   // ClipCut Beat Detection & "Cut to the Beat"
   const handleCutToBeat = useCallback(async () => {
-    const audioClip =
-      projectRef.current.clips.find((c) => c.type === 'audio' && assetsMap.get(c.assetId)?.file) ??
-      projectRef.current.clips.find((c) => assetsMap.get(c.assetId)?.file);
-    const audioAsset = audioClip ? assetsMap.get(audioClip.assetId) : null;
-
-    if (!audioClip || !audioAsset?.file) {
-      showToast(
-        lang === 'tr'
-          ? 'Ritim analizi için ses içeren bir klip ekleyin.'
-          : 'Add a clip with audio for beat detection.'
-      );
+    const tr = lang === 'tr';
+    const source = pickBeatSource(projectRef.current.clips, selectedClipId, (id) => Boolean(assetsMap.get(id)?.file));
+    const asset = source ? assetsMap.get(source.assetId) : undefined;
+    if (!source || !asset?.file) {
+      showToast(tr ? 'Ritim analizi için zaman çizelgesine müzik ekleyin.' : 'Add music to the timeline for beat detection.');
       return;
     }
 
     try {
-      const { bpm, beatTimes } = await detectBeatsFromBlob(audioAsset.file, audioClip.startTime);
-      // Pick every 2nd strong beat (>= 0.8s apart) to avoid micro-cuts
-      const majorBeats: number[] = [];
-      let lastCut = -1;
-      for (const b of beatTimes) {
-        if (b - lastCut >= 0.9) {
-          majorBeats.push(b);
-          lastCut = b;
-        }
+      const { bpm, beatTimes: sourceBeats } = await detectBeatsFromBlob(asset.file);
+      const beatTimes = beatsOnTimeline(sourceBeats, source.clips);
+      if (beatTimes.length === 0) {
+        showToast(
+          tr
+            ? `"${asset.name}" içinde belirgin bir ritim bulunamadı, kesim yapılmadı.`
+            : `No clear beat found in "${asset.name}"; nothing was cut.`
+        );
+        return;
       }
-
-      commitProject((prev) => {
-        let clips = [...prev.clips];
-        for (const cutTime of majorBeats) {
-          const idx = clips.findIndex(
-            (c) =>
-              c.trackId === 'V1' &&
-              cutTime > c.startTime + 0.25 &&
-              cutTime < c.startTime + c.duration - 0.25
-          );
-          if (idx !== -1) {
-            const c = clips[idx];
-            const rel = cutTime - c.startTime;
-            const left: TimelineClip = { ...c, duration: Number(rel.toFixed(3)) };
-            const right: TimelineClip = {
-              ...c,
-              id: `clip_beat_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-              startTime: Number(cutTime.toFixed(3)),
-              duration: Number((c.duration - rel).toFixed(3)),
-              sourceOffset: Number((c.sourceOffset + rel * c.speed).toFixed(3)),
-            };
-            clips.splice(idx, 1, left, right);
-          }
-        }
-        return { ...prev, beatTimes, detectedBpm: bpm, clips };
-      });
+      const { cuts } = cutV1OnBeats(projectRef.current.clips, beatTimes);
+      commitProject((prev) => ({
+        ...prev,
+        beatTimes,
+        detectedBpm: bpm,
+        clips: cutV1OnBeats(prev.clips, beatTimes).clips,
+      }));
+      if (cuts === 0) {
+        showToast(
+          tr
+            ? `Ritim bulundu (${bpm} BPM) ama V1'de vuruşlara denk gelen kesilecek klip yok.`
+            : `Found ${bpm} BPM, but no V1 clip lies under the beats.`
+        );
+        return;
+      }
+      const from = source.isVideoSound
+        ? tr
+          ? 'Müzik klibi olmadığı için videonun kendi sesi kullanıldı'
+          : "No music clip, so the video's own sound was used"
+        : `"${asset.name}"`;
       showToast(
-        lang === 'tr'
-          ? `Ritim tespit edildi (${bpm} BPM) — V1 klipleri ritme göre kesildi.`
-          : `Detected ${bpm} BPM — cut V1 clips to musical beats.`
+        tr
+          ? `${from}: ${bpm} BPM, V1 ritme göre ${cuts} yerden kesildi.`
+          : `${from}: ${bpm} BPM, V1 cut in ${cuts} place(s).`
       );
     } catch {
-      showToast(lang === 'tr' ? 'Ritim analizi başarısız oldu.' : 'Beat detection failed.');
+      showToast(tr ? 'Ritim analizi başarısız oldu.' : 'Beat detection failed.');
     }
-  }, [assetsMap, commitProject, lang, showToast]);
+  }, [assetsMap, commitProject, lang, selectedClipId, showToast]);
 
-  // ClipCut Auto-Level Balancing across all audio/video clips
+  // Auto balance: speech at the project's loudness target, music well below it, effects untouched
   const handleAutoBalanceAudio = useCallback(async () => {
-    const targetDb = projectRef.current.targetLufs;
-    const gainMap = new Map<string, number>();
+    const tr = lang === 'tr';
+    const targetLufs = projectRef.current.targetLufs;
+    const measured: Array<ReturnType<typeof balanceGroups>[number] & { lufs: number }> = [];
 
-    for (const clip of projectRef.current.clips) {
-      if (clip.type !== 'audio' && clip.type !== 'video') continue;
-      const asset = assetsMap.get(clip.assetId);
-      if (!asset?.file) continue;
-      const rmsDb = await computeAssetRmsDb(asset.file);
-      const diffDb = Math.max(-10, Math.min(10, targetDb - rmsDb));
-      const nextVol = Math.max(0.25, Math.min(2, Number(Math.pow(10, diffDb / 20).toFixed(2))));
-      gainMap.set(clip.id, nextVol);
+    for (const group of balanceGroups(projectRef.current.clips)) {
+      const file = assetsMap.get(group.assetId)?.file;
+      const buffer =
+        decodedAudioBuffersRef.current.get(group.assetId) ??
+        (file ? (await extractWaveformPeaks(file, 8).catch(() => null))?.audioBuffer : null);
+      if (!buffer) continue;
+      const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
+      const lufs = measureLufs(channels, buffer.sampleRate, group.ranges);
+      if (lufs !== null) measured.push({ ...group, lufs });
     }
 
-    if (gainMap.size === 0) {
-      showToast(lang === 'tr' ? 'Dengelenecek ses klibi bulunamadı.' : 'No audio clips found to balance.');
+    if (measured.length === 0) {
+      showToast(tr ? 'Dengelenecek ses klibi bulunamadı.' : 'No audio clips found to balance.');
       return;
     }
 
-    commitProject((prev) => ({
-      ...prev,
-      clips: prev.clips.map((c) => (gainMap.has(c.id) ? { ...c, volume: gainMap.get(c.id)! } : c)),
-    }));
+    commitProject((prev) => ({ ...prev, clips: applyBalance(prev.clips, measured, targetLufs) }));
+    const count = (role: 'speech' | 'music') =>
+      measured.filter((g) => g.role === role).reduce((n, g) => n + g.clipIds.length, 0);
+    const speech = count('speech');
+    const music = count('music');
     showToast(
-      lang === 'tr'
-        ? `${gainMap.size} klibin ses seviyesi ${targetDb} LUFS hedefine dengelendi.`
-        : `Balanced ${gainMap.size} clip(s) to ${targetDb} LUFS.`
+      speech > 0 && music > 0
+        ? tr
+          ? `Konuşma ${targetLufs} LUFS'a ayarlandı (${speech} klip), müzik altında tutuldu (${music} klip). Efektlere dokunulmadı.`
+          : `Speech set to ${targetLufs} LUFS (${speech} clips), music kept below it (${music} clips). Effects untouched.`
+        : tr
+          ? `${speech + music} klip ${targetLufs} LUFS hedefine ayarlandı.`
+          : `Set ${speech + music} clip(s) to ${targetLufs} LUFS.`
     );
   }, [assetsMap, commitProject, lang, showToast]);
 
@@ -3785,6 +3759,12 @@ export default function App() {
     }
   }, [ensureBleepAudio, handleSeek, isPlaying, totalDuration]);
 
+  // Last pictures of clips that a transition holds under the next one
+  const repaintForSeamFrameRef = useRef<() => void>(() => {});
+  const [seamFrames] = useState(
+    () => new SeamFrameCache(1280, 24, () => repaintForSeamFrameRef.current())
+  );
+
   // Shared helper to paint the current studio frame to the main canvas
   const paintCurrentCanvasFrame = useCallback(
     (tNow: number, audioEnergy: number) => {
@@ -3808,9 +3788,11 @@ export default function App() {
         if (ctx) canvasCtxRef.current = { canvas, ctx };
       }
       if (!ctx) return;
+      void seamFrames.prepare(proj.clips, assetsMap, tNow, tNow + SEAM_FRAME_LOOKAHEAD_SEC);
       const layerBoxes: LayerBox[] = [];
       renderStudioFrame({
         layerBoxes,
+        seamFrames,
         ctx,
         width: res.width,
         height: res.height,
@@ -3847,8 +3829,11 @@ export default function App() {
         setStageLayers({ boxes: layerBoxes, width: res.width, height: res.height });
       }
     },
-    [assetsMap, customLutsMap, showSafeMargins]
+    [assetsMap, customLutsMap, seamFrames, showSafeMargins]
   );
+  repaintForSeamFrameRef.current = () => {
+    if (!isPlayingRef.current) paintCurrentCanvasFrame(currentTimeRef.current, 0.15);
+  };
 
   // Text, solid, and caption layers: click on the player to select, drag to move,
   // pull the corner to resize. Centre guides show only while dragging.
@@ -4350,25 +4335,11 @@ export default function App() {
 
   const handleAutoDuckMusic = useCallback(
     (duckLevel = 0.22) => {
-      let duckedCount = 0;
-      commitProject((prev) => {
-        const res = applyAutoDuckMusic(prev, { duckLevel });
-        duckedCount = res.duckedCount;
-        return duckedCount > 0 ? res.project : prev;
-      });
-      if (duckedCount > 0) {
-        showToast(
-          lang === 'tr'
-            ? `Konuşma sırasında ${duckedCount} müzik bölümü otomatik kısıldı (%${Math.round(duckLevel * 100)}).`
-            : `Auto-ducked music under ${duckedCount} speech section(s) to ${Math.round(duckLevel * 100)}%.`
-        );
-      } else {
-        showToast(
-          lang === 'tr'
-            ? 'A2 Müzik kanalında kısılacak müzik klibi bulunamadı. Önce hazır bir ritim veya müzik ekleyin.'
-            : 'No music clips found on A2 to duck. Add a built-in music bed or audio file first.'
-        );
+      const result = applyAutoDuckMusic(projectRef.current, { duckLevel });
+      if (result.duckedCount > 0) {
+        commitProject((prev) => applyAutoDuckMusic(prev, { duckLevel }).project);
       }
+      showToast(autoDuckMessage(result, lang));
     },
     [commitProject, lang, showToast]
   );
@@ -4654,19 +4625,12 @@ export default function App() {
           const track = cachedTrackById.get(clip.trackId);
           if (track?.hidden && track.type === 'video') continue;
           const trackMuted = !track || track.muted || (cachedHasSoloTrack && !track.solo);
-          const remaining = clip.duration - local;
 
-          let envVol = (track?.volume ?? 1) * dubAwareVolume(clip, tNow, dubWindows) * masterVolumeRef.current;
-          if (clip.audioFadeIn > 0 && local < clip.audioFadeIn) {
-            envVol *= Math.max(0, local / clip.audioFadeIn);
-          }
-          if (clip.audioFadeOut > 0 && remaining < clip.audioFadeOut) {
-            envVol *= Math.max(0, remaining / clip.audioFadeOut);
-          }
+          const envVol = (track?.volume ?? 1) * dubAwareVolume(clip, tNow, dubWindows) * masterVolumeRef.current * clipFadeGain(clip, local);
           const finalVol =
             isCensoredNow || trackMuted || clip.audioMuted
               ? 0
-              : Math.max(0, Math.min(1, envVol));
+              : Math.max(0, envVol);
 
           if (
             clip.type === 'video' &&
@@ -6523,20 +6487,7 @@ export default function App() {
               });
             } else if (act.type === 'detach_audio') {
               const id = resolveTargetClipIds(act.clipId)[0];
-              const target = next.clips.find((c) => c.id === id && c.type === 'video');
-              if (target) {
-                next.clips = [
-                  ...next.clips.map((c) => (c.id === target.id ? { ...c, audioMuted: true } : c)),
-                  {
-                    ...target,
-                    id: `clip_aud_m_${Date.now()}`,
-                    trackId: 'A2',
-                    name: `${target.name} (Audio)`,
-                    type: 'audio',
-                    audioMuted: false,
-                  },
-                ];
-              }
+              next = detachClipAudio(next, id).project;
             } else if (act.type === 'add_text_layer' || act.type === 'update_text_layer') {
               const isUpdate = act.type === 'update_text_layer';
               const target = isUpdate
@@ -6786,15 +6737,7 @@ export default function App() {
                 trackId: act.trackId,
               });
               next = res.project;
-              syncSummaries.add(
-                res.duckedCount > 0
-                  ? lang === 'tr'
-                    ? `${res.duckedCount} konuşma aralığında arka plan müziği kısıldı`
-                    : `Auto-ducked music across ${res.duckedCount} speech section(s)`
-                  : lang === 'tr'
-                    ? 'Kısılacak ayrı müzik klibi (A2) bulunamadı'
-                    : 'No background music clip found to duck'
-              );
+              syncSummaries.add(autoDuckMessage(res, lang));
             } else if (act.type === 'set_audio_fade') {
               const ids = new Set(resolveTargetClipIds(act.clipId));
               next = applySetAudioFade(next, ids, {
@@ -11449,6 +11392,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           }
         }
 
+        const exportSeamFrames = new SeamFrameCache(Math.max(dims.width, dims.height), 12);
         let videoStream: MediaStream | null = null;
         let recorder: MediaRecorder | null = null;
         let srcStarted = false;
@@ -11465,10 +11409,17 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               await seekVideoAndWait(vid, targetSrc);
             }
           }
+          await exportSeamFrames.prepare(
+            exportProject.clips,
+            assetsMap,
+            startSec,
+            Math.min(endSec, startSec + SEAM_FRAME_LOOKAHEAD_SEC)
+          );
           checkAborted();
 
           // Paint frame 0 before starting MediaRecorder so the opening frame is crisp
           renderStudioFrame({
+            seamFrames: exportSeamFrames,
             ctx: eCtx,
             width: dims.width,
             height: dims.height,
@@ -11618,7 +11569,15 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 }
               }
 
+              // Recording runs in real time, so the next transitions are read ahead.
+              void exportSeamFrames.prepare(
+                exportProject.clips,
+                assetsMap,
+                tPos,
+                tPos + SEAM_FRAME_LOOKAHEAD_SEC
+              );
               renderStudioFrame({
+                seamFrames: exportSeamFrames,
                 ctx: eCtx,
                 width: dims.width,
                 height: dims.height,
@@ -11724,6 +11683,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           if (actx.state !== 'closed') {
             await actx.close().catch(() => {});
           }
+          exportSeamFrames.dispose();
           for (const [vid, saved] of savedVideoStates.entries()) {
             vid.pause();
             vid.muted = saved.muted;
@@ -11835,7 +11795,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     off.height = dims.height;
     const ctx = off.getContext('2d');
     if (!ctx) return null;
+    await seamFrames.prepare(project.clips, assetsMap, currentTimeRef.current, currentTimeRef.current);
     renderStudioFrame({
+      seamFrames,
       ctx,
       width: dims.width,
       height: dims.height,
@@ -12211,7 +12173,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           if (!(vid instanceof HTMLVideoElement)) continue;
           if (!(await seekVideoAndWait(vid, clipSourceTime(clip, t)))) notReady.push(raw);
         }
+        await seamFrames.prepare(live.clips, assetsMap, t, t);
         renderStudioFrame({
+          seamFrames,
           ctx,
           width: stage.width,
           height: stage.height,
