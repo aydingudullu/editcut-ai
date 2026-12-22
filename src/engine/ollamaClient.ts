@@ -1,15 +1,15 @@
 import { OllamaModelInfo } from '../types/studio';
+import {
+  DEFAULT_OLLAMA_MODEL,
+  mergeWithRecommended,
+  OllamaRequestError,
+  parseOllamaTags,
+  RECOMMENDED_OLLAMA_MODELS,
+  requestOllamaChat,
+} from './ollamaProtocol';
 import { invokeTauriCommand, listenTauriEvent } from './storageBridge';
 
-export const RECOMMENDED_OLLAMA_MODELS: OllamaModelInfo[] = [
-  { name: 'llama3.2-vision', sizeLabel: '7.9 GB', supportsVision: true, installed: false, family: 'llama' },
-  { name: 'qwen2.5vl:7b', sizeLabel: '6.0 GB', supportsVision: true, installed: false, family: 'qwen2.5vl' },
-  { name: 'gemma3:12b', sizeLabel: '8.1 GB', supportsVision: true, installed: false, family: 'gemma3' },
-  { name: 'llava:13b', sizeLabel: '8.0 GB', supportsVision: true, installed: false, family: 'llava' },
-  { name: 'mistral-small3.1', sizeLabel: '15 GB', supportsVision: true, installed: false, family: 'mistral' },
-  { name: 'llama3.1:8b', sizeLabel: '4.9 GB', supportsVision: false, installed: false, family: 'llama' },
-  { name: 'qwen2.5:14b', sizeLabel: '9.0 GB', supportsVision: false, installed: false, family: 'qwen2.5' },
-];
+export { RECOMMENDED_OLLAMA_MODELS };
 
 export function normalizeOllamaBaseUrl(raw?: string): string {
   const cleaned = (raw || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
@@ -129,19 +129,6 @@ export async function probeOllamaServerPort(rawBaseUrl?: string): Promise<Ollama
     models: fallback.models,
     error: fallback.reachable ? null : `${host}:${port} adresine ulaşılamadı.`,
   };
-}
-
-export function isVisionOllamaModel(name: string, family = ''): boolean {
-  return /(vision|vl\b|vl:|qwen2\.?5?-?vl|qwen3-?vl|llava|gemma-?3|llama-?4|bakllava|minicpm-v|moondream|pixtral|mistral-small3|granite3\.2-vision|internvl|molmo|phi4-?multimodal|kimi-vl|deepseek-vl)/i.test(
-    `${name} ${family}`
-  );
-}
-
-function formatBytes(bytes?: number): string {
-  if (!bytes || !Number.isFinite(bytes)) return '';
-  const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1) return `${gb.toFixed(1)} GB`;
-  return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;
 }
 
 export function extractJsonObjectClient(rawText: string): Record<string, unknown> {
@@ -485,14 +472,6 @@ export async function checkOllamaHealth(rawBaseUrl?: string): Promise<OllamaHeal
   };
 }
 
-function mergeWithRecommended(installed: OllamaModelInfo[]): OllamaModelInfo[] {
-  const seen = new Set(installed.map((m) => m.name.toLowerCase()));
-  return [
-    ...installed,
-    ...RECOMMENDED_OLLAMA_MODELS.filter((p) => !seen.has(p.name.toLowerCase())),
-  ];
-}
-
 function buildLocalCandidates(baseUrl: string): string[] {
   const list: string[] = [];
   if (baseUrl.includes('127.0.0.1')) {
@@ -517,27 +496,6 @@ export async function discoverOllamaModels(rawBaseUrl?: string): Promise<OllamaD
   const baseUrl = normalizeOllamaBaseUrl(rawBaseUrl);
   const local = isLocalOllamaUrl(baseUrl);
   const isNgrok = /ngrok/i.test(baseUrl);
-
-  const parseTagsPayload = (data: {
-    models?: Array<{
-      name?: string;
-      size?: number;
-      details?: { parameter_size?: string; family?: string };
-    }>;
-  }): OllamaModelInfo[] =>
-    (Array.isArray(data.models) ? data.models : [])
-      .filter((m) => typeof m.name === 'string' && m.name.trim().length > 0)
-      .map((m) => {
-        const name = m.name!.trim();
-        const family = m.details?.family || '';
-        return {
-          name,
-          sizeLabel: m.details?.parameter_size || formatBytes(m.size) || 'Local',
-          supportsVision: isVisionOllamaModel(name, family),
-          installed: true,
-          family,
-        };
-      });
 
   // Path 0: When targeting a remote HTTP server IP from an HTTPS page, query the backend proxy first
   if (shouldPreferServerProxyForOllama(baseUrl)) {
@@ -581,7 +539,7 @@ export async function discoverOllamaModels(rawBaseUrl?: string): Promise<OllamaD
       window.clearTimeout(timer);
       if (resp.ok) {
         const data = await resp.json();
-        const installed = parseTagsPayload(data);
+        const installed = parseOllamaTags(data);
         return {
           reachable: true,
           via: 'browser',
@@ -942,20 +900,21 @@ export interface DirectOllamaJsonRequest {
   systemPrompt: string;
   userPrompt: string;
   imagesBase64?: string[];
+  /** Fail when the model cannot read images, instead of answering without them. */
+  imagesRequired?: boolean;
 }
+
+/** Generous, because a local model may first have to load and then run on the CPU. */
+const DIRECT_TIMEOUT_MS = 280_000;
 
 export async function callOllamaDirectJson(
   req: DirectOllamaJsonRequest
 ): Promise<{ modelUsed: string; json: Record<string, unknown> }> {
   const baseUrl = normalizeOllamaBaseUrl(req.baseUrl);
-  const model = (req.model || 'llama3.2-vision').trim();
-  const canUseVision = isVisionOllamaModel(model);
-  const cleanImages = canUseVision
-    ? (req.imagesBase64 || [])
-        .map((img) => img.replace(/^data:image\/\w+;base64,/, ''))
-        .filter((s) => s.length > 20)
-        .slice(0, 6)
-    : [];
+  const model = (req.model || DEFAULT_OLLAMA_MODEL).trim();
+  const images = (req.imagesBase64 || [])
+    .map((img) => img.replace(/^data:image\/\w+;base64,/, ''))
+    .filter((img) => img.length > 20);
 
   const callViaServerProxy = async (): Promise<{ modelUsed: string; json: Record<string, unknown> }> => {
     const proxyResp = await fetch('/api/ollama/chat', {
@@ -966,7 +925,8 @@ export async function callOllamaDirectJson(
         model,
         systemPrompt: req.systemPrompt,
         userPrompt: req.userPrompt,
-        imagesBase64: cleanImages,
+        imagesBase64: images,
+        imagesRequired: req.imagesRequired,
       }),
     });
     const proxyData = (await proxyResp.json().catch(() => ({}))) as {
@@ -986,84 +946,26 @@ export async function callOllamaDirectJson(
     return await callViaServerProxy();
   }
 
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 90000);
-
   try {
-    const estTokens =
-      Math.ceil((req.systemPrompt.length + req.userPrompt.length) / 3.2) +
-      cleanImages.length * 512 +
-      1200;
-    const desiredCtx = Math.min(16384, Math.max(4096, Math.ceil(estTokens / 1024) * 1024));
-
-    const postDirect = (
-      sText: string,
-      uText: string,
-      imgs: string[],
-      options: Record<string, number>
-    ) => {
-      const msg: Record<string, unknown> = { role: 'user', content: uText };
-      if (imgs.length > 0) msg.images = imgs;
-      return fetch(`${baseUrl}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model,
-          stream: false,
-          format: 'json',
-          options,
-          messages: [
-            { role: 'system', content: sText },
-            msg,
-          ],
-        }),
-      });
-    };
-
-    let resp = await postDirect(req.systemPrompt, req.userPrompt, cleanImages, {
-      num_predict: 2048,
-      num_ctx: desiredCtx,
+    const answer = await requestOllamaChat({
+      baseUrl,
+      model,
+      messages: [
+        { role: 'system', content: req.systemPrompt },
+        { role: 'user', content: req.userPrompt, images },
+      ],
+      format: 'json',
+      imagesRequired: req.imagesRequired,
+      signal: AbortSignal.timeout(DIRECT_TIMEOUT_MS),
     });
-
-    if (!resp.ok && resp.status === 400) {
-      const firstErr = await resp.text().catch(() => '');
-      if (/context length|prompt is longer|num_ctx/i.test(firstErr)) {
-        const compactSys =
-          req.systemPrompt.length > 3000
-            ? `${req.systemPrompt.slice(0, 2200)}\n...\n${req.systemPrompt.slice(-700)}`
-            : req.systemPrompt;
-        const compactUsr =
-          req.userPrompt.length > 2000 ? `...${req.userPrompt.slice(-2000)}` : req.userPrompt;
-        resp = await postDirect(compactSys, compactUsr, cleanImages.slice(0, 2), {
-          num_predict: 1024,
-        });
-      } else {
-        window.clearTimeout(timer);
-        throw new Error(`Ollama HTTP ${resp.status}: ${firstErr.slice(0, 140) || 'İstek reddedildi'}`);
-      }
-    }
-    window.clearTimeout(timer);
-
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => '');
-      if (resp.status === 404 || /not found/i.test(errText)) {
-        throw new Error(
-          `Ollama'da "${model}" modeli yüklü değil. Terminalde "ollama pull ${model}" çalıştırın veya listeden yüklü bir model seçin.`
-        );
-      }
-      throw new Error(`Ollama HTTP ${resp.status}: ${errText.slice(0, 140) || 'İstek reddedildi'}`);
-    }
-
-    const data = (await resp.json()) as { message?: { content?: string } };
-    const json = extractJsonObjectClient(data.message?.content ?? '{}');
-    return { modelUsed: model, json };
+    return { modelUsed: model, json: extractJsonObjectClient(answer.content) };
   } catch (err) {
-    window.clearTimeout(timer);
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(`Ollama (${model}) 90 saniye içinde yanıt vermedi.`);
+    // Ollama answered: going through the server would only repeat the same slow request.
+    if (err instanceof OllamaRequestError) throw err;
+    if (err instanceof DOMException && err.name === 'TimeoutError') {
+      throw new Error(`Ollama (${model}) ${DIRECT_TIMEOUT_MS / 1000} saniye içinde yanıt vermedi.`);
     }
-    // If browser fetch was blocked by CORS / Mixed Content on a remote server IP, fall back to server proxy
+    // The browser may have been blocked by CORS or mixed content: the server may still reach it.
     try {
       return await callViaServerProxy();
     } catch {

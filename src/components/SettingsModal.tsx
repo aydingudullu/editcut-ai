@@ -268,7 +268,7 @@ const FALLBACK_PROVIDERS: AiProviderStatus[] = [
   { id: 'gemini', name: 'Google Gemini (Multimodal)', configured: true, defaultModel: 'gemini-4-hydrogen', supportsVision: true, envVar: 'GEMINI_API_KEY' },
   { id: 'openai', name: 'OpenAI (GPT-4o / Vision)', configured: false, defaultModel: 'gpt-4o', supportsVision: true, envVar: 'OPENAI_API_KEY' },
   { id: 'claude', name: 'Anthropic Claude (Sonnet Vision)', configured: false, defaultModel: 'claude-sonnet-5-5', supportsVision: true, envVar: 'ANTHROPIC_API_KEY' },
-  { id: 'ollama', name: 'Local Ollama (On-Device)', configured: true, defaultModel: 'llama3.2-vision', supportsVision: true, envVar: 'OLLAMA_BASE_URL' },
+  { id: 'ollama', name: 'Local Ollama (On-Device)', configured: true, defaultModel: 'qwen3-vl:4b-instruct', supportsVision: true, envVar: 'OLLAMA_BASE_URL' },
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -2295,7 +2295,7 @@ curl -X POST http://localhost:3000/api/mcp/timeline/command \\
                         </p>
                       ) : localAiVisionOnly ? (
                         <p className="text-[11px] font-mono text-sky-700 dark:text-sky-300">
-                          ollama pull qwen2.5vl:7b &nbsp;/&nbsp; ollama pull llama3.2-vision
+                          ollama pull qwen3-vl:4b-instruct &nbsp;/&nbsp; ollama pull ministral-3:3b
                         </p>
                       ) : null}
                     </div>

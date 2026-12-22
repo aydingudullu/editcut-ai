@@ -666,7 +666,15 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               content: JSON.stringify(forModel).slice(0, 14000),
             });
           }
-          if (data.final) break;
+          if (data.final) {
+            // No further step will read the errors, so the user has to hear that nothing was done.
+            if (!editCount && steps.some((st) => st.status === 'warn')) {
+              finalReply = tr
+                ? 'Bu düzenlemeyi uygulayamadım: model geçersiz bir klip veya eksik bilgi verdi. Klibi seçip tekrar deneyebilirsin.'
+                : 'I could not apply this edit: the model gave an invalid clip or left something out. Select the clip and try again.';
+            }
+            break;
+          }
           if (stepNo === MAX_AGENT_STEPS - 1) {
             finalReply = tr
               ? 'Adım sınırına ulaştım. Yaptıklarım yukarıda, devam etmemi istersen söyle.'

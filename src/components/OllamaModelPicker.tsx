@@ -195,7 +195,7 @@ export const OllamaModelPicker: React.FC<OllamaModelPickerProps> = ({
             type="text"
             value={selectedModel}
             onChange={(e) => onSelectModel(e.target.value)}
-            placeholder="llama3.2-vision"
+            placeholder="qwen3-vl:4b-instruct"
             className="w-full bg-cc-canvas border border-cc-border focus:border-[#E5A93C] rounded px-2 py-1.5 text-[11px] font-mono text-cc-text focus:outline-none"
           />
         </div>

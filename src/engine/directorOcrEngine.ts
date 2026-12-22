@@ -11,6 +11,7 @@ import {
   TimelineMarker,
 } from '../types/studio';
 import { callOllamaDirectJson } from './ollamaClient';
+import { DEFAULT_OLLAMA_MODEL } from './ollamaProtocol';
 
 export interface ScoreboardRoiBox {
   nx: number; // normalized 0..1 x
@@ -144,13 +145,14 @@ export async function requestScoreboardOcrBatch(params: {
       try {
         const res = await callOllamaDirectJson({
           baseUrl: params.ollamaBaseUrl,
-          model: params.ollamaModel || 'llama3.2-vision',
+          model: params.ollamaModel || DEFAULT_OLLAMA_MODEL,
           systemPrompt:
             'You are a precision football broadcast scoreboard OCR engine. The scoreboard is in the top-left (or specified) corner. Read ONLY visible team codes (2-5 letters), integer scores (0-15, NEVER confuse the match clock minutes with scores!), match clock minute (e.g. "34\'", "45+2\'"), and event banners (goal/penalty/var/red_card). If no scoreboard is visible (replay/closeup), set visible:false, homeScore:-1, awayScore:-1. Return strictly valid JSON: {"readings":[{"frameIndex":0,"timeSec":0,"visible":true,"homeTeam":"GS","awayTeam":"FB","homeScore":1,"awayScore":0,"minute":"24\'","eventType":"none","rawText":"GS 1-0 FB 24\'","confidence":0.9}]}',
           userPrompt: `Read the ${params.corner} scoreboard corner in these ${batch.length} cropped frames at timestamps (seconds): ${batch
             .map((f, idx) => `#${idx}=${f.timeSec.toFixed(1)}s`)
             .join(', ')}.`,
           imagesBase64: batch.map((f) => f.data),
+          imagesRequired: true,
         });
         const rawReadings = Array.isArray(res.json.readings)
           ? (res.json.readings as ScoreboardOcrReading[])

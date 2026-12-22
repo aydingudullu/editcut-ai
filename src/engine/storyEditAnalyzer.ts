@@ -12,6 +12,7 @@ import {
 } from '../types/studio';
 import { TRAILER_TEMPLATES, buildLocalAutoEditPlan } from './trailerTemplateEngine';
 import { callOllamaDirectJson } from './ollamaClient';
+import { DEFAULT_OLLAMA_MODEL } from './ollamaProtocol';
 
 export interface StoryBeatCandidate {
   beatType: 'hook' | 'setup' | 'dialogue' | 'turning_point' | 'action' | 'climax' | 'resolution';
@@ -151,7 +152,7 @@ async function analyzeStoryTranscriptChunks(params: {
           .join('\n');
         const res = await callOllamaDirectJson({
           baseUrl: params.ollamaBaseUrl || 'http://127.0.0.1:11434',
-          model: params.ollamaModel || 'llama3.2',
+          model: params.ollamaModel || DEFAULT_OLLAMA_MODEL,
           systemPrompt: buildStoryAnalystPrompt(params.templateId, params.lang),
           userPrompt: `Template: ${params.templateId}. Target reel duration: ${params.targetDurationSec}s. Part ${idx + 1}/${chunks.length} of ${totalDuration.toFixed(1)}s video. User note: "${params.prompt}".
 Audio peaks: ${JSON.stringify(localPeaks)}
