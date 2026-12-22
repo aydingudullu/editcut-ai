@@ -10,9 +10,8 @@ import type {
 import type { RawFaceDetection } from './faceVisionHelpers';
 
 const OPEN_TIMEOUT_MS = 25_000;
-/** The first frame also compiles the GPU programs, so it gets longer. */
-const FIRST_CALL_TIMEOUT_MS = 20_000;
-const CALL_TIMEOUT_MS = 8_000;
+/** Long, because a frame can also load another model or compile GPU programs. One timeout is enough to replace the worker. */
+const CALL_TIMEOUT_MS = 20_000;
 /** Failed frames in a row after which the model is considered lost. */
 const MAX_FAILED_FRAMES = 5;
 
@@ -46,7 +45,6 @@ export function canUseFaceAnalysisWorker(): boolean {
 export class FaceAnalysisWorkerClient {
   private seq = 0;
   private closed = false;
-  private answered = false;
   private failedInRow = 0;
   private lost = false;
   private frameWaiters = new Map<
@@ -146,7 +144,7 @@ export class FaceAnalysisWorkerClient {
         this.frameWaiters.delete(seq);
         this.lost = true;
         reject(new Error('Face analysis worker frame timeout'));
-      }, this.answered ? CALL_TIMEOUT_MS : FIRST_CALL_TIMEOUT_MS);
+      }, CALL_TIMEOUT_MS);
       this.frameWaiters.set(seq, { resolve, reject, timer });
       this.worker.postMessage(
         {
@@ -202,7 +200,6 @@ export class FaceAnalysisWorkerClient {
 
   private onMessage(m: FaceAnalysisOutMsg) {
     if (m.type === 'frameResult') {
-      this.answered = true;
       this.failedInRow = 0;
       const w = this.frameWaiters.get(m.seq);
       if (w) {

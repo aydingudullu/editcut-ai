@@ -17,7 +17,7 @@ export default defineConfig(() => {
         configureServer(server: {middlewares: {use: (fn: (req: {url?: string}, res: {setHeader: (k: string, v: string) => void; end: (b: Buffer) => void}, next: () => void) => void) => void}}) {
           const wasmDir = path.resolve(__dirname, 'node_modules/@mediapipe/tasks-vision/wasm');
           server.middlewares.use((req, res, next) => {
-            const m = req.url?.match(/^\/mediapipe\/wasm\/([\w.-]+)$/);
+            const m = req.url?.match(/^\/mediapipe\/wasm\/([\w.-]+)(?:\?.*)?$/);
             const file = m ? path.join(wasmDir, m[1]) : '';
             if (!m || !fs.existsSync(file)) return next();
             res.setHeader('Content-Type', file.endsWith('.wasm') ? 'application/wasm' : 'text/javascript');

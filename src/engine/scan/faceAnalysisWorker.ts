@@ -155,6 +155,7 @@ async function withQuietLogs<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 let visionWasm: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
+let loadedModels = 0;
 let visionMod: typeof import('@mediapipe/tasks-vision') | null = null;
 let landmarkerVideo: FaceLandmarker | null = null;
 let landmarkerImage: FaceLandmarker | null = null;
@@ -205,6 +206,15 @@ function ensureCanvases(w: number, h: number) {
   }
 }
 
+/**
+ * The WASM files for one more model. Each model consumes the factory its loader
+ * script registers, and a module is only run once per URL, so every model needs
+ * a loader URL of its own.
+ */
+function nextVisionWasm() {
+  return { ...visionWasm!, wasmLoaderPath: `${visionWasm!.wasmLoaderPath}?model=${++loadedModels}` };
+}
+
 async function createLandmarker(runningMode: 'VIDEO' | 'IMAGE'): Promise<{
   instance: FaceLandmarker;
   delegate: 'GPU' | 'CPU';
@@ -213,7 +223,7 @@ async function createLandmarker(runningMode: 'VIDEO' | 'IMAGE'): Promise<{
   const { FaceLandmarker: Ctor } = visionMod;
   const modelUrl = `${originBase}/mediapipe/models/face_landmarker.task`;
   const tryCreate = async (delegate: 'GPU' | 'CPU') =>
-    await Ctor.createFromOptions(visionWasm!, {
+    await Ctor.createFromOptions(nextVisionWasm(), {
       baseOptions: { modelAssetPath: modelUrl, delegate },
       runningMode,
       numFaces: 4,
@@ -249,7 +259,9 @@ async function handleOpen(msg: Extract<FaceAnalysisInMsg, { type: 'open' }>) {
         return;
       }
       visionMod = await import('@mediapipe/tasks-vision');
-      visionWasm = await visionMod.FilesetResolver.forVisionTasks(`${originBase}/mediapipe/wasm`);
+      // This is a module worker, which has no importScripts: ask for the ES module
+      // build of the WASM loader. The classic one loads here but never registers.
+      visionWasm = await visionMod.FilesetResolver.forVisionTasks(`${originBase}/mediapipe/wasm`, true);
 
       const lm = await createLandmarker('VIDEO');
       landmarkerVideo = lm?.instance ?? null;
@@ -257,7 +269,7 @@ async function handleOpen(msg: Extract<FaceAnalysisInMsg, { type: 'open' }>) {
 
       let detDelegate: 'GPU' | 'CPU' | null = null;
       const tryDetector = async (delegate: 'GPU' | 'CPU') =>
-        await visionMod!.FaceDetector.createFromOptions(visionWasm!, {
+        await visionMod!.FaceDetector.createFromOptions(nextVisionWasm(), {
           baseOptions: {
             modelAssetPath: `${originBase}/mediapipe/models/blaze_face_short_range.tflite`,
             delegate,
@@ -289,7 +301,7 @@ async function handleOpen(msg: Extract<FaceAnalysisInMsg, { type: 'open' }>) {
       }
 
       const tryEmbedder = async (delegate: 'GPU' | 'CPU') =>
-        await visionMod!.ImageEmbedder.createFromOptions(visionWasm!, {
+        await visionMod!.ImageEmbedder.createFromOptions(nextVisionWasm(), {
           baseOptions: {
             modelAssetPath: `${originBase}/mediapipe/models/mobilenet_v3_small_embedder.tflite`,
             delegate,
