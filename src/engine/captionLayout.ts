@@ -1,5 +1,6 @@
 import type { CaptionWord } from '../types/studio';
 import type { CaptionCaseLocale } from './captionLocale';
+import { CLAUSE_END, joinCaptionTexts, SENTENCE_END, textWidth } from './captionText';
 
 /**
  * Semantic caption line breaking and keyword emphasis.
@@ -18,9 +19,6 @@ export interface SemanticBreakOptions {
   /** A silence at least this long always ends a card. */
   hardPauseSec?: number;
 }
-
-const SENTENCE_END = /[.!?…]["'”’)\]]*$/;
-const CLAUSE_END = /[,;:–—]["'”’)\]]*$/;
 
 /** Words a card should not end on, because they lean on the word after them. */
 const LEANS_FORWARD = new Set([
@@ -54,11 +52,8 @@ const bare = (text: string, locale?: CaptionCaseLocale): string =>
     ''
   );
 
-const textLength = (words: CaptionWord[], i: number, j: number): number => {
-  let n = 0;
-  for (let k = i; k <= j; k++) n += words[k].text.trim().length;
-  return n + (j - i);
-};
+const textLength = (words: CaptionWord[], i: number, j: number): number =>
+  textWidth(joinCaptionTexts(words.slice(i, j + 1).map((w) => w.text)));
 
 /** How good it is to end a card after word i (higher is better). */
 function breakQuality(words: CaptionWord[], i: number, locale?: CaptionCaseLocale): number {
@@ -298,6 +293,9 @@ export function subtitleGroupingFor(style: {
   return style.wordsPerLine || 4;
 }
 
+/** Shortest time a caption card stays on screen when no other card needs the space. */
+const MIN_CARD_SEC = 0.83;
+
 /**
  * The caption card to show at time t. A card appears `lead` seconds before its
  * first word and stays `tail` seconds after its last, so neighbouring cards'
@@ -305,6 +303,7 @@ export function subtitleGroupingFor(style: {
  * the first match then kept the old card, with its last word highlighted, on
  * screen while the next words were already being spoken. The card whose words
  * have started most recently wins; before any has started, the next one shows.
+ * A card too short to read stays longer when nothing follows it.
  */
 export function pickActiveCaptionCard<T extends { startTime: number; endTime: number }>(
   cards: T[][],
@@ -318,7 +317,7 @@ export function pickActiveCaptionCard<T extends { startTime: number; endTime: nu
     if (card.length === 0) continue;
     const first = card[0].startTime;
     const last = card[card.length - 1].endTime;
-    if (t < first - lead || t > last + tail) continue;
+    if (t < first - lead || t > Math.max(last + tail, first + MIN_CARD_SEC)) continue;
     if (t >= first) {
       if (!started || first >= started[0].startTime) started = card;
     } else if (!upcoming) {

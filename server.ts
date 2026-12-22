@@ -22,6 +22,7 @@ import {
   buildStoryAnalystPrompt,
   buildViralScorePrompt,
 } from './src/engine/analysisPrompts';
+import { MAX_TRANSLATION_ITEMS, translateItems } from './src/engine/transcriptTranslation';
 import { detectThemeTemplate, isMatchHighlightRequest, parseAssemblyOptions } from './src/engine/editIntent';
 import { registerGpuRoutes } from './server/gpuJobs';
 import { registerViralSfxRoutes } from './server/viralSfxRoutes';
@@ -2134,6 +2135,7 @@ Task:
           text: string;
           startTime: number;
           endTime: number;
+          speakerId?: string;
           previousTranslation?: string;
         }>;
       };
@@ -2143,65 +2145,48 @@ Task:
         return;
       }
 
-      const srcLabel = SERVER_LANG_LABELS[sourceLang] || sourceLang;
-      const tgtLabel = SERVER_LANG_LABELS[targetLang] || targetLang;
+      if (segments.length > MAX_TRANSLATION_ITEMS) {
+        res.status(400).json({ error: `Tek seferde en fazla ${MAX_TRANSLATION_ITEMS} cümle çevrilebilir.` });
+        return;
+      }
 
-      const hasRefreshHint = segments.some((s) => Boolean(s.previousTranslation?.trim()));
-      const systemPrompt = `You are a professional film subtitle translator for ClipCut Studio.
-Translate every subtitle segment accurately, naturally, and concisely while strictly preserving the exact array length and index order.${
-        hasRefreshHint
-          ? ' When previousTranslation is provided, produce a fresh, more natural and fluent subtitle phrasing.'
-          : ''
-      }`;
-
-      const userPrompt = `Source language: ${srcLabel}
-Target language: ${tgtLabel}
-
-Input subtitle segments (keep the exact same count of ${segments.length} items):
-${JSON.stringify(
-  segments.map((s, idx) => ({
-    index: idx,
-    text: s.text,
-    ...(s.previousTranslation ? { previousTranslation: s.previousTranslation } : {}),
-  })),
-  null,
-  2
-)}
-
-Return strictly valid JSON with this exact shape:
-{
-  "detectedSourceLang": "${sourceLang}",
-  "translations": [
-    { "index": 0, "text": "translated text for segment 0" }
-  ]
-}`;
-
-      const result = await runMultiProviderJson({
-        provider,
-        ollamaModel,
-        ollamaBaseUrl,
-        systemPrompt,
-        userPrompt,
-      });
-
-      const rawList = Array.isArray(result.json.translations)
-        ? (result.json.translations as Array<{ index?: number; text?: string }>)
-        : [];
-
-      const translatedSegments = segments.map((seg, idx) => {
-        const match =
-          rawList.find((item) => item.index === idx) ?? rawList[idx];
-        return {
-          text: (match?.text ?? seg.text).trim() || seg.text,
-          startTime: seg.startTime,
-          endTime: seg.endTime,
-        };
+      let providerUsed: AiProviderId = provider;
+      let modelUsed = '';
+      const { texts, missing } = await translateItems({
+        items: segments.map((s) => ({
+          text: String(s.text ?? ''),
+          startTime: Number(s.startTime) || 0,
+          endTime: Number(s.endTime) || 0,
+          speakerId: s.speakerId,
+          previousTranslation: s.previousTranslation?.trim() || undefined,
+        })),
+        sourceName: SERVER_LANG_LABELS[sourceLang] || sourceLang,
+        targetName: SERVER_LANG_LABELS[targetLang] || targetLang,
+        targetLang,
+        ask: async (systemPrompt, userPrompt) => {
+          const result = await runMultiProviderJson({
+            provider,
+            ollamaModel,
+            ollamaBaseUrl,
+            systemPrompt,
+            userPrompt,
+          });
+          providerUsed = result.providerUsed;
+          modelUsed = result.modelUsed;
+          return result.json;
+        },
       });
 
       res.json({
-        providerUsed: result.providerUsed,
-        modelUsed: result.modelUsed,
-        segments: translatedSegments,
+        providerUsed,
+        modelUsed,
+        // An empty text is a sentence the model did not translate; its index is in `missing`.
+        segments: segments.map((seg, idx) => ({
+          text: texts[idx] ?? '',
+          startTime: seg.startTime,
+          endTime: seg.endTime,
+        })),
+        missing,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Transcript translation failed';

@@ -32,6 +32,7 @@ import {
   TranscriptionLangCode,
 } from '../types/studio';
 import { formatTimecode, formatWordTimestamp } from '../engine/harfiyenEngine';
+import { joinCaptionTexts } from '../engine/captionText';
 import {
   formatWhisperEta,
   formatWhisperSpeedXrt,
@@ -1422,12 +1423,8 @@ export const MediaHarfiyenPanel: React.FC<MediaHarfiyenPanelProps> = ({
 
                   {/* Simultaneous Synchronized Translation Line (T2) — Full-Segment Edit + AI Refresh */}
                   {(group.translatedWords.length > 0 || translatedCaptions.length > 0) && (() => {
-                    const trFullText = group.translatedWords.map((tw) => tw.text).join(' ').trim();
-                    const srcFullText = group.words
-                      .filter((w) => !w.cut)
-                      .map((w) => w.text)
-                      .join(' ')
-                      .trim();
+                    const trFullText = joinCaptionTexts(group.translatedWords.map((tw) => tw.text));
+                    const srcFullText = joinCaptionTexts(group.words.filter((w) => !w.cut).map((w) => w.text));
                     const isGroupEditing = editingTrGroupId === group.id;
                     const isRefreshing = retranslatingGroupId === group.id;
 

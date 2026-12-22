@@ -24,6 +24,7 @@ import {
   TimelineTrack,
 } from '../types/studio';
 import { evaluateClipTransformAt } from './transformKeyframes';
+import { hasRtl, isRtlText, joinCaptionTexts, needsSpaceBetween, visualWordOrder } from './captionText';
 import { formatCensoredText, groupWordsIntoLines } from './harfiyenEngine';
 import { detectCaptionLocale, toCaptionCase, type CaptionCaseLocale } from './captionLocale';
 import {
@@ -2080,8 +2081,13 @@ function renderFaceTrackingOverlay(
   ctx.restore();
 }
 
+/** Arabic letters join and run right to left, so such a word is never drawn letter by letter. */
+function drawsWhole(text: string, spacingPx: number): boolean {
+  return spacingPx === 0 || text.length <= 1 || hasRtl(text);
+}
+
 function measureWithLetterSpacing(ctx: CanvasRenderingContext2D, text: string, spacingPx: number): number {
-  if (spacingPx === 0 || text.length <= 1) return ctx.measureText(text).width;
+  if (drawsWhole(text, spacingPx)) return ctx.measureText(text).width;
   // Sum per-character widths identically to drawTextWithLetterSpacing so centering is pixel-exact
   let total = 0;
   let count = 0;
@@ -2100,7 +2106,7 @@ function drawTextWithLetterSpacing(
   spacingPx: number,
   stroke: boolean
 ) {
-  if (spacingPx === 0 || text.length <= 1) {
+  if (drawsWhole(text, spacingPx)) {
     if (stroke) ctx.strokeText(text, x, y);
     ctx.fillText(text, x, y);
     return;
@@ -2230,16 +2236,18 @@ export function computeSmartSubtitleFrame(
  */
 export function wrapSubtitleWidthsBalanced(
   widths: number[],
-  spacingPx: number,
+  spacing: number | number[],
   maxLineWidth: number
 ): Array<{ indices: number[]; width: number }> {
   const n = widths.length;
   if (n === 0) return [];
 
+  // One gap for all words, or the gap after each word (none inside Chinese or Japanese).
+  const gapAfter = (i: number) => (typeof spacing === 'number' ? spacing : (spacing[i] ?? 0));
   const rangeWidth = (lo: number, hi: number): number => {
     let w = 0;
-    for (let i = lo; i <= hi; i++) w += widths[i];
-    return w + spacingPx * Math.max(0, hi - lo);
+    for (let i = lo; i <= hi; i++) w += widths[i] + (i < hi ? gapAfter(i) : 0);
+    return w;
   };
 
   // Single row fits cleanly
@@ -2253,7 +2261,7 @@ export function wrapSubtitleWidthsBalanced(
   let curIndices: number[] = [0];
   let curW = widths[0];
   for (let i = 1; i < n; i++) {
-    const nextW = curW + spacingPx + widths[i];
+    const nextW = curW + gapAfter(i - 1) + widths[i];
     if (nextW <= maxLineWidth) {
       curIndices.push(i);
       curW = nextW;
@@ -2473,6 +2481,11 @@ function renderCaptionSpeakerBadge(
   };
 }
 
+/** The gap after each word: none between Chinese or Japanese words. */
+function wordGaps(texts: string[], spacingPx: number): number[] {
+  return texts.map((t, i) => (i + 1 < texts.length && needsSpaceBetween(t, texts[i + 1]) ? spacingPx : 0));
+}
+
 function renderTranslatedSubtitleLine(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -2498,12 +2511,14 @@ function renderTranslatedSubtitleLine(
 
   ctx.save();
   ctx.textBaseline = 'middle';
+  ctx.direction = isRtlText(words.join(' ')) ? 'rtl' : 'ltr';
 
   const measureRows = (fontPx: number) => {
     ctx.font = `600 ${fontPx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
     const sp = Math.max(5, fontPx * 0.25);
     const wordWidths = words.map((w) => ctx.measureText(w).width);
-    const rows = wrapSubtitleWidthsBalanced(wordWidths, sp, frame.maxTextWidth);
+    const gaps = wordGaps(words, sp);
+    const rows = wrapSubtitleWidthsBalanced(wordWidths, gaps, frame.maxTextWidth);
     const maxW = rows.reduce((m, r) => Math.max(m, r.width), 0);
     return { rows, maxW };
   };
@@ -2515,7 +2530,7 @@ function renderTranslatedSubtitleLine(
   }
 
   ctx.font = `600 ${subFontPx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
-  const rowTexts = layout.rows.map((r) => r.indices.map((idx) => words[idx]).join(' '));
+  const rowTexts = layout.rows.map((r) => joinCaptionTexts(r.indices.map((idx) => words[idx])));
   const lineH = Math.round(subFontPx * 1.28);
   const padX = Math.round(subFontPx * 0.48);
   const padY = Math.round(subFontPx * 0.28);
@@ -2835,6 +2850,7 @@ function renderKineticTypography(
 
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'center';
+  ctx.direction = isRtlText(activeLine.map((w) => w.text).join(' ')) ? 'rtl' : 'ltr';
 
   let boxW = width * 0.65;
   let boxH = basePx * 1.6;
@@ -2890,7 +2906,7 @@ function renderKineticTypography(
     });
     boxW = maxBoxW || width * 0.5;
   } else if (kStyle === 'mask') {
-    const text = activeLine.map(formatWord).join(' ');
+    const text = joinCaptionTexts(activeLine.map(formatWord));
     const elapsed = Math.max(0, currentTime - activeLine[0].startTime);
     const reveal = Math.max(0, Math.min(1, elapsed / 0.28));
     const y = anchorY;
@@ -3036,6 +3052,8 @@ function renderHarfiyenCaptions(
   ctx.save();
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
+  const rtl = isRtlText(activeLine.map((w) => w.text).join(' '));
+  ctx.direction = rtl ? 'rtl' : 'ltr';
 
   const measureLayout = (sizePx: number) => {
     const letterSp = style.letterSpacing * (sizePx / 54);
@@ -3046,9 +3064,15 @@ function renderHarfiyenCaptions(
     );
     // Emphasized words grow, so give them a wider slot and keep neighbours clear.
     const widths = textWidths.map((w, i) => w * emphasisScale(renderedItems[i]));
-    const rows = wrapSubtitleWidthsBalanced(widths, spacingPx, frame.maxTextWidth);
+    const gaps = renderedItems.map((item, i) => {
+      const next = renderedItems[i + 1];
+      if (!next) return 0;
+      const spaced = item.isEmoji || next.isEmoji || needsSpaceBetween(item.displayText, next.displayText);
+      return spaced ? spacingPx : 0;
+    });
+    const rows = wrapSubtitleWidthsBalanced(widths, gaps, frame.maxTextWidth);
     const maxRowWidth = rows.reduce((m, r) => Math.max(m, r.width), 0);
-    return { letterSp, spacingPx, widths, textWidths, rows, maxRowWidth };
+    return { letterSp, spacingPx, gaps, widths, textWidths, rows, maxRowWidth };
   };
 
   // Auto-fit font size when narrow vertical screens require wrapping or hold an extra-long word
@@ -3061,7 +3085,7 @@ function renderHarfiyenCaptions(
     layout = measureLayout(fontSizePx);
   }
 
-  const { letterSp, spacingPx, widths, textWidths, rows, maxRowWidth } = layout;
+  const { letterSp, spacingPx, gaps, widths, textWidths, rows, maxRowWidth } = layout;
   const fxScale = fontSizePx / 54;
   const sinceLineStart = currentTime - (activeLine[0].startTime - 0.08);
   const lineHeight = Math.round(fontSizePx * 1.24);
@@ -3139,7 +3163,12 @@ function renderHarfiyenCaptions(
           ? blockRightX - row.width
           : clampedCenterX - row.width / 2;
 
-    for (const itemIdx of row.indices) {
+    const drawOrder = visualWordOrder(
+      row.indices.map((i) => renderedItems[i].displayText),
+      rtl
+    ).map((k) => row.indices[k]);
+    for (const itemIdx of drawOrder) {
+      const gap = rtl ? spacingPx : gaps[itemIdx];
       const { word, displayText, isEmoji } = renderedItems[itemIdx];
       const slotW = widths[itemIdx];
       const wordW = textWidths[itemIdx];
@@ -3174,7 +3203,7 @@ function renderHarfiyenCaptions(
       }
       if (alpha <= 0.001) {
         ctx.restore();
-        cursorX += slotW + spacingPx;
+        cursorX += slotW + gap;
         continue;
       }
       if (alpha < 1) ctx.globalAlpha *= alpha;
@@ -3339,7 +3368,7 @@ function renderHarfiyenCaptions(
       }
 
       ctx.restore();
-      cursorX += slotW + spacingPx;
+      cursorX += slotW + gap;
     }
   }
 
@@ -3407,7 +3436,7 @@ function drawGlyphs(
   spacingPx: number,
   mode: 'fill' | 'stroke'
 ) {
-  if (spacingPx === 0 || text.length <= 1) {
+  if (drawsWhole(text, spacingPx)) {
     if (mode === 'stroke') ctx.strokeText(text, x, y);
     else ctx.fillText(text, x, y);
     return;

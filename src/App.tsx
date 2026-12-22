@@ -158,8 +158,11 @@ import {
   groupCaptionWordsIntoPhrases,
   HARFIYEN_MODEL_SPECS,
   inheritSpeakers,
-  redistributeTranslatedPhrasesToWords,
+  SUPPORTED_LANGUAGES,
 } from './engine/localModelCatalog';
+import { joinCaptionTexts, tokenizeCaptionText } from './engine/captionText';
+import { groupCaptionWordsIntoSentences, spreadTranslationOverSentences } from './engine/translationSentences';
+import { MAX_TRANSLATION_ITEMS, translateItems } from './engine/transcriptTranslation';
 import type { WhisperTelemetry } from './engine/whisperHardware';
 import {
   loadLocalModelEngine,
@@ -323,6 +326,7 @@ import {
   type DubLineReading,
   joinCaptionText,
   readMonoWav16,
+  dubCorrections,
   replaceDubLine,
   swapDubClips,
   withDubVoice,
@@ -379,11 +383,14 @@ import {
   DUB_CLIP_NAME_PREFIX,
   applyExportAudioVersion,
   applyOriginalAudioHandling,
+  dubAwareVolume,
+  dubSpeechWindows,
   exportAudioVersionSuffix,
   isDubClip,
   withOfflineDubsRestored,
   restorePreDubAudio,
   type ExportAudioVersion,
+  type TimeWindow,
 } from './engine/dubMix';
 import {
   encodePcm16kForGpuUpload,
@@ -415,6 +422,13 @@ import {
   saveMediaToVault,
   stripHeavyDerivedFieldsForHistory,
 } from './engine/mediaVault';
+
+function formatMmSs(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
 
 // Helpers for AI-driven text / solid layer actions
 /** How often the playback loop pushes the playhead into React state while playing (non-blocking transition). */
@@ -4440,6 +4454,8 @@ export default function App() {
     let cachedHasCensoredWords = false;
     let cachedTracksRef: TimelineTrack[] | null = null;
     let cachedTrackById = new Map<string, TimelineTrack>();
+    let dubWindows: TimeWindow[] = [];
+    let dubWindowsFor: { clips?: TimelineClip[]; track?: DubTrack } = {};
     let cachedHasSoloTrack = false;
     const activeVideoByAsset = new Map<
       string,
@@ -4611,6 +4627,10 @@ export default function App() {
       if (isPlaying) {
         // A dub whose file went offline must not leave the original muted.
         const mixClips = withOfflineDubsRestored(proj.clips, (id) => audioElementsRef.current.has(id));
+        if (dubWindowsFor.clips !== mixClips || dubWindowsFor.track !== proj.dubTrack) {
+          dubWindowsFor = { clips: mixClips, track: proj.dubTrack };
+          dubWindows = dubSpeechWindows(mixClips, proj.dubTrack);
+        }
         const activeAudioAssetIds = new Set<string>();
         for (const clip of mixClips) {
           const local = tNow - clip.startTime;
@@ -4621,7 +4641,7 @@ export default function App() {
           const trackMuted = !track || track.muted || (cachedHasSoloTrack && !track.solo);
           const remaining = clip.duration - local;
 
-          let envVol = (track?.volume ?? 1) * clip.volume * masterVolumeRef.current;
+          let envVol = (track?.volume ?? 1) * dubAwareVolume(clip, tNow, dubWindows) * masterVolumeRef.current;
           if (clip.audioFadeIn > 0 && local < clip.audioFadeIn) {
             envVol *= Math.max(0, local / clip.audioFadeIn);
           }
@@ -8187,41 +8207,50 @@ export default function App() {
 
       try {
         let translatedWords: CaptionWord[] = [];
+        let untranslated: Array<{ startTime: number }> = [];
 
         if (settings.translationModel === 'ai_cloud') {
-          const phrases = groupCaptionWordsIntoPhrases(currentCaptions);
+          const sentences = groupCaptionWordsIntoSentences(currentCaptions);
+          if (sentences.length > MAX_TRANSLATION_ITEMS) {
+            throw new Error(
+              lang === 'tr'
+                ? `Tek seferde en fazla ${MAX_TRANSLATION_ITEMS} cümle çevrilebilir. Videoyu bölerek çevirin.`
+                : `At most ${MAX_TRANSLATION_ITEMS} sentences can be translated at once. Split the video.`
+            );
+          }
           setTranslateProgress(35);
           setTranslateStage(
             lang === 'tr'
-              ? `AI Çeviri (${settings.aiProvider}) çalışıyor...`
-              : `AI Translate (${settings.aiProvider}) running...`
+              ? `AI Çeviri (${settings.aiProvider}): ${sentences.length} cümle çevriliyor...`
+              : `AI Translate (${settings.aiProvider}): ${sentences.length} sentences...`
           );
 
-          let translatedSegments = phrases;
-          let doneViaDirectOllama = false;
+          let texts: Array<string | null | undefined> | null = null;
 
           if (settings.aiProvider === 'ollama') {
             try {
-              const directRes = await callOllamaDirectJson({
-                baseUrl: settings.ollamaBaseUrl,
-                model: settings.ollamaModel,
-                systemPrompt: 'You are a professional subtitle translator. Preserve array indices and return valid JSON.',
-                userPrompt: `Translate these subtitle segments from ${settings.transcriptionLang} to ${effectiveTargetLang}. Return JSON {"translations":[{"index":0,"text":"..."}]}.\n${JSON.stringify(phrases.map((s, idx) => ({ index: idx, text: s.text })))}`,
+              const direct = await translateItems({
+                items: sentences,
+                sourceName: SUPPORTED_LANGUAGES.find((l) => l.code === settings.transcriptionLang)?.labelEn ?? settings.transcriptionLang,
+                targetName: SUPPORTED_LANGUAGES.find((l) => l.code === effectiveTargetLang)?.labelEn ?? effectiveTargetLang,
+                targetLang: effectiveTargetLang,
+                ask: async (systemPrompt, userPrompt) =>
+                  (
+                    await callOllamaDirectJson({
+                      baseUrl: settings.ollamaBaseUrl,
+                      model: settings.ollamaModel,
+                      systemPrompt,
+                      userPrompt,
+                    })
+                  ).json,
               });
-              const rawList = Array.isArray(directRes.json.translations)
-                ? (directRes.json.translations as Array<{ index?: number; text?: string }>)
-                : [];
-              translatedSegments = phrases.map((seg, idx) => {
-                const m = rawList.find((it) => it.index === idx) ?? rawList[idx];
-                return { ...seg, text: (m?.text ?? seg.text).trim() || seg.text };
-              });
-              doneViaDirectOllama = true;
+              texts = direct.texts;
             } catch {
               // Fall through to server proxy
             }
           }
 
-          if (!doneViaDirectOllama) {
+          if (!texts) {
             const resp = await fetch('/api/translate-transcript', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -8231,21 +8260,28 @@ export default function App() {
                 ollamaBaseUrl: settings.ollamaBaseUrl,
                 sourceLang: settings.transcriptionLang,
                 targetLang: effectiveTargetLang,
-                segments: phrases,
+                segments: sentences.map(({ text, startTime, endTime, speakerId }) => ({
+                  text,
+                  startTime,
+                  endTime,
+                  speakerId,
+                })),
               }),
             });
             const data = await resp.json();
             if (!resp.ok) {
               throw new Error(data.error || 'AI translation failed');
             }
-            // The server answers one text per phrase, in order; speaker and timing stay ours.
-            const texts: Array<{ text?: string }> = Array.isArray(data.segments) ? data.segments : [];
-            translatedSegments = phrases.map((seg, idx) => ({ ...seg, text: texts[idx]?.text || seg.text }));
+            // The server answers one text per sentence, in order; speaker and timing stay ours.
+            texts = (Array.isArray(data.segments) ? (data.segments as Array<{ text?: string }>) : []).map((t) => t.text);
           }
 
+          const translated = texts;
+          untranslated = sentences.filter((_, i) => !translated[i]?.trim());
           setTranslateProgress(90);
-          translatedWords = redistributeTranslatedPhrasesToWords(
-            translatedSegments,
+          translatedWords = spreadTranslationOverSentences(
+            sentences,
+            sentences.map((_, i) => translated[i] ?? ''),
             projectRef.current.captionStyle.customProfanity
           );
         } else {
@@ -8293,6 +8329,17 @@ export default function App() {
             lang === 'tr'
               ? `Çeviri T2 kanalına ve Medya alanına eklendi (${effectiveTargetLang.toUpperCase()} · ${translatedWords.length} kelime).`
               : `Translation added to T2 lane & Media (${effectiveTargetLang.toUpperCase()} · ${translatedWords.length} words).`;
+          if (untranslated.length > 0) {
+            const at = untranslated.slice(0, 5).map((u) => formatMmSs(u.startTime)).join(', ');
+            const more = untranslated.length > 5 ? '…' : '';
+            const warning =
+              lang === 'tr'
+                ? `${untranslated.length} cümle çevrilemedi ve boş bırakıldı (${at}${more}). Metin sekmesinde bu satırları yeniden çevirin.`
+                : `${untranslated.length} sentence(s) could not be translated and were left empty (${at}${more}). Translate those lines again in the Text tab.`;
+            setTranscribeError(warning);
+            showToast(warning);
+            return `${okMsg} ${warning}`;
+          }
           showToast(okMsg);
           return okMsg;
         }
@@ -8335,7 +8382,7 @@ export default function App() {
     (startTime: number, endTime: number, newText: string, recordHistory = true) => {
       const { captions } = projectRef.current;
       const current = wordsOfLine(captions, startTime, endTime, groupCaptionWordsIntoPhrases(captions));
-      if (current.map((w) => w.text).join(' ') === newText.trim().replace(/\s+/g, ' ')) return;
+      if (joinCaptionTexts(current.map((w) => w.text)) === newText.trim().replace(/\s+/g, ' ')) return;
       commitProject((prev) => {
         const old = wordsOfLine(prev.captions, startTime, endTime, groupCaptionWordsIntoPhrases(prev.captions));
         const next = rewriteLineWords(old, newText, { startTime, endTime }, prev.captionStyle.customProfanity);
@@ -8350,7 +8397,7 @@ export default function App() {
     (startTime: number, endTime: number, newText: string, recordHistory = true) => {
       const { captions, translatedCaptions } = projectRef.current;
       const current = wordsOfLine(translatedCaptions, startTime, endTime, groupCaptionWordsIntoPhrases(captions));
-      if (current.map((w) => w.text).join(' ') === newText.trim().replace(/\s+/g, ' ')) return;
+      if (joinCaptionTexts(current.map((w) => w.text)) === newText.trim().replace(/\s+/g, ' ')) return;
       commitProject((prev) => {
         const old = wordsOfLine(
           prev.translatedCaptions,
@@ -8603,7 +8650,7 @@ export default function App() {
               computeDevice: settings.computeDevice,
               customProfanity: projectRef.current.captionStyle.customProfanity,
             });
-            translatedText = localRes.map((w) => w.text).join(' ').trim();
+            translatedText = joinCaptionTexts(localRes.map((w) => w.text));
           }
         }
 
@@ -8890,7 +8937,7 @@ export default function App() {
 
       let syncedWordsForAsset: CaptionWord[] = [];
       if (payload.syncCaptions && payload.spokenText.trim()) {
-        const tokens = payload.spokenText.trim().split(/\s+/).filter(Boolean);
+        const tokens = tokenizeCaptionText(payload.spokenText);
         const totalChars = tokens.reduce((sum, tok) => sum + Math.max(2, tok.length), 0);
         let cursor = insertStart;
         syncedWordsForAsset = tokens.map((tok, idx) => {
@@ -8916,7 +8963,11 @@ export default function App() {
         let baseClips = payload.replacePreviousDub
           ? restorePreDubAudio(prev.clips.filter((c) => !isDubClip(c)))
           : prev.clips;
-        baseClips = applyOriginalAudioHandling(baseClips, payload.originalAudioHandling);
+        baseClips = applyOriginalAudioHandling(
+          baseClips,
+          payload.originalAudioHandling,
+          assets.find((a) => a.subtitleTrack === 'T1' && a.subtitleSource)?.subtitleSource?.assetId
+        );
         const isDub =
           payload.originalAudioHandling !== undefined || payload.title.startsWith(DUB_CLIP_NAME_PREFIX);
 
@@ -8984,6 +9035,22 @@ export default function App() {
     setDubbingProgress(null);
   }, []);
 
+  const loadDubSamples = useCallback(
+    async (track: DubTrack): Promise<Float32Array> => {
+      const file = assetsMap.get(track.assetId)?.file;
+      const wav = file ? readMonoWav16(await file.arrayBuffer()) : null;
+      if (!wav || wav.sampleRate !== track.sampleRate) {
+        throw new Error(
+          lang === 'tr'
+            ? 'Dublaj dosyası bulunamadı. Tümünü yeniden dublajlayın.'
+            : 'The dub file is missing. Dub the transcript again.'
+        );
+      }
+      return wav.samples;
+    },
+    [assetsMap, lang]
+  );
+
   const handleDubFullTranscript = useCallback(
     async (
       opts: DubSynthesisOptions & {
@@ -8992,6 +9059,7 @@ export default function App() {
         originalAudioHandling: OriginalAudioHandling;
         segmentOverrides?: Record<number, DubSegmentOverride>;
         genericVoicePool?: string[];
+        genericVoiceGenders?: Record<string, string | undefined>;
       }
     ): Promise<string | null> => {
       const words =
@@ -9025,8 +9093,15 @@ export default function App() {
       });
 
       try {
+        const lastDub = projectRef.current.dubTrack;
+        // A dub whose file is gone has no audio to carry over; the new dub does not need it.
+        const corrections =
+          lastDub?.source === opts.source && lastDub.lines.some((l) => l.take > 0)
+            ? await loadDubSamples(lastDub).then((samples) => dubCorrections(lastDub, samples), () => [])
+            : [];
         const result = await (await loadTranscriptDubbingEngine()).synthesizeTimeAlignedTranscriptDub({
           ...opts,
+          corrections,
           words,
           speakers: projectRef.current.speakers ?? [],
           lang,
@@ -9065,6 +9140,7 @@ export default function App() {
               segments: result.segments,
               placements: result.placements,
               options: result.options,
+              readings: result.readings,
             }),
         });
 
@@ -9072,8 +9148,31 @@ export default function App() {
           lang === 'tr'
             ? `Tüm transkript zaman hizalı dublajlandı (${result.segmentsCount} cümle · ${result.modelUsed}) ve A1 kanalına eklendi.`
             : `Full transcript dubbed (${result.segmentsCount} lines · ${result.modelUsed}) and synced to Track A1.`;
-        showToast(okMsg);
-        return okMsg;
+        const notes: string[] = [];
+        const keptCount = result.readings.filter(Boolean).length;
+        const places = (lines: number[]) =>
+          `${lines.slice(0, 5).map((i) => formatMmSs(result.segments[i].startTime)).join(', ')}${lines.length > 5 ? '…' : ''}`;
+        if (keptCount > 0) {
+          notes.push(lang === 'tr' ? `${keptCount} satır düzeltmeniz korundu.` : `${keptCount} corrected line(s) kept.`);
+        }
+        if (result.rushedLines.length > 0) {
+          notes.push(
+            lang === 'tr'
+              ? `${result.rushedLines.length} cümle süresine sığmadığı için hızlı okundu (${places(result.rushedLines)}). Metnini kısaltıp satırı yeniden okutabilirsiniz.`
+              : `${result.rushedLines.length} line(s) did not fit and are read fast (${places(result.rushedLines)}). Shorten the text and read those lines again.`
+          );
+        }
+        if (result.failedLines.length > 0) {
+          const failed =
+            lang === 'tr'
+              ? `${result.failedLines.length} cümle üretilemedi, bu yerler sessiz (${places(result.failedLines)}): ${result.failureReason}`
+              : `${result.failedLines.length} line(s) could not be made and are silent (${places(result.failedLines)}): ${result.failureReason}`;
+          setDubbingError(failed);
+          notes.push(failed);
+        }
+        const msg = [okMsg, ...notes].join(' ');
+        showToast(msg);
+        return msg;
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           const msg = lang === 'tr' ? 'Transkript dublajı iptal edildi.' : 'Transcript dubbing cancelled.';
@@ -9094,23 +9193,7 @@ export default function App() {
         setDubbingProgress(null);
       }
     },
-    [handleAddVoiceoverToTimeline, lang, showToast]
-  );
-
-  const loadDubSamples = useCallback(
-    async (track: DubTrack): Promise<Float32Array> => {
-      const file = assetsMap.get(track.assetId)?.file;
-      const wav = file ? readMonoWav16(await file.arrayBuffer()) : null;
-      if (!wav || wav.sampleRate !== track.sampleRate) {
-        throw new Error(
-          lang === 'tr'
-            ? 'Dublaj dosyası bulunamadı. Tümünü yeniden dublajlayın.'
-            : 'The dub file is missing. Dub the transcript again.'
-        );
-      }
-      return wav.samples;
-    },
-    [assetsMap, lang]
+    [handleAddVoiceoverToTimeline, lang, loadDubSamples, showToast]
   );
 
   // Read one dub line again. The result can be heard first; the timeline is unchanged until it is applied.
@@ -9502,13 +9585,6 @@ export default function App() {
           mediaElementsRef.current,
           framesPerClip
         );
-
-        const formatMmSs = (sec: number): string => {
-          const s = Math.max(0, Math.round(sec));
-          const m = Math.floor(s / 60);
-          const r = s % 60;
-          return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-        };
 
         // Flatten up to 6 timestamped frames with explicit asset index + timestamp + ratio labels
         const labeledFrames: Array<{ label: string; data: string }> = [];
@@ -11384,6 +11460,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           captions: exportProject.captions,
           captionStyle: exportProject.captionStyle,
           targetLufs: exportProject.targetLufs,
+          dubTrack: exportProject.dubTrack,
         });
         checkAborted();
 
@@ -11771,6 +11848,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           captions: project.captions,
           captionStyle: project.captionStyle,
           targetLufs: project.targetLufs,
+          dubTrack: exportProject.dubTrack,
         });
         setRenderProgress(0.85);
         const wavBlob = encodeStereoPcmToWavBlob(left, right, sampleRate);
@@ -14173,11 +14251,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           translatedCaptions={project.translatedCaptions}
           captionsCount={project.captions.length}
           translatedCaptionsCount={project.translatedCaptions.length}
-          existingTranscriptText={project.captions
-            .filter((w) => !w.cut)
-            .map((w) => w.text)
-            .join(' ')}
-          existingTranslationText={project.translatedCaptions.map((w) => w.text).join(' ')}
+          existingTranscriptText={joinCaptionTexts(project.captions.filter((w) => !w.cut).map((w) => w.text))}
+          existingTranslationText={joinCaptionTexts(project.translatedCaptions.map((w) => w.text))}
           onUpdateOriginalSegment={handleUpdateOriginalSegment}
           onUpdateTranslatedSegment={handleUpdateTranslatedSegment}
           onRetranslateSegment={handleRetranslateSegment}

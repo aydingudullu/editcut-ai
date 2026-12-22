@@ -283,6 +283,7 @@ export const DubLineEditor: React.FC<DubLineEditorProps> = ({
             const { line } = view;
             const speaker = speakers.find((s) => s.id === line.speakerId);
             const open = openId === line.id;
+            const silent = line.placedEnd - line.placedStart < 0.01;
             const voice = track.voices[line.voice];
             const voiceKey = override.provider ? `${override.provider}:${override.voiceId ?? ''}` : 'default';
             const unchanged = draft.trim() === line.text && Object.values(override).every((v) => !v);
@@ -291,7 +292,7 @@ export const DubLineEditor: React.FC<DubLineEditorProps> = ({
                 <div className="flex items-start gap-1.5">
                   <button
                     type="button"
-                    disabled={!dubUrl}
+                    disabled={!dubUrl || silent}
                     onClick={() => playCurrent(line.placedStart, line.placedEnd)}
                     aria-label={tr ? `${i + 1}. satırı dinle` : `Listen to line ${i + 1}`}
                     className="mt-0.5 p-1 rounded text-cc-secondary hover:text-cc-text hover:bg-cc-hover disabled:opacity-40"
@@ -317,13 +318,16 @@ export const DubLineEditor: React.FC<DubLineEditorProps> = ({
                           {speaker.name}
                         </span>
                       )}
+                      {silent && (
+                        <span className="text-rose-700 dark:text-rose-300">{tr ? 'ses üretilemedi' : 'no voice'}</span>
+                      )}
                       {view.stale && (
                         <span className="text-amber-700 dark:text-amber-400">
                           {tr ? 'altyazı değişti' : 'subtitle changed'}
                         </span>
                       )}
                     </span>
-                    <span className="block text-[11px] text-cc-text leading-snug break-words">{line.text}</span>
+                    <span dir="auto" className="block text-[11px] text-cc-text leading-snug break-words">{line.text}</span>
                   </button>
                 </div>
 
@@ -333,6 +337,7 @@ export const DubLineEditor: React.FC<DubLineEditorProps> = ({
                       <span className="text-[10px] text-cc-muted">{tr ? 'Okunacak metin' : 'Text to read'}</span>
                       <textarea
                         rows={3}
+                        dir="auto"
                         value={draft}
                         disabled={locked}
                         onChange={(e) => {

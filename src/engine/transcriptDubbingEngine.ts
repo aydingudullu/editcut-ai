@@ -36,7 +36,15 @@ import {
   sliceAt,
   speakerSeed,
 } from './dubNaturalness';
-import { assembleDubTrack, DUB_SAMPLE_RATE, type DubPiece } from './dubRevision';
+import {
+  assembleDubTrack,
+  correctionVoiceStands,
+  DUB_SAMPLE_RATE,
+  matchCorrections,
+  type DubPiece,
+} from './dubRevision';
+import { MAX_FIT_SPEEDUP } from './dubNaturalness';
+import { assignSpeakerVoices, voiceGenderOf } from './speakerVoices';
 
 export * from './dubbingCatalog';
 
@@ -196,6 +204,37 @@ function isCharAlignment(v: unknown): v is CharAlignment {
       a.characters.length === a.endTimes.length
   );
 }
+
+/** A refused speech request; `status` tells a bad request from a busy service. */
+export class DubRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Speech made by a dub that did not finish, so the next try does not pay for it again.
+ * Emptied when a dub completes: dubbing the same text once more should give a new reading.
+ */
+const unfinishedSpeech = new Map<string, DubSegmentAudio>();
+const UNFINISHED_SPEECH_MAX_BYTES = 150 * 1024 * 1024;
+
+function rememberSpeech(key: string, audio: DubSegmentAudio): void {
+  unfinishedSpeech.set(key, audio);
+  let bytes = 0;
+  for (const a of unfinishedSpeech.values()) bytes += a.arrayBuffer.byteLength;
+  for (const [k, a] of unfinishedSpeech) {
+    if (bytes <= UNFINISHED_SPEECH_MAX_BYTES || k === key) break;
+    unfinishedSpeech.delete(k);
+    bytes -= a.arrayBuffer.byteLength;
+  }
+}
+
+/** Failures in a row after which the service itself is the problem, not a line. */
+const MAX_FAILURES_IN_A_ROW = 3;
 
 /**
  * Single-segment synthesis across Gemini, VoxCPM2 (direct localhost or server proxy),
@@ -363,7 +402,7 @@ export async function synthesizeDubSegment(params: {
           await new Promise((r) => setTimeout(r, 900));
           continue;
         }
-        throw new Error(msg);
+        throw new DubRequestError(msg, resp.status);
       }
       const arrayBuffer = base64ToArrayBuffer(data.audioBase64);
       const mimeType = data.mimeType || 'audio/wav';
@@ -378,6 +417,8 @@ export async function synthesizeDubSegment(params: {
       };
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      // The same request would be refused again.
+      if (err instanceof DubRequestError && err.status >= 400 && err.status < 500) throw err;
       lastErr = err instanceof Error ? err : new Error(String(err));
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 700));
@@ -414,11 +455,6 @@ export async function synthesizeTimeAlignedTranscriptDub(
   }
 
   // Build deterministic voice maps across ALL providers when multi-speaker dubbing is enabled
-  const speakerVoiceMap = new Map<string, TtsVoiceName>();
-  const speakerElevenMap = new Map<string, string>();
-  const speakerEdgeMap = new Map<string, string>();
-  const speakerOpenAiMap = new Map<string, string>();
-  const speakerGenericMap = new Map<string, string>();
   const speakerIndexMap = new Map<string, number>();
   const orderedGenericPool = orderGenericVoicePool(params.voiceId, params.genericVoicePool);
 
@@ -432,7 +468,11 @@ export async function synthesizeTimeAlignedTranscriptDub(
       (id) => id !== (params.elevenVoiceId || ELEVENLABS_VOICE_PRESETS[0].id)
     ),
   ];
-  const orderedEdgePool: string[] = orderEdgeVoicePool(params.edgeVoiceId || EDGE_VOICE_PRESETS[0].id);
+  const primaryEdge = params.edgeVoiceId || EDGE_VOICE_PRESETS[0].id;
+  // Voices of another language are left out: they read this one with a heavy accent.
+  const orderedEdgePool: string[] = orderEdgeVoicePool(primaryEdge).filter(
+    (id) => id === primaryEdge || id.slice(0, 2) === primaryEdge.slice(0, 2) || /Multilingual/.test(id)
+  );
   const orderedOpenAiPool: string[] = [
     params.openaiVoiceId || OPENAI_VOICE_PRESETS[0].id,
     ...OPENAI_VOICE_PRESETS.map((v) => v.id).filter(
@@ -454,16 +494,20 @@ export async function synthesizeTimeAlignedTranscriptDub(
       distinctIds.push(seg.speakerId);
     }
   }
-  distinctIds.forEach((id, idx) => {
-    speakerIndexMap.set(id, idx);
-    speakerVoiceMap.set(id, orderedPool[idx % orderedPool.length]);
-    speakerElevenMap.set(id, orderedElevenPool[idx % orderedElevenPool.length]);
-    speakerEdgeMap.set(id, orderedEdgePool[idx % orderedEdgePool.length]);
-    speakerOpenAiMap.set(id, orderedOpenAiPool[idx % orderedOpenAiPool.length]);
-    if (orderedGenericPool.length > 0) {
-      speakerGenericMap.set(id, orderedGenericPool[idx % orderedGenericPool.length]);
-    }
-  });
+  distinctIds.forEach((id, idx) => speakerIndexMap.set(id, idx));
+
+  // A speaker with a voice of their own does not use one up.
+  const withoutVoice = distinctIds
+    .filter((id) => !speakerById.get(id)?.dubVoiceId)
+    .map((id) => ({ id, gender: speakerById.get(id)?.voiceGender }));
+  const genderOf = (voiceId: string) => voiceGenderOf(voiceId, params.genericVoiceGenders);
+  const pools = {
+    gemini: assignSpeakerVoices(orderedPool, withoutVoice, genderOf),
+    edge: assignSpeakerVoices(orderedEdgePool, withoutVoice, genderOf),
+    openai: assignSpeakerVoices(orderedOpenAiPool, withoutVoice, genderOf),
+    eleven: assignSpeakerVoices(orderedElevenPool, withoutVoice, genderOf),
+    generic: assignSpeakerVoices(orderedGenericPool, withoutVoice, genderOf),
+  };
 
   const TARGET_SR = DUB_SAMPLE_RATE;
   const AudioCtx =
@@ -484,20 +528,29 @@ export async function synthesizeTimeAlignedTranscriptDub(
       speaker: seg.speakerId ? speakerById.get(seg.speakerId) : undefined,
       autoMultiSpeaker,
       defaults: params,
-      pools: {
-        gemini: speakerVoiceMap,
-        edge: speakerEdgeMap,
-        openai: speakerOpenAiMap,
-        eleven: speakerElevenMap,
-        generic: speakerGenericMap,
-      },
+      pools,
     })
   );
-  const utterances = groupSegmentsIntoUtterances(segments, resolvedList.map(voiceKeyOf));
+  // Lines the user corrected in the last dub: the corrected audio stays when the voice is
+  // still the same, otherwise the corrected text is read with the new voice.
+  const corrections = matchCorrections(segments, params.corrections ?? []);
+  const keptAudio = corrections.map((c, i) =>
+    c && c.samples.length > 0 && correctionVoiceStands(c, resolvedToSynthesisOptions(params, resolvedList[i]))
+      ? c
+      : undefined
+  );
+  const spokenSegments = segments.map((seg, i) => ({ ...seg, text: corrections[i]?.text ?? seg.text }));
+  const utterances = groupSegmentsIntoUtterances(
+    spokenSegments,
+    resolvedList.map((r, i) => (keptAudio[i] ? `kept:${i}` : voiceKeyOf(r)))
+  );
   const piecesBySegment: Float32Array[] = new Array(segments.length);
   const optionsBySegment: DubSynthesisOptions[] = new Array(segments.length);
   // Vendor request ids per voice, for ElevenLabs request stitching (last three only).
   const requestIdsByKey = new Map<string, string[]>();
+  const failedLines: number[] = [];
+  let failuresInARow = 0;
+  let failure: Error | undefined;
 
   try {
     for (let ui = 0; ui < utterances.length; ui++) {
@@ -509,6 +562,12 @@ export async function synthesizeTimeAlignedTranscriptDub(
       const spProfile = firstSeg.speakerId ? speakerById.get(firstSeg.speakerId) : undefined;
       const spIdx = firstSeg.speakerId ? (speakerIndexMap.get(firstSeg.speakerId) ?? 0) : 0;
       const resolved = resolvedList[utt.members[0]];
+      const kept = keptAudio[utt.members[0]];
+      if (kept) {
+        piecesBySegment[utt.members[0]] = kept.samples;
+        optionsBySegment[utt.members[0]] = kept.options;
+        continue;
+      }
 
       const {
         provider: segProvider,
@@ -575,30 +634,53 @@ export async function synthesizeTimeAlignedTranscriptDub(
         localSpeed: Math.max(0.82, Math.min(1.22, baseLocalSpeed + toneSpeedOffset)),
       };
       for (const m of utt.members) optionsBySegment[m] = uttOptions;
-      const res = await synthesizeDubSegment({
-        text: utt.text,
-        mode: 'single',
-        options: uttOptions,
-        continuity: {
-          previousText: neighbours.previousText,
-          nextText: neighbours.nextText,
-          previousRequestIds: earlierIds.length > 0 ? earlierIds.slice(-3) : undefined,
-          seed: speakerSeed(utt.speakerId),
-        },
-        wantAlignment: segProvider === 'elevenlabs' && lines > 1,
-        signal,
-        onLocalStatus: (lbl) =>
-          onProgress?.({
-            completed: ui,
-            total: utterances.length,
-            currentText: utt.text,
-            stage: lbl,
-          }),
-      });
+      const { refAudioBase64: ref, ...keyOptions } = uttOptions;
+      const speechKey = JSON.stringify([
+        utt.text,
+        keyOptions,
+        ref ? `${ref.length}:${ref.slice(-64)}` : '',
+        neighbours.previousText,
+        neighbours.nextText,
+        utt.speakerId,
+      ]);
+      let res: DubSegmentAudio;
+      let audioBuf: AudioBuffer;
+      try {
+        res =
+          unfinishedSpeech.get(speechKey) ??
+          (await synthesizeDubSegment({
+            text: utt.text,
+            mode: 'single',
+            options: uttOptions,
+            continuity: {
+              ...neighbours,
+              previousRequestIds: earlierIds.length > 0 ? earlierIds.slice(-3) : undefined,
+              seed: speakerSeed(utt.speakerId),
+            },
+            wantAlignment: segProvider === 'elevenlabs' && lines > 1,
+            signal,
+            onLocalStatus: (lbl) =>
+              onProgress?.({
+                completed: ui,
+                total: utterances.length,
+                currentText: utt.text,
+                stage: lbl,
+              }),
+          }));
+        audioBuf = await decodeCtx.decodeAudioData(res.arrayBuffer.slice(0));
+        rememberSpeech(speechKey, res);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        failure = err instanceof Error ? err : new Error(String(err));
+        failedLines.push(...utt.members);
+        failuresInARow += 1;
+        if (failuresInARow >= MAX_FAILURES_IN_A_ROW) break;
+        continue;
+      }
+      failuresInARow = 0;
       if (res.requestId) requestIdsByKey.set(utt.key, [...earlierIds, res.requestId].slice(-3));
 
       modelUsed = res.modelUsed;
-      const audioBuf = await decodeCtx.decodeAudioData(res.arrayBuffer.slice(0));
       const ch0 = audioBuf.getChannelData(0);
       const resampled = resampleLinear(ch0, audioBuf.sampleRate, TARGET_SR);
 
@@ -607,7 +689,7 @@ export async function synthesizeTimeAlignedTranscriptDub(
         continue;
       }
       // Split the utterance back into its sentences so each starts at its own time.
-      const spans = memberSpans(utt.members.map((m) => segments[m].text));
+      const spans = memberSpans(utt.members.map((m) => spokenSegments[m].text));
       const cuts =
         (res.alignment ? cutTimesFromAlignment(res.alignment, utt.text, spans) : null) ??
         cutTimesBySilence(resampled, TARGET_SR, spans);
@@ -617,8 +699,30 @@ export async function synthesizeTimeAlignedTranscriptDub(
       });
     }
 
+    // One bad line should not cost the whole dub, but a dub that is mostly holes is no dub.
+    const readyLines = piecesBySegment.filter(Boolean).length;
+    if (
+      failure &&
+      (readyLines === 0 ||
+        failuresInARow >= MAX_FAILURES_IN_A_ROW ||
+        failedLines.length > Math.max(1, segments.length / 4))
+    ) {
+      throw new Error(
+        readyLines === 0
+          ? failure.message
+          : lang === 'tr'
+            ? `${failure.message} (${segments.length} cümlenin ${readyLines} tanesi hazır ve saklandı. Yeniden denediğinizde kalan yerden devam eder.)`
+            : `${failure.message} (${readyLines} of ${segments.length} lines are ready and kept. Try again to continue from there.)`
+      );
+    }
+
     segments.forEach((segment, i) => {
-      decoded.push({ segment, samples: piecesBySegment[i] ?? new Float32Array(0) });
+      const kept = keptAudio[i];
+      decoded.push({
+        segment,
+        samples: piecesBySegment[i] ?? new Float32Array(0),
+        ...(kept ? { speedup: kept.speedup, faded: true } : {}),
+      });
     });
 
     onProgress?.({
@@ -635,6 +739,8 @@ export async function synthesizeTimeAlignedTranscriptDub(
     const wavBlob = encodeMonoWavBlob(master, TARGET_SR);
     const spokenText = segments.map((s) => s.text).join(' ');
 
+    if (failedLines.length === 0) unfinishedSpeech.clear();
+
     return {
       wavBlob,
       durationSec: master.length / TARGET_SR,
@@ -645,6 +751,12 @@ export async function synthesizeTimeAlignedTranscriptDub(
       segments,
       placements,
       options: optionsBySegment,
+      readings: corrections.map((c, i) => c && { text: c.text, take: keptAudio[i] || c.text !== c.captionText ? c.take : 0 }),
+      failedLines,
+      failureReason: failure?.message,
+      rushedLines: placements.flatMap((p, i) =>
+        p.end > p.start && (p.speedup > MAX_FIT_SPEEDUP + 0.01 || p.start - segments[i].startTime > 1) ? [i] : []
+      ),
     };
   } finally {
     await decodeCtx.close().catch(() => {});

@@ -12,7 +12,8 @@ import {
   type DubSegmentOverride,
   type DubSynthesisOptions,
 } from './dubbingCatalog';
-import { fitSpeedup, MAX_FIT_SPEEDUP, timeStretchWsola } from './dubNaturalness';
+import { fitSpeedup, timeStretchWsola } from './dubNaturalness';
+import { joinCaptionTexts } from './captionText';
 import { editListForAsset, isSingleStretch, sourceToTimeline, wordsTimelineToSource } from './editList';
 
 export const DUB_SAMPLE_RATE = 24000;
@@ -21,7 +22,7 @@ const LINE_GAP_SEC = 0.05;
 export interface DubPiece {
   segment: Pick<DubbingSegment, 'startTime' | 'endTime' | 'text' | 'speakerId'>;
   samples: Float32Array;
-  /** How much this audio was already sped up; it is never sped up past the limit in total. */
+  /** How much this audio was already sped up; the limits apply to the total. */
   speedup?: number;
   /** Audio lifted from a finished dub already has its edge fades. */
   faded?: boolean;
@@ -36,7 +37,7 @@ export interface DubPlacement {
 /**
  * Lays the lines on one track. Each starts at its own time, or right after the line
  * before it when that one runs long; a line that would run into the next is sped up
- * (pitch kept) up to the limit.
+ * (pitch kept), see fitSpeedup.
  */
 export function assembleDubTrack(
   pieces: DubPiece[],
@@ -54,8 +55,9 @@ export function assembleDubTrack(
     }
     const next = pieces[i + 1]?.segment;
     if (next) {
-      const wanted = fitSpeedup(samples.length / sampleRate, next.startTime - start - LINE_GAP_SEC);
-      const factor = Math.min(wanted, MAX_FIT_SPEEDUP / speedup);
+      // Judged on the line at its natural speed, so audio lifted from a dub keeps to the same limits.
+      const naturalSec = (samples.length / sampleRate) * speedup;
+      const factor = fitSpeedup(naturalSec, next.startTime - start - LINE_GAP_SEC) / speedup;
       if (factor > 1.005) {
         samples = timeStretchWsola(samples, factor, sampleRate);
         speedup *= factor;
@@ -189,6 +191,8 @@ export function buildDubTrack(args: {
   segments: DubbingSegment[];
   placements: DubPlacement[];
   options: DubSynthesisOptions[];
+  /** What was read where it differs from the subtitle, and lines whose correction was kept. */
+  readings?: Array<{ text: string; take: number } | undefined>;
 }): DubTrack {
   const voices: DubTrack['voices'] = [];
   const keys = new Map<string, number>();
@@ -197,7 +201,7 @@ export function buildDubTrack(args: {
     const p = args.placements[i];
     return {
       id: `dl_${i}`,
-      text: seg.text,
+      text: args.readings?.[i]?.text ?? seg.text,
       captionText: seg.text,
       startTime: seg.startTime,
       endTime: seg.endTime,
@@ -206,7 +210,7 @@ export function buildDubTrack(args: {
       placedEnd: p.end,
       speedup: p.speedup,
       voice,
-      take: 0,
+      take: args.readings?.[i]?.take ?? 0,
     };
   });
   return { assetId: args.assetId, source: args.source, sampleRate: DUB_SAMPLE_RATE, voices, lines };
@@ -296,11 +300,86 @@ export interface DubLineView {
 }
 
 export function joinCaptionText(words: Array<Pick<CaptionWord, 'text'>>): string {
-  return words
-    .map((w) => w.text.trim())
-    .filter(Boolean)
-    .join(' ')
-    .replace(/\s+([.,!?;:])/g, '$1');
+  return joinCaptionTexts(words.map((w) => w.text)).replace(/\s+([.,!?;:])/g, '$1');
+}
+
+/** A line of the last dub the user corrected, to carry over when everything is dubbed again. */
+export interface DubCorrection {
+  captionText: string;
+  startTime: number;
+  text: string;
+  take: number;
+  /** The voice that read it, and the one the speaker's other lines had. */
+  options: Omit<DubSynthesisOptions, 'refAudioBase64'>;
+  usualOptions?: Omit<DubSynthesisOptions, 'refAudioBase64'>;
+  samples: Float32Array;
+  speedup: number;
+}
+
+/** The corrected lines of a dub with their audio. */
+export function dubCorrections(track: DubTrack, samples: Float32Array): DubCorrection[] {
+  const sr = track.sampleRate;
+  return track.lines
+    .filter((l) => l.take > 0)
+    .map((l) => {
+      const usual = track.lines.find((o) => o.take === 0 && o.speakerId === l.speakerId);
+      return {
+        captionText: l.captionText,
+        startTime: l.startTime,
+        text: l.text,
+        take: l.take,
+        options: track.voices[l.voice],
+        usualOptions: usual ? track.voices[usual.voice] : undefined,
+        samples: samples.slice(Math.round(l.placedStart * sr), Math.round(l.placedEnd * sr)),
+        speedup: l.speedup,
+      };
+    });
+}
+
+/** The correction for each segment: same subtitle text, the closest one in time, used once. */
+export function matchCorrections(
+  segments: Array<Pick<DubbingSegment, 'text' | 'startTime'>>,
+  corrections: DubCorrection[]
+): Array<DubCorrection | undefined> {
+  const out: Array<DubCorrection | undefined> = segments.map(() => undefined);
+  const pairs = segments.flatMap((s, i) =>
+    corrections
+      .filter((c) => c.captionText === s.text)
+      .map((c) => ({ i, c, distance: Math.abs(c.startTime - s.startTime) }))
+  );
+  const used = new Set<DubCorrection>();
+  for (const { i, c } of pairs.sort((a, b) => a.distance - b.distance)) {
+    if (out[i] || used.has(c)) continue;
+    out[i] = c;
+    used.add(c);
+  }
+  return out;
+}
+
+/**
+ * True when the corrected audio still fits the new dub: the user has not chosen another
+ * voice since. Otherwise only the corrected text is kept and read with the new voice.
+ */
+export function correctionVoiceStands(
+  c: DubCorrection,
+  next: DubSynthesisOptions
+): boolean {
+  const key = (o: Omit<DubSynthesisOptions, 'refAudioBase64'>) => {
+    // Which voice a service reads with is in its own field; the other fields are leftovers.
+    const voice =
+      o.provider === 'edge' ? o.edgeVoiceId
+      : o.provider === 'openai' ? o.openaiVoiceId
+      : o.provider === 'elevenlabs' ? o.elevenVoiceId
+      : o.provider === 'fishaudio' ? o.fishReferenceId
+      : o.provider === 'gemini' ? o.voiceName
+      : o.provider === 'clipcut_local' ? `${o.localPitch ?? 0}`
+      : o.voiceId;
+    return JSON.stringify([
+      o.provider, o.model, voice, o.emotion, o.tone, o.customStyle ?? '', o.language ?? '', o.speed ?? 1,
+    ]);
+  };
+  const wanted = key(next);
+  return key(c.options) === wanted || (c.usualOptions !== undefined && key(c.usualOptions) === wanted);
 }
 
 /** The dub's lines next to the subtitle as it is now. Empty when the dub is not on the timeline. */

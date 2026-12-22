@@ -4,6 +4,8 @@ import { DEFAULT_COLOR_GRADE, DEFAULT_TRANSFORM, type ProjectState, type Timelin
 import {
   applyExportAudioVersion,
   applyOriginalAudioHandling,
+  dubAwareVolume,
+  dubSpeechWindows,
   exportAudioVersionSuffix,
   hasDubClips,
   isDubClip,
@@ -61,10 +63,10 @@ describe('dub clip detection', () => {
 });
 
 describe('applyOriginalAudioHandling', () => {
-  it('mutes sound-carrying clips and remembers how they were', () => {
+  it('mutes the original speech, remembers how it was and leaves music alone', () => {
     const [v, a, m, t] = applyOriginalAudioHandling([video(), sourceAudio(), music(), title()], 'mute');
     expect(a).toMatchObject({ audioMuted: true, volume: 0, preDubVolume: 0.9, preDubMuted: false });
-    expect(m).toMatchObject({ volume: 0, preDubVolume: 0.5 });
+    expect(m).toEqual(music());
     expect(v).toMatchObject({ preDubMuted: true });
     expect(t.preDubVolume).toBeUndefined();
   });
@@ -114,7 +116,7 @@ describe('applyExportAudioVersion', () => {
     expect(byId(out, 'd')).toMatchObject({ volume: 1 });
     expect(byId(out, 'a')).toMatchObject({ audioMuted: true, volume: 0 });
     expect(byId(out, 'v')).toMatchObject({ audioMuted: true });
-    expect(byId(out, 'm')).toMatchObject({ volume: 0.15 });
+    expect(byId(out, 'm')).toMatchObject({ volume: 0.5 });
     expect(byId(out, 'm')?.audioMuted).toBeFalsy();
   });
 
@@ -146,5 +148,31 @@ describe('an offline dub does not leave the video silent', () => {
   it('keeps the dub mix while the dub can play', () => {
     const p = dubbedProject('mute');
     expect(withOfflineDubsRestored(p.clips, () => true)).toBe(p.clips);
+  });
+});
+
+describe('ducked sound comes back between dubbed lines', () => {
+  const line = (id: string, startTime: number, endTime: number) => ({
+    id, text: id, captionText: id, startTime, endTime, placedStart: startTime, placedEnd: endTime, speedup: 1, voice: 0, take: 0,
+  });
+  const track = { assetId: 'a_dub', source: 'original' as const, sampleRate: 24000, voices: [], lines: [line('1', 1, 2), line('2', 3, 4), line('3', 8, 9)] };
+  const windows = dubSpeechWindows([dub()], track);
+  const [ducked] = applyOriginalAudioHandling([sourceAudio()], 'duck');
+
+  it('joins lines with a short pause into one quiet stretch', () => {
+    expect(windows).toEqual([{ start: 1, end: 4 }, { start: 8, end: 9 }]);
+  });
+
+  it('is quiet while the dub speaks and back at its level in a long pause', () => {
+    expect(dubAwareVolume(ducked, 2.5, windows)).toBe(0.15);
+    expect(dubAwareVolume(ducked, 6, windows)).toBeCloseTo(0.9);
+    expect(dubAwareVolume(ducked, 4.15, windows)).toBeGreaterThan(0.15);
+    expect(dubAwareVolume(ducked, 4.15, windows)).toBeLessThan(0.9);
+  });
+
+  it('never raises a muted clip or one that was not ducked', () => {
+    const [muted] = applyOriginalAudioHandling([sourceAudio()], 'mute');
+    expect(dubAwareVolume(muted, 6, windows)).toBe(0);
+    expect(dubAwareVolume(music(), 2, windows)).toBe(0.5);
   });
 });
