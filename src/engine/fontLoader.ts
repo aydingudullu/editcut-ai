@@ -7,7 +7,7 @@
 export const DEFAULT_RENDER_FONTS = ['Plus Jakarta Sans', 'JetBrains Mono'] as const;
 
 const SAMPLE_TEXT = 'AaĞğİıŞşÇçÖöÜü';
-const WEIGHTS = [400, 600, 700, 900];
+const WEIGHTS = [400, 500, 600, 700, 800, 900];
 
 type FontFaceSetLike = {
   load: (font: string, text?: string) => Promise<unknown>;
@@ -51,8 +51,11 @@ export async function ensureFontsReady(
   const work = Promise.all(
     families.map(async (family) => {
       const quoted = `"${family.replace(/"/g, '')}"`;
+      // Italic faces are separate files, so they have to be requested as well.
       const results = await Promise.allSettled(
-        WEIGHTS.map((w) => fontSet.load(`${w} 32px ${quoted}`, SAMPLE_TEXT))
+        ['', 'italic '].flatMap((slant) =>
+          WEIGHTS.map((w) => fontSet.load(`${slant}${w} 32px ${quoted}`, SAMPLE_TEXT))
+        )
       );
       if (results.some((r) => r.status === 'fulfilled')) loaded.push(family);
     })

@@ -542,6 +542,7 @@ describe('Phase 3 — Viral Red-Flag Rubric, 2-Line Hook & Reference Style Cloni
       lang: 'tr',
     });
     expect(next.aspectRatio).toBe('9:16');
+    expect(next.captionStyle.presetId).toBe('v_green_box');
     expect(next.captionStyle.faceSafePlacement).toBe(true);
     const hookClip = next.clips.find((c) => c.type === 'text');
     expect(hookClip?.textConfig?.content).toBe('KURGU HIZINI ARTIR');

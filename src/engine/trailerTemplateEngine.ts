@@ -17,6 +17,7 @@ import {
   TimelineMarker,
   TrailerTemplateId,
 } from '../types/studio';
+import { VERTICAL_CAPTION_THEMES } from './verticalCaptionThemes';
 import { snapRangeToSentenceBoundaries } from './editorCommandsEngine';
 
 /* ==================== HARFIYEN 8 OFFICIAL CAPTION STYLE THEMES ==================== */
@@ -24,20 +25,17 @@ export interface HarfiyenCaptionTheme {
   id: string;
   labelTr: string;
   labelEn: string;
-  previewBg: string;
-  previewText: string;
-  previewAccent: string;
+  /** 'vertical' themes are sized and wrapped for 9:16 shorts; the rest suit any canvas. */
+  group?: 'vertical';
   patch: Partial<CaptionStyle>;
 }
 
 export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
+  ...VERTICAL_CAPTION_THEMES,
   {
     id: 'classic',
     labelTr: 'Klasik',
     labelEn: 'Classic',
-    previewBg: '#111114',
-    previewText: '#F4F4F5',
-    previewAccent: '#E5A93C',
     patch: {
       presetId: 'classic',
       fontFamily: 'Plus Jakarta Sans',
@@ -66,9 +64,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'viral_shorts',
     labelTr: 'Viral Shorts',
     labelEn: 'Viral Shorts',
-    previewBg: '#18181B',
-    previewText: '#FFFFFF',
-    previewAccent: '#FACC15',
     patch: {
       presetId: 'viral_shorts',
       fontFamily: 'Montserrat',
@@ -97,9 +92,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'neon_night',
     labelTr: 'Neon Gece',
     labelEn: 'Neon Night',
-    previewBg: '#0B1020',
-    previewText: '#E0F2FE',
-    previewAccent: '#38BDF8',
     patch: {
       presetId: 'neon_night',
       fontFamily: 'Bricolage Grotesque',
@@ -128,9 +120,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'cinema',
     labelTr: 'Sinema',
     labelEn: 'Cinema',
-    previewBg: '#141210',
-    previewText: '#F5EFE6',
-    previewAccent: '#F5D08A',
     patch: {
       presetId: 'cinema',
       fontFamily: 'Literata',
@@ -159,9 +148,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'documentary',
     labelTr: 'Belgesel',
     labelEn: 'Documentary',
-    previewBg: '#161A1D',
-    previewText: '#F4F4F5',
-    previewAccent: '#60A5FA',
     patch: {
       presetId: 'documentary',
       fontFamily: 'Outfit',
@@ -190,9 +176,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'minimal',
     labelTr: 'Minimal',
     labelEn: 'Minimal',
-    previewBg: '#19191E',
-    previewText: '#E4E4E7',
-    previewAccent: '#FFFFFF',
     patch: {
       presetId: 'minimal',
       fontFamily: 'Plus Jakarta Sans',
@@ -221,9 +204,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'punch_caps',
     labelTr: 'Büyük Harf Punch',
     labelEn: 'Impact Caps',
-    previewBg: '#1F1215',
-    previewText: '#FFFFFF',
-    previewAccent: '#F97316',
     patch: {
       presetId: 'punch_caps',
       fontFamily: 'Montserrat',
@@ -252,9 +232,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'typewriter',
     labelTr: 'Daktilo',
     labelEn: 'Typewriter',
-    previewBg: '#0D1412',
-    previewText: '#D1FAE5',
-    previewAccent: '#34D399',
     patch: {
       presetId: 'typewriter',
       fontFamily: 'JetBrains Mono',
@@ -283,9 +260,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'match_broadcast',
     labelTr: 'Maç Yayını / Skor',
     labelEn: 'Match Broadcast',
-    previewBg: '#0C1613',
-    previewText: '#F8FAFC',
-    previewAccent: '#2FB37E',
     patch: {
       presetId: 'match_broadcast',
       fontFamily: 'Montserrat',
@@ -317,9 +291,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'bold_pop',
     labelTr: 'Kalın Patlama',
     labelEn: 'Bold Pop',
-    previewBg: '#0A0A0A',
-    previewText: '#FFFFFF',
-    previewAccent: '#22C55E',
     patch: {
       presetId: 'bold_pop',
       fontFamily: 'Montserrat',
@@ -342,6 +313,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
       wordsPerLine: 3,
       animation: 'karaoke',
       effects: {
+        wordGap: 9,
         strokes: [{ color: '#000000', width: 7 }],
         shadows: [{ color: 'rgba(0, 0, 0, 0.7)', blur: 0, offsetX: 0, offsetY: 6 }],
         active: { scale: 1.08, lift: 3 },
@@ -355,9 +327,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'gradient_glow',
     labelTr: 'Gradyan Işıltı',
     labelEn: 'Gradient Glow',
-    previewBg: '#0B0B1A',
-    previewText: '#C4B5FD',
-    previewAccent: '#F472B6',
     patch: {
       presetId: 'gradient_glow',
       fontFamily: 'Bricolage Grotesque',
@@ -380,6 +349,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
       wordsPerLine: 4,
       animation: 'karaoke',
       effects: {
+        wordGap: 3,
         fill: {
           type: 'gradient',
           angle: 90,
@@ -404,9 +374,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'highlight_box',
     labelTr: 'Vurgu Kutusu',
     labelEn: 'Highlight Box',
-    previewBg: '#111114',
-    previewText: '#FFFFFF',
-    previewAccent: '#7C3AED',
     patch: {
       presetId: 'highlight_box',
       fontFamily: 'Outfit',
@@ -429,6 +396,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
       wordsPerLine: 4,
       animation: 'fade',
       effects: {
+        wordGap: 6,
         wordBox: {
           mode: 'active',
           color: '#7C3AED',
@@ -449,9 +417,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'soft_pill',
     labelTr: 'Hap Kutular',
     labelEn: 'Soft Pills',
-    previewBg: '#1C1C20',
-    previewText: '#F4F4F5',
-    previewAccent: '#38BDF8',
     patch: {
       presetId: 'soft_pill',
       fontFamily: 'Plus Jakarta Sans',
@@ -474,6 +439,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
       wordsPerLine: 4,
       animation: 'karaoke',
       effects: {
+        wordGap: 6,
         wordBox: { mode: 'all', color: '#0A0A0C', opacity: 0.72, padding: 7, radius: 14 },
         active: { scale: 1, lift: 0 },
         entry: { type: 'fade', duration: 0.2, stagger: 0.03, bounce: 0 },
@@ -485,9 +451,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'double_outline',
     labelTr: 'Çift Kontur',
     labelEn: 'Double Outline',
-    previewBg: '#0F0F12',
-    previewText: '#FFFFFF',
-    previewAccent: '#F43F5E',
     patch: {
       presetId: 'double_outline',
       fontFamily: 'Montserrat',
@@ -510,6 +473,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
       wordsPerLine: 3,
       animation: 'pop',
       effects: {
+        wordGap: 10,
         strokes: [{ color: '#F43F5E', width: 10 }],
         shadows: [{ color: 'rgba(244, 63, 94, 0.55)', blur: 14, offsetX: 0, offsetY: 0 }],
         entry: { type: 'spring', duration: 0.36, stagger: 0.06, bounce: 0.5 },
@@ -522,9 +486,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'hormozi_punch',
     labelTr: 'Hormozi Punch',
     labelEn: 'Hormozi Punch',
-    previewBg: '#09090B',
-    previewText: '#FFFFFF',
-    previewAccent: '#22C55E',
     patch: {
       presetId: 'hormozi_punch',
       fontFamily: 'Montserrat',
@@ -547,6 +508,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
       wordsPerLine: 3,
       animation: 'pop',
       effects: {
+        wordGap: 9,
         shadows: [{ color: 'rgba(0, 0, 0, 0.9)', blur: 0, offsetX: 0, offsetY: 5 }],
         active: { scale: 1.12, lift: 5, color: '#22C55E' },
         entry: { type: 'spring', duration: 0.28, stagger: 0.04, bounce: 0.45 },
@@ -559,9 +521,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'clean_creator',
     labelTr: 'Temiz Üretici',
     labelEn: 'Clean Creator',
-    previewBg: '#121216',
-    previewText: '#FAFAFA',
-    previewAccent: '#38BDF8',
     patch: {
       presetId: 'clean_creator',
       fontFamily: 'Plus Jakarta Sans',
@@ -584,6 +543,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
       wordsPerLine: 4,
       animation: 'karaoke',
       effects: {
+        wordGap: 4,
         shadows: [{ color: 'rgba(0, 0, 0, 0.72)', blur: 10, offsetX: 0, offsetY: 3 }],
         active: { scale: 1.06, lift: 2, color: '#38BDF8' },
         inactiveOpacity: 0.78,
@@ -597,9 +557,6 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
     id: 'fire_reels',
     labelTr: 'Reels Alev',
     labelEn: 'Fire Reels',
-    previewBg: '#180B0D',
-    previewText: '#FFFFFF',
-    previewAccent: '#EF4444',
     patch: {
       presetId: 'fire_reels',
       fontFamily: 'Outfit',
@@ -622,6 +579,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
       wordsPerLine: 3,
       animation: 'fade',
       effects: {
+        wordGap: 7,
         wordBox: {
           mode: 'active',
           color: '#EF4444',
@@ -642,6 +600,7 @@ export const HARFIYEN_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
 
 /** Curated top viral presets surfaced in the fast on-stage 1-click preset strip. */
 export const VIRAL_STAGE_PRESET_IDS: string[] = [
+  ...VERTICAL_CAPTION_THEMES.map((theme) => theme.id),
   'hormozi_punch',
   'viral_shorts',
   'bold_pop',

@@ -142,6 +142,11 @@ export function sanitizeCaptionEffects(raw: unknown): CaptionEffectsV2 | undefin
     if (o < 1) fx.inactiveOpacity = o;
   }
 
+  if (raw.wordGap !== undefined) {
+    const gap = num(raw.wordGap, 0, 32, 0);
+    if (gap > 0) fx.wordGap = gap;
+  }
+
   if (isObj(raw.entry)) {
     const type = ENTRY_TYPES.includes(raw.entry.type as CaptionEntryAnimation)
       ? (raw.entry.type as CaptionEntryAnimation)

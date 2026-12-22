@@ -374,6 +374,32 @@ describe('caption renderer with v2 themes', () => {
     expect(upcoming?.alpha).toBeCloseTo(0.5, 1);
   });
 
+  it('offers vertical themes that wrap in one or two short rows and survive a style file round trip', () => {
+    const vertical = HARFIYEN_CAPTION_THEMES.filter((t) => t.group === 'vertical');
+    expect(vertical.length).toBeGreaterThanOrEqual(6);
+    expect(new Set(HARFIYEN_CAPTION_THEMES.map((t) => t.id)).size).toBe(HARFIYEN_CAPTION_THEMES.length);
+    for (const theme of vertical) {
+      const style = { ...DEFAULT_CAPTION_STYLE, ...theme.patch };
+      expect(theme.patch.presetId).toBe(theme.id);
+      const parsed = parseCaptionStyle(serializeCaptionStyle(style));
+      expect(parsed.ok && parsed.patch.effects, theme.id).toEqual(theme.patch.effects);
+      const { cards } = captionCardsFor([...words], style, 1080, 1920, undefined);
+      for (const card of cards) {
+        expect(card.map((w) => w.text).join(' ').length, theme.id).toBeLessThanOrEqual(36);
+      }
+    }
+  });
+
+  it('widens the space between words with wordGap', () => {
+    const base = { ...DEFAULT_CAPTION_STYLE, effects: { inactiveOpacity: 0.9 } };
+    const wide = { ...DEFAULT_CAPTION_STYLE, effects: { inactiveOpacity: 0.9, wordGap: 20 } };
+    const gap = (style: CaptionStyle) => {
+      const f = render(style, words, words[0].startTime + 0.05);
+      return f.texts.find((x) => x.text === 'need')!.x - f.texts.find((x) => x.text === 'You')!.x;
+    };
+    expect(gap(wide)).toBeGreaterThan(gap(base));
+  });
+
   it('caches cards per caption array and layout', () => {
     const style = { ...DEFAULT_CAPTION_STYLE, effects: { layout: { lineBreak: 'semantic' as const, maxLines: 2 } } };
     const a = captionCardsFor(words, style, 720, 1280, undefined);

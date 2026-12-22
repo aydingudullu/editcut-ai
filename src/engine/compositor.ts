@@ -3039,7 +3039,7 @@ function renderHarfiyenCaptions(
 
   const measureLayout = (sizePx: number) => {
     const letterSp = style.letterSpacing * (sizePx / 54);
-    const spacingPx = Math.max(8, sizePx * 0.28);
+    const spacingPx = Math.max(8, sizePx * 0.28) + (fx?.wordGap ?? 0) * (sizePx / 54);
     ctx.font = `${fontStyle} ${style.fontWeight} ${sizePx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
     const textWidths = renderedItems.map((item) =>
       measureWithLetterSpacing(ctx, item.displayText, item.isEmoji ? 0 : letterSp)
@@ -3119,6 +3119,14 @@ function renderHarfiyenCaptions(
     ctx.fill();
   }
 
+  // Capitals sit above the em-box middle in tall faces such as Anton; keep word boxes centred on them.
+  let wordBoxShiftY = 0;
+  if (fx?.wordBox && style.textTransform === 'uppercase') {
+    ctx.font = `${fontStyle} ${style.fontWeight} ${fontSizePx}px "${style.fontFamily}", "Plus Jakarta Sans", sans-serif`;
+    const cap = ctx.measureText('H');
+    wordBoxShiftY = ((cap.actualBoundingBoxDescent ?? 0) - (cap.actualBoundingBoxAscent ?? 0)) / 2;
+  }
+
   const firstRowCenterY = clampedCenterY - textBlockH / 2 + fontSizePx / 2;
 
   for (let rIdx = 0; rIdx < rows.length; rIdx++) {
@@ -3186,7 +3194,7 @@ function renderHarfiyenCaptions(
         roundRect(
           ctx,
           textX - pad,
-          rowY - fontSizePx * 0.56 - pad * 0.4,
+          rowY + wordBoxShiftY - fontSizePx * 0.56 - pad * 0.4,
           wordW + pad * 2,
           fontSizePx * 1.12 + pad * 0.8,
           Math.min(box.radius * fxScale, (fontSizePx * 1.12 + pad * 0.8) / 2)
@@ -3208,7 +3216,10 @@ function renderHarfiyenCaptions(
         ctx.fill();
       }
 
-      if (isActive && (style.animation === 'karaoke' || style.animation === 'pop')) {
+      // A theme that sets the active scale to exactly 1 wants a colour change without growth.
+      const growsWhenSpoken =
+        style.animation === 'pop' || (style.animation === 'karaoke' && fx?.active?.scale !== 1);
+      if (isActive && growsWhenSpoken) {
         const wordElapsed = Math.max(0, currentTime - word.startTime);
         const scaleFactor =
           style.animation === 'pop'
@@ -3260,7 +3271,8 @@ function renderHarfiyenCaptions(
       const inBoxAnim = isActive && style.animation === 'box';
 
       // v2 shadows and glows, drawn as shadow only so the text is not painted twice.
-      if (fx?.shadows && !inBoxAnim && !isEmoji) {
+      // Text inside its own box needs no shadow; it would only muddy the box colour.
+      if (fx?.shadows && !inBoxAnim && !boxed && !isEmoji) {
         const m = ctx.getTransform();
         const far = 4096;
         for (const sh of fx.shadows) {
@@ -3372,6 +3384,18 @@ function renderHarfiyenCaptions(
     bottomY: blockBottomY,
     fontSizePx,
   };
+}
+
+/** Draws only the caption layer, exactly as preview and export do (used by the theme cards). */
+export function renderCaptionSample(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  currentTime: number,
+  words: CaptionWord[],
+  style: CaptionStyle
+): RenderedCaptionBounds | null {
+  return renderHarfiyenCaptions(ctx, width, height, currentTime, words, style);
 }
 
 /** Only fill or only stroke the glyphs, with the same spacing as drawTextWithLetterSpacing. */

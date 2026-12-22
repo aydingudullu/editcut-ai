@@ -72,6 +72,7 @@ describe('font loading before export', () => {
     const res = await ensureFontsReady(['Outfit'], { fontSet });
     expect(res).toEqual({ loaded: ['Outfit'], timedOut: false });
     expect(requested).toContain('700 32px "Outfit"');
+    expect(requested).toContain('italic 700 32px "Outfit"');
   });
 
   it('gives up after the timeout instead of blocking export', async () => {

@@ -116,7 +116,7 @@ Sunucu istemci dosyalarını sıkıştırarak gönderir. Adında içerik özeti 
 
 ## Fontlar
 
-Altyazı ve tema fontları (Plus Jakarta Sans, Montserrat, Outfit, Bricolage Grotesque, Literata, JetBrains Mono) `public/fonts/` altında pakete dahildir; internet bağlantısı olmadan da aynı görünür. Hepsi SIL Open Font License ile dağıtılır, lisans metinleri her fontun klasöründedir. Dışa aktarımdan önce fontların yüklenmesi beklenir.
+Altyazı ve tema fontları (Plus Jakarta Sans, Montserrat, Poppins, Anton, Outfit, Bricolage Grotesque, Literata, JetBrains Mono) `public/fonts/` altında pakete dahildir; internet bağlantısı olmadan da aynı görünür. Hepsi SIL Open Font License ile dağıtılır, lisans metinleri her fontun klasöründedir. Dışa aktarımdan önce fontların yüklenmesi beklenir.
 
 ## Proje yapısı
 

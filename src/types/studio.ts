@@ -779,6 +779,8 @@ export type CaptionWordBoxMode = 'none' | 'active' | 'all';
 export type CaptionEntryAnimation = 'none' | 'spring' | 'fade' | 'slide';
 
 export interface CaptionEffectsV2 {
+  /** Extra space between words, for outlines and boxes that would otherwise touch. */
+  wordGap?: number;
   fill?: CaptionFill;
   /** Drawn outermost first, under the base stroke and fill. */
   strokes?: CaptionStrokeLayer[];
