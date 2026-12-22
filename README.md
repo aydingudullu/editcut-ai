@@ -74,6 +74,15 @@ Tam liste ve açıklamalar `.env.example` içinde. Önemli olanlar:
 - Yönetici şifresini unutursanız: sunucuyu durdurup veritabanı dosyasını silin; hesaplar sıfırlanır ve ilk kayıt yeniden yönetici olur.
 - Yalnızca kendi bilgisayarınızda girişi kapatmak için `AUTH_DISABLED=true`. Sunucu ağa açıkken bu ayar yok sayılır.
 
+## MCP ile dışarıdan kurgu
+
+Claude Code gibi bir MCP istemcisi, tarayıcıda açık olan stüdyo sekmesindeki projeyi düzenler. Bağlantı ayarı ve kişisel anahtar Sihirli Düzenleme penceresindedir.
+
+- Stüdyo sekmesi açık değilse araçlar hata döner, hiçbir komut kuyruğa alınmaz.
+- Komutlar sırayla çalışır. Her sonuçta bir durum vardır: `applied`, `partial`, `no_change`, `error` ya da `running`. 45 saniyeyi geçen işler (deşifre, dublaj, dışa aktarma) `running` döner, sonuç `get_command_result` ile alınır.
+- `apply_edit_actions` bütün düzenleme aksiyonlarını kapsar, parametreleri `get_action_catalog` verir.
+- `view_frames` bitmiş kareleri gösterir. `export_video` videoyu tarayıcının indirme klasörüne kaydeder.
+
 ## Kullanım kotaları
 
 Kotalar her kullanıcı için ayrı sayılır ve her gün UTC 00:00'da yenilenir.

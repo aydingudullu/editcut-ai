@@ -93,7 +93,7 @@ function buildActionItemSchema(actionTypes: string[]): Record<string, unknown> {
       bgColor: str('Text background: hex, rgba() or "transparent".'),
       activeColor: str(),
       align: strEnum(['left', 'center', 'right']),
-      position: strEnum(['top', 'center', 'bottom']),
+      position: strEnum(['top', 'center', 'bottom', 'bottom_left', 'bottom_right', 'bottom_center']),
       positionY: num(),
       offsetX: num(), offsetY: num(),
       opacity: num('0..1'),

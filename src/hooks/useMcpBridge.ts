@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentCursorState } from '../types/agentCursor';
 import type { MediaAsset, ProjectState } from '../types/studio';
 
@@ -14,15 +14,22 @@ export interface CreatedMcpTokenItem extends McpTokenItem {
   token: string;
 }
 
+export interface McpItem {
+  id?: string;
+  source: string;
+  action: Record<string, unknown>;
+  tool?: string;
+  args?: Record<string, unknown>;
+}
+
 export interface UseMcpBridgeOptions {
   projectRef: React.RefObject<ProjectState>;
   currentTimeRef: React.RefObject<number>;
   isPlayingRef: React.RefObject<boolean>;
   totalDuration: number;
   assets: MediaAsset[];
-  executeMcpBatch: (
-    batch: Array<{ id?: string; source: string; action: Record<string, unknown> }>
-  ) => Promise<void>;
+  /** Runs one command and reports its result. Read through a ref: every command gets the latest render's version. */
+  executeMcpItemRef: React.RefObject<(item: McpItem) => Promise<void>>;
   showExternalAgentCursor: (cursor: AgentCursorState | null) => void;
   agentCursorTimerRef: React.RefObject<ReturnType<typeof setTimeout> | null>;
 }
@@ -39,7 +46,7 @@ export function useMcpBridge({
   isPlayingRef,
   totalDuration,
   assets,
-  executeMcpBatch,
+  executeMcpItemRef,
   showExternalAgentCursor,
   agentCursorTimerRef,
 }: UseMcpBridgeOptions) {
@@ -123,6 +130,23 @@ export function useMcpBridge({
     }
   }, []);
 
+  const syncSnapshotRef = useRef<() => Promise<void>>(async () => {});
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  // Commands run strictly one after another: "transcribe, then translate" needs the transcript first.
+  const enqueue = useCallback(
+    (items: McpItem[]) => {
+      for (const item of items) {
+        queueRef.current = queueRef.current
+          .then(() => executeMcpItemRef.current(item))
+          .then(() => syncSnapshotRef.current())
+          .catch(() => {
+            // executeMcpItem reports its own errors; a failed sync is retried by the timer
+          });
+      }
+    },
+    [executeMcpItemRef]
+  );
+
   // Real-time SSE channel for instant MCP commands & live external AI cursor updates
   useEffect(() => {
     if (typeof EventSource === 'undefined') return;
@@ -148,14 +172,8 @@ export function useMcpBridge({
     });
     es.addEventListener('command', (ev) => {
       try {
-        const item = JSON.parse((ev as MessageEvent<string>).data) as {
-          id?: string;
-          source: string;
-          action: Record<string, unknown>;
-        };
-        if (item && item.action) {
-          void executeMcpBatch([item]);
-        }
+        const item = JSON.parse((ev as MessageEvent<string>).data) as McpItem;
+        if (item && item.action) enqueue([item]);
       } catch {
         // ignore malformed command event
       }
@@ -167,76 +185,79 @@ export function useMcpBridge({
         clearTimeout(agentCursorTimerRef.current);
       }
     };
-  }, [agentCursorTimerRef, executeMcpBatch, showExternalAgentCursor]);
+  }, [agentCursorTimerRef, enqueue, showExternalAgentCursor]);
 
   // Sync live snapshot to server every 2.5s (and poll pending queue as fallback when SSE is down)
   useEffect(() => {
+    syncSnapshotRef.current = async () => {
+      const proj = projectRef.current;
+      await fetch('/api/mcp/timeline/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectName: proj.name,
+          aspectRatio: proj.aspectRatio,
+          fitMode: proj.cropFrame.fitMode,
+          playhead: Number(currentTimeRef.current.toFixed(2)),
+          duration: Number(totalDuration.toFixed(2)),
+          bpm: proj.detectedBpm,
+          inOut: proj.inOut,
+          markersCount: proj.markers.length,
+          markers: proj.markers.slice(0, 60).map((m) => ({
+            id: m.id,
+            time: m.time,
+            endTime: m.endTime,
+            label: m.label,
+            kind: m.kind,
+          })),
+          tracks: proj.tracks.map((tr) => ({
+            id: tr.id,
+            name: tr.name,
+            type: tr.type,
+            muted: tr.muted,
+            locked: tr.locked,
+          })),
+          assets: assets.slice(0, 40).map((a) => ({
+            id: a.id,
+            name: a.name,
+            type: a.type,
+            duration: Number((a.duration || 0).toFixed(2)),
+          })),
+          clips: proj.clips.map((c) => ({
+            id: c.id,
+            name: c.name,
+            type: c.type,
+            trackId: c.trackId,
+            startTime: Number(c.startTime.toFixed(2)),
+            duration: Number(c.duration.toFixed(2)),
+            sourceOffset: Number(c.sourceOffset.toFixed(2)),
+            lut: c.color.lut,
+            speed: c.speed,
+            volume: c.volume,
+            audioMuted: !!c.audioMuted,
+            videoEffect: c.videoEffect || 'none',
+            transitionIn: c.transitionIn,
+            transitionOut: c.transitionOut,
+          })),
+          captionsCount: proj.captions.length,
+          captionStyle: proj.captionStyle.presetId,
+          targetLufs: proj.targetLufs,
+        }),
+      });
+    };
     const timer = setInterval(async () => {
       if (isPlayingRef.current) return;
       try {
-        const proj = projectRef.current;
-        await fetch('/api/mcp/timeline/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            projectName: proj.name,
-            aspectRatio: proj.aspectRatio,
-            fitMode: proj.cropFrame.fitMode,
-            playhead: Number(currentTimeRef.current.toFixed(2)),
-            duration: Number(totalDuration.toFixed(2)),
-            bpm: proj.detectedBpm,
-            inOut: proj.inOut,
-            markersCount: proj.markers.length,
-            markers: proj.markers.slice(0, 60).map((m) => ({
-              id: m.id,
-              time: m.time,
-              endTime: m.endTime,
-              label: m.label,
-              kind: m.kind,
-            })),
-            tracks: proj.tracks.map((tr) => ({
-              id: tr.id,
-              name: tr.name,
-              type: tr.type,
-              muted: tr.muted,
-              locked: tr.locked,
-            })),
-            assets: assets.slice(0, 40).map((a) => ({
-              id: a.id,
-              name: a.name,
-              type: a.type,
-              duration: Number((a.duration || 0).toFixed(2)),
-            })),
-            clips: proj.clips.map((c) => ({
-              id: c.id,
-              name: c.name,
-              type: c.type,
-              trackId: c.trackId,
-              startTime: Number(c.startTime.toFixed(2)),
-              duration: Number(c.duration.toFixed(2)),
-              sourceOffset: Number(c.sourceOffset.toFixed(2)),
-              lut: c.color.lut,
-              speed: c.speed,
-              volume: c.volume,
-              audioMuted: !!c.audioMuted,
-              videoEffect: c.videoEffect || 'none',
-              transitionIn: c.transitionIn,
-              transitionOut: c.transitionOut,
-            })),
-            captionsCount: proj.captions.length,
-            captionStyle: proj.captionStyle.presetId,
-            targetLufs: proj.targetLufs,
-          }),
-        });
+        await syncSnapshotRef.current();
 
         if (!mcpConnected) {
           const pollRes = await fetch('/api/mcp/timeline');
           if (pollRes.ok) {
             const data = (await pollRes.json()) as {
-              pendingActions?: Array<{ id?: string; source: string; action: Record<string, unknown> }>;
+              pendingActions?: McpItem[];
             };
             if (Array.isArray(data.pendingActions) && data.pendingActions.length > 0) {
-              await executeMcpBatch(data.pendingActions);
+              enqueue(data.pendingActions);
             }
           }
         }
@@ -245,7 +266,7 @@ export function useMcpBridge({
       }
     }, 2500);
     return () => clearInterval(timer);
-  }, [assets, currentTimeRef, executeMcpBatch, isPlayingRef, mcpConnected, projectRef, totalDuration]);
+  }, [assets, currentTimeRef, enqueue, isPlayingRef, mcpConnected, projectRef, totalDuration]);
 
   return {
     mcpConnected,

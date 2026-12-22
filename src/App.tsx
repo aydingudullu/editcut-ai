@@ -232,6 +232,7 @@ import {
   remapCaptionsToCutRanges,
 } from './engine/trailerTemplateEngine';
 import {
+  clipSourceTime,
   deleteCameraKeyframeAt,
   evaluateCropFocalAtTime,
   resmoothFocalTrack,
@@ -404,7 +405,8 @@ import {
   type GpuTranscriptResult,
 } from './engine/gpuWorkerClient';
 import { assessMediaImportMemoryRisk } from './engine/mediaMemoryAdvisor';
-import { useMcpBridge } from './hooks/useMcpBridge';
+import { useMcpBridge, type McpItem } from './hooks/useMcpBridge';
+import { agentToolStatus, runAgentTool } from './app/agentToolRunner';
 import { useCloudProjects } from './hooks/useCloudProjects';
 import { useAiQuota } from './hooks/useAiQuota';
 import type { SpeechRecognitionLike } from './app/speechRecognition';
@@ -6174,7 +6176,8 @@ export default function App() {
           };
 
           const resolveTargetClipIds = (clipId?: string): string[] => {
-            if (clipId && next.clips.some((c) => c.id === clipId)) return [clipId];
+            // A clip that is gone must not turn into an edit of some other clip.
+            if (clipId) return next.clips.some((c) => c.id === clipId) ? [clipId] : [];
             if (selectedClipId && next.clips.some((c) => c.id === selectedClipId)) {
               return [selectedClipId];
             }
@@ -6524,8 +6527,9 @@ export default function App() {
             } else if (act.type === 'add_text_layer' || act.type === 'update_text_layer') {
               const isUpdate = act.type === 'update_text_layer';
               const target = isUpdate
-                ? (act.clipId && next.clips.find((c) => c.id === act.clipId && c.type === 'text')) ||
-                  next.clips.find((c) => c.id === selectedClipId && c.type === 'text') ||
+                ? act.clipId
+                  ? next.clips.find((c) => c.id === act.clipId && c.type === 'text')
+                  : next.clips.find((c) => c.id === selectedClipId && c.type === 'text') ||
                   [...next.clips].reverse().find((c) => c.type === 'text')
                 : undefined;
               if (isUpdate && !target) continue;
@@ -6603,8 +6607,9 @@ export default function App() {
             } else if (act.type === 'add_solid_layer' || act.type === 'update_solid_layer') {
               const isUpdate = act.type === 'update_solid_layer';
               const target = isUpdate
-                ? (act.clipId && next.clips.find((c) => c.id === act.clipId && c.type === 'solid')) ||
-                  next.clips.find((c) => c.id === selectedClipId && c.type === 'solid') ||
+                ? act.clipId
+                  ? next.clips.find((c) => c.id === act.clipId && c.type === 'solid')
+                  : next.clips.find((c) => c.id === selectedClipId && c.type === 'solid') ||
                   [...next.clips].reverse().find((c) => c.type === 'solid')
                 : undefined;
               if (isUpdate && !target) continue;
@@ -6752,7 +6757,7 @@ export default function App() {
               });
             } else if (act.type === 'add_zoom_punch') {
               next = applyAddZoomPunch(next, {
-                startTime: act.startTime ?? act.timeSec,
+                startTime: act.startTime ?? act.timeSec ?? next.clips.find((c) => c.id === act.clipId)?.startTime,
                 endTime: act.endTime,
                 durationSec: act.durationSec,
                 targetScale: act.targetScale ?? act.scale,
@@ -7041,23 +7046,16 @@ export default function App() {
           if (resMsg) asyncSummaries.push(resMsg);
         } else if (act.type === 'apply_jl_cut') {
           const mode = act.cutType === 'l_cut' ? 'l_cut' : 'j_cut';
-          let seams = 0;
-          commitProject((prev) => {
-            const res = applyJLCut(prev, {
-              mode,
-              overlapSec: act.overlapSec,
-              seamIndex: act.clipIndex,
-            });
-            seams = res.appliedSeams;
-            return res.project;
-          }, true);
+          const cutParams = { mode, overlapSec: act.overlapSec, seamIndex: act.clipIndex } as const;
+          // Count from the live project: the state updater itself may run later.
+          const seams = applyJLCut(projectRef.current, cutParams).appliedSeams;
+          commitProject((prev) => applyJLCut(prev, cutParams).project, true);
           asyncSummaries.push(
             lang === 'tr'
               ? `${mode === 'j_cut' ? 'J-Cut' : 'L-Cut'} ${seams} kesim birleşimine uygulandı.`
               : `Applied ${mode === 'j_cut' ? 'J-Cut' : 'L-Cut'} to ${seams} seam(s).`
           );
         } else if (act.type === 'snap_cuts_to_beats') {
-          let snapped = 0;
           const beats = Array.isArray(act.beatTimestamps) && act.beatTimestamps.length > 0
             ? act.beatTimestamps
             : (() => {
@@ -7071,29 +7069,19 @@ export default function App() {
                 for (let t = 0; t <= total; t += step) out.push(Number(t.toFixed(3)));
                 return out;
               })();
-          commitProject((prev) => {
-            const res = applyBeatSnapCuts(prev, {
-              beatTimesSec: beats,
-              maxSnapWindowSec: act.toleranceSec,
-            });
-            snapped = res.snappedCuts;
-            return res.project;
-          }, true);
+          const snapParams = { beatTimesSec: beats, maxSnapWindowSec: act.toleranceSec };
+          const snapped = applyBeatSnapCuts(projectRef.current, snapParams).snappedCuts;
+          commitProject((prev) => applyBeatSnapCuts(prev, snapParams).project, true);
           asyncSummaries.push(
             lang === 'tr'
               ? `${snapped} kesim noktası müzik vuruşuna hizalandı.`
               : `Snapped ${snapped} cut seam(s) to music beats.`
           );
         } else if (act.type === 'select_best_takes') {
-          let cutWords = 0;
-          commitProject((prev) => {
-            const res = selectBestTakes(prev.captions, {
-              scriptText: act.scriptText,
-              focalTrack: prev.cropFrame.focalTrack,
-            });
-            cutWords = res.cutWordCount;
-            return { ...prev, captions: res.updatedWords };
-          }, true);
+          const pickTakes = (p: ProjectState) =>
+            selectBestTakes(p.captions, { scriptText: act.scriptText, focalTrack: p.cropFrame.focalTrack });
+          const cutWords = pickTakes(projectRef.current).cutWordCount;
+          commitProject((prev) => ({ ...prev, captions: pickTakes(prev).updatedWords }), true);
           asyncSummaries.push(
             lang === 'tr'
               ? `En iyi çekim seçildi (${cutWords} tekrar kelimesi ayıklandı).`
@@ -7140,7 +7128,11 @@ export default function App() {
   );
 
   const applyMagicActions = useCallback(
-    async (actions: MagicAction[], signal?: AbortSignal): Promise<string | null> => {
+    async (
+      actions: MagicAction[],
+      signal?: AbortSignal,
+      onSkipped?: (types: string[], reason: string) => void
+    ): Promise<string | null> => {
       if (actions.length === 0) return null;
       const summaries: string[] = [];
       let done = 0;
@@ -7155,7 +7147,9 @@ export default function App() {
         } catch (err: unknown) {
           if ((err as { name?: string })?.name === 'AbortError' || done === 0) throw err;
           const reason = err instanceof Error ? err.message : String(err);
-          const skipped = actions.slice(done).map((a) => a.type).join(', ');
+          const skippedTypes = actions.slice(done).map((a) => a.type);
+          const skipped = skippedTypes.join(', ');
+          onSkipped?.(skippedTypes, reason);
           summaries.push(
             lang === 'tr'
               ? `Uygulanamadı (${skipped}): ${reason}`
@@ -7191,114 +7185,8 @@ export default function App() {
     }
   }, []);
 
-  const executeMcpBatch = useCallback(
-    async (items: Array<{ id?: string; source: string; action: Record<string, unknown> }>) => {
-      const mutating: Array<{ id?: string; source: string; action: MagicAction }> = [];
-      for (const item of items) {
-        const actType = typeof item.action?.type === 'string' ? item.action.type : '';
-        if (actType === 'mcp_query_search_transcript') {
-          const query = String(item.action.query ?? '');
-          const maxResults =
-            typeof item.action.maxResults === 'number' ? item.action.maxResults : 20;
-          const res = toolSearchTranscript(
-            {
-              project: projectRef.current,
-              assets,
-              scenes: sceneAnalyses,
-              playhead: currentTimeRef.current,
-              selectedClipId,
-            },
-            { query, maxResults }
-          );
-          if (item.id) {
-            const matchCount = 'matchCount' in res ? res.matchCount : 0;
-            void fetch('/api/mcp/timeline/ack', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                ids: [item.id],
-                status: 'error' in res ? 'error' : 'applied',
-                detail: 'error' in res ? res.error : `${matchCount} match(es)`,
-                result: res,
-              }),
-            });
-          }
-          continue;
-        }
-        if (actType === 'run_edit_qa') {
-          const rep = runEditQaAudit(projectRef.current, lang);
-          setEditQaReport(rep);
-          if (item.id) {
-            void fetch('/api/mcp/timeline/ack', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                ids: [item.id],
-                status: 'applied',
-                detail: `${rep.passedCount}/${rep.items.length} pass · ${rep.warnCount} warn · ${rep.failCount} fail`,
-                result: rep,
-              }),
-            });
-          }
-          continue;
-        }
-        mutating.push({
-          id: item.id,
-          source: item.source,
-          action: item.action as unknown as MagicAction,
-        });
-      }
-
-      if (mutating.length === 0) return;
-
-      const ids = mutating
-        .map((item) => item.id)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0);
-      try {
-        const summary = await applyMagicActions(mutating.map((item) => item.action));
-        await new Promise((r) => setTimeout(r, 60));
-        const after = projectRef.current;
-        const durationSec = Number(
-          after.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0).toFixed(2)
-        );
-        if (ids.length > 0) {
-          void fetch('/api/mcp/timeline/ack', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              ids,
-              status: 'applied',
-              detail: summary || `Applied ${mutating.length} action(s)`,
-              result: {
-                summary: summary || undefined,
-                clipCount: after.clips.length,
-                durationSec,
-              },
-            }),
-          });
-        }
-        showToast(
-          summary ||
-            (lang === 'tr'
-              ? `MCP Ajanı ${mutating.length} zaman çizelgesi komutu uyguladı.`
-              : `MCP Agent applied ${mutating.length} timeline action(s).`)
-        );
-      } catch (execErr: unknown) {
-        if (ids.length > 0) {
-          void fetch('/api/mcp/timeline/ack', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              ids,
-              status: 'error',
-              detail: execErr instanceof Error ? execErr.message : 'Execution error',
-            }),
-          });
-        }
-      }
-    },
-    [applyMagicActions, assets, lang, sceneAnalyses, selectedClipId, showToast]
-  );
+  // Assigned further down, once the tools it needs exist.
+  const executeMcpItemRef = useRef<(item: McpItem) => Promise<void>>(async () => {});
 
   // Per-user isolated MCP live bridge (SSE + snapshot sync + personal MCP tokens)
   const {
@@ -7317,7 +7205,7 @@ export default function App() {
     isPlayingRef,
     totalDuration,
     assets,
-    executeMcpBatch,
+    executeMcpItemRef,
     showExternalAgentCursor,
     agentCursorTimerRef,
   });
@@ -11322,8 +11210,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       format: ExportFormat,
       resolution: ExportResolution,
       useInOut: boolean,
-      audioVersion: ExportAudioVersion = 'timeline'
-    ) => {
+      audioVersion: ExportAudioVersion = 'timeline',
+      /** Started by an agent: nobody clicked, so the browser would refuse a save dialog. */
+      unattended = false
+    ): Promise<{ filename: string; sizeBytes?: number; durationSec: number; format: ExportFormat } | { error: string }> => {
       setIsPlaying(false);
       setExportError(null);
       setExportSuccess(null);
@@ -11374,6 +11264,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           // Stream directly to disk on top-level Chromium/Desktop for 4K or long timelines (>45s)
           // Never invoke showSaveFilePicker inside an iframe where it is blocked or stalls.
           if (
+            !unattended &&
             window.self === window.top &&
             typeof pickerWindow.showSaveFilePicker === 'function' &&
             (resolution === '4k' || endSec - startSec > 45)
@@ -11388,7 +11279,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               if ((pickerErr as { name?: string })?.name === 'AbortError') {
                 const msg = lang === 'tr' ? 'Dışa aktarım iptal edildi.' : 'Export cancelled.';
                 showToast(msg);
-                return;
+                return { error: msg };
               }
               // Fall back to in-memory Blob download when File Picker fails
               writableStream = null;
@@ -11411,7 +11302,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             },
           });
           if (mp4Blob) {
-            await saveBlobToDisk(mp4Blob, filename, 'video/mp4');
+            await saveBlobToDisk(mp4Blob, filename, 'video/mp4', !unattended);
           }
           const okMsg =
             lang === 'tr'
@@ -11419,7 +11310,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               : `MP4 video (${resolution}) exported successfully.`;
           setExportSuccess(okMsg);
           showToast(okMsg);
-          return;
+          return { filename, sizeBytes: mp4Blob?.size, durationSec: endSec - startSec, format };
         }
 
         // WebM Canvas + Web Audio MediaRecorder export
@@ -11500,18 +11391,6 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         let recorder: MediaRecorder | null = null;
         let srcStarted = false;
 
-        const computeClipSourceSec = (clip: TimelineClip, timelineSec: number) => {
-          const local = timelineSec - clip.startTime;
-          if (clip.frozenAt != null) return clip.frozenAt;
-          if (clip.reversed) {
-            return Math.max(0, clip.sourceOffset + (clip.duration - local) * clip.speed);
-          }
-          return (
-            clip.sourceOffset +
-            computeSpeedRampTime(local, clip.duration, clip.speed, clip.speedRamp)
-          );
-        };
-
         try {
           setRenderStage(lang === 'tr' ? 'İlk kare hazırlanıyor...' : 'Preparing initial frame...');
           const initialClips = videoClipsByAssetAt(exportProject.clips, startSec);
@@ -11520,7 +11399,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             lastClipByAsset.set(assetId, clip.id);
             const vid = mediaElementsRef.current.get(assetId);
             if (vid instanceof HTMLVideoElement) {
-              const targetSrc = computeClipSourceSec(clip, startSec);
+              const targetSrc = clipSourceTime(clip, startSec);
               await seekVideoAndWait(vid, targetSrc);
             }
           }
@@ -11634,7 +11513,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 const clipChanged = prevClipId !== clip.id;
                 lastClipByAsset.set(assetId, clip.id);
 
-                const targetSrc = computeClipSourceSec(clip, tPos);
+                const targetSrc = clipSourceTime(clip, tPos);
                 const maxSrc =
                   Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : targetSrc;
                 const clampedTarget = Math.max(0, Math.min(maxSrc, targetSrc));
@@ -11751,13 +11630,14 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           const webmBlob = await donePromise;
           setRenderProgress(1);
           const webmName = `${safeName}_${exportProject.aspectRatio.replace(':', 'x')}_${resolution}.webm`;
-          await saveBlobToDisk(webmBlob, webmName, 'video/webm');
+          await saveBlobToDisk(webmBlob, webmName, 'video/webm', !unattended);
           const okMsg =
             lang === 'tr'
               ? `WebM video (${resolution}) başarıyla kaydedildi.`
               : `WebM video (${resolution}) exported successfully.`;
           setExportSuccess(okMsg);
           showToast(okMsg);
+          return { filename: webmName, sizeBytes: webmBlob.size, durationSec: endSec - startSec, format };
         } finally {
           if (recorder && recorder.state !== 'inactive') {
             try {
@@ -11795,7 +11675,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         }
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === 'AbortError') {
-          showToast(lang === 'tr' ? 'Dışa aktarım iptal edildi.' : 'Video export cancelled.');
+          const cancelled = lang === 'tr' ? 'Dışa aktarım iptal edildi.' : 'Video export cancelled.';
+          showToast(cancelled);
+          return { error: cancelled };
         } else {
           const errMsg =
             err instanceof Error
@@ -11805,6 +11687,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 : 'Video export failed.';
           setExportError(errMsg);
           showToast(errMsg);
+          return { error: errMsg };
         }
       } finally {
         exportAbortRef.current = null;
@@ -12207,6 +12090,9 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
   }, [project.captions, project.speakers, sceneAnalyses]);
 
   // Live data the chat agent's read tools work on
+  const agentContextRef = useRef<() => AgentContext>(() => {
+    throw new Error('Studio is not ready.');
+  });
   const getChatAgentContext = useCallback(
     (): AgentContext => ({
       project: projectRef.current,
@@ -12219,6 +12105,143 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
     [assets, sceneAnalyses, selectedClipId]
   );
 
+  agentContextRef.current = getChatAgentContext;
+
+  // Finished frames for an agent that wants to see the picture (MCP view_frames).
+  const renderFramesForAgent = async (rawTimes: unknown): Promise<Record<string, unknown>> => {
+    const live = projectRef.current;
+    const end = live.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0);
+    const times = (Array.isArray(rawTimes) ? rawTimes : [])
+      .filter((t): t is number => typeof t === 'number' && Number.isFinite(t))
+      .slice(0, 4);
+    if (times.length === 0) return { error: 'times must list 1-4 positions in seconds.' };
+    if (end <= 0) return { error: 'The timeline is empty.' };
+    const outside = times.filter((t) => t < 0 || t > end);
+    if (outside.length) return { error: `Outside the timeline (0-${end.toFixed(2)}s): ${outside.join(', ')}.` };
+
+    setIsPlaying(false);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await ensureFontsReady(collectProjectFontFamilies(live));
+    // Layer offsets are in output pixels, so draw at the default export size and shrink the picture after.
+    const full = getExportPixelDimensions(live.aspectRatio, '1080p', live.cropFrame);
+    const shrink = Math.min(1, 960 / Math.max(full.width, full.height));
+    const stage = document.createElement('canvas');
+    stage.width = full.width;
+    stage.height = full.height;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(full.width * shrink);
+    canvas.height = Math.round(full.height * shrink);
+    const ctx = stage.getContext('2d');
+    const out = canvas.getContext('2d');
+    if (!ctx || !out) return { error: 'Canvas 2D context unavailable.' };
+
+    const frames: Array<{ timeSec: number; jpegBase64: string }> = [];
+    const notReady: number[] = [];
+    try {
+      for (const raw of times) {
+        // The very end of the last clip has no picture.
+        const t = Math.min(raw, Math.max(0, end - 0.04));
+        for (const [assetId, clip] of videoClipsByAssetAt(live.clips, t)) {
+          const vid = mediaElementsRef.current.get(assetId);
+          if (!(vid instanceof HTMLVideoElement)) continue;
+          if (!(await seekVideoAndWait(vid, clipSourceTime(clip, t)))) notReady.push(raw);
+        }
+        renderStudioFrame({
+          ctx,
+          width: stage.width,
+          height: stage.height,
+          currentTime: t,
+          tracks: live.tracks,
+          clips: live.clips,
+          assets: assetsMap,
+          mediaElements: mediaElementsRef.current,
+          captions: live.captions,
+          translatedCaptions: live.translatedCaptions,
+          speakers: live.speakers,
+          captionStyle: live.captionStyle,
+          cropFrame: live.cropFrame,
+          customLuts: customLutsMap,
+          matchScorebug: live.matchScorebug,
+          logoOverlay: live.logoOverlay,
+          showFaceTrackingOverlay: false,
+          showSafeMargins: false,
+        });
+        out.drawImage(stage, 0, 0, canvas.width, canvas.height);
+        frames.push({ timeSec: raw, jpegBase64: canvas.toDataURL('image/jpeg', 0.8).split(',')[1] });
+      }
+    } finally {
+      // The preview shares these video elements: put them back at the playhead.
+      handleSeek(currentTimeRef.current);
+    }
+    return {
+      times,
+      width: canvas.width,
+      height: canvas.height,
+      frames,
+      ...(notReady.length
+        ? { note: `The video had not finished loading at ${notReady.join(', ')}s; those frames may show an older picture.` }
+        : {}),
+    };
+  };
+
+  const exportForAgent = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    if (projectRef.current.clips.length === 0) return { error: 'The timeline is empty.' };
+    if (exportAbortRef.current) return { error: 'Another export is already running.' };
+    const format: ExportFormat =
+      args.format === 'webm' || args.format === 'mp4' ? args.format : capabilities.hasWebCodecs ? 'mp4' : 'webm';
+    if (format === 'webm' && document.hidden) {
+      return { error: 'WebM is recorded in real time and stops in a background tab. Ask the user to bring the studio tab to the front.' };
+    }
+    const resolution: ExportResolution =
+      args.resolution === '720p' || args.resolution === '4k' ? args.resolution : '1080p';
+    // The dialog shows progress and lets the user cancel.
+    setExportOpen(true);
+    return { ...(await handleExportVideo(format, resolution, args.useInOut === true, 'timeline', true)) };
+  };
+
+  executeMcpItemRef.current = async (item) => {
+    let result: Record<string, unknown>;
+    try {
+      if (item.tool === 'view_frames') result = await renderFramesForAgent(item.args?.times);
+      else if (item.tool === 'export_video') result = await exportForAgent(item.args ?? {});
+      else
+        result = await runAgentTool(
+          // Plain REST commands carry one action.
+          item.tool ? { name: item.tool, args: item.args } : { name: 'edit_timeline', args: { actions: [item.action] } },
+          { getContext: () => agentContextRef.current(), applyActions: applyMagicActions, lang }
+        );
+    } catch (err) {
+      result = { error: err instanceof Error ? err.message : String(err) };
+    }
+    const status = agentToolStatus(result);
+    const { appliedActions, ...report } = result;
+    const problem = report.error ?? (report.errors as string[] | undefined)?.[0];
+    const summary = typeof report.summary === 'string' ? report.summary : '';
+    if (Array.isArray(appliedActions) && (status === 'applied' || status === 'partial')) {
+      showToast(
+        summary ||
+          (lang === 'tr'
+            ? `MCP Ajanı ${appliedActions.length} zaman çizelgesi komutu uyguladı.`
+            : `MCP Agent applied ${appliedActions.length} timeline action(s).`)
+      );
+    }
+    if (!item.id) return;
+    const body = JSON.stringify({ ids: [item.id], status, detail: problem ?? summary, result: report });
+    // The agent waits for this answer, so one dropped request must not lose it.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch('/api/mcp/timeline/ack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        });
+        if (res.ok) return;
+      } catch {
+        // offline for a moment: try again
+      }
+      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+    }
+  };
 
   // Workspace Presets: switch panel layout in 1 click without losing project state
   const applyWorkspacePreset = useCallback(
@@ -14889,7 +14912,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           }}
           sourceLangCode={settings.transcriptionLang}
           translationLangCode={settings.targetTranslationLang}
-          onExportVideo={handleExportVideo}
+          onExportVideo={(...choice) => void handleExportVideo(...choice)}
           onCancelExport={handleCancelExport}
           onChangeAspectRatio={handleChangeAspectRatio}
           onExportAudioWav={handleExportAudioWav}

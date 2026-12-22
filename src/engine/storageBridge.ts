@@ -271,7 +271,8 @@ export async function pickLocalDirectoryFiles(): Promise<{ folderName: string; f
   return null;
 }
 
-export async function saveBlobToDisk(blob: Blob, filename: string, mimeType: string): Promise<void> {
+/** `askWhere` false saves straight to the downloads folder: a save dialog needs a recent click. */
+export async function saveBlobToDisk(blob: Blob, filename: string, mimeType: string, askWhere = true): Promise<void> {
   const win = window as unknown as {
     showSaveFilePicker?: (opts: {
       suggestedName: string;
@@ -279,7 +280,7 @@ export async function saveBlobToDisk(blob: Blob, filename: string, mimeType: str
     }) => Promise<FileSystemFileHandle>;
   };
 
-  if (win.showSaveFilePicker && window.self === window.top) {
+  if (askWhere && win.showSaveFilePicker && window.self === window.top) {
     try {
       const ext = filename.includes('.') ? `.${filename.split('.').pop()}` : '.bin';
       const handle = await win.showSaveFilePicker({

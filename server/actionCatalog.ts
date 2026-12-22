@@ -71,12 +71,10 @@ export const ALLOWED_MCP_ACTION_TYPES = new Set([
   'select_best_takes',
   'run_edit_qa',
   'apply_qa_fixes',
-  // Read/query action delivered to live studio tab for synchronous MCP observations
-  'mcp_query_search_transcript',
 ]);
 
 /** Accepted from MCP clients only: the chat has its own tools for these, so its prompts and schema leave them out. */
-export const MCP_ONLY_ACTION_TYPES = new Set(['run_edit_qa', 'apply_qa_fixes', 'mcp_query_search_transcript']);
+export const MCP_ONLY_ACTION_TYPES = new Set(['run_edit_qa', 'apply_qa_fixes']);
 
 /** Action types to offer a chat model. */
 export function chatActionTypes(allowed: Set<string>): Set<string> {
