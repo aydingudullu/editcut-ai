@@ -54,6 +54,9 @@ const SOFT_SHADOW = [
   { color: 'rgba(0, 0, 0, 0.6)', blur: 20, offsetX: 0, offsetY: 4 },
 ];
 
+/** Theme that automatically created viral clips start with. */
+export const DEFAULT_VIRAL_CAPTION_THEME_ID = 'v_green_box';
+
 export const VERTICAL_CAPTION_THEMES: HarfiyenCaptionTheme[] = [
   verticalTheme('v_yellow_pop', 'Sarı Vurgu', 'Yellow Pop', {
     fontFamily: 'Montserrat',

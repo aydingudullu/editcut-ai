@@ -12,6 +12,7 @@ import {
   ViralMixMode,
 } from '../types/studio';
 import { HARFIYEN_CAPTION_THEMES } from './trailerTemplateEngine';
+import { DEFAULT_VIRAL_CAPTION_THEME_ID } from './verticalCaptionThemes';
 import { snapClipBoundaries } from './boundarySnapper';
 
 /**
@@ -717,7 +718,7 @@ export async function detectAudioViralCandidates(
  * Convert a chosen ViralClipCandidate into a ready-to-export 9:16 vertical timeline cut:
  * - Cuts [startTime, endTime] onto V1
  * - Switches aspect ratio to 9:16 + applies chosen VerticalLayoutPreset + Safe Zones preview
- * - Applies bold viral_shorts captions shifted cleanly to [0, durationSec]
+ * - Applies the default viral captions shifted cleanly to [0, durationSec]
  * - Places a 4.5s opening curiosity Hook Headline card on V2 (when includeHookCard is true)
  */
 export function applyViralClipToProject(
@@ -820,7 +821,7 @@ export function applyViralClipToProject(
         endTime: Number(Math.min(dur, Math.max(0.08, w.endTime - clipStart)).toFixed(2)),
       }));
 
-  const viralTheme = HARFIYEN_CAPTION_THEMES.find((th) => th.id === 'viral_shorts');
+  const viralTheme = HARFIYEN_CAPTION_THEMES.find((th) => th.id === DEFAULT_VIRAL_CAPTION_THEME_ID);
   const nextCaptionStyle = viralTheme
     ? { ...prev.captionStyle, ...viralTheme.patch, positionY: 70, faceSafePlacement: true }
     : { ...prev.captionStyle, positionY: 70, faceSafePlacement: true };
@@ -1052,7 +1053,7 @@ export function buildMultiSegmentViralReelProject(
     });
   }
 
-  const viralTheme = HARFIYEN_CAPTION_THEMES.find((th) => th.id === 'viral_shorts');
+  const viralTheme = HARFIYEN_CAPTION_THEMES.find((th) => th.id === DEFAULT_VIRAL_CAPTION_THEME_ID);
   const nextCaptionStyle = viralTheme
     ? { ...prev.captionStyle, ...viralTheme.patch, positionY: 76 }
     : { ...prev.captionStyle, positionY: 76 };
