@@ -1,3 +1,4 @@
+import { buildMatchAnalystPrompt } from './analysisPrompts';
 import {
   AccuracyMode,
   AiProviderId,
@@ -922,8 +923,7 @@ async function requestSemanticTranscriptHighlights(params: {
         const directRes = await callOllamaDirectJson({
           baseUrl: params.ollamaBaseUrl || 'http://127.0.0.1:11434',
           model: params.ollamaModel || 'llama3.2',
-          systemPrompt:
-            'Sen uzman bir futbol maç analistisisin. Verilen transkript parçasını BAŞTAN SONA tara; ilk golde durma. Tüm goal, penalty, red_card, yellow_card, foul, var, woodwork, big_save, chance ve highlight anlarını tam bağlamıyla çıkar. Normal pozisyonlar 20–70sn, goller 30–90sn olmalı; replay/yavaş çekimi yeni olay yapma, aynı olayın endTime süresine dahil et. Başlıklar 3–8 kelimelik canlı yayın başlığı olsun (ör. "Gol: Türkiye Öne Geçti", "Kritik Kurtarış: Kaleci Çıkardı"). Sadece geçerli JSON döndür.',
+          systemPrompt: buildMatchAnalystPrompt(params.lang, true),
           userPrompt: `Match Part ${partIdx + 1}/${chunks.length} (${formatMmSsLocal(chunkStart)}..${formatMmSsLocal(chunkEnd)} of ${params.totalDuration.toFixed(1)}s).
 Home="${params.homeTeam}", Away="${params.awayTeam}", Output language="${params.lang === 'tr' ? 'Turkish' : 'English'}".
 Scoreboard Recon: ${reconPayload ? JSON.stringify(reconPayload) : 'None'}

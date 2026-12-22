@@ -1,5 +1,90 @@
+/** Every action type the studio accepts from the chat, the planner and MCP clients. */
+export const ALLOWED_MCP_ACTION_TYPES = new Set([
+  'assemble_match_highlights',
+  'assemble_auto_edit',
+  'set_lut',
+  'set_color',
+  'set_speed',
+  'split_clip',
+  'trim_clip',
+  'move_clip',
+  'delete_clip',
+  'duplicate_clip',
+  'add_transition',
+  'clear_transitions',
+  'set_video_effect',
+  'clear_effect',
+  'set_audio',
+  'set_aspect_ratio',
+  'set_crop_fit',
+  'transcribe_media',
+  'translate_captions',
+  'dub_project',
+  'toggle_captions',
+  'detect_speakers',
+  'scan_viral_clips',
+  'apply_viral_clip',
+  'set_caption_style',
+  'bleep_words',
+  'remove_silences',
+  'jump_cut_silences',
+  'cut_to_beat',
+  'auto_balance_audio',
+  'reverse_clip',
+  'freeze_frame',
+  'detach_audio',
+  'add_text_layer',
+  'add_solid_layer',
+  'update_text_layer',
+  'update_solid_layer',
+  'add_marker',
+  'set_in_out',
+  'ripple_delete',
+  'close_gaps',
+  'seek',
+  'zoom_timeline',
+  'undo',
+  'redo',
+  // Pro editor commands (range cutting, filler words, transcript cutting, framing/motion, audio automation, batch/B-roll, packaging/export)
+  'cut_range',
+  'keep_range',
+  'remove_filler_words',
+  'cut_by_transcript',
+  'run_face_tracking',
+  'set_transform',
+  'add_zoom_punch',
+  'auto_duck_music',
+  'set_audio_fade',
+  'enhance_speech',
+  'add_media_to_timeline',
+  'apply_transition_all',
+  'split_by_interval',
+  'reorder_clip',
+  'generate_chapters',
+  'auto_broll',
+  'add_lower_third',
+  'convert_to_shorts',
+  'open_export',
+  // Upgraded AI editing & verification primitives
+  'apply_jl_cut',
+  'snap_cuts_to_beats',
+  'select_best_takes',
+  'run_edit_qa',
+  'apply_qa_fixes',
+  // Read/query action delivered to live studio tab for synchronous MCP observations
+  'mcp_query_search_transcript',
+]);
+
+/** Accepted from MCP clients only: the chat has its own tools for these, so its prompts and schema leave them out. */
+export const MCP_ONLY_ACTION_TYPES = new Set(['run_edit_qa', 'apply_qa_fixes', 'mcp_query_search_transcript']);
+
+/** Action types to offer a chat model. */
+export function chatActionTypes(allowed: Set<string>): Set<string> {
+  return new Set([...allowed].filter((t) => !MCP_ONLY_ACTION_TYPES.has(t)));
+}
+
 // Shared NLE action catalog used by every AI planner prompt (magic edit + chat edit).
-export const MAGIC_ACTION_CATALOG = `- "assemble_match_highlights": { targetDurationSec?: number (30..480), pacing?: "fast" | "balanced" | "cinematic", includeReplays?: boolean, includeTitleCards?: boolean, homeTeam?: string, awayTeam?: string, prompt?: string } — USE THIS for football/sports match highlights (maç özeti hazırla / golleri kes).
+export const MAGIC_ACTION_CATALOG = `- "assemble_match_highlights": { targetDurationSec?: number (30..480), pacing?: "fast" | "balanced" | "cinematic", includeReplays?: boolean, includeTitleCards?: boolean, homeTeam?: string, awayTeam?: string, prompt?: string } — USE THIS to build a football/sports highlight cut (maç özeti hazırla / golleri kes). It analyses the scoreboard and commentary itself and replaces the timeline. Pass targetDurationSec only when the user gives a length.
 - "assemble_auto_edit": { templateId: "trailer" | "teaser" | "movie_summary" | "video_summary" | "reels" | "music_montage" | "documentary" | "product_promo" | "match_highlights", targetDurationSec?: number (10..360), pacing?: "fast" | "balanced" | "cinematic", includeTitleCards?: boolean, prompt?: string } — USE THIS for film trailers (film fragmanı), movie/series summaries (film özeti / dizi özeti), smart video recaps (video özeti), teasers, reels, montages, or documentaries.
 - "set_lut": { clipId?: string, lut: "none" | "kodachrome" | "teal_orange" | "matte_film" | "noir" | "rec709" }
 - "set_color": { clipId?: string, exposure?: number (-100..100), contrast?: number (-100..100), saturation?: number (-100..100), temperature?: number (-100..100), tint?: number (-100..100), vignette?: number (0..100) }
@@ -21,7 +106,8 @@ export const MAGIC_ACTION_CATALOG = `- "assemble_match_highlights": { targetDura
 - "dub_project": { targetLang?: "tr" | "en" | "de" | "fr" | "es" | "ar" | "ru" | "ja" | "ko" | "zh" | "pt" | "it", originalAudioHandling?: "mute" | "duck" | "keep", voiceGender?: "male" | "female" } — USE THIS to dub the whole video into another language with a time-aligned AI voice on Track A1 (e.g. "videoyu İngilizceye dublajla", "Almanca dublaj yap", "dub this in Spanish"). It transcribes and translates by itself when needed, so do NOT add transcribe_media / translate_captions before it. Default originalAudioHandling is "duck" (original voice stays quietly underneath).
 - "toggle_captions": { showCaptions?: boolean, displayMode?: "original" | "translation" | "dual", showSpeakerNames?: boolean } — Show/hide subtitles on video preview or switch between original, translation, or dual subtitle lanes.
 - "detect_speakers": { speakerCount?: number (0 = detect automatically, else 2..6) } — Run speaker diarization on the transcript to detect and label different speakers. Omit speakerCount unless the user states how many people speak.
-- "scan_viral_clips": {} — Analyze the loaded video and transcript to find high-engagement viral 9:16 short clips.
+- "scan_viral_clips": {} — Find moments worth posting as short vertical clips and list them with scores. It only lists them; the timeline does not change.
+- "apply_viral_clip": { candidateId?: string } — Turn one found moment into a finished 9:16 clip (framing, captions, face tracking). It replaces the timeline. Omit candidateId for the highest score. Run scan_viral_clips first if there are no viralCandidates.
 - "set_caption_style": { preset?: "karaoke" | "box" | "underline" | "typewriter" | "pop" | "fade", fontFamily?: string, fontWeight?: number (400..900), activeColor?: string (hex), censorMode?: "stars" | "blur" | "bar" | "hidden" | "open", positionY?: number (10..90) }
 - "bleep_words": { targetWords?: string[], censorMode?: "stars" | "blur" | "bar" | "hidden" | "open" }
 - "remove_silences": { thresholdDb?: number }
@@ -57,6 +143,9 @@ export const MAGIC_ACTION_CATALOG = `- "assemble_match_highlights": { targetDura
 - "apply_transition_all": { transition?: "cross_dissolve" | "dip_black" | "dip_white" | "slide_left" | "slide_right" | "wipe" | "zoom_in" | "whip_pan" | "blur_dissolve" | "glitch_cut", durationSec?: number, trackId?: string } — Apply a uniform transition to every cut on V1 (or trackId).
 - "split_by_interval": { intervalSec?: number, byScenes?: boolean } — Split V1 clips every N seconds (e.g. 15s) or automatically at detected scene changes (byScenes=true).
 - "reorder_clip": { clipId?: string, fromIndex?: number (1-based), toIndex: number (1-based), trackId?: string } — Move a clip to another sequence position (e.g. "2. klibi başa al" -> fromIndex:2, toIndex:1) and reflow start times.
+- "apply_jl_cut": { cutType: "j_cut" | "l_cut", overlapSec?: number (0.15..1.2, default 0.4) } — Let the next clip's sound start early (J) or the current sound run on (L) across V1 cuts.
+- "snap_cuts_to_beats": { toleranceSec?: number (default 0.28) } — Move existing V1 cuts onto nearby music beats. cut_to_beat makes new cuts instead.
+- "select_best_takes": { scriptText?: string } — In talking-head footage with repeated takes, keep the cleanest take of each line.
 - "auto_broll": { maxInserts?: number (1..12), durationSec?: number (1.5..8) } — Cut away to matching footage from the Media library (other videos/images) on V2 where the speech mentions what they show; muted, with dissolves.
 - "generate_chapters": { maxChapters?: number (2..12) } — Create YouTube-style topic chapter markers across the timeline from transcript/scenes.
 - "add_lower_third": { name: string, role?: string, timeSec?: number, durationSec?: number, accentColor?: string, position?: "bottom_left" | "bottom_right" | "bottom_center" } — Add a styled broadcast speaker lower-third graphic on V2.

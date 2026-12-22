@@ -390,6 +390,7 @@ Answer with strictly valid JSON only.`,
 Each moment is a range of whole sentences [from, to] lasting ${args.limits.minSec}-${args.limits.maxSec} seconds (use the times shown).
 ${MIX_TEXT[args.mixMode]}
 Do not start on a sentence that refers back to something earlier ("and", "but", "he", "that"...). Do not end on an unanswered question.
+Return fewer moments, or an empty list, when the rest would not work as a clip on their own.
 Write titles and hooks in ${lang}.
 
 Transcript (one sentence per line: [index] start-end text):

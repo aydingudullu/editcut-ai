@@ -425,6 +425,10 @@ export function diffTimeline(before: ProjectState, after: ProjectState) {
   if (before.markers.length !== after.markers.length) other.push(`markers ${before.markers.length} -> ${after.markers.length}`);
   if (before.captions.length !== after.captions.length) other.push(`transcript words ${before.captions.length} -> ${after.captions.length}`);
   if (JSON.stringify(before.captionStyle) !== JSON.stringify(after.captionStyle)) other.push('caption style changed');
+  else if (JSON.stringify(before.captions) !== JSON.stringify(after.captions)) other.push('transcript words edited (cut, censored or retimed)');
+  if (JSON.stringify(before.cropFrame) !== JSON.stringify(after.cropFrame)) other.push('framing or camera tracking changed');
+  if (before.targetLufs !== after.targetLufs) other.push(`target loudness ${before.targetLufs} -> ${after.targetLufs} LUFS`);
+  if (JSON.stringify(before.inOut) !== JSON.stringify(after.inOut)) other.push('in/out points changed');
   if (before.translatedCaptions.length !== after.translatedCaptions.length)
     other.push(`translated words ${before.translatedCaptions.length} -> ${after.translatedCaptions.length}`);
   return {
@@ -618,7 +622,7 @@ function findSpeakerMoments(ctx: AgentContext, speakerQ: string | undefined, fro
 function findFaceMoments(ctx: AgentContext, personQ: string | undefined, speakingOnly: boolean, from: number, to: number, minDur: number) {
   const idx = ctx.project.faceIndex;
   if (!idx || idx.people.length === 0)
-    return { kind: 'face', count: 0, note: 'No face scan yet. The user can run face tracking (Yüz Takibi) on the video first.' };
+    return { kind: 'face', count: 0, note: 'No face scan yet. Run edit_timeline run_face_tracking first (it also turns on camera tracking).' };
   const anyone = !personQ || /^(any|herkes|biri|anyone|someone)$/i.test(personQ.trim());
   const person = anyone ? null : matchPerson(idx.people, personQ);
   if (!anyone && !person) return { kind: 'face', error: `Unknown person "${personQ}".`, ...describeCast(ctx.project) };

@@ -1093,6 +1093,8 @@ export interface MagicAction {
   resolution?: '720p' | '1080p' | '4k';
   format?: 'mp4' | 'webm';
   // Phase 2/3 pro commands (J/L-Cut, Beat-Snap, Best-Take, Auto-QA)
+  /** apply_viral_clip: which scanned moment to use (default: highest score). */
+  candidateId?: string;
   cutType?: 'j_cut' | 'l_cut';
   overlapSec?: number;
   clipIndex?: number;

@@ -86,7 +86,7 @@ type AgentWireMessage =
   | { role: 'assistant'; content: string; toolCalls?: AgentWireToolCall[]; providerRaw?: unknown }
   | { role: 'tool'; toolCallId: string; name: string; content: string };
 
-const MAX_AGENT_STEPS = 8;
+const MAX_AGENT_STEPS = 12;
 
 function semanticLabel(s: SemanticState, tr: boolean): string {
   if (!s.enabled || s.status === 'off') return tr ? 'Kapalı' : 'Off';
@@ -512,6 +512,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               appliedActions: valid,
               summary,
               ...(errors.length ? { errors } : {}),
+              timelineNow: buildTimelineBrief(getAgentContext()),
               changes: diffTimeline(before, after),
             };
           }
@@ -664,6 +665,8 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
       const agentMessages: AgentWireMessage[] = buildAgentHistoryMessages(history, MAX_SENT_TURNS);
       agentMessages.push({ role: 'user', content });
 
+      // Fixed for the whole turn; every edit result brings the updated overview.
+      const timelineBrief = buildTimelineBrief(getAgentContext());
       const steps: ChatStep[] = [];
       const appliedActions: MagicAction[] = [];
       const findings: string[] = [];
@@ -673,7 +676,6 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
       try {
         for (let stepNo = 0; stepNo < MAX_AGENT_STEPS; stepNo++) {
           if (controller.signal.aborted || isStale()) throw new DOMException('aborted', 'AbortError');
-          const ctx = getAgentContext();
           const resp = await fetch('/api/chat-agent', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -683,7 +685,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
               language: lang,
               ollamaModel,
               ollamaBaseUrl,
-              timelineBrief: buildTimelineBrief(ctx),
+              timelineBrief,
               messages: agentMessages,
             }),
           });
@@ -772,7 +774,7 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
             });
           }
           if (data.final) break;
-          if (stepNo === MAX_AGENT_STEPS - 1 && !finalReply) {
+          if (stepNo === MAX_AGENT_STEPS - 1) {
             finalReply = tr
               ? 'Adım sınırına ulaştım. Yaptıklarım yukarıda, devam etmemi istersen söyle.'
               : 'I hit the step limit. What I did is listed above; tell me to continue if needed.';

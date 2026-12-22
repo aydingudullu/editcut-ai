@@ -1,5 +1,8 @@
 import React, { Suspense, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountMenu } from './auth/AccountMenu';
+import { ASYNC_ACTION_TYPES, splitActionBatches } from './app/actionBatches';
+import { buildViralScorePrompt } from './engine/analysisPrompts';
+import { asksForNewTranscript, isMatchHighlightRequest } from './engine/editIntent';
 import {
   AlertTriangle,
   AudioWaveform,
@@ -5844,17 +5847,14 @@ export default function App() {
             : 'Upload a video in the Media panel first to assemble highlight cuts.';
         setMagicError(msg);
         showToast(msg);
-        return msg;
+        throw new Error(msg);
       }
 
       setIsMagicApplying(true);
       setMagicError(null);
       try {
         const curProj = projectRef.current;
-        const normalizedActPrompt = (act.prompt || '').toLocaleLowerCase('tr-TR').replace(/\u0307/g, '');
-        const isMatchByPrompt =
-          /(maç|mac|futbol|football|soccer|derbi|gol|penaltı|penalty)/.test(normalizedActPrompt) &&
-          !/(fragman|trailer|teaser|film özeti|dizi özeti)/.test(normalizedActPrompt);
+        const isMatchByPrompt = isMatchHighlightRequest(act.prompt || '');
         if (
           act.type === 'assemble_match_highlights' ||
           act.templateId === 'match_highlights' ||
@@ -6024,7 +6024,8 @@ export default function App() {
               : 'Automatic highlight cut edit failed.';
         setMagicError(errMsg);
         showToast(errMsg);
-        return null;
+        // The caller has to know that nothing was built.
+        throw new Error(errMsg);
       } finally {
         setIsMagicApplying(false);
       }
@@ -6045,6 +6046,7 @@ export default function App() {
     }) => Promise<string | null>;
     diarize?: (speakerCount: number) => Promise<string | null>;
     scanViral?: (signal?: AbortSignal) => Promise<ViralClipCandidate[]>;
+    applyViralClip?: (clip: ViralClipCandidate) => void;
     runFaceTracking?: (mode?: Exclude<CameraTrackMode, 'off'>) => Promise<void>;
     openExport?: () => void;
     dubProject?: (opts: {
@@ -6126,33 +6128,13 @@ export default function App() {
     [assets, commitProject, lang, sceneAnalyses, showToast]
   );
 
-  const applyMagicActions = useCallback(
+  // Runs one batch: either neighbouring synchronous actions or a single studio tool.
+  const applyActionBatch = useCallback(
     async (actions: MagicAction[], signal?: AbortSignal): Promise<string | null> => {
       if (actions.length === 0) return null;
 
-      // Async / Side-effect actions handled outside synchronous state commit
-      const ASYNC_ACTION_TYPES = [
-        'cut_to_beat',
-        'auto_balance_audio',
-        'jump_cut_silences',
-        'remove_silences',
-        'assemble_match_highlights',
-        'assemble_auto_edit',
-        'transcribe_media',
-        'translate_captions',
-        'dub_project',
-        'detect_speakers',
-        'scan_viral_clips',
-        'run_face_tracking',
-        'convert_to_shorts',
-        'auto_broll',
-        'open_export',
-        'zoom_timeline',
-        'undo',
-        'redo',
-      ];
-      const asyncActions = actions.filter((a) => ASYNC_ACTION_TYPES.includes(a.type));
-      const syncActions = actions.filter((a) => !ASYNC_ACTION_TYPES.includes(a.type));
+      const asyncActions = actions.filter((a) => ASYNC_ACTION_TYPES.has(a.type));
+      const syncActions = actions.filter((a) => !ASYNC_ACTION_TYPES.has(a.type));
       const syncSummaries = new Set<string>();
 
       if (syncActions.length > 0) {
@@ -6883,8 +6865,8 @@ export default function App() {
 
       const asyncSummaries: string[] = [...syncSummaries];
       for (const act of asyncActions) {
-        if (act.type === 'cut_to_beat') void handleCutToBeat();
-        else if (act.type === 'auto_balance_audio') void handleAutoBalanceAudio();
+        if (act.type === 'cut_to_beat') await handleCutToBeat();
+        else if (act.type === 'auto_balance_audio') await handleAutoBalanceAudio();
         else if (act.type === 'jump_cut_silences' || act.type === 'remove_silences') {
           const resMsg = await handleJumpCutSilences();
           if (resMsg) asyncSummaries.push(resMsg);
@@ -6946,6 +6928,23 @@ export default function App() {
                 : 'Viral clip scan completed, but no suitable viral scenes were found.'
             );
           }
+        } else if (act.type === 'apply_viral_clip') {
+          const found = [...viralCandidatesRef.current].sort((a, c) => c.viralScore - a.viralScore);
+          const pick = act.candidateId ? found.find((c) => c.id === act.candidateId) : found[0];
+          if (!pick || !(assets.some((a) => a.id === pick.assetId) || assets[pick.assetIndex])) {
+            throw new Error(
+              lang === 'tr'
+                ? 'Uygulanacak viral sahne bulunamadı. Önce viral klip taraması yapılmalı.'
+                : 'No matching viral moment. Run scan_viral_clips first and use one of its ids.'
+            );
+          }
+          studioToolRefs.current.applyViralClip?.(pick);
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          asyncSummaries.push(
+            lang === 'tr'
+              ? `"${pick.title}" 9:16 dikey klibe dönüştürüldü (${Math.round(pick.durationSec)} sn).`
+              : `Turned "${pick.title}" into a 9:16 clip (${Math.round(pick.durationSec)}s).`
+          );
         } else if (act.type === 'run_face_tracking') {
           const mode: Exclude<CameraTrackMode, 'off'> =
             act.trackingMode && act.trackingMode !== 'off' ? act.trackingMode : 'active_speaker';
@@ -7098,15 +7097,6 @@ export default function App() {
           );
         }
       }
-      // Run Auto-QA automatically after mutating AI edit batches
-      const isReadOnlyQaOnly = actions.every(
-        (a) => a.type === 'run_edit_qa' || a.type === 'zoom_timeline' || a.type === 'open_export'
-      );
-      if (actions.length > 0 && !isReadOnlyQaOnly) {
-        setTimeout(() => {
-          setEditQaReport(runEditQaAudit(projectRef.current, lang));
-        }, 80);
-      }
       return asyncSummaries.length > 0 ? asyncSummaries.join(' · ') : null;
     },
     [
@@ -7127,6 +7117,45 @@ export default function App() {
       sceneAnalyses,
       selectedClipId,
     ]
+  );
+
+  const applyMagicActions = useCallback(
+    async (actions: MagicAction[], signal?: AbortSignal): Promise<string | null> => {
+      if (actions.length === 0) return null;
+      const summaries: string[] = [];
+      let done = 0;
+      for (const batch of splitActionBatches(actions)) {
+        if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
+        try {
+          const summary = await applyActionBatch(batch, signal);
+          if (summary) summaries.push(summary);
+          done += batch.length;
+          // Let React commit before the next batch reads the project.
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        } catch (err: unknown) {
+          if ((err as { name?: string })?.name === 'AbortError' || done === 0) throw err;
+          const reason = err instanceof Error ? err.message : String(err);
+          const skipped = actions.slice(done).map((a) => a.type).join(', ');
+          summaries.push(
+            lang === 'tr'
+              ? `Uygulanamadı (${skipped}): ${reason}`
+              : `Not applied (${skipped}): ${reason}`
+          );
+          break;
+        }
+      }
+      // Run Auto-QA automatically after mutating AI edit batches
+      const isReadOnlyQaOnly = actions.every(
+        (a) => a.type === 'run_edit_qa' || a.type === 'zoom_timeline' || a.type === 'open_export'
+      );
+      if (actions.length > 0 && !isReadOnlyQaOnly) {
+        setTimeout(() => {
+          setEditQaReport(runEditQaAudit(projectRef.current, lang));
+        }, 80);
+      }
+      return summaries.length > 0 ? summaries.join(' · ') : null;
+    },
+    [applyActionBatch, lang]
   );
 
   const showExternalAgentCursor = useCallback((cursor: AgentCursorState | null) => {
@@ -10025,9 +10054,8 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             const directRes = await callOllamaDirectJson({
               baseUrl: settings.ollamaBaseUrl,
               model: settings.ollamaModel,
-              systemPrompt:
-                'You are a viral short-form video producer (TikTok, Reels, YouTube Shorts). Score each candidate honestly from 1 to 100. Make sure every clip is a COMPLETE narrative arc (setup + joke/punchline/payoff) and optionally refine startTime/endTime within ±10s so no joke or sentence is cut mid-thought. Return strictly valid JSON: {"clips":[{"id":"...","viralScore":85,"startTime":12.0,"endTime":44.5,"title":"...","hookHeadline":"...","reason":"...","suggestedLayout":"auto_speaker"}]}',
-              userPrompt: `Language: ${lang === 'tr' ? 'Turkish' : 'English'}. MixMode: ${opts.mixMode}. Video: "${primaryAsset.name}" (${primaryAsset.duration.toFixed(1)}s). Score these ${compactCandidates.length} candidates:\n${JSON.stringify(compactCandidates)}`,
+              systemPrompt: buildViralScorePrompt(lang),
+              userPrompt: `Language: ${lang === 'tr' ? 'Turkish' : 'English'}. MixMode: ${opts.mixMode}. Video: "${primaryAsset.name}" (${primaryAsset.duration.toFixed(1)}s). Score these ${compactCandidates.length} candidates:\n${JSON.stringify(compactCandidates)}\nReturn ONLY JSON: {"clips":[{"id":"...","viralScore":0-100,"startTime":12.0,"endTime":44.5,"title":"<3-7 words>","hookHeadline":"<2-5 words, max 32 chars>","reason":"<one sentence>","suggestedLayout":"auto_speaker"}]}`,
             });
             const rawClips = (directRes.json as { clips?: unknown[] })?.clips;
             if (Array.isArray(rawClips) && rawClips.length > 0) {
@@ -10120,7 +10148,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                 title: ai.title && ai.title.trim() ? ai.title.trim() : cand.title,
                 hookHeadline:
                   ai.hookHeadline && ai.hookHeadline.trim()
-                    ? ai.hookHeadline.trim().slice(0, 34)
+                    ? ai.hookHeadline.trim().toLocaleUpperCase(lang).slice(0, 34)
                     : cand.hookHeadline,
                 reason: ai.reason && ai.reason.trim() ? ai.reason.trim() : cand.reason,
                 suggestedLayout: nextLayout,
@@ -10676,6 +10704,13 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
         useAiScoring: true,
         signal,
       }),
+    applyViralClip: (clip) =>
+      handleApplyViralClip(clip, {
+        layout: clip.suggestedLayout || 'auto_speaker',
+        includeHookCard: false,
+        showSafeZones: true,
+        autoFaceTrack: true,
+      }),
     runFaceTracking: (mode) => handleRunFaceTracking(mode ?? 'active_speaker', false),
     openExport: () => setExportOpen(true),
     dubProject: async (opts) => {
@@ -11073,13 +11108,15 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
       const avReq = new Set(['transcribe_media', 'scan_viral_clips', 'cut_to_beat', 'auto_balance_audio', 'jump_cut_silences', 'remove_silences']);
       const clipReq = new Set([
         'split_clip', 'delete_clip', 'trim_clip', 'move_clip', 'set_speed',
-        'set_color_grade', 'set_lut', 'add_transition', 'set_video_effect',
-        'remove_video_effect', 'set_audio_mix', 'update_text_layer', 'update_solid_layer',
+        'set_color', 'set_lut', 'add_transition', 'set_video_effect',
+        'clear_effect', 'set_audio', 'update_text_layer', 'update_solid_layer',
         'cut_by_transcript', 'remove_filler_words', 'cut_range', 'keep_range',
       ]);
 
       let blocked: 'media' | 'clips' | 'captions' | null = null;
       const executable = res.actions.filter((act) => {
+        // "9:16 yap, altyazı koy" with a transcript already there styles it instead of redoing it.
+        if (act.type === 'transcribe_media' && hasCaptions && res.actions.length > 1 && !asksForNewTranscript(text)) return false;
         if (visualReq.has(act.type) && !hasVisual) { blocked = 'media'; return false; }
         if (avReq.has(act.type) && !hasAv) { blocked = 'media'; return false; }
         if (clipReq.has(act.type) && !hasClips) { blocked = 'clips'; return false; }
