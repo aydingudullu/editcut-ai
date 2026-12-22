@@ -154,6 +154,7 @@ import { ElevenLabsVoiceLab } from './dubbing/ElevenLabsVoiceLab';
 import { DubLineEditor, type ReadDubLineRequest } from './dubbing/DubLineEditor';
 import { type DubLineReading, dubLineViews } from '../engine/dubRevision';
 import { joinCaptionTexts } from '../engine/captionText';
+import { edgeVoiceForLang, guessCaptionLang, voiceSpeaksLang } from '../engine/projectDub';
 import { wordsOfLine } from '../engine/captionRevision';
 import { DEFAULT_LAYER_ANIM_DURATION, LAYER_ANIMATIONS } from '../engine/layerAnimation';
 
@@ -210,6 +211,8 @@ interface InspectorPanelProps {
   // Text Tools: Timing Sync, Jump Cut, Translation, Find/Replace, Profanity
   transcriptionLang: TranscriptionLangCode;
   targetTranslationLang: TargetLangCode;
+  /** Language the current translation is in; the target setting may have changed since. */
+  translationTextLang: TargetLangCode;
   onChangeTargetTranslationLang: (code: TargetLangCode) => void;
   translationModel: TranslationModelId;
   onChangeTranslationModel: (model: TranslationModelId) => void;
@@ -622,6 +625,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUploadCustomFont,
   transcriptionLang,
   targetTranslationLang,
+  translationTextLang,
   onChangeTargetTranslationLang,
   translationModel,
   onChangeTranslationModel,
@@ -771,7 +775,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [voTone, setVoTone] = useState<DubTonePreset>('normal');
   const [voVoice, setVoVoice] = useState<TtsVoiceName>('Kore');
   const [voSecondVoice, setVoSecondVoice] = useState<TtsVoiceName>('Puck');
-  const [edgeVoiceId, setEdgeVoiceId] = useState<string>(EDGE_VOICE_PRESETS[0].id);
+  // The Edge voice follows the language being dubbed; a pick is remembered for its language.
+  const [edgeVoicePicks, setEdgeVoicePicks] = useState<Partial<Record<TargetLangCode, string>>>({});
+  const [lastEdgeVoice, setLastEdgeVoice] = useState<string>(EDGE_VOICE_PRESETS[0].id);
   const [openaiVoiceId, setOpenaiVoiceId] = useState<string>(OPENAI_VOICE_PRESETS[0].id);
   const [cloningSpeakerId, setCloningSpeakerId] = useState<string | null>(null);
   // VoxCPM2 local/tunnel + zero-shot voice cloning
@@ -831,6 +837,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   // Full-Transcript Time-Aligned Dubbing controls
   const [dubSource, setDubSource] = useState<'original' | 'translation'>('original');
+  const dubTextLang = useMemo<TargetLangCode | null>(() => {
+    if (dubSource === 'translation') return translationTextLang;
+    return transcriptionLang !== 'auto' ? transcriptionLang : guessCaptionLang(captions ?? []);
+  }, [dubSource, translationTextLang, transcriptionLang, captions]);
+  const edgeVoiceId = edgeVoiceForLang(dubTextLang, edgeVoicePicks, lastEdgeVoice);
+  const handlePickEdgeVoice = (id: string) => {
+    setLastEdgeVoice(id);
+    if (dubTextLang) setEdgeVoicePicks((prev) => ({ ...prev, [dubTextLang]: id }));
+  };
   const [dubOriginalAudio, setDubOriginalAudio] = useState<OriginalAudioHandling>('mute');
   const [dubAutoMultiSpeaker, setDubAutoMultiSpeaker] = useState(true);
   const [dubSegmentOverrides, setDubSegmentOverrides] = useState<Record<number, DubSegmentOverride>>({});
@@ -1229,6 +1244,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     const vid = spk.dubVoiceId || 'tr-TR-AhmetNeural';
     return `${prov}:${vid}`;
   };
+
+  const wrongLangSpeakers = dubTextLang
+    ? speakers.filter((s) => !voiceSpeaksLang(s.dubProvider ?? 'edge', s.dubVoiceId, dubTextLang))
+    : [];
+  const localVoiceWrongLang = Boolean(dubTextLang && dubProvider === 'clipcut_local' && !voiceSpeaksLang(dubProvider, dubModel, dubTextLang));
+  const dubLangSpec = SUPPORTED_LANGUAGES.find((l) => l.code === dubTextLang);
+  const dubLangLabel = (lang === 'tr' ? dubLangSpec?.labelTr : dubLangSpec?.labelEn) ?? dubTextLang ?? '';
 
   const handleAssignSpeakerVoice = (speakerId: string, compositeVal: string) => {
     if (!onUpdateSpeaker) return;
@@ -4388,47 +4410,49 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 })}
               </div>
 
-              {/* Model selector: server catalog (live list + registry + TTS_EXTRA_MODELS) */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-cc-muted">Model</span>
-                  {CLOUD_VOICE_PROVIDERS.includes(dubProvider) && (
-                    <button
-                      type="button"
-                      onClick={handleRefreshCatalog}
-                      disabled={catalogRefreshing}
-                      title={
-                        lang === 'tr'
-                          ? 'Sağlayıcının güncel model listesini sunucudan yeniden çeker'
-                          : "Fetch the provider's current model list again"
-                      }
-                      className="text-[10px] text-cc-accent-ink hover:underline disabled:opacity-50"
-                    >
-                      {catalogRefreshing
-                        ? lang === 'tr'
-                          ? 'Yenileniyor…'
-                          : 'Refreshing…'
-                        : lang === 'tr'
-                          ? 'Modelleri yenile'
-                          : 'Refresh models'}
-                    </button>
-                  )}
+              {/* Model selector: server catalog (live list + registry + TTS_EXTRA_MODELS). Edge has voices only, chosen below. */}
+              {dubProvider !== 'edge' && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] text-cc-muted">Model</span>
+                    {CLOUD_VOICE_PROVIDERS.includes(dubProvider) && (
+                      <button
+                        type="button"
+                        onClick={handleRefreshCatalog}
+                        disabled={catalogRefreshing}
+                        title={
+                          lang === 'tr'
+                            ? 'Sağlayıcının güncel model listesini sunucudan yeniden çeker'
+                            : "Fetch the provider's current model list again"
+                        }
+                        className="text-[10px] text-cc-accent-ink hover:underline disabled:opacity-50"
+                      >
+                        {catalogRefreshing
+                          ? lang === 'tr'
+                            ? 'Yenileniyor…'
+                            : 'Refreshing…'
+                          : lang === 'tr'
+                            ? 'Modelleri yenile'
+                            : 'Refresh models'}
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    value={dubModel}
+                    onChange={(e) => setDubModel(e.target.value)}
+                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
+                  >
+                    {modelOptionsFor(dubProvider, activeProviderStatus, lang).map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                        {m.recommended ? (lang === 'tr' ? ' ★ önerilen' : ' ★ recommended') : ''}
+                        {m.supportsAudioTags ? (lang === 'tr' ? ' · duygu etiketi' : ' · audio tags') : ''}
+                        {m.verified === false ? (lang === 'tr' ? ' · doğrulanmadı' : ' · unverified') : ''}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-                <select
-                  value={dubModel}
-                  onChange={(e) => setDubModel(e.target.value)}
-                  className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
-                >
-                  {modelOptionsFor(dubProvider, activeProviderStatus, lang).map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                      {m.recommended ? (lang === 'tr' ? ' ★ önerilen' : ' ★ recommended') : ''}
-                      {m.supportsAudioTags ? (lang === 'tr' ? ' · duygu etiketi' : ' · audio tags') : ''}
-                      {m.verified === false ? (lang === 'tr' ? ' · doğrulanmadı' : ' · unverified') : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              )}
 
               {/* Emotion Transfer Chips */}
               <div className="space-y-1">
@@ -4660,11 +4684,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               {dubProvider === 'edge' && (
                 <div className="space-y-1.5 pt-1 border-t border-cc-border">
                   <span className="text-[10px] text-cc-muted">
-                    {lang === 'tr' ? 'Türkçe / Çok Dilli Nöral Ses' : 'Neural Voice'}
+                    {lang === 'tr' ? 'Nöral Ses (dublaj diline göre seçilir)' : 'Neural Voice (follows the dub language)'}
                   </span>
                   <select
                     value={edgeVoiceId}
-                    onChange={(e) => setEdgeVoiceId(e.target.value)}
+                    onChange={(e) => handlePickEdgeVoice(e.target.value)}
                     className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
                   >
                     {EDGE_VOICE_PRESETS.map((v) => (
@@ -4944,6 +4968,34 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       : `Translation (${translatedCaptionsCount})`}
                   </button>
                 </div>
+
+                {(wrongLangSpeakers.length > 0 || localVoiceWrongLang) && (
+                  <div className="rounded border border-[#E5A93C]/50 bg-amber-50 dark:bg-amber-950/30 p-2 space-y-1.5">
+                    {localVoiceWrongLang && (
+                      <p className="text-[10.5px] text-cc-text leading-snug">
+                        {lang === 'tr'
+                          ? `Seçili yerel ses yalnızca Türkçe okur. ${dubLangLabel} dublaj için Edge gibi başka bir motor seçin.`
+                          : `The selected local voice only reads Turkish. Choose another engine, such as Edge, for a dub in ${dubLangLabel}.`}
+                      </p>
+                    )}
+                    {wrongLangSpeakers.length > 0 && (
+                      <>
+                        <p className="text-[10.5px] text-cc-text leading-snug">
+                          {lang === 'tr'
+                            ? `Şu konuşmacılara atanan ses başka bir dilin sesi (dublaj dili: ${dubLangLabel}): ${wrongLangSpeakers.map((s) => s.name).join(', ')}.`
+                            : `These speakers have a voice of another language (dub language: ${dubLangLabel}): ${wrongLangSpeakers.map((s) => s.name).join(', ')}.`}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => wrongLangSpeakers.forEach((s) => handleAssignSpeakerVoice(s.id, 'auto'))}
+                          className="px-2 py-1 text-[10.5px] font-medium rounded border bg-cc-surface border-cc-strong text-cc-secondary hover:bg-cc-hover"
+                        >
+                          {lang === 'tr' ? 'Bu sesleri Otomatik yap' : 'Set these voices to Auto'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
 
                 {/* Original video audio handling: Mute | Duck 15% | Keep */}
                 <div className="space-y-1">
@@ -5386,7 +5438,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   disabled={!existingTranscriptText.trim()}
-                  onClick={() => setVoText(existingTranscriptText.trim())}
+                  onClick={() => {
+                    setVoText(existingTranscriptText.trim());
+                    setDubSource('original');
+                  }}
                   className="flex-1 flex items-center justify-center gap-1 py-1 px-2 text-[10px] font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 border border-cc-border text-cc-secondary rounded"
                 >
                   <FileText className="w-3 h-3 text-amber-600 dark:text-amber-400" />
@@ -5395,7 +5450,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   disabled={!existingTranslationText.trim()}
-                  onClick={() => setVoText(existingTranslationText.trim())}
+                  onClick={() => {
+                    setVoText(existingTranslationText.trim());
+                    setDubSource('translation');
+                  }}
                   className="flex-1 flex items-center justify-center gap-1 py-1 px-2 text-[10px] font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 border border-cc-border text-sky-700 dark:text-sky-300 rounded"
                 >
                   <Languages className="w-3 h-3 text-cc-accent-ink" />

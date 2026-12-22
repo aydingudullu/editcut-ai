@@ -91,6 +91,7 @@ Kotalar her kullanıcı için ayrı sayılır ve her gün UTC 00:00'da yenilenir
 - Çeviri konuşmacıları korur; kurgudan silinen kelimeler çevrilmez ve seslendirilmez.
 - Çeviri tam cümlelerle yapılır ve modele her cümle için süresine sığacak uzunluk söylenir. Çevrilemeyen cümle boş kalır ve zamanı bildirilir.
 - Bir sonraki cümleye taşan dublaj cümlesi, perdesi değişmeden hızlandırılır: normalde en fazla %25, dublaj görüntüden geri kalacaksa en fazla %50. Hızlı okunan cümleler dublajın sonunda listelenir; metnini kısaltıp yeniden okutun.
+- Edge sesi, Dublaj sekmesinde seçilen metnin diline göre değişir ve her dil için son seçiminiz hatırlanır. Konuşmacıya başka dilin sesi atanmışsa panel uyarır.
 - Bir satır üretilemezse dublaj yine teslim edilir, o satır sessiz kalır ve listede işaretlenir. Servis tamamen durursa üretilen satırlar sayfa açık kaldıkça saklanır ve yeniden denemede kullanılır.
 - "Tümünü Dublajla" elle düzelttiğiniz satırları korur. Sesi değiştirdiyseniz düzeltilmiş metin yeni sesle okunur.
 - Özgün ses kısılırken ya da kapatılırken ayrı kanaldaki müzik ve efektlere dokunulmaz. Kısılan ses dublajın sustuğu uzun aralarda eski seviyesine döner.

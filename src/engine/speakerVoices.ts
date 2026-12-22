@@ -8,8 +8,6 @@ const KNOWN: Record<string, VoiceGender> = {
   // Gemini voices used for automatic assignment
   Kore: 'female', Zephyr: 'female', Leda: 'female', Aoede: 'female',
   Charon: 'male', Puck: 'male', Fenrir: 'male', Orus: 'male',
-  // Edge voices without a preset card
-  'de-DE-KatjaNeural': 'female', 'fr-FR-DeniseNeural': 'female', 'ar-SA-HamedNeural': 'male',
 };
 for (const v of [...EDGE_VOICE_PRESETS, ...OPENAI_VOICE_PRESETS, ...ELEVENLABS_VOICE_PRESETS]) {
   if (/\(M\)$/.test(v.en)) KNOWN[v.id] = 'male';

@@ -279,8 +279,11 @@ export const EDGE_VOICE_PRESETS: VoicePresetItem[] = [
   { id: 'en-US-AndrewMultilingualNeural', tr: 'Andrew · Çok Dilli TR/EN (Erkek)', en: 'Andrew · Multilingual (M)' },
   { id: 'en-US-AvaMultilingualNeural', tr: 'Ava · Çok Dilli TR/EN (Kadın)', en: 'Ava · Multilingual (F)' },
   { id: 'de-DE-ConradNeural', tr: 'Conrad · Almanca (Erkek)', en: 'Conrad · German (M)' },
+  { id: 'de-DE-KatjaNeural', tr: 'Katja · Almanca (Kadın)', en: 'Katja · German (F)' },
   { id: 'fr-FR-HenriNeural', tr: 'Henri · Fransızca (Erkek)', en: 'Henri · French (M)' },
+  { id: 'fr-FR-DeniseNeural', tr: 'Denise · Fransızca (Kadın)', en: 'Denise · French (F)' },
   { id: 'es-ES-AlvaroNeural', tr: 'Alvaro · İspanyolca (Erkek)', en: 'Alvaro · Spanish (M)' },
+  { id: 'ar-SA-HamedNeural', tr: 'Hamed · Arapça (Erkek)', en: 'Hamed · Arabic (M)' },
 ];
 
 export const OPENAI_VOICE_PRESETS: VoicePresetItem[] = [
