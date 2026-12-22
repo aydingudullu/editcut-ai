@@ -185,6 +185,7 @@ interface TimelinePanelProps {
   onToggleCropFitMode: () => void;
   isScanningFaceTrack: boolean;
   faceTrackProgress: number;
+  onCancelFaceTrack: () => void;
   onQuickFaceTrack: () => void;
   isRecordingMic: boolean;
   micRecordSeconds: number;
@@ -506,6 +507,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onToggleCropFitMode,
   isScanningFaceTrack,
   faceTrackProgress,
+  onCancelFaceTrack,
   onQuickFaceTrack,
   isRecordingMic,
   micRecordSeconds,
@@ -2832,6 +2834,17 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         <Check className="w-3 h-3 text-[#2FB37E]" />
                       )}
                     </button>
+
+                    {isScanningFaceTrack && (
+                      <button
+                        type="button"
+                        onClick={onCancelFaceTrack}
+                        className="w-full flex items-center gap-1.5 px-2 py-1.5 text-[11px] rounded text-cc-secondary hover:bg-cc-subtle hover:text-cc-text transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        {lang === 'tr' ? 'Yüz Takibini İptal Et' : 'Cancel Face Tracking'}
+                      </button>
+                    )}
 
                     <button
                       type="button"

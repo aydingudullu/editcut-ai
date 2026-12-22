@@ -4,6 +4,7 @@ import {
   applySpeakerFaceLinks,
   buildFaceIndex,
   clusterFaceTracks,
+  clusterFaceTracksInSlices,
   geometrySimilarity,
   landmarkGeometry,
   linkSpeakersToFaces,
@@ -34,6 +35,30 @@ describe('clusterFaceTracks', () => {
     ];
     const p = clusterFaceTracks(tracks);
     expect(p[0]).not.toBe(p[1]);
+  });
+
+  it('keeps a merged person apart from anyone its parts were seen with', () => {
+    const tracks = [
+      { trackId: 1, frames: [0, 1], appearance: A },
+      { trackId: 2, frames: [5, 6], appearance: A },
+      { trackId: 3, frames: [6, 7], appearance: [0.99, 0.02, 0, 0.2] },
+    ];
+    const p = clusterFaceTracks(tracks);
+    expect(p[0]).toBe(p[1]);
+    expect(p[2]).not.toBe(p[0]);
+  });
+
+  it('groups in slices the same way, pausing in between', async () => {
+    const tracks = Array.from({ length: 40 }, (_, i) => ({
+      trackId: i,
+      frames: [i * 3, i * 3 + 1],
+      appearance: (i % 2 ? A : B).map((v, d) => v + ((i * 7 + d) % 5) * 0.01),
+    }));
+    let pauses = 0;
+    const sliced = await clusterFaceTracksInSlices(tracks, async () => void pauses++);
+    expect(sliced).toEqual(clusterFaceTracks(tracks));
+    expect(new Set(sliced).size).toBe(2);
+    expect(pauses).toBeGreaterThan(40);
   });
 });
 

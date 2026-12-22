@@ -10,7 +10,11 @@ import type {
 import type { RawFaceDetection } from './faceVisionHelpers';
 
 const OPEN_TIMEOUT_MS = 25_000;
-const CALL_TIMEOUT_MS = 20_000;
+/** The first frame also compiles the GPU programs, so it gets longer. */
+const FIRST_CALL_TIMEOUT_MS = 20_000;
+const CALL_TIMEOUT_MS = 8_000;
+/** Failed frames in a row after which the model is considered lost. */
+const MAX_FAILED_FRAMES = 5;
 
 export interface FaceAnalysisWorkerInfo {
   engineLabel: string;
@@ -42,6 +46,9 @@ export function canUseFaceAnalysisWorker(): boolean {
 export class FaceAnalysisWorkerClient {
   private seq = 0;
   private closed = false;
+  private answered = false;
+  private failedInRow = 0;
+  private lost = false;
   private frameWaiters = new Map<
     number,
     { resolve: (r: WorkerFrameAnalysisResult) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -53,7 +60,15 @@ export class FaceAnalysisWorkerClient {
 
   private constructor(private worker: Worker, readonly info: FaceAnalysisWorkerInfo) {
     worker.onmessage = (ev: MessageEvent<FaceAnalysisOutMsg>) => this.onMessage(ev.data);
-    worker.onerror = (e) => this.failAll(new Error(e.message || 'Face analysis worker crashed'));
+    worker.onerror = (e) => {
+      this.lost = true;
+      this.failAll(new Error(e.message || 'Face analysis worker crashed'));
+    };
+  }
+
+  /** True once the worker crashed, timed out or keeps failing: open a new one. */
+  get broken(): boolean {
+    return this.lost || this.failedInRow >= MAX_FAILED_FRAMES;
   }
 
   static async open(opts: {
@@ -129,8 +144,9 @@ export class FaceAnalysisWorkerClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.frameWaiters.delete(seq);
+        this.lost = true;
         reject(new Error('Face analysis worker frame timeout'));
-      }, CALL_TIMEOUT_MS);
+      }, this.answered ? CALL_TIMEOUT_MS : FIRST_CALL_TIMEOUT_MS);
       this.frameWaiters.set(seq, { resolve, reject, timer });
       this.worker.postMessage(
         {
@@ -157,6 +173,7 @@ export class FaceAnalysisWorkerClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.embedWaiters.delete(seq);
+        this.lost = true;
         resolve([]);
       }, CALL_TIMEOUT_MS);
       this.embedWaiters.set(seq, { resolve, reject, timer });
@@ -185,6 +202,8 @@ export class FaceAnalysisWorkerClient {
 
   private onMessage(m: FaceAnalysisOutMsg) {
     if (m.type === 'frameResult') {
+      this.answered = true;
+      this.failedInRow = 0;
       const w = this.frameWaiters.get(m.seq);
       if (w) {
         clearTimeout(w.timer);
@@ -210,6 +229,7 @@ export class FaceAnalysisWorkerClient {
       if (m.seq != null) {
         const fw = this.frameWaiters.get(m.seq);
         if (fw) {
+          this.failedInRow++;
           clearTimeout(fw.timer);
           this.frameWaiters.delete(m.seq);
           fw.reject(err);

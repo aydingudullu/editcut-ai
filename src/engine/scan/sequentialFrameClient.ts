@@ -10,6 +10,8 @@ import type {
 
 const AHEAD = 12;
 const OPEN_TIMEOUT_MS = 20_000;
+/** Longest silence from the worker while a frame is awaited. It reports in while it decodes. */
+const SILENCE_TIMEOUT_MS = 20_000;
 
 export interface SequentialFrame {
   /** The time asked for (source seconds). */
@@ -45,6 +47,7 @@ export class SequentialFrameSource {
   private requested = 0;
   private taken = 0;
   private dead = false;
+  private watchdog: ReturnType<typeof setTimeout> | null = null;
   lastError: string | null = null;
 
   private constructor(private worker: Worker, readonly info: SequentialSourceInfo) {
@@ -117,7 +120,10 @@ export class SequentialFrameSource {
     const ready = this.queue.shift();
     if (ready) return Promise.resolve(ready);
     if (this.dead) return Promise.resolve({ time: NaN, pts: null, bitmap: null });
-    return new Promise((resolve) => this.waiters.push(resolve));
+    return new Promise((resolve) => {
+      this.waiters.push(resolve);
+      this.armWatchdog();
+    });
   }
 
   close(): void {
@@ -131,12 +137,22 @@ export class SequentialFrameSource {
     this.flushWaitersEmpty();
   }
 
+  /** While someone waits for a frame, a silent worker is given up on. */
+  private armWatchdog() {
+    if (this.watchdog) clearTimeout(this.watchdog);
+    this.watchdog =
+      this.waiters.length > 0 && !this.dead
+        ? setTimeout(() => this.fail('frame worker stopped responding'), SILENCE_TIMEOUT_MS)
+        : null;
+  }
+
   private onMessage(m: SequentialFrameOutMsg) {
     if (m.type === 'frame') {
       this.deliver({ time: m.time, pts: m.pts, bitmap: m.bitmap });
     } else if (m.type === 'error') {
       this.lastError = m.message;
     }
+    this.armWatchdog();
   }
 
   private deliver(f: SequentialFrame) {
@@ -154,6 +170,8 @@ export class SequentialFrameSource {
 
   /** Answer every waiting take with an empty frame so the scan can fall back per frame. */
   private flushWaitersEmpty() {
+    if (this.watchdog) clearTimeout(this.watchdog);
+    this.watchdog = null;
     while (this.waiters.length) this.waiters.shift()!({ time: NaN, pts: null, bitmap: null });
   }
 }

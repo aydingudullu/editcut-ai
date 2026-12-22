@@ -1,3 +1,4 @@
+import { retimeFraming } from './tracking/framingRetime';
 import {
   CameraTrackKeyframe,
   DEFAULT_COLOR_GRADE,
@@ -410,11 +411,15 @@ export function applyCutRange(
         : m
     );
 
-  const nextFocalTrack = project.cropFrame.focalTrack
-    .filter((kf) => kf.time < start || kf.time >= end)
-    .map((kf) =>
-      ripple && kf.time >= end ? { ...kf, time: r3(Math.max(0, kf.time - cutLen)) } : kf
-    );
+  const nextCropFrame = retimeFraming(
+    project.cropFrame,
+    (t) => (t < start ? t : t < end ? null : ripple ? t - cutLen : t),
+    (t, edge) => {
+      if (t <= start) return t;
+      if (t >= end) return ripple ? t - cutLen : t;
+      return edge === 'end' || ripple ? start : end;
+    }
+  );
 
   return {
     ...project,
@@ -422,10 +427,7 @@ export function applyCutRange(
     captions: shiftWords(project.captions),
     translatedCaptions: shiftWords(project.translatedCaptions),
     markers: nextMarkers,
-    cropFrame: {
-      ...project.cropFrame,
-      focalTrack: nextFocalTrack,
-    },
+    cropFrame: nextCropFrame,
   };
 }
 
@@ -473,9 +475,11 @@ export function applyKeepRange(
       endTime: m.endTime != null ? r3(Math.min(end - start, m.endTime - start)) : undefined,
     }));
 
-  const nextFocalTrack = project.cropFrame.focalTrack
-    .filter((kf) => kf.time >= start && kf.time <= end)
-    .map((kf) => ({ ...kf, time: r3(kf.time - start) }));
+  const nextCropFrame = retimeFraming(
+    project.cropFrame,
+    (t) => (t >= start && t <= end ? t - start : null),
+    (t) => Math.min(end, Math.max(start, t)) - start
+  );
 
   return {
     ...project,
@@ -483,10 +487,7 @@ export function applyKeepRange(
     captions: clipWords(project.captions),
     translatedCaptions: clipWords(project.translatedCaptions),
     markers: nextMarkers,
-    cropFrame: {
-      ...project.cropFrame,
-      focalTrack: nextFocalTrack,
-    },
+    cropFrame: nextCropFrame,
     inOut: {
       inPoint: null,
       outPoint: null,

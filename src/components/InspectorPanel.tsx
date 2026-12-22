@@ -184,6 +184,7 @@ interface InspectorPanelProps {
   faceTrackStage: string;
   faceTrackTelemetry?: FaceScanTelemetry | null;
   onRunFaceTracking: (modeOverride?: Exclude<CameraTrackMode, 'off'>) => void;
+  onCancelFaceTracking: () => void;
   onClearFaceTracking: () => void;
   // Captions & Dual Subtitle Style
   currentTime?: number;
@@ -606,6 +607,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   faceTrackStage,
   faceTrackTelemetry,
   onRunFaceTracking,
+  onCancelFaceTracking,
   onClearFaceTracking,
   currentTime = 0,
   captions = [],
@@ -2338,7 +2340,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         style={{ width: `${Math.max(5, Math.round(faceTrackProgress * 100))}%` }}
                       />
                     </div>
-                    <p className="text-[10px] font-mono text-cc-muted truncate">{faceTrackStage}</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[10px] font-mono text-cc-muted truncate">{faceTrackStage}</p>
+                      <button
+                        type="button"
+                        onClick={onCancelFaceTracking}
+                        className="shrink-0 flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border border-cc-border text-cc-secondary hover:text-cc-text hover:bg-cc-subtle transition-colors"
+                      >
+                        <X className="w-3 h-3" />
+                        {lang === 'tr' ? 'İptal' : 'Cancel'}
+                      </button>
+                    </div>
                     {faceTrackTelemetry && (
                       <div className="grid grid-cols-2 gap-x-2 gap-y-1 bg-cc-canvas/70 border border-cc-border rounded px-2 py-1.5 text-[10px] font-mono tabular-nums">
                         <div className="flex items-center justify-between gap-1">
