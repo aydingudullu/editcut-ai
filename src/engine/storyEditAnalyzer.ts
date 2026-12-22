@@ -1,3 +1,4 @@
+import { buildStoryAnalystPrompt } from './analysisPrompts';
 import {
   AiProviderId,
   AutoEditPlan,
@@ -151,8 +152,7 @@ async function analyzeStoryTranscriptChunks(params: {
         const res = await callOllamaDirectJson({
           baseUrl: params.ollamaBaseUrl || 'http://127.0.0.1:11434',
           model: params.ollamaModel || 'llama3.2',
-          systemPrompt:
-            'You are a master film trailer & video summary editor. Extract the most compelling dramatic beats, turning points, emotional lines, and climax moments with exact startTime/endTime timestamps. Return strictly valid JSON.',
+          systemPrompt: buildStoryAnalystPrompt(params.templateId, params.lang),
           userPrompt: `Template: ${params.templateId}. Target reel duration: ${params.targetDurationSec}s. Part ${idx + 1}/${chunks.length} of ${totalDuration.toFixed(1)}s video. User note: "${params.prompt}".
 Audio peaks: ${JSON.stringify(localPeaks)}
 TRANSCRIPT:

@@ -5,7 +5,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
-import { MAGIC_ACTION_CATALOG } from './server/actionCatalog';
+import { ALLOWED_MCP_ACTION_TYPES, MAGIC_ACTION_CATALOG } from './server/actionCatalog';
+import { callClaude, claudeModel } from './server/claudeMessages';
 import { registerChatEditRoute } from './server/chatEdit';
 import { registerChatAgentRoute } from './server/chatAgent';
 import { generateGeminiWithFallback } from './server/geminiRetry';
@@ -16,6 +17,12 @@ import {
   sanitizeEvaluationCandidates,
   sanitizeSentences,
 } from './src/engine/viralTranscript';
+import {
+  buildMatchAnalystPrompt,
+  buildStoryAnalystPrompt,
+  buildViralScorePrompt,
+} from './src/engine/analysisPrompts';
+import { detectThemeTemplate, isMatchHighlightRequest, parseAssemblyOptions } from './src/engine/editIntent';
 import { registerGpuRoutes } from './server/gpuJobs';
 import { registerViralSfxRoutes } from './server/viralSfxRoutes';
 import { StudioStore } from './server/studioStore';
@@ -134,7 +141,7 @@ function getProviderStatuses() {
       id: 'claude' as AiProviderId,
       name: 'Anthropic Claude (Sonnet Vision)',
       configured: hasRealKey(process.env.ANTHROPIC_API_KEY),
-      defaultModel: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
+      defaultModel: claudeModel(),
       supportsVision: true,
       envVar: 'ANTHROPIC_API_KEY',
     },
@@ -611,7 +618,6 @@ async function runMultiProviderJson(
     if (!hasRealKey(key)) {
       throw new Error('ANTHROPIC_API_KEY is not configured in server environment secrets.');
     }
-    const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
     const contentBlocks: Array<Record<string, unknown>> = [];
     for (const img of imagesBase64.slice(0, 8)) {
       if (img.label) contentBlocks.push({ type: 'text', text: `Frame: ${img.label}` });
@@ -625,30 +631,12 @@ async function runMultiProviderJson(
       text: `${userPrompt}\n\nReturn ONLY a valid JSON object without markdown wrapping.`,
     });
 
-    const resp = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': key!,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 4096,
-        system: systemPrompt,
-        messages: [{ role: 'user', content: contentBlocks }],
-      }),
+    const answer = await callClaude(key!, {
+      system: systemPrompt,
+      messages: [{ role: 'user', content: contentBlocks }],
     });
-    const data = (await resp.json()) as {
-      error?: { message?: string };
-      content?: Array<{ type?: string; text?: string }>;
-    };
-    if (!resp.ok) {
-      throw new Error(data.error?.message || `Anthropic Claude API error (${resp.status})`);
-    }
-    const text = data.content?.find((c) => c.type === 'text')?.text;
-    const parsed = parseProviderContent(text, 'claude');
-    return { providerUsed: 'claude', modelUsed: model, ...parsed };
+    const parsed = parseProviderContent(answer.text, 'claude');
+    return { providerUsed: 'claude', modelUsed: answer.model, ...parsed };
   }
 
   if (provider === 'ollama') {
@@ -816,80 +804,7 @@ async function runMultiProviderJson(
 }
 
 // MCP / External Agent Bridge definitions (per-user room state lives in server/mcpHub.ts)
-const ALLOWED_MCP_ACTION_TYPES = new Set([
-  'assemble_match_highlights',
-  'assemble_auto_edit',
-  'set_lut',
-  'set_color',
-  'set_speed',
-  'split_clip',
-  'trim_clip',
-  'move_clip',
-  'delete_clip',
-  'duplicate_clip',
-  'add_transition',
-  'clear_transitions',
-  'set_video_effect',
-  'clear_effect',
-  'set_audio',
-  'set_aspect_ratio',
-  'set_crop_fit',
-  'transcribe_media',
-  'translate_captions',
-  'dub_project',
-  'toggle_captions',
-  'detect_speakers',
-  'scan_viral_clips',
-  'set_caption_style',
-  'bleep_words',
-  'remove_silences',
-  'jump_cut_silences',
-  'cut_to_beat',
-  'auto_balance_audio',
-  'reverse_clip',
-  'freeze_frame',
-  'detach_audio',
-  'add_text_layer',
-  'add_solid_layer',
-  'update_text_layer',
-  'update_solid_layer',
-  'add_marker',
-  'set_in_out',
-  'ripple_delete',
-  'close_gaps',
-  'seek',
-  'zoom_timeline',
-  'undo',
-  'redo',
-  // Pro editor commands (range cutting, filler words, transcript cutting, framing/motion, audio automation, batch/B-roll, packaging/export)
-  'cut_range',
-  'keep_range',
-  'remove_filler_words',
-  'cut_by_transcript',
-  'run_face_tracking',
-  'set_transform',
-  'add_zoom_punch',
-  'auto_duck_music',
-  'set_audio_fade',
-  'enhance_speech',
-  'add_media_to_timeline',
-  'apply_transition_all',
-  'split_by_interval',
-  'reorder_clip',
-  'generate_chapters',
-  'auto_broll',
-  'add_lower_third',
-  'convert_to_shorts',
-  'open_export',
-  // Upgraded AI editing & verification primitives
-  'apply_jl_cut',
-  'snap_cuts_to_beats',
-  'select_best_takes',
-  'run_edit_qa',
-  'apply_qa_fixes',
-  // Read/query action delivered to live studio tab for synchronous MCP observations
-  'mcp_query_search_transcript',
-]);
+
 
 const ALLOWED_THEME_TEMPLATE_IDS = new Set([
   'trailer',
@@ -1350,35 +1265,9 @@ Return strictly valid JSON:
 
   // Deterministic intent guard so explicit Match Highlights ("maç özeti") or specific themes
   // are never misrouted into Cinema Trailer ("trailer") by an LLM omitting or guessing templateId.
-  const normPrompt = prompt.toLocaleLowerCase('tr-TR').replace(/\u0307/g, '');
-  const isExplicitMatchPrompt =
-    /(maç|mac|futbol|football|soccer|derbi|gol|penaltı|penalty)/.test(normPrompt) &&
-    /(özet|ozet|highlight|summary|kurgu|kes|hazırla|hazirla|çıkar|cikar|oluştur|olustur|yap|edit|clip)/.test(
-      normPrompt
-    );
-  const explicitThemeTemplate =
-    !isExplicitMatchPrompt &&
-    /(özet|ozet|recap|summary|fragman|trailer|teaser|montaj|montage|belgesel|documentary|tanıtım|tanitim|promo)/.test(
-      normPrompt
-    )
-      ? normPrompt.includes('fragman') || normPrompt.includes('trailer')
-        ? 'trailer'
-        : normPrompt.includes('teaser')
-          ? 'teaser'
-          : normPrompt.includes('film') ||
-              normPrompt.includes('dizi') ||
-              normPrompt.includes('movie') ||
-              normPrompt.includes('series') ||
-              normPrompt.includes('sinema')
-            ? 'movie_summary'
-            : normPrompt.includes('belgesel') || normPrompt.includes('documentary')
-              ? 'documentary'
-              : normPrompt.includes('montaj') || normPrompt.includes('montage')
-                ? 'music_montage'
-                : normPrompt.includes('ürün') || normPrompt.includes('urun') || normPrompt.includes('promo')
-                  ? 'product_promo'
-                  : 'video_summary'
-      : null;
+  const isExplicitMatchPrompt = isMatchHighlightRequest(prompt);
+  const explicitThemeTemplate = isExplicitMatchPrompt ? null : detectThemeTemplate(prompt);
+  const assemblyOptions = parseAssemblyOptions(prompt);
 
   if (isExplicitMatchPrompt) {
     let matched = false;
@@ -1400,6 +1289,7 @@ Return strictly valid JSON:
         templateId: 'match_highlights',
         includeReplays: true,
         includeTitleCards: true,
+        ...assemblyOptions,
         prompt,
       });
     }
@@ -1421,6 +1311,7 @@ Return strictly valid JSON:
         type: 'assemble_auto_edit',
         templateId: explicitThemeTemplate,
         includeTitleCards: true,
+        ...assemblyOptions,
         prompt,
       });
     }
@@ -2723,9 +2614,7 @@ Produce between 6 and 12 shots whose total duration approximates ${targetDuratio
             ? 'Prioritize sharp storytelling, humor, controversy, curiosity hooks, and memorable quotes.'
             : 'Balance vocal/audio excitement with compelling hooks, clear payoff, and high social retention.';
 
-      const systemPrompt = `You are a viral short-form editor (TikTok, Instagram Reels, YouTube Shorts) controlling ClipCut Studio.
-Score candidate video moments (0-100) honestly based ONLY on their acoustic metrics and real transcript excerpts.
-CRITICAL NARRATIVE COMPLETENESS RULE: Ensure every clip is a self-contained, meaningful story or complete joke (setup + punchline/payoff). You may optionally refine startTime and endTime within ±10 seconds of the candidate window so sentences and punchlines NEVER get cut in half. Never invent quotes not present in the excerpt. Return strictly valid JSON.`;
+      const systemPrompt = buildViralScorePrompt(language === 'en' ? 'en' : 'tr');
 
       const userPrompt = `Language: ${language === 'tr' ? 'Turkish' : 'English'}.
 Curation Mode: "${mixMode}" — ${mixDirective}
@@ -2742,7 +2631,7 @@ For EACH candidate id, return strictly valid JSON:
       "startTime": 12.0,
       "endTime": 44.5,
       "title": "<punchy 3-7 word clip title in ${language === 'tr' ? 'Turkish' : 'English'}>",
-      "hookHeadline": "<bold 2-5 word curiosity opening banner, max 32 chars, ALL CAPS>",
+      "hookHeadline": "<bold 2-5 word curiosity opening banner, max 32 chars>",
       "reason": "<1 crisp sentence explaining why this moment retains viewers>",
       "suggestedLayout": "auto_speaker" | "blurred_fill" | "split_top_face" | "split_bottom_face" | "pip_circle"
     }
@@ -3631,47 +3520,7 @@ ${
 }`
         : 'No scoreboard recon supplied.';
 
-      const systemPrompt = `Sen uzman, son derece dikkatli ve HİÇBİR detayı kaçırmayan bir futbol maç analistisisin (beIN Sports / TRT Spor / Exxen yayın standardı ve İngilizce spiker yayınları).
-Sana verilen zaman damgalı transkript parçasını BAŞTAN SONA eksiksiz analiz edip tüm kritik pozisyonları ve bağlamını çıkarman gerekiyor.
-
-KRİTİK ANALİZ KURALLARI:
-1. TAM KAPSAM & YÜKSEK RECALL:
-   - İlk satırdan SON satıra kadar her satırı tara; ilk golü bulunca ASLA durma!
-   - Sadece gol veya başlama/bitiş düdüğü döndürmek kabul edilemez.
-2. TÜM KRİTİK OLAY TÜRLERİ:
-   - "goal" (priority 10): gol, kendi kalesine gol, penaltıdan gol.
-   - "penalty" (priority 9): penaltı kararı, beyaz nokta, penaltı vuruşu/kaçması.
-   - "red_card" (priority 9): kırmızı kart, ikinci sarıdan ihraç, oyundan atılma.
-   - "var" (priority 8): VAR incelemesi, monitör, gol iptali / ofsayt iptali.
-   - "woodwork" (priority 8): direkten dönen şut, üst direk, çatal, post/crossbar.
-   - "big_save" (priority 8): kaleci kurtarışı ("kurtardı", "çıkardı", "kornere çeldi", "son anda", "parmak uçlarıyla", "refleks", "izin vermedi", "great save", "denies").
-   - "yellow_card" (priority 7): kritik sarı kart, sert müdahale kartı.
-   - "foul" (priority 6): tehlikeli faul, ceza sahası çevresinde kritik serbest vuruş/frikik kazandıran müdahale.
-   - "chance" (priority 6): net kaçan gol, karşı karşıya, kafa vuruşu, vole, tehlikeli şut, baskı sekansı.
-   - "highlight" (priority 6): maç açılışı/santra, maç sonu/bitiş düdüğü/skor kapanışı veya oyunun kırılma anı.
-3. GOL DOĞRULAMA:
-   - Scoreboard Recon bilgisindeki skor ve beklenen gol sayısı ile bulduğun "goal" olayları tutarlı olmalı.
-   - Skor değişmeyen aralıkta "gol kaçtı / ofsayt / iptal / direkten döndü / kaleci çıkardı" varsa ASLA "goal" yazma; "chance", "var", "woodwork" veya "big_save" kullan.
-   - ASR "Gooool!" kelimesini bozsa bile ("Gool / ağlarda / filelerde / skoru yaptı / öne geçti / eşitliği yakaladı / scores / it's in") skor aralığı içinde mutlaka yakala!
-4. POZİSYON BAĞLAMINI TAM YAKALA — YARIDA KESME:
-   - Sadece spikerin bağırdığı anı değil: ATAĞIN BAŞLANGICI + GELİŞİM + VURUŞ/OLAY + SEVİNÇ/REAKSİYON (+ varsa hemen arkasından gelen yavaş çekim replay) zincirinin tamamını kapsa!
-   - İdeal süreler:
-     * "goal": toplam 30–90 sn (preMarginSec 12–28 sn, postMarginSec 24–55 sn).
-     * "penalty" / "red_card" / "var": toplam 22–70 sn (preMarginSec 10–22 sn, postMarginSec 16–42 sn).
-     * "big_save" / "woodwork": toplam 20–55 sn (preMarginSec 8–18 sn, postMarginSec 12–30 sn).
-     * "yellow_card" / "foul" / "chance": toplam 18–45 sn (preMarginSec 7–15 sn, postMarginSec 10–25 sn).
-     * "highlight" (açılış/kapanış/kırılma): toplam 16–40 sn.
-   - TEKRAR (REPLAY / YAVAŞ ÇEKİM) KURALI: Bir gol veya kurtarıştan sonraki 60–75 sn içindeki replay/yavaş çekim/farklı açı anlatımını ASLA yeni bir aday yapma; aynı olayın "endTime" sınırına dahil et!
-5. SAHNE SINIRLARI & CÜMLE BÜTÜNLÜĞÜ:
-   - "startTime", "endTime" ve "triggerTime" (anchor) değerlerini MUTLAKA transkriptte yazan [start - end] saniye/zaman damgalarından seç; rasgele sayı üretme.
-   - triggerTime (anchor): şutun/vuruşun veya kararın/kurtarışın gerçekleştiği an (spikerin 3–4 sn geç bağırışı yerine mümkünse vuruş/karar başlangıcına yakın!).
-   - startTime: pozisyon kurulmadan önceki doğal duraklama / cümle başlangıcı.
-   - endTime: olay sonrası reaksiyon/tekrar bittiğinde doğal cümle sonu.
-   - Yakın zamanlı ayrı olaylar üst üste binmesin (mümkünse en az 1 sn boşluk bırak).
-6. KART BAŞLIĞI ("title"):
-   - 3–8 kelimelik canlı yayın kart başlığı yaz (description/quote'un aynısı olmasın!).
-   - Örnekler: "Gol: Türkiye Eşitliği Yakaladı", "Kritik Kurtarış: Kaleci Sahneye Çıktı", "Penaltı: Kritik Karar", "Kırmızı Kart: Oyuncu Atıldı", "Sarı Kart: Sert Müdahale", "Faul: Tehlikeli Serbest Vuruş", "Önemli An: Top Direkten Döndü", "Maç Açılışı: Başlama Düdüğü", "Maç Sonu: Skor Netleşti".
-7. SADECE geçerli JSON döndür.`;
+      const systemPrompt = buildMatchAnalystPrompt(language === 'en' ? 'en' : 'tr');
 
       const partStartSec = validSegments[0]?.startTime ?? 0;
       const partEndSec = validSegments[validSegments.length - 1]?.endTime ?? totalDuration;
@@ -3985,11 +3834,7 @@ Return strictly valid JSON:
         .map((s) => `[${s.startTime.toFixed(1)}s - ${s.endTime.toFixed(1)}s] ${s.text.trim().slice(0, 220)}`)
         .join('\n');
 
-      const systemPrompt = `You are an award-winning cinema trailer editor and narrative story-summary director.
-Scan the timestamped transcript chunk and extract the strongest narrative beats for a "${safeTemplate}" cut:
-- For "trailer" or "teaser": pick gripping opening hook lines, suspenseful dialogue without spoiling the ending, dramatic turning points, and high-energy climax moments.
-- For "movie_summary", "video_summary", or "documentary": pick complete chronological story beats (setup, key revelations, turning points, climax, resolution) with clean sentence-complete startTime..endTime margins so dialogue is NEVER cut mid-sentence.
-Return strictly valid JSON.`;
+      const systemPrompt = buildStoryAnalystPrompt(safeTemplate, language === 'en' ? 'en' : 'tr');
 
       const userPrompt = `Template: ${safeTemplate}
 Target reel duration: ${Number(targetDurationSec) || 60}s | Total video duration: ${maxDur.toFixed(1)}s | Part ${Math.max(1, Number(partIndex) || 1)}/${Math.max(1, Number(totalParts) || 1)}

@@ -6,7 +6,9 @@
 // returned actions, so the server stays stateless.
 import type { Express } from 'express';
 import type { GoogleGenAI } from '@google/genai';
-import { MAGIC_ACTION_CATALOG } from './actionCatalog';
+import { chatActionTypes, MAGIC_ACTION_CATALOG } from './actionCatalog';
+import { callClaude as callClaudeApi } from './claudeMessages';
+import { asksForNewTranscript, isMatchHighlightRequest, isQuestion, parseAssemblyOptions } from '../src/engine/editIntent';
 import { generateGeminiWithFallback } from './geminiRetry';
 
 export type ChatProviderId = 'gemini' | 'openai' | 'claude' | 'ollama';
@@ -148,6 +150,11 @@ function buildActionItemSchema(actionTypes: string[]): Record<string, unknown> {
       format: strEnum(['mp4', 'webm']),
       originalAudioHandling: strEnum(['mute', 'duck', 'keep']),
       voiceGender: strEnum(['male', 'female']),
+      candidateId: str('apply_viral_clip: id from viralCandidates.'),
+      cutType: strEnum(['j_cut', 'l_cut']),
+      overlapSec: num(),
+      toleranceSec: num(),
+      scriptText: str(),
     },
     required: ['type'],
   };
@@ -290,7 +297,8 @@ const COMPACT_OLLAMA_ACTION_CATALOG = `Actions ("type" + fields):
 - dub_project: {targetLang?, originalAudioHandling?: "mute"|"duck"|"keep", voiceGender?: "male"|"female"} (time-aligned voice dub of the whole transcript into targetLang on A1; translates/transcribes itself when needed)
 - toggle_captions: {showCaptions?, displayMode?, showSpeakerNames?}
 - detect_speakers: {speakerCount?}
-- scan_viral_clips: {}
+- scan_viral_clips: {} (only lists moments) | apply_viral_clip: {candidateId?} (make the 9:16 clip; replaces the timeline)
+- apply_jl_cut: {cutType: "j_cut"|"l_cut", overlapSec?} | snap_cuts_to_beats: {toleranceSec?} | select_best_takes: {scriptText?}
 - set_caption_style: {preset?: "karaoke"|"box"|"underline"|"typewriter"|"pop"|"fade", fontFamily?, fontWeight?, activeColor?, censorMode?, positionY?}
 - bleep_words: {targetWords?, censorMode?}
 - set_lut: {clipId?, lut: "none"|"kodachrome"|"teal_orange"|"matte_film"|"noir"|"rec709"}
@@ -386,37 +394,18 @@ async function callClaude(
 ): Promise<Omit<ChatEditResult, 'providerUsed'>> {
   const key = process.env.ANTHROPIC_API_KEY;
   if (!deps.hasRealKey(key)) throw new Error('ANTHROPIC_API_KEY is not configured on the server.');
-  const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
-  const resp = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': key!,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model,
-      max_tokens: 4096,
-      system,
-      tools: [{ name: TOOL_NAME, description: TOOL_DESCRIPTION, input_schema: toolSchema }],
-      tool_choice: { type: 'auto' },
-      messages: alternate(turns).map((t) => ({ role: t.role, content: t.text })),
-    }),
+  const answer = await callClaudeApi(key!, {
+    system,
+    tools: [{ name: TOOL_NAME, description: TOOL_DESCRIPTION, input_schema: toolSchema }],
+    messages: alternate(turns).map((t) => ({ role: t.role, content: t.text })),
   });
-  const data = (await resp.json()) as {
-    error?: { message?: string };
-    content?: Array<{ type: string; text?: string; name?: string; input?: { actions?: unknown } }>;
-  };
-  if (!resp.ok) throw new Error(data.error?.message || `Claude API error (${resp.status})`);
-  let reply = '';
   const actions: unknown[] = [];
-  for (const block of data.content ?? []) {
-    if (block.type === 'text' && block.text) reply += block.text;
+  for (const block of answer.content) {
     if (block.type === 'tool_use' && block.name === TOOL_NAME && Array.isArray(block.input?.actions)) {
-      actions.push(...block.input!.actions as unknown[]);
+      actions.push(...(block.input.actions as unknown[]));
     }
   }
-  return { reply: reply.trim(), actions: filterActions(actions, deps.allowedActionTypes), modelUsed: model };
+  return { reply: answer.text, actions: filterActions(actions, deps.allowedActionTypes), modelUsed: answer.model };
 }
 
 async function callOpenAi(
@@ -642,14 +631,15 @@ export function applyIntentGuard(
   const wantsViral =
     /(viral|shorts|reels).*(tara|bul|çıkar|cikar|scan|find|analiz)/.test(norm);
 
-  const wantsMatchHighlights =
-    /(maç|mac|futbol|football|soccer|derbi|gol|penaltı|penalty)/.test(norm) &&
-    /(özet|ozet|highlight|summary|kurgu|kes|hazırla|hazirla|çıkar|cikar|oluştur|olustur|yap)/.test(norm);
+  const wantsMatchHighlights = isMatchHighlightRequest(norm);
+  const assemblyOptions = parseAssemblyOptions(norm);
 
   const rescued: Array<Record<string, unknown>> = [];
   const requestedLang = detectRequestedLang(norm);
 
-  if (wantsTranscribe && hasAudioOrVideoMedia && !out.actions.some((a) => a.type === 'transcribe_media')) {
+  // An existing transcript is only replaced when the user asks for a new one.
+  const needsTranscript = wantsTranscribe && (existingCaptionsCount === 0 || asksForNewTranscript(norm));
+  if (needsTranscript && hasAudioOrVideoMedia && !out.actions.some((a) => a.type === 'transcribe_media')) {
     rescued.push({
       type: 'transcribe_media',
       transcriptionLang: requestedLang ?? 'auto',
@@ -696,6 +686,7 @@ export function applyIntentGuard(
       if (a.type === 'assemble_match_highlights' || a.type === 'assemble_auto_edit') {
         hasMatch = true;
         return {
+          ...assemblyOptions,
           ...a,
           type: 'assemble_match_highlights',
           templateId: 'match_highlights',
@@ -710,6 +701,7 @@ export function applyIntentGuard(
         templateId: 'match_highlights',
         includeReplays: true,
         includeTitleCards: true,
+        ...assemblyOptions,
         prompt: lastUserText,
       });
     }
@@ -888,7 +880,8 @@ export function applyIntentGuard(
     rescued.push({ type: 'open_export', resolution: res, format: /webm/.test(norm) ? 'webm' : 'mp4' });
   }
 
-  if (rescued.length > 0) {
+  // A question gets an answer, not an edit the user did not ask for.
+  if (rescued.length > 0 && !isQuestion(norm)) {
     const validRescued = filterActions(rescued, deps.allowedActionTypes);
     if (validRescued.length > 0) {
       out.actions = [...validRescued, ...out.actions];
@@ -941,6 +934,7 @@ export function applyIntentGuard(
   const AUDIO_VIDEO_REQUIRED = new Set([
     'transcribe_media',
     'scan_viral_clips',
+    'apply_viral_clip',
     'cut_to_beat',
     'auto_balance_audio',
     'jump_cut_silences',
@@ -953,12 +947,12 @@ export function applyIntentGuard(
     'trim_clip',
     'move_clip',
     'set_speed',
-    'set_color_grade',
+    'set_color',
     'set_lut',
     'add_transition',
     'set_video_effect',
-    'remove_video_effect',
-    'set_audio_mix',
+    'clear_effect',
+    'set_audio',
     'update_text_layer',
     'update_solid_layer',
     'cut_range',
@@ -982,6 +976,9 @@ export function applyIntentGuard(
 
   const blockedReasons: Array<'no_visual_media' | 'no_audio_video' | 'no_clips' | 'no_captions'> = [];
   const executableActions: Array<Record<string, unknown>> = [];
+  // Actions run in order, so an earlier one can supply what a later one needs.
+  let clipsReady = hasAnyClips;
+  let captionsReady = existingCaptionsCount > 0;
   for (const act of out.actions) {
     const t = String(act.type || '');
     if (VISUAL_MEDIA_REQUIRED.has(t) && !hasVisualMedia) {
@@ -992,7 +989,7 @@ export function applyIntentGuard(
       blockedReasons.push('no_audio_video');
       continue;
     }
-    if (CLIPS_REQUIRED.has(t) && !hasAnyClips) {
+    if (CLIPS_REQUIRED.has(t) && !clipsReady) {
       blockedReasons.push('no_clips');
       continue;
     }
@@ -1000,11 +997,13 @@ export function applyIntentGuard(
       blockedReasons.push('no_captions');
       continue;
     }
-    if (CAPTIONS_REQUIRED.has(t) && existingCaptionsCount === 0) {
+    if (CAPTIONS_REQUIRED.has(t) && !captionsReady) {
       blockedReasons.push('no_captions');
       continue;
     }
     executableActions.push(act);
+    if (/^(assemble_|add_media_to_timeline|add_text_layer|add_solid_layer|apply_viral_clip)/.test(t)) clipsReady = true;
+    if (t === 'transcribe_media' || t === 'dub_project') captionsReady = true;
   }
 
   const wantsEmptyBlockedAssembly =
@@ -1074,7 +1073,7 @@ export async function runChatEdit(
     params.provider === 'ollama'
       ? buildOllamaSystemPrompt(params.language, params.timelineSummary)
       : buildSystemPrompt(params.language, params.timelineSummary);
-  const toolSchema = buildToolSchema(Array.from(deps.allowedActionTypes));
+  const toolSchema = buildToolSchema(Array.from(chatActionTypes(deps.allowedActionTypes)));
 
   let out: Omit<ChatEditResult, 'providerUsed'>;
   if (params.provider === 'claude') out = await callClaude(deps, system, turns, toolSchema);

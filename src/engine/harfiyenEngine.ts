@@ -1,4 +1,10 @@
 import {
+  asksForNewTranscript,
+  detectThemeTemplate,
+  isMatchHighlightRequest,
+  parseAssemblyOptions,
+} from './editIntent';
+import {
   CaptionWord,
   CensorMode,
   Language,
@@ -1411,18 +1417,8 @@ export function parseLocalMagicPrompt(
   const p = prompt.toLocaleLowerCase('tr-TR').replace(/\u0307/g, '');
   const actions: MagicAction[] = [];
 
-  // Extract optional target summary duration (e.g. "60 sn", "2 dk", "45 saniye", "90s", "2 min")
-  const minMatch = p.match(/(\d+(?:[.,]\d+)?)\s*(?:dk|dakika|min|minute)/);
-  const secMatch = p.match(/(\d+(?:[.,]\d+)?)\s*(?:sn|saniye|sec|second|s\b)/);
-  const parsedTargetDurationSec = minMatch
-    ? Math.round(parseFloat(minMatch[1].replace(',', '.')) * 60)
-    : secMatch
-      ? Math.round(parseFloat(secMatch[1].replace(',', '.')))
-      : undefined;
-
-  const isMatchHighlightIntent =
-    /(maç|mac|futbol|football|soccer|basket|derbi|gol|penalty|penaltı)/.test(p) &&
-    /(özet|ozet|highlight|summary|kurgu|kes|hazırla|hazirla|çıkar|cikar|oluştur|olustur|yap|edit|reel|clip)/.test(p);
+  const assemblyOptions = parseAssemblyOptions(prompt);
+  const isMatchHighlightIntent = isMatchHighlightRequest(prompt);
 
   const topicShortVideoIntent = !isMatchHighlightIntent
     ? extractTopicFromShortVideoPrompt(prompt)
@@ -1431,7 +1427,7 @@ export function parseLocalMagicPrompt(
   const isGeneralSummaryOrMontageIntent =
     !isMatchHighlightIntent &&
     !topicShortVideoIntent &&
-    /(özet|ozet|recap|highlight|summary|fragman|trailer|teaser|montaj|montage|film|dizi|belgesel|tanıtım|tanitim|promo)/.test(p) &&
+    detectThemeTemplate(prompt) !== null &&
     /(hazırla|hazirla|çıkar|cikar|oluştur|olustur|yap|kes|kurgu|create|make|build|generate|video|edit|özet|ozet|fragman|trailer|teaser)/.test(p);
 
   if (topicShortVideoIntent) {
@@ -1457,39 +1453,33 @@ export function parseLocalMagicPrompt(
     actions.push({
       type: 'assemble_match_highlights',
       templateId: 'match_highlights',
-      targetDurationSec: parsedTargetDurationSec,
-      pacing: p.includes('hızlı') || p.includes('fast') ? 'fast' : p.includes('sinematik') || p.includes('cinematic') ? 'cinematic' : 'balanced',
-      includeReplays: !(p.includes('tekrarsız') || p.includes('no replay')),
+      pacing: 'balanced',
+      includeReplays: true,
       includeTitleCards: true,
+      ...assemblyOptions,
       prompt,
     });
   } else if (isGeneralSummaryOrMontageIntent) {
-    const tpl =
-      p.includes('fragman') || p.includes('trailer')
-        ? 'trailer'
-        : p.includes('teaser')
-          ? 'teaser'
-          : p.includes('film') || p.includes('dizi') || p.includes('movie') || p.includes('series') || p.includes('sinema') || p.includes('hikaye')
-            ? 'movie_summary'
-            : p.includes('reels') || p.includes('shorts') || p.includes('tiktok') || p.includes('dikey')
-              ? 'reels'
-              : p.includes('montaj') || p.includes('montage')
-                ? 'music_montage'
-                : p.includes('belgesel') || p.includes('documentary')
-                  ? 'documentary'
-                  : p.includes('ürün') || p.includes('urun') || p.includes('promo') || p.includes('lansman')
-                    ? 'product_promo'
-                    : 'video_summary';
     actions.push({
       type: 'assemble_auto_edit',
-      templateId: tpl,
-      targetDurationSec: parsedTargetDurationSec,
-      pacing: p.includes('hızlı') || p.includes('fast') ? 'fast' : p.includes('sinematik') || p.includes('cinematic') ? 'cinematic' : 'balanced',
-      includeReplays: false,
+      templateId: detectThemeTemplate(prompt) ?? 'video_summary',
+      pacing: 'balanced',
       includeTitleCards: true,
+      ...assemblyOptions,
+      includeReplays: false,
       prompt,
     });
   }
+
+  // An assembled cut brings its own colour, titles and transitions; only looks the user names go on top.
+  const assembled = isMatchHighlightIntent || isGeneralSummaryOrMontageIntent;
+  const has = (source: string) => new RegExp(`(?<!\\p{L})(?:${source})(?!\\p{L})`, 'u').test(p);
+  const wantsChapters = has('bölüm|chapters?') && has('oluştur|ekle|çıkar|hazırla|generate|create|add');
+  const wantsShortsMacro =
+    !assembled &&
+    has('shorts|reels|tiktok') &&
+    /(dönüştür|çevir|format|convert)/.test(p) &&
+    /(yüz takib|face.?track|konuşmacı)/.test(p);
 
   // Built-in Studio Media Tools: Transcription, Subtitle Generation, Translation, Speakers, Viral Scan
   const detectLang = (): 'tr' | 'en' | 'de' | 'fr' | 'es' | 'ar' | 'ru' | 'ja' | 'ko' | 'zh' | 'pt' | 'it' | undefined => {
@@ -1509,9 +1499,9 @@ export function parseLocalMagicPrompt(
   };
   const requestedLang = detectLang();
   const wantsTranscribe =
-    /(transkript|transkip|deşifre|desifre|yazıya dök|yaziya dok|sesi metne|transcribe|speech to text)/.test(p) ||
+    asksForNewTranscript(prompt) ||
     (/(altyazı|altyazi|alyazı|alyazi|subtitle|caption)/.test(p) &&
-      /(oluştur|olustur|çıkar|cikar|üret|uret|hazırla|hazirla|ekle|yap|create|generate|extract|auto)/.test(p) &&
+      /(oluştur|olustur|çıkar|cikar|üret|uret|hazırla|hazirla|ekle|yap|create|generate|extract|auto[- ]?(?:caption|subtitle))/.test(p) &&
       !/(stil|style|renk|color|font|yazı tipi|büyüt|küçült|konum|position|gizle|kapat|hide|kutu|sarı)/.test(p));
   const wantsTranslate =
     /(çevir|cevir|tercüme|tercume|translate|çift altyazı|cift altyazi|dual subtitle)/.test(p) &&
@@ -1541,6 +1531,43 @@ export function parseLocalMagicPrompt(
   }
   if (/(viral|shorts|reels).*(tara|bul|çıkar|cikar|scan|find|analiz)/.test(p)) {
     actions.push({ type: 'scan_viral_clips' });
+  }
+
+  if (wantsShortsMacro) {
+    actions.push({ type: 'convert_to_shorts', includeCaptions: true, startFaceTracking: true });
+  }
+  if (wantsChapters) {
+    actions.push({ type: 'generate_chapters' });
+  }
+  if (/(dolgu kelime|filler word)/.test(p) && /(temizle|sil|kes|çıkar|kaldır|remove|clean|cut)/.test(p)) {
+    actions.push({ type: 'remove_filler_words', ripple: true });
+  }
+  if (/(auto.?duck|ducking|konuşma varken.*müzi)/.test(p)) {
+    actions.push({ type: 'auto_duck_music', duckLevel: 0.22 });
+  }
+  if (/(stüdyo netli|sesini?.*(?:netleştir|güçlendir)|enhance.*(?:speech|speaker|vocal|voice))/.test(p)) {
+    actions.push({ type: 'enhance_speech', enabled: true, enhancePreset: 'studio' });
+  }
+  if (/punch.?in/.test(p)) {
+    const range = p.match(/(\d+(?:[.,]\d+)?)\s*(?:\.|s|sn|saniye)?\s*(?:ile|to|-)\s*(\d+(?:[.,]\d+)?)/);
+    const pct = p.match(/%\s*(\d{3})|(\d{3})\s*%/);
+    actions.push({
+      type: 'add_zoom_punch',
+      zoomStyle: 'punch_in',
+      ...(range ? { startTime: parseFloat(range[1].replace(',', '.')), endTime: parseFloat(range[2].replace(',', '.')) } : {}),
+      ...(pct ? { targetScale: Number(pct[1] ?? pct[2]) / 100 } : {}),
+    });
+  }
+  const wantsLowerThird = /(lower.?third|alt band)/.test(p) && has('ekle|koy|add|insert');
+  if (wantsLowerThird) {
+    const [name, role] = (prompt.match(/["“]([^"”]+)["”]/)?.[1] ?? '').split(/\s+[—–-]\s+/);
+    actions.push({
+      type: 'add_lower_third',
+      name: name?.trim() || (lang === 'tr' ? 'Konuşmacı Adı' : 'Speaker Name'),
+      ...(role ? { role: role.trim() } : {}),
+      ...(assemblyOptions.targetDurationSec ? { durationSec: assemblyOptions.targetDurationSec } : {}),
+      timeSec: playhead,
+    });
   }
 
   // Timeline Fit / Zoom commands
@@ -1579,41 +1606,49 @@ export function parseLocalMagicPrompt(
     actions.push({ type: 'redo' });
   }
 
-  if (p.includes('kodachrome') || p.includes('sıcak') || p.includes('warm') || p.includes('sinematik') || p.includes('cinematic')) {
+  if (p.includes('kodachrome')) {
     actions.push({ type: 'set_lut', lut: 'kodachrome' });
     actions.push({ type: 'set_color', temperature: 16, contrast: 12, vignette: 24 });
-  } else if (p.includes('teal') || p.includes('turuncu') || p.includes('orange')) {
+  } else if (has('teal|turuncu|orange')) {
     actions.push({ type: 'set_lut', lut: 'teal_orange' });
-  } else if (p.includes('siyah beyaz') || p.includes('noir') || p.includes('monochrome') || p.includes('b&w')) {
+  } else if (has('siyah beyaz|noir|monochrome|b&w')) {
     actions.push({ type: 'set_lut', lut: 'noir' });
-  } else if (p.includes('matte') || p.includes('film') || p.includes('mat')) {
+  } else if (!assembled && has('sıcak|warm|sinematik|cinematic')) {
+    actions.push({ type: 'set_lut', lut: 'kodachrome' });
+    actions.push({ type: 'set_color', temperature: 16, contrast: 12, vignette: 24 });
+  } else if (!assembled && has('matte|mat|film (?:görünümü|tonu|rengi|look)')) {
     actions.push({ type: 'set_lut', lut: 'matte_film' });
+  }
+  if (!assembled && /(doygunlu\S* artır|(?:increase|boost) saturation)/.test(p)) {
+    actions.push({ type: 'set_color', saturation: 18 });
   }
 
   const speedMatch = p.match(/(\d+(?:[.,]\d+)?)\s*x/);
   if (speedMatch) {
     const spd = Math.max(0.25, Math.min(4, parseFloat(speedMatch[1].replace(',', '.'))));
     actions.push({ type: 'set_speed', speed: spd });
-  } else if (p.includes('yavaşlat') || p.includes('slow')) {
+  } else if (!assembled && has('yavaşlat|slow(?: down| motion)?')) {
     actions.push({ type: 'set_speed', speed: 0.6, speedRamp: 'bullet_dip' });
-  } else if (p.includes('hızlandır') || p.includes('faster') || p.includes('fast')) {
+  } else if (!assembled && has('hızlandır|faster|speed up')) {
     actions.push({ type: 'set_speed', speed: 1.5, speedRamp: 'ease_in_out' });
   }
 
-  if (p.includes('9:16') || p.includes('dikey') || p.includes('reels') || p.includes('shorts') || p.includes('tiktok')) {
+  if (wantsShortsMacro) {
+    // convert_to_shorts sets the frame itself.
+  } else if (p.includes('9:16') || p.includes('dikey') || p.includes('reels') || p.includes('shorts') || p.includes('tiktok')) {
     actions.push({ type: 'set_aspect_ratio', aspectRatio: '9:16', fitMode: p.includes('sığdır') || p.includes('fit') ? 'fit' : 'fill' });
   } else if (p.includes('4:5') || p.includes('portre') || p.includes('portrait')) {
     actions.push({ type: 'set_aspect_ratio', aspectRatio: '4:5', fitMode: 'fill' });
   } else if (p.includes('1:1') || p.includes('kare') || p.includes('square')) {
     actions.push({ type: 'set_aspect_ratio', aspectRatio: '1:1', fitMode: 'fill' });
-  } else if (p.includes('16:9') || p.includes('yatay') || p.includes('youtube')) {
+  } else if (p.includes('16:9') || p.includes('yatay') || (p.includes('youtube') && !wantsChapters)) {
     actions.push({ type: 'set_aspect_ratio', aspectRatio: '16:9' });
   }
 
-  if (p.includes('ritim') || p.includes('beat')) {
+  if (/riti?m/.test(p) || p.includes('beat')) {
     actions.push({ type: 'cut_to_beat' });
   }
-  if (p.includes('ters') || p.includes('reverse')) {
+  if (has('ters|tersten|reverse')) {
     actions.push({ type: 'reverse_clip' });
   }
   if (p.includes('dondur') || p.includes('freeze')) {
@@ -1625,25 +1660,35 @@ export function parseLocalMagicPrompt(
   if (p.includes('dengele') || p.includes('balance')) {
     actions.push({ type: 'auto_balance_audio' });
   }
-  if (p.includes('işaret') || p.includes('marker')) {
+  if (!wantsChapters && (p.includes('işaret') || p.includes('marker'))) {
     actions.push({ type: 'add_marker', timeSec: playhead, label: 'Magic Marker' });
   }
-  if (p.includes('başlık') || p.includes('title') || p.includes('metin ekle')) {
+  if (!assembled && has('başlık|başlığı|title|metin ekle')) {
     actions.push({ type: 'add_text_layer', textContent: lang === 'tr' ? 'Yeni Başlık' : 'New Title' });
   }
 
-  if (p.includes('dip') || p.includes('siyah') || p.includes('fade')) {
-    actions.push({ type: 'add_transition', transitionIn: 'dip_black', transitionOut: 'dip_black', fadeInSec: 0.6, fadeOutSec: 0.6 });
-  } else if (p.includes('erime') || p.includes('dissolve') || p.includes('geçiş') || p.includes('transition')) {
-    actions.push({ type: 'add_transition', transitionIn: 'cross_dissolve', transitionOut: 'cross_dissolve' });
+  if (!assembled) {
+    // "Crossfade" is a dissolve, and "siyah beyaz" is a colour, not a fade to black.
+    if (/(cross.?fade|çapraz|erime|dissolve)/.test(p)) {
+      actions.push(
+        /(klipler|tüm|hepsi|all|transitions)/.test(p)
+          ? { type: 'apply_transition_all', transition: 'cross_dissolve', durationSec: 0.45, trackId: 'V1' }
+          : { type: 'add_transition', transitionIn: 'cross_dissolve', transitionOut: 'cross_dissolve' }
+      );
+    } else if (has('dip|siyaha|fade')) {
+      actions.push({ type: 'add_transition', transitionIn: 'dip_black', transitionOut: 'dip_black', fadeInSec: 0.6, fadeOutSec: 0.6 });
+    } else if (!/(geçişleri kaldır|geçişi sil|clear transition|remove transition)/.test(p) && has('geçiş|geçişi|transition')) {
+      actions.push({ type: 'add_transition', transitionIn: 'cross_dissolve', transitionOut: 'cross_dissolve' });
+    }
   }
 
   if (
     !isMatchHighlightIntent &&
     !isGeneralSummaryOrMontageIntent &&
-    (p.includes('böl') || p.includes('kes') || p.includes('split') || p.includes('cut'))
+    actions.length === 0 &&
+    has('böl|kes|split|cut')
   ) {
-    if (!p.includes('ritim') && !p.includes('beat') && !p.includes('jump')) {
+    if (!/riti?m/.test(p) && !p.includes('beat') && !p.includes('jump')) {
       const timeMatch = p.match(/(\d+(?:[.,]\d+)?)\s*(?:sn|saniye|sec|s\b)/);
       const splitTime = timeMatch ? parseFloat(timeMatch[1].replace(',', '.')) : playhead;
       actions.push({ type: 'split_clip', timeSec: splitTime });
@@ -1661,7 +1706,7 @@ export function parseLocalMagicPrompt(
     actions.push({ type: 'bleep_words', censorMode: mode });
   }
 
-  if (p.includes('altyazı') || p.includes('caption') || p.includes('sarı') || p.includes('kalın') || p.includes('kutu')) {
+  if (p.includes('altyazı') || has('captions?') || p.includes('sarı') || p.includes('kalın') || p.includes('kutu')) {
     actions.push({
       type: 'set_caption_style',
       preset: p.includes('kutu') || p.includes('box') ? 'box' : p.includes('daktilo') ? 'typewriter' : 'karaoke',
