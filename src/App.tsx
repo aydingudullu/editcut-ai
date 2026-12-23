@@ -264,6 +264,7 @@ import { ChatEditPanel } from './components/ChatEditPanel';
 import { buildTranscriptLines, toolSearchTranscript, type AgentContext } from './app/chatAgentTools';
 import type { AgentCursorState } from './types/agentCursor';
 import { getSemanticIndex } from './engine/semanticIndexClient';
+import { emitMagicProgress } from './app/magicProgressBus';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { TimelinePanel } from './components/TimelinePanel';
 import type { SettingsTab } from './components/SettingsModal';
@@ -5859,11 +5860,12 @@ export default function App() {
           act.templateId === 'match_highlights' ||
           isMatchByPrompt
         ) {
-          setMagicSummary(
+          const initialMatchStage =
             lang === 'tr'
               ? 'Sol üst skorboard OCR ve AI transkript ile tüm goller ve pozisyonlar analiz ediliyor...'
-              : 'Analyzing top-left scoreboard OCR & AI transcript for all goals and key plays...'
-          );
+              : 'Analyzing top-left scoreboard OCR & AI transcript for all goals and key plays...';
+          setMagicSummary(initialMatchStage);
+          emitMagicProgress(initialMatchStage);
           const result = await (await loadMatchHighlightAnalyzer()).buildDataDrivenMatchHighlightPlan({
             assets,
             v1Clips: curProj.clips.filter((c) => c.trackId === 'V1'),
@@ -5889,7 +5891,9 @@ export default function App() {
             homeTeam: act.homeTeam,
             awayTeam: act.awayTeam,
             onProgress: (pct, stage) => {
-              setMagicSummary(`${pct}% · ${stage}`);
+              const label = `${pct}% · ${stage}`;
+              setMagicSummary(label);
+              emitMagicProgress(label);
             },
           });
 
@@ -6086,8 +6090,8 @@ export default function App() {
             const hits = await index.searchScenes(windows[i].text, 4);
             for (const h of hits) {
               const src = sources.find((x) => x.name === h.assetName);
-              // e5 cosine scores sit in a narrow band; map 0.76..0.88 onto 0..1.
-              if (src) semantic.set(`${i}|${src.assetId}`, Math.max(0, Math.min(1, (h.score - 0.76) / 0.12)));
+              // MobileCLIP-S2 cosine scores span a wider band than e5; map 0.25..0.65 onto 0..1.
+              if (src) semantic.set(`${i}|${src.assetId}`, Math.max(0, Math.min(1, (h.score - 0.25) / 0.4)));
             }
           } catch {
             break;
@@ -9928,11 +9932,32 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               .sort((a, b) => b.viralScore - a.viralScore);
             if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
             setViralCandidates(clips);
+            let finalClips = clips;
+            if (primaryAsset.url && clips.length > 0) {
+              try {
+                const { enrichViralCandidatesWithVisualScore } = await import('./engine/mobileClipEngine');
+                finalClips = await enrichViralCandidatesWithVisualScore({
+                  candidates: clips,
+                  videoUrl: primaryAsset.url,
+                  lang,
+                  signal: opts.signal,
+                  onProgress: (done, total, stage) => {
+                    setViralScanProgress(total > 0 ? Math.min(99, 90 + Math.round((done / total) * 9)) : 92);
+                    setViralScanStage(stage);
+                  },
+                });
+                if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+                setViralCandidates(finalClips);
+              } catch (visErr) {
+                if ((visErr as { name?: string })?.name === 'AbortError' || opts.signal?.aborted) throw visErr;
+                console.warn('[viral] MobileCLIP visual scoring skipped:', visErr);
+              }
+            }
             setViralScanProgress(100);
             setViralScanStage(
               lang === 'tr'
-                ? `${clips.length} an transkriptten seçildi.`
-                : `${clips.length} moments chosen from the transcript.`
+                ? `${finalClips.length} an transkript ve görsel analizle seçildi.`
+                : `${finalClips.length} moments chosen via transcript & visual analysis.`
             );
             if (model && !aiWorked) {
               setViralError(
@@ -9943,10 +9968,10 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             }
             showToast(
               lang === 'tr'
-                ? `${clips.length} viral an bulundu (${scoredBy}).`
-                : `${clips.length} viral moments found (${scoredBy}).`
+                ? `${finalClips.length} viral an bulundu (${scoredBy}).`
+                : `${finalClips.length} viral moments found (${scoredBy}).`
             );
-            return clips;
+            return finalClips;
           }
         }
 
@@ -9969,20 +9994,43 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
 
         if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
         setViralCandidates(candidates);
+        let visuallyScoredCandidates = candidates;
+        if (primaryAsset.url && candidates.length > 0) {
+          try {
+            const { enrichViralCandidatesWithVisualScore } = await import('./engine/mobileClipEngine');
+            visuallyScoredCandidates = await enrichViralCandidatesWithVisualScore({
+              candidates,
+              videoUrl: primaryAsset.url,
+              lang,
+              signal: opts.signal,
+              onProgress: (done, total, stage) => {
+                const base = opts.useAiScoring ? 70 : 88;
+                const span = opts.useAiScoring ? 5 : 11;
+                setViralScanProgress(total > 0 ? Math.min(99, base + Math.round((done / total) * span)) : base);
+                setViralScanStage(stage);
+              },
+            });
+            if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+            setViralCandidates(visuallyScoredCandidates);
+          } catch (visErr) {
+            if ((visErr as { name?: string })?.name === 'AbortError' || opts.signal?.aborted) throw visErr;
+            console.warn('[viral] MobileCLIP visual scoring skipped:', visErr);
+          }
+        }
 
-        if (!opts.useAiScoring || candidates.length === 0) {
+        if (!opts.useAiScoring || visuallyScoredCandidates.length === 0) {
           setViralScanProgress(100);
           setViralScanStage(
             lang === 'tr'
-              ? `${candidates.length} yüksek enerjili viral aday bulundu.`
-              : `Found ${candidates.length} high-energy viral candidates.`
+              ? `${visuallyScoredCandidates.length} yüksek enerjili viral aday bulundu.`
+              : `Found ${visuallyScoredCandidates.length} high-energy viral candidates.`
           );
           showToast(
             lang === 'tr'
-              ? `${candidates.length} viral klip adayı akustik sinyalle bulundu.`
-              : `Detected ${candidates.length} viral clip candidates acoustically.`
+              ? `${visuallyScoredCandidates.length} viral klip adayı akustik ve görsel analizle bulundu.`
+              : `Detected ${visuallyScoredCandidates.length} viral clip candidates acoustically & visually.`
           );
-          return candidates;
+          return visuallyScoredCandidates;
         }
 
         // Phase 2: AI Viral Judge & Opening Hook Generator
@@ -9993,7 +10041,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
             : `AI Viral Judge scoring clips & crafting hooks...`
         );
 
-        const compactCandidates = candidates.map((c) => ({
+        const compactCandidates = visuallyScoredCandidates.map((c) => ({
           id: c.id,
           startTime: c.startTime,
           endTime: c.endTime,
@@ -10079,7 +10127,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
           ];
           const byId = new Map(scoredClips.map((c) => [c.id, c]));
           const maxAssetDur = Math.max(5, primaryAsset.duration || 60);
-          const merged = candidates
+          const merged = visuallyScoredCandidates
             .map((cand) => {
               const ai = byId.get(cand.id);
               if (!ai) return cand;
@@ -10121,7 +10169,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
                     : cand.hookHeadline,
                 reason: ai.reason && ai.reason.trim() ? ai.reason.trim() : cand.reason,
                 suggestedLayout: nextLayout,
-                scoredBy: scoredProviderLabel,
+                scoredBy: cand.visualHookTag ? `${scoredProviderLabel} · MobileCLIP-S2` : scoredProviderLabel,
               };
             })
             .sort((a, b) => b.viralScore - a.viralScore);
@@ -10152,7 +10200,7 @@ Produce 6-12 shots with accurate sourceOffsetRatio (0..0.95) aligned to the real
               ? `AI Viral Jüri yanıt vermedi (${aiScoreError || 'bağlantı hatası'}). Aşağıdaki sonuçlar yalnızca gerçek Akustik Sinyal Analizi skorlarını gösterir.`
               : `AI Viral Judge failed (${aiScoreError || 'connection error'}). Showing genuine Acoustic Signal Analysis scores below.`
           );
-          return candidates;
+          return visuallyScoredCandidates;
         }
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === 'AbortError' || opts.signal?.aborted) {

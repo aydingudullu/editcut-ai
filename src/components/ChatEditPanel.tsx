@@ -35,6 +35,7 @@ import {
 } from '../app/chatAgentTools';
 import { raceWithAbort, runAgentTool, type ApplyActions } from '../app/agentToolRunner';
 import { getSemanticIndex, SemanticState } from '../engine/semanticIndexClient';
+import { subscribeMagicProgress } from '../app/magicProgressBus';
 
 // ChatGPT/Claude-style conversational editor: the conversation is kept per
 // project in localStorage, every turn is sent with its history, and the model's
@@ -635,7 +636,18 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
                 updatedAt: Date.now(),
               });
             }
-            const result = await executeTool(call, controller.signal);
+            const activeStepIdx = steps.length - 1;
+            const unsubProgress = subscribeMagicProgress((detail) => {
+              if (isStale()) return;
+              steps[activeStepIdx] = { label, status: 'running', detail };
+              patch({ steps: [...steps] });
+            });
+            let result: Record<string, unknown>;
+            try {
+              result = await executeTool(call, controller.signal);
+            } finally {
+              unsubProgress();
+            }
             if (isStale()) return;
             if (call.name === 'edit_timeline' && result.appliedCount) {
               editCount += 1;
@@ -955,8 +967,8 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
                   <span>
                     {semantic.status === 'downloading'
                       ? tr
-                        ? 'Model indiriliyor (~120 MB, tek sefer)'
-                        : 'Downloading model (~120 MB, once)'
+                        ? 'MobileCLIP-S2 indiriliyor (ortak görsel + metin modeli)'
+                        : 'Downloading MobileCLIP-S2 (unified visual + text model)'
                       : tr
                         ? 'Transkript indeksleniyor…'
                         : 'Indexing transcript…'}

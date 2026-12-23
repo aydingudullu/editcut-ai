@@ -1437,6 +1437,12 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                                 <span className="text-[10px] font-mono text-cc-muted bg-cc-surface border border-cc-border px-1.5 py-0.5 rounded">
                                   {clip.scoredBy}
                                 </span>
+                                {clip.visualHookTag && (
+                                  <span className="text-[10px] font-mono text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/40 border border-violet-300/60 dark:border-violet-700/60 px-1.5 py-0.5 rounded">
+                                    {clip.visualHookTag}
+                                    {typeof clip.visualHookScore === 'number' ? ` · ${clip.visualHookScore}` : ''}
+                                  </span>
+                                )}
                               </div>
                               <p className="text-[11px] text-cc-muted leading-snug">
                                 {clip.reason}

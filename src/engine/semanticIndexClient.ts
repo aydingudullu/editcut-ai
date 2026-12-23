@@ -215,10 +215,10 @@ class SemanticIndexClient {
       return { hits: [], ...base, error: this.state.error };
     }
     const r = await this.embed('query', [`q:${query}`], [query]);
-    const ranked = rankDocs(r.vectors[0], this.docs, this.vectors, { k, minScore: 0.7 });
-    // e5 scores sit in a narrow band: keep only hits close to the best one.
+    const ranked = rankDocs(r.vectors[0], this.docs, this.vectors, { k, minScore: 0.25 });
+    // MobileCLIP-S2 text cosine scores span a wider band than e5: keep hits close to the best match.
     const best = ranked[0]?.score ?? 0;
-    return { hits: ranked.filter((h) => h.score >= best - 0.08), ...base };
+    return { hits: ranked.filter((h) => h.score >= best - 0.14), ...base };
   }
 
   /** Whether meaning search can answer right now without waiting on indexing. */
@@ -232,7 +232,7 @@ class SemanticIndexClient {
     const scenes = this.docs.filter((d) => d.kind === 'scene');
     if (scenes.length === 0) return [];
     const r = await this.embed('query', [`q:${query}`], [query]);
-    return rankDocs(r.vectors[0], scenes, this.vectors, { k, minScore: 0.6 });
+    return rankDocs(r.vectors[0], scenes, this.vectors, { k, minScore: 0.2 });
   }
 }
 

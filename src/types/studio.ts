@@ -338,6 +338,10 @@ export interface ViralClipCandidate {
   scoredBy: string;
   /** How the moment was found: transcript-first or audio peaks only. */
   selection?: 'transcript' | 'acoustic';
+  /** Optional MobileCLIP-S2 visual hook score (0..100) from frame embedding analysis. */
+  visualHookScore?: number;
+  /** Top visual concept detected on the clip frame by MobileCLIP-S2. */
+  visualHookTag?: string;
   /** Second-pass reviewer grades, 0..10 each, when a model reviewed the clip. */
   rubric?: ViralClipRubric;
   /** Local transcript features, 0..1 each, as the scorer saw them (feeds performance feedback). */

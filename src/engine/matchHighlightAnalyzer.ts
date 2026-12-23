@@ -1822,6 +1822,106 @@ export async function runMatchHighlightAnalyzer(params: {
     }
   }
 
+  // ==================== STAGE 3C: MOBILECLIP-S2 VISUAL GOAL & CELEBRATION VERIFICATION ====================
+  if (asset.url && videoClip.duration >= 6) {
+    try {
+      const targetMoments: Array<{ key: string; sampleTimeSec: number; isSpike: boolean; spikeTime?: number }> = [];
+      mergedTranscriptEvents
+        .filter((ev) => ev.eventType === 'goal' || ev.eventType === 'big_save' || ev.eventType === 'chance' || ev.eventType === 'penalty')
+        .slice(0, 8)
+        .forEach((ev, idx) => {
+          const offset = ev.eventType === 'goal' ? 5 : 1.5;
+          targetMoments.push({
+            key: `ev_${idx}`,
+            sampleTimeSec: Math.max(videoClip.startTime, Math.min(seqEnd - 0.5, ev.triggerTime + offset)),
+            isSpike: false,
+          });
+        });
+
+      const uncapturedSpikes = [...timelineAudioSpikes]
+        .sort((a, b) => b.intensity - a.intensity)
+        .filter((sp) => {
+          const nearOcr = ocrCandidates.some((oc) => Math.abs(oc.flipTime - sp.timeSec) < 20);
+          const nearTr = mergedTranscriptEvents.some((ev) => Math.abs(ev.triggerTime - sp.timeSec) < 18);
+          return !nearOcr && !nearTr;
+        })
+        .slice(0, 6);
+      uncapturedSpikes.forEach((sp, idx) => {
+        targetMoments.push({
+          key: `sp_${idx}`,
+          sampleTimeSec: Math.max(videoClip.startTime, Math.min(seqEnd - 0.5, sp.timeSec + 3)),
+          isSpike: true,
+          spikeTime: sp.timeSec,
+        });
+      });
+
+      if (targetMoments.length > 0) {
+        onProgress?.(
+          85,
+          lang === 'tr'
+            ? `MobileCLIP-S2 ile ${targetMoments.length} aday an görsel olarak doğrulanıyor...`
+            : `Visually verifying ${targetMoments.length} moment(s) with MobileCLIP-S2...`
+        );
+        const { scoreMatchMomentFramesWithMobileClip } = await import('./mobileClipEngine');
+        const visScores = await scoreMatchMomentFramesWithMobileClip({
+          videoUrl: asset.url,
+          moments: targetMoments.map((m) => ({
+            key: m.key,
+            timeSec: videoClip.sourceOffset + (m.sampleTimeSec - videoClip.startTime) * clipSpeed,
+          })),
+          lang,
+          onProgress: (done, total) => {
+            onProgress?.(
+              85 + Math.round((done / Math.max(1, total)) * 4),
+              lang === 'tr'
+                ? `MobileCLIP-S2 görsel gol doğrulaması (${done}/${total})...`
+                : `MobileCLIP-S2 visual goal check (${done}/${total})...`
+            );
+          },
+        });
+
+        const scoreMap = new Map(visScores.map((v) => [v.key, v]));
+        let evCounter = 0;
+        for (const ev of mergedTranscriptEvents) {
+          if (!(ev.eventType === 'goal' || ev.eventType === 'big_save' || ev.eventType === 'chance' || ev.eventType === 'penalty')) {
+            continue;
+          }
+          const hit = scoreMap.get(`ev_${evCounter++}`);
+          if (!hit || evCounter > 8) continue;
+          if (hit.margin >= 0.03) {
+            ev.confidence = Number(Math.min(0.99, ev.confidence + Math.min(0.14, hit.margin * 1.4)).toFixed(2));
+          }
+        }
+
+        uncapturedSpikes.forEach((sp, idx) => {
+          const hit = scoreMap.get(`sp_${idx}`);
+          if (!hit || hit.margin < 0.05) return;
+          const promotedType: AnalyzedHighlightEventType =
+            hit.topTag === (lang === 'tr' ? 'Kaleci Kurtarışı' : 'Goalkeeper Save')
+              ? 'big_save'
+              : 'chance';
+          const win = getDefaultRollWindow(promotedType, preRollSec, postRollSec);
+          const startTime = Number(Math.max(videoClip.startTime, sp.timeSec - win.pre).toFixed(2));
+          const endTime = Number(Math.min(seqEnd, sp.timeSec + win.post).toFixed(2));
+          mergedTranscriptEvents.push({
+            eventType: promotedType,
+            triggerTime: sp.timeSec,
+            preMarginSec: Number((sp.timeSec - startTime).toFixed(2)),
+            postMarginSec: Number((endTime - sp.timeSec).toFixed(2)),
+            startTime,
+            endTime,
+            title: `${getEventDisplayName(promotedType, lang)} · ${hit.topTag}`,
+            priority: getEventPriority(promotedType),
+            confidence: Number(Math.min(0.86, 0.58 + hit.margin * 2.2).toFixed(2)),
+            quote: `MobileCLIP-S2: ${hit.topTag}`,
+          });
+        });
+      }
+    } catch {
+      // Visual verification is additive; keep OCR + transcript highlights on any error
+    }
+  }
+
   // ==================== STAGE 4: FUSE VERIFIED SCOREBOARD + TRANSCRIPT ANCHORS + MARGINS ====================
   onProgress?.(
     90,
