@@ -100,7 +100,7 @@ function semanticLabel(s: SemanticState, tr: boolean): string {
 
 function summarizeResult(name: string, r: Record<string, unknown>, tr: boolean): string {
   if (typeof r.error === 'string') return r.error.slice(0, 140);
-  if (name === 'search_transcript') return tr ? `${r.matchCount ?? 0} eşleşme` : `${r.matchCount ?? 0} matches`;
+  if (name === 'search_transcript' || name === 'search_visual') return tr ? `${r.matchCount ?? 0} eşleşme` : `${r.matchCount ?? 0} matches`;
   if (name === 'find_moments') return `${r.count ?? 0}${typeof r.totalSec === 'number' ? ` · ${r.totalSec}s` : ''}`;
   if (name === 'get_transcript') return tr ? `${r.totalLines ?? 0} satır` : `${r.totalLines ?? 0} lines`;
   if (name === 'run_edit_qa') {

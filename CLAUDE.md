@@ -9,6 +9,7 @@ AI video editor: React 19 + Vite client in `src/`, Express server in `server.ts`
 
 - What a request means (match summary, trailer, duration, new transcript) is decided in `src/engine/editIntent.ts`. The server guard, the local parser and the app all use it; don't add a second regex elsewhere.
 - Match, story and viral prompts live in `src/engine/analysisPrompts.ts`, shared by the server and the direct Ollama path.
+- Match summaries: `src/engine/matchScoreMap.ts` finds the halves and goals from the scoreboard; the score alone decides what is a goal, and plays outside the halves are dropped. The HUD markers and AI Kurgu both cut from `planMatchCut` in `matchHighlightAnalyzer.ts`.
 - A new action needs: `server/actionCatalog.ts` (allowed list and catalog text), a handler in `applyActionBatch` in `src/App.tsx`, and `ASYNC_ACTION_TYPES` in `src/app/actionBatches.ts` if a tool runs it. An action missing from the last two does nothing without an error.
 - The chat agent's conversation is append-only within a turn: the system prompt and tools stay the same on every step, and Claude's thinking blocks go back unchanged. Live timeline data goes into messages, never the system prompt.
 - MCP clients and the in-app chat run tools through the same `src/app/agentToolRunner.ts`. MCP tool definitions and their mapping to actions are in `server/mcpTools.ts`; use the parameter names from the action catalog.

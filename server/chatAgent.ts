@@ -62,6 +62,7 @@ export const READ_TOOL_NAMES = [
   'get_media',
   'get_transcript',
   'search_transcript',
+  'search_visual',
   'find_moments',
   'run_edit_qa',
 ];
@@ -110,6 +111,21 @@ export function buildAgentTools(allowedActionTypes: Set<string>): ToolDef[] {
           query: { type: 'string', description: 'Words, phrase, or a description of the moment.' },
           mode: { type: 'string', enum: ['auto', 'keyword', 'meaning'] },
           maxResults: { type: 'number', description: 'Default 20.' },
+        },
+        required: ['query'],
+      },
+    },
+    {
+      name: 'search_visual',
+      description:
+        'Find where something is seen in the picture, whatever is being said: samples frames of the video on the timeline and ranks them against a description ("players celebrating a goal", "red car at night"). Write the query in English, as a short description of one image. Returns timeline seconds with a similarity score; the scores only rank the hits, so a top hit is not proof. The first search of a video takes a while.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'What the frame shows, in English.' },
+          startSec: { type: 'number', description: 'Only search from here. A shorter range is sampled more finely.' },
+          endSec: { type: 'number' },
+          maxResults: { type: 'number', description: 'Default 8.' },
         },
         required: ['query'],
       },
@@ -173,7 +189,7 @@ What you can see:
 
 Working:
 - Take times and clip ids from the overview or the read tools, never from a guess. If the overview already has what you need, edit right away.
-- Keep reads narrow: search_transcript or find_moments for the moment you need, and get_transcript with startSec/endSec. Read the whole transcript only when the request is about the whole video.
+- Keep reads narrow: search_transcript (what is said), search_visual (what is seen) or find_moments for the moment you need, and get_transcript with startSec/endSec. Read the whole transcript only when the request is about the whole video.
 - Put all actions of an edit in one ${EDIT_TOOL} call. If some fail, fix only those; do not repeat the ones that worked.
 - Do what was asked. If you notice something else worth doing, mention it in the reply and leave the timeline alone.
 - If a request can be read in more than one way, take the most likely reading and say which one you took. Ask only when a wrong guess would throw away the user's work.

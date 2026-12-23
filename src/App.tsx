@@ -5224,7 +5224,9 @@ export default function App() {
       if (newMarkers.length === 0 && scorebugEvents.length === 0) return 0;
       let addedCount = 0;
       commitProject((prev) => {
-        const mergedMarkers = [...prev.markers];
+        // A new match analysis replaces the markers of the one before it
+        const isNewAnalysis = newMarkers.some((m) => m.id.startsWith('mk_mha_'));
+        const mergedMarkers = prev.markers.filter((m) => !isNewAnalysis || !m.id.startsWith('mk_mha_'));
         for (const mk of newMarkers) {
           const dup = mergedMarkers.some(
             (existing) =>
@@ -5359,7 +5361,7 @@ export default function App() {
     };
   }, [ocrConfig, isPlaying, lang, commitOcrHighlights, showToast]);
 
-  // 1-Click Match Highlight Analyzer (HarfiyenEngine + Scoreboard OCR -> -5s / +15s Highlight Markers for Goals, Penalties & Red Cards)
+  // 1-Click Match Highlight Analyzer (HarfiyenEngine + Scoreboard OCR -> Highlight Markers for Goals, Penalties & Red Cards)
   const handleScanFullVideoScoreboardOcr = useCallback(async () => {
     const proj = projectRef.current;
     const videoClip =
@@ -5386,7 +5388,8 @@ export default function App() {
     setOcrError(null);
     try {
       const bestCaps = resolveBestMatchCaptions(proj.captions, assets);
-      const res = await (await loadMatchHighlightAnalyzer()).runMatchHighlightAnalyzer({
+      const analyzer = await loadMatchHighlightAnalyzer();
+      const res = await analyzer.runMatchHighlightAnalyzer({
         videoClip,
         asset,
         captions: bestCaps,
@@ -5404,8 +5407,6 @@ export default function App() {
           accuracyMode: settingsRef.current.accuracyMode,
           hasWebGpu: gpuAvailable || capabilities.hasWebGPU,
         },
-        preRollSec: 5,
-        postRollSec: 15,
         onProgress: (p, stage) => {
           setOcrProgress(p);
           setOcrStage(stage);
@@ -5431,8 +5432,11 @@ export default function App() {
         setOcrError(res.ocrError);
       }
 
+      // The same cut plan AI Kurgu uses, so the reel button and the chat give one summary
+      const cutMarkers = analyzer.buildMatchCutMarkers({ analysis: res, videoClip, captions: bestCaps, lang });
+      const notes = analyzer.matchAnalysisNotes(res, lang);
       const added = commitOcrHighlights(
-        res.markers,
+        cutMarkers,
         res.scorebugEvents,
         res.homeTeam,
         res.awayTeam
@@ -5442,14 +5446,14 @@ export default function App() {
       if (added > 0) {
         showToast(
           lang === 'tr'
-            ? `Maç Özeti Analizörü: ${goalCount} gol dahil ${added} gerçek pozisyon (Sol Üst OCR + AI Transkript) işaretlendi.`
-            : `Match Highlight Analyzer: marked ${added} real highlight(s) including ${goalCount} goal(s) (Top-Left OCR + AI Transcript).`
+            ? `Maç Özeti Analizörü: ${goalCount} gol dahil ${added} gerçek pozisyon (Sol Üst OCR + AI Transkript) işaretlendi.${notes}`
+            : `Match Highlight Analyzer: marked ${added} real highlight(s) including ${goalCount} goal(s) (Top-Left OCR + AI Transcript).${notes}`
         );
-      } else if (res.markers.length > 0) {
+      } else if (cutMarkers.length > 0) {
         showToast(
           lang === 'tr'
-            ? `${res.markers.length} maç özeti işaretçisi zaten timeline’da mevcut.`
-            : `${res.markers.length} match highlight marker(s) already on timeline.`
+            ? `${cutMarkers.length} maç özeti işaretçisi zaten timeline’da mevcut.`
+            : `${cutMarkers.length} match highlight marker(s) already on timeline.`
         );
       } else if (lastVisible) {
         showToast(
@@ -5487,7 +5491,7 @@ export default function App() {
     totalDuration,
   ]);
 
-  // 1-Click Highlight Reel Builder from -5s / +15s Highlight Markers
+  // 1-Click Highlight Reel Builder from Highlight Markers
   const handleBuildHighlightReelFromMarkers = useCallback(() => {
     const proj = projectRef.current;
     const hlMarkers = proj.markers
