@@ -160,9 +160,20 @@ export async function requestScoreboardOcrBatch(params: {
         if (rawReadings.length > 0) {
           engineUsed = 'ollama';
           modelUsed = res.modelUsed;
-          batchReadings = rawReadings.map((r, idx) => ({
+          // A small model may skip a frame, so the frame it names wins over its place in the list.
+          const frameOf = (r: ScoreboardOcrReading, idx: number) => {
+            const named = (r as { frameIndex?: unknown }).frameIndex;
+            return batch[typeof named === 'number' && batch[named] ? named : idx];
+          };
+          batchReadings = rawReadings.map((r, idx) => ({ r, frame: frameOf(r, idx) })).filter(({ frame }) => frame).map(({ r, frame }) => ({
             ...r,
-            timeSec: batch[idx]?.timeSec ?? Number(r.timeSec ?? 0),
+            visible: Boolean(r.visible),
+            homeTeam: String(r.homeTeam ?? '').trim(),
+            awayTeam: String(r.awayTeam ?? '').trim(),
+            minute: String(r.minute ?? '').trim(),
+            rawText: String(r.rawText ?? '').trim(),
+            confidence: Number(r.confidence ?? 0.78),
+            timeSec: frame.timeSec,
             homeScore: typeof r.homeScore === 'number' && r.homeScore >= 0 && r.homeScore <= 20 ? Math.round(r.homeScore) : null,
             awayScore: typeof r.awayScore === 'number' && r.awayScore >= 0 && r.awayScore <= 20 ? Math.round(r.awayScore) : null,
           }));

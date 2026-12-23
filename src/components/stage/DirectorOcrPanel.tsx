@@ -262,8 +262,8 @@ export function DirectorOcrPanel({
           <div className="space-y-1.5 pt-1">
             <p className="text-[10px] font-semibold text-cc-muted">
               {lang === 'tr'
-                ? 'Yakalanan Highlight Aralıkları (-5sn / +15sn):'
-                : 'Captured Highlight Ranges (-5s / +15s):'}
+                ? 'Özete girecek pozisyonlar:'
+                : 'Plays in the summary:'}
             </p>
             <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
               {project.markers

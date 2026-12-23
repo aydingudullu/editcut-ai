@@ -199,6 +199,8 @@ let cachedConceptEmbedsPromise: Promise<{
 let cachedMatchGoalEmbedsPromise: Promise<{
   positiveEmbeds: number[][];
   negativeEmbeds: number[][];
+  onPitchEmbeds: number[][];
+  offPitchEmbeds: number[][];
 }> | null = null;
 let lastLoadMs = 0;
 
@@ -685,28 +687,60 @@ export const MATCH_GOAL_NEGATIVE_CONCEPTS: string[] = [
   'players walking calmly midfield',
 ];
 
+/** What a broadcast shows when the match is on, and when it is not. */
+export const MATCH_ON_PITCH_PROMPTS: string[] = [
+  'football players on a grass pitch',
+  'wide view of a football match in a stadium',
+  'close-up of a football player during a match',
+  'football fans in the stands',
+];
+export const MATCH_OFF_PITCH_PROMPTS: string[] = [
+  'presenters sitting in a television studio',
+  'a commercial advertisement for a product',
+  'a full screen title graphic with text',
+  'a person giving an interview in front of a sponsor board',
+];
+
+/** Off the pitch only when most frames look more like a studio or an advert than like a match. */
+export function isOffPitch(frames: number[][], onPitch: number[][], offPitch: number[][]): boolean {
+  const best = (v: number[], set: number[][]) => Math.max(...set.map((e) => cosineSimilarity(v, e)));
+  const off = frames.filter((v) => best(v, offPitch) > best(v, onPitch)).length;
+  return frames.length >= 2 && off * 2 > frames.length;
+}
+
 export interface MatchMomentVisualScore {
   key: string;
   timeSec: number;
   topTag: string;
   margin: number;
   visualHookScore: number;
+  /** Most frames show a studio, an advert or a graphic instead of the match. */
+  offPitch: boolean;
 }
 
 async function getMatchGoalConceptEmbeddings(): Promise<{
   positiveEmbeds: number[][];
   negativeEmbeds: number[][];
+  onPitchEmbeds: number[][];
+  offPitchEmbeds: number[][];
 }> {
   if (!cachedMatchGoalEmbedsPromise) {
     const posPrompts = MATCH_GOAL_POSITIVE_CONCEPTS.map((c) => c.prompt);
     cachedMatchGoalEmbedsPromise = embedTextsWithMobileClip([
       ...posPrompts,
       ...MATCH_GOAL_NEGATIVE_CONCEPTS,
+      ...MATCH_ON_PITCH_PROMPTS,
+      ...MATCH_OFF_PITCH_PROMPTS,
     ])
-      .then((all) => ({
-        positiveEmbeds: all.slice(0, posPrompts.length),
-        negativeEmbeds: all.slice(posPrompts.length),
-      }))
+      .then((all) => {
+        const take = (n: number) => all.splice(0, n);
+        return {
+          positiveEmbeds: take(posPrompts.length),
+          negativeEmbeds: take(MATCH_GOAL_NEGATIVE_CONCEPTS.length),
+          onPitchEmbeds: take(MATCH_ON_PITCH_PROMPTS.length),
+          offPitchEmbeds: take(MATCH_OFF_PITCH_PROMPTS.length),
+        };
+      })
       .catch((err) => {
         cachedMatchGoalEmbedsPromise = null;
         throw err;
@@ -721,7 +755,7 @@ async function getMatchGoalConceptEmbeddings(): Promise<{
  */
 export async function scoreMatchMomentFramesWithMobileClip(params: {
   videoUrl: string;
-  moments: Array<{ key: string; timeSec: number }>;
+  moments: Array<{ key: string; timesSec: number[] }>;
   lang: Language;
   signal?: AbortSignal;
   onProgress?: (done: number, total: number) => void;
@@ -733,7 +767,7 @@ export async function scoreMatchMomentFramesWithMobileClip(params: {
   let video: HTMLVideoElement | null = null;
   const out: MatchMomentVisualScore[] = [];
   try {
-    const [{ positiveEmbeds, negativeEmbeds }, loadedVideo] = await Promise.all([
+    const [{ positiveEmbeds, negativeEmbeds, onPitchEmbeds, offPitchEmbeds }, loadedVideo] = await Promise.all([
       getMatchGoalConceptEmbeddings(),
       openOffscreenVideo(videoUrl),
     ]);
@@ -744,18 +778,24 @@ export async function scoreMatchMomentFramesWithMobileClip(params: {
       const m = moments[i];
       onProgress?.(i + 1, moments.length);
       try {
-        await seekVideoElement(video, m.timeSec);
-        const dataUrl = captureCanvasDataUrl(video, 384);
-        if (!dataUrl) continue;
-        const imageVec = await embedImageDataUrlWithMobileClip(dataUrl);
-        if (imageVec.length === 0) continue;
-        const adj = computeVisualViralAdjustment(imageVec, labels, positiveEmbeds, negativeEmbeds);
+        const vecs: number[][] = [];
+        for (const t of m.timesSec) {
+          await seekVideoElement(video, t);
+          const dataUrl = captureCanvasDataUrl(video, 384);
+          const vec = dataUrl ? await embedImageDataUrlWithMobileClip(dataUrl) : [];
+          if (vec.length > 0) vecs.push(vec);
+        }
+        if (vecs.length === 0) continue;
+        const best = vecs
+          .map((v) => computeVisualViralAdjustment(v, labels, positiveEmbeds, negativeEmbeds))
+          .reduce((x, y) => (y.margin > x.margin ? y : x));
         out.push({
           key: m.key,
-          timeSec: m.timeSec,
-          topTag: adj.topTag,
-          margin: adj.margin,
-          visualHookScore: adj.visualHookScore,
+          timeSec: m.timesSec[0],
+          topTag: best.topTag,
+          margin: best.margin,
+          visualHookScore: best.visualHookScore,
+          offPitch: isOffPitch(vecs, onPitchEmbeds, offPitchEmbeds),
         });
       } catch (frameErr) {
         if ((frameErr as { name?: string })?.name === 'AbortError' || signal?.aborted) {

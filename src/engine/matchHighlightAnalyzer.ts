@@ -37,6 +37,14 @@ import {
 } from './localModelEngine';
 import { encodePcm16kToWavBase64 } from './harfiyenEngine';
 import { resolveBestMatchCaptions } from './matchCaptions';
+import {
+  buildMatchScoreMap,
+  isInPlay,
+  type MatchPhase,
+  type MatchScoreMap,
+  reconFromScoreMap,
+  scoreAt,
+} from './matchScoreMap';
 
 export { resolveBestMatchCaptions };
 import { callOllamaDirectJson } from './ollamaClient';
@@ -80,6 +88,8 @@ export interface AnalyzedMatchHighlight {
   source: 'OCR + Transcript' | 'OCR' | 'Transcript' | 'Audio Peak';
   color: string;
   excerpt?: string;
+  /** The moment is only an estimate from the scoreboard, so no replay is cut from it. */
+  approximate?: boolean;
 }
 
 export interface MatchAnalyzerResult {
@@ -94,6 +104,12 @@ export interface MatchAnalyzerResult {
   finalScore?: string;
   expectedGoals?: number;
   recon?: MatchReconSummary;
+  /** Halves, score and goal ranges; missing when the match clock could not be read. */
+  scoreMap?: MatchScoreMap;
+  /** Whether the picture check of the plays ran. */
+  visualStatus: 'ok' | 'skipped' | 'error';
+  /** Plays dropped because the picture showed no match. */
+  visualRejected: number;
   ocrStatus: 'ok' | 'skipped' | 'error';
   ocrError?: string;
   transcriptAiStatus: 'ok' | 'skipped' | 'error';
@@ -455,12 +471,14 @@ export async function extractRealAudioExcitementPeaks(params: {
   asset: MediaAsset;
   sourceOffsetSec?: number;
   durationSec?: number;
+  /** Only listen inside these stretches (seconds from the start of the extracted audio). */
+  ranges?: Array<{ startSec: number; endSec: number }>;
 }): Promise<{
   pcm: Float32Array | null;
   rmsPerSec: number[];
   spikes: Array<{ timeSec: number; intensity: number; zScore: number }>;
 }> {
-  const { asset, sourceOffsetSec = 0, durationSec } = params;
+  const { asset, sourceOffsetSec = 0, durationSec, ranges } = params;
   if (!asset.file) return { pcm: null, rmsPerSec: [], spikes: [] };
 
   try {
@@ -493,13 +511,18 @@ export async function extractRealAudioExcitementPeaks(params: {
     if (rmsPerSec.length < 4) return { pcm, rmsPerSec, spikes: [] };
 
     // Compute local rolling contrast (30s window) so crowd roars stand out cleanly against constant stadium ambience
-    const globalMean = rmsPerSec.reduce((a, b) => a + b, 0) / rmsPerSec.length;
+    // Adverts are louder than the match, so they must not set the level or take up the peaks
+    const counts = (s: number) => !ranges || ranges.some((g) => s >= g.startSec && s <= g.endSec);
+    const heard = rmsPerSec.filter((_, s) => counts(s));
+    if (heard.length < 4) return { pcm, rmsPerSec, spikes: [] };
+    const globalMean = heard.reduce((a, b) => a + b, 0) / heard.length;
     const variance =
-      rmsPerSec.reduce((a, b) => a + (b - globalMean) * (b - globalMean), 0) / rmsPerSec.length;
+      heard.reduce((a, b) => a + (b - globalMean) * (b - globalMean), 0) / heard.length;
     const globalStd = Math.max(1e-5, Math.sqrt(variance));
 
     const scored: Array<{ timeSec: number; intensity: number; zScore: number }> = [];
     for (let s = 1; s < rmsPerSec.length - 1; s++) {
+      if (!counts(s)) continue;
       // 3-second smoothed excitement burst
       const burst = (rmsPerSec[s - 1] + rmsPerSec[s] * 1.5 + rmsPerSec[s + 1]) / 3.5;
       // Local 40-second background median/mean
@@ -625,9 +648,15 @@ export function detectHighlightsFromHarfiyenTranscript(
   // Overlapping 10-word sliding windows (step 4) so multi-word phrases never break on line boundaries
   const WINDOW = 10;
   const STEP = 4;
-  for (let i = 0; i < activeWords.length; i += STEP) {
-    const slice = activeWords.slice(i, i + WINDOW);
-    if (slice.length === 0) continue;
+  // Words minutes apart (only the loud parts of a long match are transcribed) are never one phrase
+  const windows: CaptionWord[][] = [];
+  let from = 0;
+  for (let i = 1; i <= activeWords.length; i++) {
+    if (i < activeWords.length && activeWords[i].startTime - activeWords[i - 1].endTime <= 6) continue;
+    for (let k = from; k < i; k += STEP) windows.push(activeWords.slice(k, Math.min(i, k + WINDOW)));
+    from = i;
+  }
+  for (const slice of windows) {
     const rawPhrase = slice.map((w) => w.text.trim()).join(' ');
     const normPhrase = normalizeTurkishForMatch(rawPhrase);
     const startSec = slice[0].startTime;
@@ -935,7 +964,7 @@ TRANSCRIPT PART ${partIdx + 1}/${chunks.length}:
 ${transcriptBlock}
 
 Return ONLY valid JSON:
-{"homeTeam":"","awayTeam":"","finalScore":"","events":[{"eventType":"goal|penalty|red_card|yellow_card|foul|var|woodwork|big_save|chance|highlight","triggerTime":124.5,"preMarginSec":14.0,"postMarginSec":32.0,"startTime":110.5,"endTime":156.5,"title":"Gol: Önemli An","scoreSnapshot":"","minute":"","priority":10,"confidence":0.9,"quote":""}]}`,
+{"homeTeam":"","awayTeam":"","finalScore":"","events":[{"eventType":"goal|penalty|red_card|yellow_card|foul|var|woodwork|big_save|chance|highlight","triggerTime":0,"preMarginSec":0,"postMarginSec":0,"startTime":0,"endTime":0,"title":"","scoreSnapshot":"","minute":"","priority":0,"confidence":0,"quote":""}]}`,
         });
         const j = directRes.json as AnalyzeResp;
         if (j && Array.isArray(j.events)) {
@@ -997,7 +1026,8 @@ Return ONLY valid JSON:
       const et = (rawType === 'save' ? 'big_save' : rawType) as AnalyzedHighlightEventType;
       if (!allowedTypes.has(et)) continue;
       const trig = Number(ev.triggerTime ?? 0);
-      if (!Number.isFinite(trig)) continue;
+      // A time outside the lines this part was given is made up (or copied from the answer format)
+      if (!Number.isFinite(trig) || trig <= 0 || trig < chunkStart - 15 || trig > chunkEnd + 15) continue;
       // Deduplicate overlap window events while retaining the higher-confidence response
       const dupGap = et === 'goal' ? 30 : et === 'penalty' || et === 'red_card' ? 20 : 14;
       const existingIdx = allEvents.findIndex(
@@ -1007,23 +1037,27 @@ Return ONLY valid JSON:
       const maxPre = et === 'goal' ? 35 : 25;
       const maxPost = et === 'goal' ? 65 : 48;
       const preMarginSec =
-        typeof ev.preMarginSec === 'number' && Number.isFinite(ev.preMarginSec)
+        typeof ev.preMarginSec === 'number' && ev.preMarginSec > 0
           ? Math.max(4, Math.min(maxPre, ev.preMarginSec))
           : win.pre;
       const postMarginSec =
-        typeof ev.postMarginSec === 'number' && Number.isFinite(ev.postMarginSec)
+        typeof ev.postMarginSec === 'number' && ev.postMarginSec > 0
           ? Math.max(6, Math.min(maxPost, ev.postMarginSec))
           : win.post;
       const startTime = Number(
         Math.max(
           0,
-          typeof ev.startTime === 'number' ? ev.startTime : trig - preMarginSec
+          typeof ev.startTime === 'number' && ev.startTime < trig && ev.startTime >= trig - maxPre
+            ? ev.startTime
+            : trig - preMarginSec
         ).toFixed(2)
       );
       const endTime = Number(
         Math.min(
           params.totalDuration,
-          Math.max(startTime + (et === 'goal' ? 22 : 14), typeof ev.endTime === 'number' ? ev.endTime : trig + postMarginSec)
+          Math.max(startTime + (et === 'goal' ? 22 : 14), typeof ev.endTime === 'number' && ev.endTime > trig && ev.endTime <= trig + maxPost
+            ? ev.endTime
+            : trig + postMarginSec)
         ).toFixed(2)
       );
       const candidateEv: SemanticTranscriptEvent = {
@@ -1036,8 +1070,8 @@ Return ONLY valid JSON:
         title: (ev.title || getEventDisplayName(et, params.lang)).trim(),
         scoreSnapshot: ev.scoreSnapshot?.trim() || undefined,
         minute: ev.minute?.trim() || undefined,
-        priority: Number(ev.priority ?? getEventPriority(et)),
-        confidence: Number(ev.confidence ?? 0.88),
+        priority: Number(ev.priority) > 0 ? Number(ev.priority) : getEventPriority(et),
+        confidence: Number(ev.confidence) > 0 ? Number(ev.confidence) : 0.7,
         quote: ev.quote?.trim() || undefined,
       };
       if (existingIdx >= 0) {
@@ -1065,6 +1099,68 @@ Return ONLY valid JSON:
 }
 
 
+/** Where the commentators may open and close the broadcast, around the first and last whistle. */
+export function matchSpeechWindows(phases: MatchPhase[]): Array<{ startSec: number; endSec: number }> {
+  const first = phases[0];
+  const last = phases[phases.length - 1];
+  return [
+    ...(first?.startsInClip ? [{ startSec: Math.max(0, first.startSec - 120), endSec: first.startSec + 60 }] : []),
+    ...(last ? [{ startSec: last.endSec - 40, endSec: last.endSec + 120 }] : []),
+  ];
+}
+
+const OPENING_PATTERNS = [
+  /\b(iyi|hayirli)\s+(aksamlar|gunler|geceler)\b/,
+  /\b(sayin|degerli|sevgili)\s+(seyirciler|izleyiciler|futbolseverler|sporseverler)\b/,
+  /\bhos\s*geldiniz\b/,
+  /\b(mac|karsilasma|mucadele|ilk\s+yari)\s+(basliyor|basladi|basladik)\b/,
+  /\b(ilk|baslama)\s+(dudugu|dudukle|vurusu)\b/,
+  /\b(good\s+(evening|afternoon)|welcome\s+to|kick\s*-?\s*off|under\s*way)\b/,
+];
+const CLOSING_PATTERNS = [
+  /\b(son|bitis)\s+(duduk|dudugu|dudugunu)\b/,
+  /\b(mac|karsilasma|mucadele|doksan\s+dakika)\s+(bitti|sona\s+erdi|sona\s+eriyor|burada\s+bitiyor)\b/,
+  /\bhosca\s*kalin\b/,
+  /\b(iyi|hayirli)\s+(aksamlar|gunler|geceler)\b/,
+  /\bbir\s+baska\s+(mac|karsilasma|yayin)/,
+  /\b(full\s*-?\s*time|final\s+whistle|it'?s\s+all\s+over|good\s*night|goodbye)\b/,
+];
+
+/**
+ * The commentators' opening and closing words. These are the only parts of the summary that may
+ * lie outside the halves, and only the words are looked for there, never plays.
+ */
+export function findMatchSpeech(
+  captions: CaptionWord[],
+  phases: MatchPhase[]
+): { opening: { startSec: number; endSec: number } | null; closing: { startSec: number; endSec: number } | null } {
+  const lines = buildTimestampedTranscriptLines(captions);
+  const first = phases[0];
+  const last = phases[phases.length - 1];
+  const says = (text: string, patterns: RegExp[]) =>
+    patterns.some((re) => re.test(normalizeTurkishForMatch(text)));
+
+  const pick = (from: number, to: number, patterns: RegExp[], maxSec: number) => {
+    const inside = lines.filter((l) => l.startTime >= from && l.endTime <= to);
+    const at = inside.findIndex((l) => says(l.text, patterns));
+    if (at < 0) return null;
+    const startSec = inside[at].startTime;
+    // Run on to the last line that still fits, so the sentence is finished
+    const end = inside.slice(at).filter((l) => l.endTime <= startSec + maxSec).pop() ?? inside[at];
+    return { startSec, endSec: Math.max(end.endTime, startSec + 14) };
+  };
+
+  const opening = first?.startsInClip
+    ? pick(first.startSec - 120, first.startSec + 60, OPENING_PATTERNS, 28)
+    : null;
+  // Let the kick-off itself be seen when it is close enough
+  if (opening && opening.endSec < first.startSec + 6 && first.startSec + 6 - opening.startSec <= 42) {
+    opening.endSec = first.startSec + 6;
+  }
+  const closing = last ? pick(last.endSec - 40, last.endSec + 120, CLOSING_PATTERNS, 32) : null;
+  return { opening, closing };
+}
+
 /**
  * Automatic transcription when the user runs Match Highlights on a video that hasn't been transcribed yet.
  * STRICTLY uses the user's configured Settings transcription model (`selectedModel`: local Whisper ONNX models
@@ -1078,11 +1174,13 @@ async function autoTranscribeMatchAudioForAnalysis(params: {
   clipSpeed: number;
   recon: MatchReconSummary | null;
   audioSpikes: Array<{ timeSec: number; intensity: number; zScore: number }>;
+  /** Known halves: nothing outside them is transcribed except the opening and closing words. */
+  phases?: MatchPhase[];
   lang: Language;
   transcriptionConfig?: MatchTranscriptionConfig;
   onProgress?: (pct: number, stage: string) => void;
 }): Promise<{ words: CaptionWord[]; engineUsed: string }> {
-  const { pcm, clipStartTime, clipSpeed, recon, audioSpikes, lang, transcriptionConfig, onProgress } =
+  const { pcm, clipStartTime, clipSpeed, recon, audioSpikes, phases, lang, transcriptionConfig, onProgress } =
     params;
   const SR = 16000;
   const audioDurSec = pcm.length / SR;
@@ -1098,38 +1196,42 @@ async function autoTranscribeMatchAudioForAnalysis(params: {
   const hasWebGpu = Boolean(transcriptionConfig?.hasWebGpu);
 
   // Build targeted commentary windows for very long (> 15 min) matches so local Whisper stays fast
-  const buildTargetedWindows = (maxWindows: number): Array<{ startSec: number; endSec: number }> => {
-    const rawTargets: number[] = [];
+  const buildTargetedWindows = (maxSpikes: number): Array<{ startSec: number; endSec: number }> => {
+    const toAudio = (t: number) => Math.max(0, Math.min(audioDurSec, (t - clipStartTime) * clipSpeed));
+    const wanted: Array<{ startSec: number; endSec: number }> = [];
+    const add = (from: number, to: number) => {
+      const w = { startSec: toAudio(from), endSec: toAudio(to) };
+      if (w.endSec - w.startSec >= 1) wanted.push(w);
+    };
+    // The shout comes before the board changes, up to about 45 s before
     for (const br of recon?.scoreBrackets ?? []) {
-      rawTargets.push((br.prevTimeSec + br.currTimeSec) / 2);
-      rawTargets.push(Math.max(0, br.currTimeSec - 14));
+      add(Math.max(br.prevTimeSec - 50, br.currTimeSec - 150), br.currTimeSec + 15);
     }
-    const topSpikes = [...audioSpikes]
+    for (const w of phases ? matchSpeechWindows(phases) : []) add(w.startSec, w.endSec);
+    [...audioSpikes]
       .sort((a, b) => b.zScore - a.zScore)
-      .slice(0, maxWindows)
-      .map((sp) => sp.timeSec);
-    rawTargets.push(...topSpikes);
+      .slice(0, maxSpikes)
+      .forEach((sp) => add(sp.timeSec - 20, sp.timeSec + 24));
 
     const merged: Array<{ startSec: number; endSec: number }> = [];
-    for (const t of rawTargets.sort((a, b) => a - b)) {
-      const localAudioT = Math.max(0, (t - clipStartTime) * clipSpeed);
-      const s = Math.max(0, localAudioT - 20);
-      const e = Math.min(audioDurSec, localAudioT + 24);
+    for (const w of wanted.sort((a, b) => a.startSec - b.startSec)) {
       const prev = merged[merged.length - 1];
-      if (prev && s <= prev.endSec + 4 && prev.endSec - prev.startSec < 90) {
-        prev.endSec = Math.min(audioDurSec, Math.max(prev.endSec, e));
-      } else {
-        merged.push({ startSec: s, endSec: e });
-      }
+      if (prev && w.startSec <= prev.endSec + 4) prev.endSec = Math.max(prev.endSec, w.endSec);
+      else merged.push({ ...w });
     }
-    return merged.slice(0, maxWindows);
+    // Keep requests short enough for the cloud path
+    return merged.flatMap((w) => {
+      const n = Math.max(1, Math.ceil((w.endSec - w.startSec) / 110));
+      const len = (w.endSec - w.startSec) / n;
+      return Array.from({ length: n }, (_, i) => ({ startSec: w.startSec + i * len, endSec: w.startSec + (i + 1) * len }));
+    });
   };
 
   // ==================== PATH 1 (DEFAULT): SETTINGS LOCAL WHISPER / ONNX MODEL ====================
   if (selectedModel !== 'gemini') {
     const spec = HARFIYEN_MODEL_SPECS.find((m) => m.id === selectedModel);
     const modelLabel = spec?.name ?? selectedModel;
-    const targetWindows = audioDurSec <= 900 ? undefined : buildTargetedWindows(16);
+    const targetWindows = audioDurSec <= 900 ? undefined : buildTargetedWindows(20);
 
     onProgress?.(
       42,
@@ -1248,6 +1350,31 @@ async function autoTranscribeMatchAudioForAnalysis(params: {
  *               pinpointing every missing goal to ~2-4s precision so ZERO goals are ever missed!
  * Stage 4 — Clean Chronological Fusion with Real Margins (never equal intervals).
  */
+type MatchAnalyzerInput = Parameters<typeof runMatchHighlightAnalyzer>[0];
+
+let recentAnalysis: { clip: string; captions: string[]; result: MatchAnalyzerResult } | null = null;
+
+const analysisClipKey = (p: MatchAnalyzerInput) =>
+  [
+    p.asset.id,
+    p.videoClip.startTime,
+    p.videoClip.sourceOffset,
+    p.videoClip.duration,
+    p.videoClip.speed,
+    p.corner,
+    p.lang,
+    p.provider,
+    p.ollamaModel,
+  ].join('|');
+const captionsKey = (words: CaptionWord[]) =>
+  `${words.length}|${words.map((w) => `${w.startTime}${w.text}`).join(' ')}`;
+
+/** The last full analysis, when it was of the same clip, transcript and model. */
+export function findRecentAnalysis(p: MatchAnalyzerInput): MatchAnalyzerResult | null {
+  if (!recentAnalysis || recentAnalysis.clip !== analysisClipKey(p)) return null;
+  return recentAnalysis.captions.includes(captionsKey(p.captions)) ? recentAnalysis.result : null;
+}
+
 export async function runMatchHighlightAnalyzer(params: {
   videoClip: TimelineClip;
   asset: MediaAsset;
@@ -1284,25 +1411,6 @@ export async function runMatchHighlightAnalyzer(params: {
   const seqEnd = Math.max(videoClip.startTime + 1, videoClip.startTime + videoClip.duration);
   const clipSpeed = Math.max(0.25, videoClip.speed || 1);
 
-  // 0. Extract REAL 1-second audio excitement peaks (streams multi-GB MP4s via AAC; never synthetic sine waves)
-  onProgress?.(
-    6,
-    lang === 'tr'
-      ? 'Gerçek ses enerjisi ve taraftar coşkusu analiz ediliyor...'
-      : 'Analyzing real audio energy & crowd surges...'
-  );
-  const { pcm, rmsPerSec, spikes: audioSpikes } = await extractRealAudioExcitementPeaks({
-    asset,
-    sourceOffsetSec: videoClip.sourceOffset,
-    durationSec: videoClip.duration * clipSpeed,
-  });
-
-  const timelineAudioSpikes = audioSpikes.map((sp) => ({
-    timeSec: Number((videoClip.startTime + sp.timeSec / clipSpeed).toFixed(2)),
-    intensity: sp.intensity,
-    zScore: sp.zScore,
-  }));
-
   // ==================== STAGE 1: WIDE START / HALFTIME (45') / END (90'+) SCOREBOARD RECON ====================
   onProgress?.(
     14,
@@ -1315,66 +1423,141 @@ export async function runMatchHighlightAnalyzer(params: {
   let ocrStatus: 'ok' | 'skipped' | 'error' = 'ok';
   let ocrError: string | undefined;
   let recon: MatchReconSummary | null = null;
+  let scoreMap: MatchScoreMap | null = null;
 
-  try {
-    const reconLocalTimestamps = buildSmartMatchReconTimestamps(videoClip.duration);
-    const reconFrames = await sampleScoreboardFramesFromVideo({
+  /** Reads the scoreboard at the given timeline seconds. */
+  const readScoreboard = async (times: number[]): Promise<ScoreboardOcrReading[]> => {
+    const frames = await sampleScoreboardFramesFromVideo({
       videoUrl: asset.url,
       clipStartTime: videoClip.startTime,
       sourceOffset: videoClip.sourceOffset,
       clipDuration: videoClip.duration,
       clipSpeed: videoClip.speed,
       corner,
-      intervalSec: 3,
-      customTimestamps: reconLocalTimestamps,
-      onProgress: (p) =>
-        onProgress?.(
-          14 + Math.round(p * 0.14),
-          lang === 'tr'
-            ? `Maç başlangıç/devre/bitiş kareleri alınıyor (${p}%)...`
-            : `Sampling start/halftime/end scoreboard frames (${p}%)...`
-        ),
+      intervalSec: 2,
+      customTimestamps: times.map((t) => Number((t - videoClip.startTime).toFixed(2))),
     });
+    if (frames.length === 0) return [];
+    const { readings } = await requestScoreboardOcrBatch({
+      frames,
+      corner,
+      language: lang,
+      provider,
+      ollamaModel,
+      ollamaBaseUrl,
+    });
+    allReadings = [...allReadings, ...readings].sort((a, b) => a.timeSec - b.timeSec);
+    return readings;
+  };
 
-    if (reconFrames.length > 0) {
-      onProgress?.(
-        30,
-        lang === 'tr'
-          ? `Sol üst skorboard keşif okuması (${reconFrames.length} geniş aralıklı kare)...`
-          : `Reading top-left scoreboard recon (${reconFrames.length} wide frames)...`
-      );
-      const reconOcr = await requestScoreboardOcrBatch({
-        frames: reconFrames,
-        corner,
-        language: lang,
-        provider,
-        ollamaModel,
-        ollamaBaseUrl,
+  // The match clock and the score at the ends of each half say where to look; short clips skip this
+  if (videoClip.duration >= 600) {
+    const stages = {
+      clock: [16, 'Maç saatinden yarılar bulunuyor...', 'Finding the halves from the match clock...'],
+      score: [22, 'Maç sonu ve devre skoru okunuyor...', 'Reading the full-time and half-time score...'],
+      goals: [28, 'Skorun değiştiği aralıklar daraltılıyor...', 'Narrowing down where the score changed...'],
+    } as const;
+    try {
+      scoreMap = await buildMatchScoreMap({
+        startSec: videoClip.startTime,
+        endSec: seqEnd,
+        speed: clipSpeed,
+        read: readScoreboard,
+        onStage: (st) => onProgress?.(stages[st][0], stages[st][lang === 'tr' ? 1 : 2]),
       });
-      allReadings = [...reconOcr.readings];
-      recon = analyzeMatchReconReadings(allReadings, seqEnd);
-
-      const scoreSummary =
-        recon.finalScore && recon.startScore
-          ? `${recon.homeTeam} ${recon.finalScore} ${recon.awayTeam}${recon.halfTimeScore ? ` (İY: ${recon.halfTimeScore})` : ''} · ${recon.expectedTotalGoals} gol`
-          : recon.finalScore
-            ? `${recon.homeTeam} ${recon.finalScore} ${recon.awayTeam}`
-            : '';
-      if (scoreSummary) {
-        onProgress?.(
-          40,
-          lang === 'tr'
-            ? `Skorboard keşfedildi: ${scoreSummary}`
-            : `Scoreboard recon: ${scoreSummary}`
-        );
-      }
-    } else {
-      ocrStatus = 'skipped';
+      if (scoreMap) recon = reconFromScoreMap(scoreMap);
+    } catch (err) {
+      ocrStatus = 'error';
+      ocrError = err instanceof Error ? err.message : 'OCR error';
     }
-  } catch (err) {
-    ocrStatus = 'error';
-    ocrError = err instanceof Error ? err.message : 'OCR error';
   }
+  const phases = scoreMap?.phases;
+  /** Whether a play can be at this moment. Without known halves nothing is ruled out. */
+  const inPlay = (t: number) => !phases || isInPlay(phases, t, 3);
+
+  if (!scoreMap && ocrStatus !== 'error') {
+    try {
+      const reconLocalTimestamps = buildSmartMatchReconTimestamps(videoClip.duration);
+      const reconFrames = await sampleScoreboardFramesFromVideo({
+        videoUrl: asset.url,
+        clipStartTime: videoClip.startTime,
+        sourceOffset: videoClip.sourceOffset,
+        clipDuration: videoClip.duration,
+        clipSpeed: videoClip.speed,
+        corner,
+        intervalSec: 3,
+        customTimestamps: reconLocalTimestamps,
+        onProgress: (p) =>
+          onProgress?.(
+            14 + Math.round(p * 0.14),
+            lang === 'tr'
+              ? `Maç başlangıç/devre/bitiş kareleri alınıyor (${p}%)...`
+              : `Sampling start/halftime/end scoreboard frames (${p}%)...`
+          ),
+      });
+
+      if (reconFrames.length > 0) {
+        onProgress?.(
+          30,
+          lang === 'tr'
+            ? `Sol üst skorboard keşif okuması (${reconFrames.length} geniş aralıklı kare)...`
+            : `Reading top-left scoreboard recon (${reconFrames.length} wide frames)...`
+        );
+        const reconOcr = await requestScoreboardOcrBatch({
+          frames: reconFrames,
+          corner,
+          language: lang,
+          provider,
+          ollamaModel,
+          ollamaBaseUrl,
+        });
+        allReadings = [...allReadings, ...reconOcr.readings].sort((a, b) => a.timeSec - b.timeSec);
+        recon = analyzeMatchReconReadings(allReadings, seqEnd);
+
+        const scoreSummary =
+          recon.finalScore && recon.startScore
+            ? `${recon.homeTeam} ${recon.finalScore} ${recon.awayTeam}${recon.halfTimeScore ? ` (İY: ${recon.halfTimeScore})` : ''} · ${recon.expectedTotalGoals} gol`
+            : recon.finalScore
+              ? `${recon.homeTeam} ${recon.finalScore} ${recon.awayTeam}`
+              : '';
+        if (scoreSummary) {
+          onProgress?.(
+            40,
+            lang === 'tr'
+              ? `Skorboard keşfedildi: ${scoreSummary}`
+              : `Scoreboard recon: ${scoreSummary}`
+          );
+        }
+      } else {
+        ocrStatus = 'skipped';
+      }
+    } catch (err) {
+      ocrStatus = 'error';
+      ocrError = err instanceof Error ? err.message : 'OCR error';
+    }
+  }
+
+  // Real 1-second audio peaks, heard only while the match is on (streams multi-GB MP4s via AAC)
+  onProgress?.(
+    34,
+    lang === 'tr'
+      ? 'Gerçek ses enerjisi ve taraftar coşkusu analiz ediliyor...'
+      : 'Analyzing real audio energy & crowd surges...'
+  );
+  const { pcm, rmsPerSec, spikes: audioSpikes } = await extractRealAudioExcitementPeaks({
+    asset,
+    sourceOffsetSec: videoClip.sourceOffset,
+    durationSec: videoClip.duration * clipSpeed,
+    ranges: phases?.map((p) => ({
+      startSec: (p.startSec - videoClip.startTime) * clipSpeed,
+      endSec: (p.endSec - videoClip.startTime) * clipSpeed,
+    })),
+  });
+  const timelineAudioSpikes = audioSpikes.map((sp) => ({
+    timeSec: Number((videoClip.startTime + sp.timeSec / clipSpeed).toFixed(2)),
+    intensity: sp.intensity,
+    zScore: sp.zScore,
+  }));
 
   let homeTeam = recon?.homeTeam || 'HOME';
   let awayTeam = recon?.awayTeam || 'AWAY';
@@ -1406,6 +1589,7 @@ export async function runMatchHighlightAnalyzer(params: {
         clipSpeed,
         recon,
         audioSpikes: timelineAudioSpikes,
+        phases,
         lang,
         transcriptionConfig,
         onProgress,
@@ -1419,6 +1603,9 @@ export async function runMatchHighlightAnalyzer(params: {
       // Proceed with OCR + audio spikes if local/configured transcription fails
     }
   }
+
+  // Talk in the studio, at half-time and in adverts is not commentary on a play
+  activeCaptions = activeCaptions.filter((w) => inPlay(w.startTime));
 
   const localTranscriptHits = detectHighlightsFromHarfiyenTranscript(activeCaptions, rmsPerSec, seqEnd);
 
@@ -1501,7 +1688,20 @@ export async function runMatchHighlightAnalyzer(params: {
   // Broadcast scoreboards often stay hidden during celebration/replay and update +20s..+45s AFTER the goal call.
   // Probe 3 points (anchor - 10s, anchor + 22s, anchor + 42s) so we NEVER falsely demote a real goal!
   const transcriptGoalCandidates = mergedTranscriptEvents.filter((e) => e.eventType === 'goal');
-  if (ocrStatus === 'ok' && transcriptGoalCandidates.length > 0 && videoClip.duration >= 6) {
+  if (scoreMap) {
+    // Every goal is already known from the score: a shout with no score change is not a goal
+    for (const ev of transcriptGoalCandidates) {
+      const goal = scoreMap.goals.find((g) => isCallForGoal(ev.triggerTime, g.beforeSec, g.afterSec));
+      if (goal) {
+        ev.ocrVerified = true;
+        ev.homeScore = goal.home;
+        ev.awayScore = goal.away;
+        ev.scoreSnapshot = `${goal.home}-${goal.away}`;
+      } else if (scoreMap.complete) {
+        demoteFalseGoal(ev, lang);
+      }
+    }
+  } else if (ocrStatus === 'ok' && transcriptGoalCandidates.length > 0 && videoClip.duration >= 6) {
     onProgress?.(
       62,
       lang === 'tr'
@@ -1607,19 +1807,7 @@ export async function runMatchHighlightAnalyzer(params: {
             );
 
             if (bothReadUnchanged && !insideReconBracket) {
-              const foldedText = normalizeTurkishForMatch(`${tri.event.title} ${tri.event.quote ?? ''}`);
-              const isVarOrOffside = /\b(var|ofsayt|iptal|disallowed|offside)\b/.test(foldedText);
-              tri.event.eventType = isVarOrOffside ? 'var' : 'chance';
-              tri.event.priority = isVarOrOffside ? 8 : 7;
-              if (/^(gol|goal)/i.test(tri.event.title)) {
-                tri.event.title = isVarOrOffside
-                  ? lang === 'tr'
-                    ? 'İPTAL EDİLEN GOL / VAR'
-                    : 'DISALLOWED GOAL / VAR'
-                  : lang === 'tr'
-                    ? 'NET GOL POZİSYONU'
-                    : 'BIG CHANCE';
-              }
+              demoteFalseGoal(tri.event, lang);
             }
           }
         }
@@ -1630,7 +1818,7 @@ export async function runMatchHighlightAnalyzer(params: {
   }
 
   // ==================== STAGE 3B: LOGARITHMIC BINARY SEARCH FOR ANY UNACCOUNTED GOAL ====================
-  if (ocrStatus === 'ok' && allReadings.length > 0 && videoClip.duration >= 10) {
+  if (!scoreMap && ocrStatus === 'ok' && allReadings.length > 0 && videoClip.duration >= 10) {
     // Recompute recon & score transitions after Stage 3A added verification frames
     const runBinaryGoalHuntRound = async (roundIdx: number) => {
       const smoothedNow = smoothScoreboardReadings(allReadings);
@@ -1715,14 +1903,16 @@ export async function runMatchHighlightAnalyzer(params: {
 
   // Recompute final smoothed scoreboard reconnaissance & transitions
   const smoothedReadings = smoothScoreboardReadings(allReadings);
-  recon = analyzeMatchReconReadings(smoothedReadings, seqEnd);
+  recon = scoreMap ? reconFromScoreMap(scoreMap) : analyzeMatchReconReadings(smoothedReadings, seqEnd);
   if (recon.homeTeam && recon.homeTeam !== 'HOME') homeTeam = recon.homeTeam;
   if (recon.awayTeam && recon.awayTeam !== 'AWAY') awayTeam = recon.awayTeam;
   if (recon.startScore) startScore = recon.startScore;
   if (recon.halfTimeScore) halfTimeScore = recon.halfTimeScore;
   if (recon.finalScore) finalScore = recon.finalScore;
 
-  const { transitions: ocrTransitions } = extractScoreTransitionsFromReadings(smoothedReadings);
+  const ocrTransitions = scoreMap
+    ? recon.scoreBrackets
+    : extractScoreTransitionsFromReadings(smoothedReadings).transitions;
 
   const scorebugEvents: MatchScorebugEvent[] = [];
   if (recon.startReading && recon.startReading.homeScore !== null && recon.startReading.awayScore !== null) {
@@ -1743,6 +1933,7 @@ export async function runMatchHighlightAnalyzer(params: {
     scoreSnapshot?: string;
     minute?: string;
     confidence: number;
+    title?: string;
   }
 
   const ocrCandidates: OcrCandidate[] = [];
@@ -1768,12 +1959,23 @@ export async function runMatchHighlightAnalyzer(params: {
     });
   }
 
+  for (const g of scoreMap?.disallowed ?? []) {
+    ocrCandidates.push({
+      eventType: 'var',
+      flipTime: g.beforeSec,
+      prevSafeTime: g.beforeSec,
+      minute: g.minute,
+      confidence: 0.85,
+      title: lang === 'tr' ? 'İPTAL EDİLEN GOL' : 'DISALLOWED GOAL',
+    });
+  }
+
   // Capture OCR event banners (penalty / red card / VAR)
   let lastBannerPen = -999;
   let lastBannerRed = -999;
   let lastBannerVar = -999;
   for (const r of smoothedReadings) {
-    if (!r.visible) continue;
+    if (!r.visible || !inPlay(r.timeSec)) continue;
     const rawUp = r.rawText.toUpperCase();
     const isPen = r.eventType === 'penalty' || /\b(PEN|PENALTI|PENALTY)\b/.test(rawUp);
     const isRed = r.eventType === 'red_card' || /\b(RED\s*CARD|KIRMIZI)\b/.test(rawUp);
@@ -1823,102 +2025,89 @@ export async function runMatchHighlightAnalyzer(params: {
   }
 
   // ==================== STAGE 3C: MOBILECLIP-S2 VISUAL GOAL & CELEBRATION VERIFICATION ====================
+  let visualStatus: MatchAnalyzerResult['visualStatus'] = 'skipped';
+  let visualRejected = 0;
   if (asset.url && videoClip.duration >= 6) {
-    try {
-      const targetMoments: Array<{ key: string; sampleTimeSec: number; isSpike: boolean; spikeTime?: number }> = [];
-      mergedTranscriptEvents
-        .filter((ev) => ev.eventType === 'goal' || ev.eventType === 'big_save' || ev.eventType === 'chance' || ev.eventType === 'penalty')
-        .slice(0, 8)
-        .forEach((ev, idx) => {
-          const offset = ev.eventType === 'goal' ? 5 : 1.5;
-          targetMoments.push({
-            key: `ev_${idx}`,
-            sampleTimeSec: Math.max(videoClip.startTime, Math.min(seqEnd - 0.5, ev.triggerTime + offset)),
-            isSpike: false,
-          });
-        });
-
-      const uncapturedSpikes = [...timelineAudioSpikes]
-        .sort((a, b) => b.intensity - a.intensity)
-        .filter((sp) => {
-          const nearOcr = ocrCandidates.some((oc) => Math.abs(oc.flipTime - sp.timeSec) < 20);
-          const nearTr = mergedTranscriptEvents.some((ev) => Math.abs(ev.triggerTime - sp.timeSec) < 18);
-          return !nearOcr && !nearTr;
-        })
-        .slice(0, 6);
-      uncapturedSpikes.forEach((sp, idx) => {
-        targetMoments.push({
-          key: `sp_${idx}`,
-          sampleTimeSec: Math.max(videoClip.startTime, Math.min(seqEnd - 0.5, sp.timeSec + 3)),
-          isSpike: true,
-          spikeTime: sp.timeSec,
-        });
-      });
-
-      if (targetMoments.length > 0) {
-        onProgress?.(
-          85,
-          lang === 'tr'
-            ? `MobileCLIP-S2 ile ${targetMoments.length} aday an görsel olarak doğrulanıyor...`
-            : `Visually verifying ${targetMoments.length} moment(s) with MobileCLIP-S2...`
-        );
+    const toSource = (t: number) =>
+      videoClip.sourceOffset +
+      (Math.max(videoClip.startTime, Math.min(seqEnd - 0.5, t)) - videoClip.startTime) * clipSpeed;
+    // Goals the scoreboard confirms need no second opinion; everything known only from words does
+    const spoken = mergedTranscriptEvents.filter((ev) => !ev.ocrVerified).slice(0, 30);
+    const loud = timelineAudioSpikes
+      .filter(
+        (sp) =>
+          inPlay(sp.timeSec) &&
+          !ocrCandidates.some((oc) => Math.abs(oc.flipTime - sp.timeSec) < 45) &&
+          !mergedTranscriptEvents.some((ev) => Math.abs(ev.triggerTime - sp.timeSec) < 18)
+      )
+      .sort((a, b) => b.zScore - a.zScore)
+      .slice(0, 10);
+    const moments = [
+      ...spoken.map((ev, i) => ({ key: `ev_${i}`, timesSec: [-3, 0, 4].map((d) => toSource(ev.triggerTime + d)) })),
+      ...loud.map((sp, i) => ({ key: `sp_${i}`, timesSec: [-2, 1, 3].map((d) => toSource(sp.timeSec + d)) })),
+    ];
+    if (moments.length > 0) {
+      onProgress?.(
+        85,
+        lang === 'tr'
+          ? `MobileCLIP-S2 ile ${moments.length} aday an görüntüden doğrulanıyor...`
+          : `Checking the picture of ${moments.length} moment(s) with MobileCLIP-S2...`
+      );
+      try {
         const { scoreMatchMomentFramesWithMobileClip } = await import('./mobileClipEngine');
-        const visScores = await scoreMatchMomentFramesWithMobileClip({
+        const scores = await scoreMatchMomentFramesWithMobileClip({
           videoUrl: asset.url,
-          moments: targetMoments.map((m) => ({
-            key: m.key,
-            timeSec: videoClip.sourceOffset + (m.sampleTimeSec - videoClip.startTime) * clipSpeed,
-          })),
+          moments,
           lang,
-          onProgress: (done, total) => {
+          onProgress: (done, count) =>
             onProgress?.(
-              85 + Math.round((done / Math.max(1, total)) * 4),
+              85 + Math.round((done / Math.max(1, count)) * 4),
               lang === 'tr'
-                ? `MobileCLIP-S2 görsel gol doğrulaması (${done}/${total})...`
-                : `MobileCLIP-S2 visual goal check (${done}/${total})...`
-            );
-          },
+                ? `MobileCLIP-S2 görüntü kontrolü (${done}/${count})...`
+                : `MobileCLIP-S2 picture check (${done}/${count})...`
+            ),
         });
-
-        const scoreMap = new Map(visScores.map((v) => [v.key, v]));
-        let evCounter = 0;
-        for (const ev of mergedTranscriptEvents) {
-          if (!(ev.eventType === 'goal' || ev.eventType === 'big_save' || ev.eventType === 'chance' || ev.eventType === 'penalty')) {
-            continue;
-          }
-          const hit = scoreMap.get(`ev_${evCounter++}`);
-          if (!hit || evCounter > 8) continue;
-          if (hit.margin >= 0.03) {
+        visualStatus = scores.length > 0 ? 'ok' : 'error';
+        const byKey = new Map(scores.map((v) => [v.key, v]));
+        const rejected = new Set<SemanticTranscriptEvent>();
+        spoken.forEach((ev, i) => {
+          const hit = byKey.get(`ev_${i}`);
+          if (!hit) return;
+          if (hit.offPitch) rejected.add(ev);
+          else if (hit.margin >= 0.03) {
             ev.confidence = Number(Math.min(0.99, ev.confidence + Math.min(0.14, hit.margin * 1.4)).toFixed(2));
           }
+        });
+        visualRejected = rejected.size;
+        for (let i = mergedTranscriptEvents.length - 1; i >= 0; i--) {
+          if (rejected.has(mergedTranscriptEvents[i])) mergedTranscriptEvents.splice(i, 1);
         }
 
-        uncapturedSpikes.forEach((sp, idx) => {
-          const hit = scoreMap.get(`sp_${idx}`);
-          if (!hit || hit.margin < 0.05) return;
-          const promotedType: AnalyzedHighlightEventType =
-            hit.topTag === (lang === 'tr' ? 'Kaleci Kurtarışı' : 'Goalkeeper Save')
-              ? 'big_save'
-              : 'chance';
-          const win = getDefaultRollWindow(promotedType, preRollSec, postRollSec);
+        const saveTag = lang === 'tr' ? 'Kaleci Kurtarışı' : 'Goalkeeper Save';
+        loud.forEach((sp, i) => {
+          const hit = byKey.get(`sp_${i}`);
+          if (!hit || hit.offPitch || hit.margin < 0.05) return;
+          // Never a goal: the score decides that
+          const type: AnalyzedHighlightEventType = hit.topTag === saveTag ? 'big_save' : 'chance';
+          const win = getDefaultRollWindow(type, preRollSec, postRollSec);
           const startTime = Number(Math.max(videoClip.startTime, sp.timeSec - win.pre).toFixed(2));
           const endTime = Number(Math.min(seqEnd, sp.timeSec + win.post).toFixed(2));
           mergedTranscriptEvents.push({
-            eventType: promotedType,
+            eventType: type,
             triggerTime: sp.timeSec,
             preMarginSec: Number((sp.timeSec - startTime).toFixed(2)),
             postMarginSec: Number((endTime - sp.timeSec).toFixed(2)),
             startTime,
             endTime,
-            title: `${getEventDisplayName(promotedType, lang)} · ${hit.topTag}`,
-            priority: getEventPriority(promotedType),
+            title: `${getEventDisplayName(type, lang)} · ${hit.topTag}`,
+            priority: getEventPriority(type),
             confidence: Number(Math.min(0.86, 0.58 + hit.margin * 2.2).toFixed(2)),
             quote: `MobileCLIP-S2: ${hit.topTag}`,
           });
         });
+      } catch {
+        visualStatus = 'error'; // the plays found so far stay, and the summary says the check did not run
       }
-    } catch {
-      // Visual verification is additive; keep OCR + transcript highlights on any error
     }
   }
 
@@ -1937,46 +2126,55 @@ export async function runMatchHighlightAnalyzer(params: {
   for (const oc of ocrCandidates) {
     let bestTrIdx = -1;
     let bestDist = Infinity;
+    // Boards that hide after a goal were last seen right before it; others change 5-45 s after it
+    const hiddenGapSec = oc.flipTime - oc.prevSafeTime;
+    const estimate =
+      oc.eventType !== 'goal'
+        ? oc.flipTime
+        : hiddenGapSec > 12 && hiddenGapSec <= 90
+          ? oc.prevSafeTime + 2
+          : Math.max(videoClip.startTime, oc.flipTime - 15);
     mergedTranscriptEvents.forEach((te, idx) => {
       if (usedTranscriptIndices.has(idx)) return;
       if (te.eventType !== oc.eventType) return;
-      const diff = te.triggerTime - oc.flipTime;
-      if (diff >= -32 && diff <= 10) {
-        const dist = Math.abs(diff + 7);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestTrIdx = idx;
-        }
+      const belongs =
+        oc.eventType === 'goal'
+          ? isCallForGoal(te.triggerTime, oc.prevSafeTime, oc.flipTime)
+          : te.triggerTime >= oc.flipTime - 32 && te.triggerTime <= oc.flipTime + 10;
+      if (!belongs) return;
+      // Repeated calls of one goal are one goal
+      if (oc.eventType === 'goal') usedTranscriptIndices.add(idx);
+      const dist = Math.abs(te.triggerTime - estimate);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestTrIdx = idx;
       }
     });
 
     const matchedTr = bestTrIdx >= 0 ? mergedTranscriptEvents[bestTrIdx] : null;
     if (bestTrIdx >= 0) usedTranscriptIndices.add(bestTrIdx);
 
-    const matchedSpike = timelineAudioSpikes
-      .filter((sp) => sp.timeSec >= oc.flipTime - 22 && sp.timeSec <= oc.flipTime + 2)
-      .sort((a, b) => b.zScore - a.zScore)[0];
+    // The loudest moment that can be the goal
+    const matchedSpike =
+      oc.eventType === 'goal'
+        ? timelineAudioSpikes
+            .filter((sp) => isCallForGoal(sp.timeSec, oc.prevSafeTime, oc.flipTime))
+            .sort((a, b) => b.zScore - a.zScore)[0]
+        : undefined;
 
-    let triggerTime: number;
-    if (matchedTr) {
-      triggerTime = matchedTr.triggerTime;
-    } else if (matchedSpike && oc.eventType === 'goal') {
-      triggerTime = matchedSpike.timeSec;
-    } else if (oc.eventType === 'goal') {
-      triggerTime = Number(Math.max(oc.prevSafeTime, oc.flipTime - 8.0).toFixed(2));
-    } else {
-      triggerTime = oc.flipTime;
-    }
+    const triggerTime = Number((matchedTr?.triggerTime ?? matchedSpike?.timeSec ?? estimate).toFixed(2));
+    const approximate = oc.eventType === 'goal' && !matchedTr && !matchedSpike;
 
     const win = getDefaultRollWindow(oc.eventType, preRollSec, postRollSec);
-    const preM = matchedTr ? Math.max(win.pre, matchedTr.preMarginSec) : win.pre;
+    // Start early enough to hold the goal even when its second is only an estimate
+    const preM = matchedTr ? Math.max(win.pre, matchedTr.preMarginSec) : approximate ? 30 : win.pre;
     const postM = matchedTr ? Math.max(win.post, matchedTr.postMarginSec) : win.post;
     const startTime = Number(Math.max(0, triggerTime - preM).toFixed(2));
     const endTime = Number(
       Math.min(seqEnd, Math.max(triggerTime + postM, oc.flipTime + 4.0)).toFixed(2)
     );
 
-    const evName = matchedTr?.title || getEventDisplayName(oc.eventType, lang);
+    const evName = oc.title || matchedTr?.title || getEventDisplayName(oc.eventType, lang);
     const scorePart =
       oc.scoreSnapshot && !evName.includes(oc.scoreSnapshot) ? ` (${oc.scoreSnapshot})` : '';
     const minVal = oc.minute || matchedTr?.minute;
@@ -2003,6 +2201,7 @@ export async function runMatchHighlightAnalyzer(params: {
       source,
       color: getHighlightColor(oc.eventType),
       excerpt: matchedTr?.quote,
+      approximate,
     });
   }
 
@@ -2021,7 +2220,9 @@ export async function runMatchHighlightAnalyzer(params: {
 
     let homeScore = te.homeScore;
     let awayScore = te.awayScore;
-    if (homeScore === undefined || awayScore === undefined) {
+    if (scoreMap) {
+      [homeScore, awayScore] = scoreAt(scoreMap, te.triggerTime);
+    } else if (homeScore === undefined || awayScore === undefined) {
       const scoreMatch = te.scoreSnapshot?.match(/(\d+)\s*[-:]\s*(\d+)/);
       if (scoreMatch) {
         homeScore = Number(scoreMatch[1]);
@@ -2114,7 +2315,7 @@ export async function runMatchHighlightAnalyzer(params: {
     }
     cleanedChrono.push(hl);
   }
-  const finalFused = cleanedChrono.length > 0 ? cleanedChrono : fused;
+  const finalFused = (cleanedChrono.length > 0 ? cleanedChrono : fused).filter((h) => inPlay(h.triggerTime));
 
   const markers: TimelineMarker[] = finalFused.map((hl) => ({
     id: `mk_${hl.id}`,
@@ -2138,7 +2339,7 @@ export async function runMatchHighlightAnalyzer(params: {
       : `Match analysis complete${finalScore ? ` (${homeTeam} ${finalScore} ${awayTeam})` : ''}: ${foundGoals}${expectedGoals > 0 ? `/${expectedGoals}` : ''} goal(s), ${finalFused.length} total highlight(s).`
   );
 
-  return {
+  const result: MatchAnalyzerResult = {
     highlights: finalFused,
     markers,
     scorebugEvents,
@@ -2150,6 +2351,9 @@ export async function runMatchHighlightAnalyzer(params: {
     finalScore,
     expectedGoals,
     recon: recon ?? undefined,
+    scoreMap: scoreMap ?? undefined,
+    visualStatus,
+    visualRejected,
     ocrStatus,
     ocrError,
     transcriptAiStatus,
@@ -2159,6 +2363,31 @@ export async function runMatchHighlightAnalyzer(params: {
     transcriptEngineUsed,
     autoGeneratedCaptions,
   };
+  // A run where a step failed is not worth keeping: the next try may do better
+  if (ocrStatus === 'ok' && transcriptAiStatus !== 'error') {
+    recentAnalysis = {
+      clip: analysisClipKey(params),
+      captions: [captionsKey(captions), ...(autoGeneratedCaptions ? [captionsKey(autoGeneratedCaptions)] : [])],
+      result,
+    };
+  }
+  return result;
+}
+
+/** Commentators call a goal up to about 50 s before the board shows it. */
+function isCallForGoal(timeSec: number, beforeSec: number, afterSec: number): boolean {
+  return timeSec >= Math.max(beforeSec - 50, afterSec - 150) && timeSec <= afterSec + 10;
+}
+
+function demoteFalseGoal(ev: SemanticTranscriptEvent, lang: Language): void {
+  const folded = normalizeTurkishForMatch(`${ev.title} ${ev.quote ?? ''}`);
+  const isVarOrOffside = /\b(var|ofsayt|iptal|disallowed|offside)\b/.test(folded);
+  ev.eventType = isVarOrOffside ? 'var' : 'chance';
+  ev.priority = isVarOrOffside ? 8 : 7;
+  if (/^(gol|goal)/i.test(ev.title)) {
+    if (isVarOrOffside) ev.title = lang === 'tr' ? 'İPTAL EDİLEN GOL / VAR' : 'DISALLOWED GOAL / VAR';
+    else ev.title = lang === 'tr' ? 'NET GOL POZİSYONU' : 'BIG CHANCE';
+  }
 }
 
 export interface DataDrivenMatchCutResult {
@@ -2223,6 +2452,344 @@ export function selectAnalysisClipFromV1(
     audioFadeIn: 0,
     audioFadeOut: 0,
   };
+}
+
+/** What the user should know about an analysis that could not check everything. */
+export function matchAnalysisNotes(analysis: MatchAnalyzerResult, lang: Language): string {
+  const tr = lang === 'tr';
+  const notes: string[] = [];
+  const last = analysis.readings[analysis.readings.length - 1];
+  if (!analysis.scoreMap && last && last.timeSec >= 600) {
+    notes.push(
+      tr
+        ? 'Maç saati okunamadığı için devre arası ve reklamlar ayıklanamadı, kesimleri kontrol et.'
+        : 'The match clock could not be read, so half-time and adverts were not ruled out; check the cuts.'
+    );
+  }
+  if (analysis.scoreMap && !analysis.scoreMap.complete) {
+    notes.push(
+      tr ? 'Skor bir yerde izlenemedi, eksik gol olabilir.' : 'The score could not be followed everywhere; a goal may be missing.'
+    );
+  }
+  if (analysis.visualStatus === 'error') {
+    notes.push(tr ? 'MobileCLIP görüntü kontrolü çalışmadı.' : 'The MobileCLIP picture check did not run.');
+  } else if (analysis.visualRejected > 0) {
+    notes.push(
+      tr
+        ? `MobileCLIP, görüntüsü maça ait olmayan ${analysis.visualRejected} anı eledi.`
+        : `MobileCLIP dropped ${analysis.visualRejected} moment(s) that did not show the match.`
+    );
+  }
+  return notes.length > 0 ? ` ${notes.join(' ')}` : '';
+}
+
+export interface MatchCutWindow {
+  highlight: AnalyzedMatchHighlight;
+  clipStartSec: number;
+  clipEndSec: number;
+}
+
+/**
+ * Decides which plays go into the summary and where each cut starts and ends.
+ * The HUD markers and AI Kurgu both come from here, so the two never disagree.
+ */
+export function planMatchCut(params: {
+  highlights: AnalyzedMatchHighlight[];
+  analysis: MatchAnalyzerResult;
+  clipStart: number;
+  clipEnd: number;
+  captions: CaptionWord[];
+  lang: Language;
+  pacing?: 'fast' | 'balanced' | 'cinematic';
+  targetDurationSec?: number;
+}): MatchCutWindow[] {
+  const { analysis, clipStart, clipEnd, captions, lang, pacing = 'balanced', targetDurationSec } = params;
+  const combined = [...params.highlights];
+  const clipDur = clipEnd - clipStart;
+  const pacingScale = pacing === 'fast' ? 0.85 : pacing === 'cinematic' ? 1.15 : 1.0;
+
+  const phases = analysis.scoreMap?.phases;
+
+  /** Opening and closing: the commentators' own words when they are heard, else the whistle. */
+  const addFraming = (halves: MatchPhase[]) => {
+    const speech = findMatchSpeech(captions, halves);
+    const first = halves[0];
+    const last = halves[halves.length - 1];
+    const push = (id: string, from: number, to: number, label: string, scoreSnapshot?: string) => {
+      const startTime = Number(Math.max(clipStart, from).toFixed(2));
+      const endTime = Number(Math.min(clipEnd, to).toFixed(2));
+      if (endTime - startTime < 6) return;
+      combined.push({
+        id: `${id}${Math.round(startTime)}`,
+        eventType: 'highlight',
+        triggerTime: startTime + 2,
+        startTime,
+        endTime,
+        preMarginSec: 2,
+        postMarginSec: Number((endTime - startTime - 2).toFixed(2)),
+        label,
+        scoreSnapshot,
+        confidence: 0.9,
+        priority: 8,
+        source: speech.opening || speech.closing ? 'OCR + Transcript' : 'OCR',
+        color: '#60A5FA',
+      });
+    };
+    if (first.startsInClip) {
+      const from = speech.opening?.startSec ?? first.startSec - 2;
+      const to = speech.opening?.endSec ?? first.startSec + 18;
+      push('mha_opener_', from, to, lang === 'tr' ? 'Maç Açılışı' : 'Match Opening');
+    }
+    // A clip that is cut before the final whistle has no closing
+    if (last.kind !== 'first_half' && last.endSec < clipEnd - 1) {
+      const from = speech.closing?.startSec ?? last.endSec - 14;
+      const to = speech.closing?.endSec ?? last.endSec + 8;
+      const score = analysis.finalScore ? ` (${analysis.finalScore})` : '';
+      push('mha_closer_', from, to, `${lang === 'tr' ? 'Maç Sonu' : 'Full Time'}${score}`, analysis.finalScore);
+    }
+  };
+
+  // Ensure match opener & closer highlights exist inside the current clip window [clipStart, clipEnd]
+  const matchStartSec = Math.max(
+    clipStart,
+    Math.min(clipEnd, analysis.recon?.matchStartSec ?? (captions[0]?.startTime ?? clipStart))
+  );
+  const matchEndSec = Math.min(
+    clipEnd,
+    Math.max(
+      Math.min(clipEnd, matchStartSec + 40),
+      analysis.recon?.matchEndSec ?? (captions[captions.length - 1]?.endTime ?? clipEnd)
+    )
+  );
+  if (phases && clipDur >= 180) {
+    addFraming(phases);
+  } else if (clipDur >= 180) {
+    const hasOpener = combined.some((h) => h.startTime <= matchStartSec + 45);
+    if (!hasOpener) {
+      const openStart = Math.max(clipStart, matchStartSec - 2);
+      const openEnd = Math.min(clipEnd, openStart + 20);
+      combined.push({
+        id: `mha_opener_${Math.round(openStart)}`,
+        eventType: 'highlight',
+        triggerTime: Number(Math.min(clipEnd - 1, openStart + 4).toFixed(2)),
+        startTime: Number(openStart.toFixed(2)),
+        endTime: Number(openEnd.toFixed(2)),
+        preMarginSec: 4,
+        postMarginSec: 16,
+        label: lang === 'tr' ? 'Maç Açılışı: Başlama Düdüğü' : 'Kickoff: Match Begins',
+        confidence: 0.9,
+        priority: 8,
+        source: analysis.recon ? 'OCR' : 'Transcript',
+        color: '#60A5FA',
+      });
+    }
+    const hasCloser = combined.some((h) => h.endTime >= matchEndSec - 45);
+    if (!hasCloser) {
+      const closeEnd = Math.min(clipEnd, matchEndSec + 10);
+      const closeStart = Math.max(clipStart, closeEnd - 22);
+      combined.push({
+        id: `mha_closer_${Math.round(closeStart)}`,
+        eventType: 'highlight',
+        triggerTime: Number(Math.max(clipStart + 1, closeEnd - 12).toFixed(2)),
+        startTime: Number(closeStart.toFixed(2)),
+        endTime: Number(closeEnd.toFixed(2)),
+        preMarginSec: 10,
+        postMarginSec: 12,
+        label:
+          analysis.finalScore
+            ? lang === 'tr'
+              ? `Maç Sonu: Skor Netleşti (${analysis.finalScore})`
+              : `Full Time: Final Score (${analysis.finalScore})`
+            : lang === 'tr'
+              ? 'Maç Sonu: Bitiş Düdüğü'
+              : 'Full Time: Final Whistle',
+        scoreSnapshot: analysis.finalScore,
+        confidence: 0.9,
+        priority: 8,
+        source: analysis.recon ? 'OCR' : 'Transcript',
+        color: '#60A5FA',
+      });
+    }
+  }
+
+  // Fold replay/slow-mo duplicate goals within 75s back into their parent goal clip
+  combined.sort((a, b) => a.triggerTime - b.triggerTime);
+  const foldedCombined: AnalyzedMatchHighlight[] = [];
+  for (const hl of combined) {
+    const prev = foldedCombined[foldedCombined.length - 1];
+    if (
+      prev &&
+      hl.eventType === 'goal' &&
+      prev.eventType === 'goal' &&
+      hl.triggerTime - prev.triggerTime <= 75 &&
+      REPLAY_GUARD_PATTERNS.some((re) => re.test(normalizeTurkishForMatch(hl.excerpt || hl.label)))
+    ) {
+      prev.endTime = Number(Math.min(clipEnd, Math.max(prev.endTime, hl.endTime, prev.startTime + 90)).toFixed(2));
+      prev.postMarginSec = Number(Math.max(prev.postMarginSec ?? 0, prev.endTime - prev.triggerTime).toFixed(2));
+      continue;
+    }
+    foldedCombined.push(hl);
+  }
+
+  // ABSOLUTE RULE: NEVER drop any `goal`, `penalty`, `red_card`, or opener/closer `highlight`!
+  const mandatory = foldedCombined.filter(
+    (h) =>
+      h.eventType === 'goal' ||
+      h.eventType === 'penalty' ||
+      h.eventType === 'red_card' ||
+      h.id.startsWith('mha_opener_') ||
+      h.id.startsWith('mha_closer_')
+  );
+  const optional = foldedCombined
+    .filter((h) => !mandatory.includes(h))
+    .sort((a, b) => b.priority - a.priority || b.confidence - a.confidence);
+
+  const selected: AnalyzedMatchHighlight[] = [...mandatory];
+  const mandatorySec = mandatory.reduce(
+    (acc, h) => acc + Math.max(16, Math.min(90, (h.endTime - h.startTime) * pacingScale)),
+    0
+  );
+  const softBudgetSec = targetDurationSec
+    ? Math.max(mandatorySec, targetDurationSec)
+    : Math.max(mandatorySec + 180, Math.min(600, clipDur * 0.65));
+
+  let runningSec = mandatorySec;
+  for (const opt of optional) {
+    const est = Math.max(20, Math.min(55, (opt.endTime - opt.startTime) * pacingScale));
+    if (runningSec + est <= softBudgetSec || selected.length < 10) {
+      selected.push(opt);
+      runningSec += est;
+    }
+  }
+
+  // Chronological match order
+  selected.sort((a, b) => a.startTime - b.startTime);
+
+  // Convert each event's anchor + margins into COMPLETE, unbroken broadcast windows:
+  //   - Normal plays: 20–70s (build-up + climax + reaction)
+  //   - Goals: 30–90s (build-up + shot/goal + celebration + replay)
+  // Snapped to natural transcript sentence/pause boundaries and guaranteed non-overlapping (>= 1s gap).
+  const resolvedWindows: MatchCutWindow[] = [];
+  for (const hl of selected) {
+    const isFraming = hl.id.startsWith('mha_opener_') || hl.id.startsWith('mha_closer_');
+    const defaultWin = getDefaultRollWindow(hl.eventType);
+    const preM = isFraming
+      ? (hl.preMarginSec ?? 5)
+      : Math.max(defaultWin.pre * 0.85, (hl.preMarginSec ?? defaultWin.pre) * pacingScale);
+    const postM = isFraming
+      ? (hl.postMarginSec ?? 16)
+      : Math.max(defaultWin.post * 0.9, (hl.postMarginSec ?? defaultWin.post) * pacingScale);
+
+    const minDur = isFraming
+      ? 14.0
+      : hl.eventType === 'goal'
+        ? 30.0
+        : hl.eventType === 'penalty' || hl.eventType === 'red_card' || hl.eventType === 'var'
+          ? 22.0
+          : 20.0;
+    const maxDur = isFraming
+      ? 45.0
+      : hl.eventType === 'goal'
+        ? 90.0
+        : hl.eventType === 'penalty' || hl.eventType === 'red_card' || hl.eventType === 'var'
+          ? 70.0
+          : 55.0;
+
+    let s = Math.max(clipStart, hl.triggerTime - Math.max(isFraming ? 2 : 8, Math.min(35, preM)));
+    let e = Math.min(clipEnd, hl.triggerTime + Math.max(isFraming ? 10 : 12, Math.min(65, postM)));
+    if (e - s < minDur) {
+      e = Math.min(clipEnd, s + minDur);
+      if (e - s < minDur) s = Math.max(clipStart, e - minDur);
+    }
+    if (e - s > maxDur) {
+      const excess = e - s - maxDur;
+      // Preserve post-action completion/replay more than pre-roll so plays never cut off early
+      e -= excess * 0.35;
+      s += excess * 0.65;
+    }
+
+    // Snap boundaries to natural transcript pauses / sentence ends (never cut mid-word/mid-sentence)
+    const snapped = snapHighlightWindowToTranscriptBoundaries(s, e, captions, clipEnd, {
+      maxPreShiftSec: 6,
+      maxPostShiftSec: 8,
+    });
+    s = Math.max(clipStart, snapped.startTime);
+    e = Math.min(clipEnd, snapped.endTime);
+
+    // A play never runs into half-time or the adverts
+    const half = isFraming ? undefined : phases?.find((p) => isInPlay([p], hl.triggerTime, 3));
+    if (half) {
+      s = Math.max(s, half.startSec);
+      e = Math.min(e, half.endSec);
+    }
+
+    const prev = resolvedWindows[resolvedWindows.length - 1];
+    if (prev && s < prev.clipEndSec + 1.0) {
+      // Closely linked action (e.g. shot -> save -> goal): merge if total stays <= 90s; otherwise keep clean 1s gap
+      const mergedEnd = Math.min(clipEnd, Math.max(prev.clipEndSec, e));
+      if (mergedEnd - prev.clipStartSec <= 90 && !isFraming && !prev.highlight.id.startsWith('mha_opener_')) {
+        prev.clipEndSec = Number(mergedEnd.toFixed(2));
+        if (
+          hl.priority > prev.highlight.priority ||
+          (hl.priority === prev.highlight.priority && hl.confidence > prev.highlight.confidence)
+        ) {
+          prev.highlight = hl;
+        }
+        continue;
+      }
+      // Trim current start forward past prev.end + 1.0s without cutting off the event anchor
+      const adjustedStart = Number((prev.clipEndSec + 1.0).toFixed(2));
+      if (adjustedStart < hl.triggerTime - 2.0 && e - adjustedStart >= 6.0) {
+        s = adjustedStart;
+      } else {
+        // Too tight to separate cleanly — fold into previous window
+        prev.clipEndSec = Number(Math.min(clipEnd, Math.max(prev.clipEndSec, e)).toFixed(2));
+        if (hl.priority > prev.highlight.priority) prev.highlight = hl;
+        continue;
+      }
+    }
+
+    const minAllowedClip = Math.min(6.0, clipDur);
+    if (e - s >= minAllowedClip) {
+      resolvedWindows.push({
+        highlight: hl,
+        clipStartSec: Number(s.toFixed(2)),
+        clipEndSec: Number(e.toFixed(2)),
+      });
+    }
+  }
+
+  return resolvedWindows;
+}
+
+/** The cut plan as timeline markers, for the HUD's highlight list and reel button. */
+export function buildMatchCutMarkers(params: {
+  analysis: MatchAnalyzerResult;
+  videoClip: TimelineClip;
+  captions: CaptionWord[];
+  lang: Language;
+}): TimelineMarker[] {
+  const { analysis, videoClip, lang } = params;
+  if (analysis.highlights.length === 0) return [];
+  return planMatchCut({
+    highlights: analysis.highlights,
+    analysis,
+    clipStart: videoClip.startTime,
+    clipEnd: videoClip.startTime + videoClip.duration,
+    captions: params.captions.length > 0 ? params.captions : analysis.autoGeneratedCaptions ?? [],
+    lang,
+  }).map(({ highlight: hl, clipStartSec, clipEndSec }) => ({
+    id: `mk_${hl.id}`,
+    time: clipStartSec,
+    endTime: clipEndSec,
+    triggerTime: hl.triggerTime,
+    label: hl.label,
+    color: hl.color,
+    kind: 'highlight',
+    eventType: hl.eventType as MatchEventType,
+    scoreSnapshot: hl.scoreSnapshot,
+    sourceBadge: hl.source,
+  }));
 }
 
 export async function buildDataDrivenMatchHighlightPlan(params: {
@@ -2302,7 +2869,7 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
     (w) => !w.cut && w.endTime > clipStart - 0.5 && w.startTime < clipEnd + 0.5
   );
 
-  const analyzerResult = await runMatchHighlightAnalyzer({
+  const analysisInput = {
     videoClip: analysisClip,
     asset: primaryAsset,
     captions: bestCaptions,
@@ -2315,20 +2882,27 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
     ollamaBaseUrl,
     transcriptionConfig,
     onProgress,
-  });
+  };
+  // The HUD may have analysed this very clip already: cut from that result instead of guessing again
+  const analyzerResult = findRecentAnalysis(analysisInput) ?? (await runMatchHighlightAnalyzer(analysisInput));
+  const speechCaptions = bestCaptions.length > 0 ? bestCaptions : analyzerResult.autoGeneratedCaptions ?? [];
 
   const combined: AnalyzedMatchHighlight[] = [...analyzerResult.highlights];
   let markerHits = 0;
 
   // Include ONLY genuine manual/OCR play markers inside the current clip window [clipStart, clipEnd]
   for (const mk of markers) {
-    if (mk.id.startsWith('mk_act_') || mk.id.startsWith('mk_rep_')) continue;
+    // mk_mha_ markers come from an earlier analysis; this one replaces them
+    if (mk.id.startsWith('mk_act_') || mk.id.startsWith('mk_rep_') || mk.id.startsWith('mk_mha_')) continue;
     if (mk.eventType === 'kickoff' || mk.eventType === 'halftime' || mk.eventType === 'second_half' || mk.eventType === 'fulltime') {
       continue;
     }
     if (mk.kind === 'highlight' || mk.eventType) {
       const rawTrig = mk.triggerTime ?? mk.time;
       if (rawTrig < clipStart - 0.5 || rawTrig > clipEnd + 0.5) continue;
+      // Goals seen by the live scoreboard reader count only while the match is on
+      const halves = analyzerResult.scoreMap?.phases;
+      if (mk.id.startsWith('mk_hl_') && halves && !isInPlay(halves, rawTrig, 3)) continue;
       const trig = Math.max(clipStart, Math.min(clipEnd - 0.5, rawTrig));
       const alreadyExists = combined.some((h) => Math.abs(h.triggerTime - trig) < 12);
       if (!alreadyExists) {
@@ -2376,213 +2950,16 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
     );
   }
 
-  const pacingScale = pacing === 'fast' ? 0.85 : pacing === 'cinematic' ? 1.15 : 1.0;
-
-  // Ensure match opener & closer highlights exist inside the current clip window [clipStart, clipEnd]
-  const matchStartSec = Math.max(
+  const resolvedWindows = planMatchCut({
+    highlights: combined,
+    analysis: analyzerResult,
     clipStart,
-    Math.min(clipEnd, analyzerResult.recon?.matchStartSec ?? (bestCaptions[0]?.startTime ?? clipStart))
-  );
-  const matchEndSec = Math.min(
     clipEnd,
-    Math.max(
-      Math.min(clipEnd, matchStartSec + 40),
-      analyzerResult.recon?.matchEndSec ?? (bestCaptions[bestCaptions.length - 1]?.endTime ?? clipEnd)
-    )
-  );
-  if (clipDur >= 180) {
-    const hasOpener = combined.some((h) => h.startTime <= matchStartSec + 45);
-    if (!hasOpener) {
-      const openStart = Math.max(clipStart, matchStartSec - 2);
-      const openEnd = Math.min(clipEnd, openStart + 20);
-      combined.push({
-        id: `mha_opener_${Math.round(openStart)}`,
-        eventType: 'highlight',
-        triggerTime: Number(Math.min(clipEnd - 1, openStart + 4).toFixed(2)),
-        startTime: Number(openStart.toFixed(2)),
-        endTime: Number(openEnd.toFixed(2)),
-        preMarginSec: 4,
-        postMarginSec: 16,
-        label: lang === 'tr' ? 'Maç Açılışı: Başlama Düdüğü' : 'Kickoff: Match Begins',
-        confidence: 0.9,
-        priority: 8,
-        source: analyzerResult.recon ? 'OCR' : 'Transcript',
-        color: '#60A5FA',
-      });
-    }
-    const hasCloser = combined.some((h) => h.endTime >= matchEndSec - 45);
-    if (!hasCloser) {
-      const closeEnd = Math.min(clipEnd, matchEndSec + 10);
-      const closeStart = Math.max(clipStart, closeEnd - 22);
-      combined.push({
-        id: `mha_closer_${Math.round(closeStart)}`,
-        eventType: 'highlight',
-        triggerTime: Number(Math.max(clipStart + 1, closeEnd - 12).toFixed(2)),
-        startTime: Number(closeStart.toFixed(2)),
-        endTime: Number(closeEnd.toFixed(2)),
-        preMarginSec: 10,
-        postMarginSec: 12,
-        label:
-          analyzerResult.finalScore
-            ? lang === 'tr'
-              ? `Maç Sonu: Skor Netleşti (${analyzerResult.finalScore})`
-              : `Full Time: Final Score (${analyzerResult.finalScore})`
-            : lang === 'tr'
-              ? 'Maç Sonu: Bitiş Düdüğü'
-              : 'Full Time: Final Whistle',
-        scoreSnapshot: analyzerResult.finalScore,
-        confidence: 0.9,
-        priority: 8,
-        source: analyzerResult.recon ? 'OCR' : 'Transcript',
-        color: '#60A5FA',
-      });
-    }
-  }
-
-  // Fold replay/slow-mo duplicate goals within 75s back into their parent goal clip
-  combined.sort((a, b) => a.triggerTime - b.triggerTime);
-  const foldedCombined: AnalyzedMatchHighlight[] = [];
-  for (const hl of combined) {
-    const prev = foldedCombined[foldedCombined.length - 1];
-    if (
-      prev &&
-      hl.eventType === 'goal' &&
-      prev.eventType === 'goal' &&
-      hl.triggerTime - prev.triggerTime <= 75 &&
-      REPLAY_GUARD_PATTERNS.some((re) => re.test(normalizeTurkishForMatch(hl.excerpt || hl.label)))
-    ) {
-      prev.endTime = Number(Math.min(clipEnd, Math.max(prev.endTime, hl.endTime, prev.startTime + 90)).toFixed(2));
-      prev.postMarginSec = Number(Math.max(prev.postMarginSec ?? 0, prev.endTime - prev.triggerTime).toFixed(2));
-      continue;
-    }
-    foldedCombined.push(hl);
-  }
-
-  // ABSOLUTE RULE: NEVER drop any `goal`, `penalty`, `red_card`, or opener/closer `highlight`!
-  const mandatory = foldedCombined.filter(
-    (h) =>
-      h.eventType === 'goal' ||
-      h.eventType === 'penalty' ||
-      h.eventType === 'red_card' ||
-      h.id.startsWith('mha_opener_') ||
-      h.id.startsWith('mha_closer_')
-  );
-  const optional = foldedCombined
-    .filter((h) => !mandatory.includes(h))
-    .sort((a, b) => b.priority - a.priority || b.confidence - a.confidence);
-
-  const selected: AnalyzedMatchHighlight[] = [...mandatory];
-  const mandatorySec = mandatory.reduce(
-    (acc, h) => acc + Math.max(16, Math.min(90, (h.endTime - h.startTime) * pacingScale)),
-    0
-  );
-  const softBudgetSec = params.targetDurationSec
-    ? Math.max(mandatorySec, params.targetDurationSec)
-    : Math.max(mandatorySec + 180, Math.min(600, clipDur * 0.65));
-
-  let runningSec = mandatorySec;
-  for (const opt of optional) {
-    const est = Math.max(20, Math.min(55, (opt.endTime - opt.startTime) * pacingScale));
-    if (runningSec + est <= softBudgetSec || selected.length < 10) {
-      selected.push(opt);
-      runningSec += est;
-    }
-  }
-
-  // Chronological match order
-  selected.sort((a, b) => a.startTime - b.startTime);
-
-  // Convert each event's anchor + margins into COMPLETE, unbroken broadcast windows:
-  //   - Normal plays: 20–70s (build-up + climax + reaction)
-  //   - Goals: 30–90s (build-up + shot/goal + celebration + replay)
-  // Snapped to natural transcript sentence/pause boundaries and guaranteed non-overlapping (>= 1s gap).
-  interface ResolvedWindow {
-    highlight: AnalyzedMatchHighlight;
-    clipStartSec: number;
-    clipEndSec: number;
-  }
-
-  const resolvedWindows: ResolvedWindow[] = [];
-  for (const hl of selected) {
-    const isFraming = hl.id.startsWith('mha_opener_') || hl.id.startsWith('mha_closer_');
-    const defaultWin = getDefaultRollWindow(hl.eventType);
-    const preM = isFraming
-      ? (hl.preMarginSec ?? 5)
-      : Math.max(defaultWin.pre * 0.85, (hl.preMarginSec ?? defaultWin.pre) * pacingScale);
-    const postM = isFraming
-      ? (hl.postMarginSec ?? 16)
-      : Math.max(defaultWin.post * 0.9, (hl.postMarginSec ?? defaultWin.post) * pacingScale);
-
-    const minDur = isFraming
-      ? 14.0
-      : hl.eventType === 'goal'
-        ? 30.0
-        : hl.eventType === 'penalty' || hl.eventType === 'red_card' || hl.eventType === 'var'
-          ? 22.0
-          : 20.0;
-    const maxDur = isFraming
-      ? 30.0
-      : hl.eventType === 'goal'
-        ? 90.0
-        : hl.eventType === 'penalty' || hl.eventType === 'red_card' || hl.eventType === 'var'
-          ? 70.0
-          : 55.0;
-
-    let s = Math.max(clipStart, hl.triggerTime - Math.max(isFraming ? 2 : 8, Math.min(35, preM)));
-    let e = Math.min(clipEnd, hl.triggerTime + Math.max(isFraming ? 10 : 12, Math.min(65, postM)));
-    if (e - s < minDur) {
-      e = Math.min(clipEnd, s + minDur);
-      if (e - s < minDur) s = Math.max(clipStart, e - minDur);
-    }
-    if (e - s > maxDur) {
-      const excess = e - s - maxDur;
-      // Preserve post-action completion/replay more than pre-roll so plays never cut off early
-      e -= excess * 0.35;
-      s += excess * 0.65;
-    }
-
-    // Snap boundaries to natural transcript pauses / sentence ends (never cut mid-word/mid-sentence)
-    const snapped = snapHighlightWindowToTranscriptBoundaries(s, e, bestCaptions, clipEnd, {
-      maxPreShiftSec: 6,
-      maxPostShiftSec: 8,
-    });
-    s = Math.max(clipStart, snapped.startTime);
-    e = Math.min(clipEnd, snapped.endTime);
-
-    const prev = resolvedWindows[resolvedWindows.length - 1];
-    if (prev && s < prev.clipEndSec + 1.0) {
-      // Closely linked action (e.g. shot -> save -> goal): merge if total stays <= 90s; otherwise keep clean 1s gap
-      const mergedEnd = Math.min(clipEnd, Math.max(prev.clipEndSec, e));
-      if (mergedEnd - prev.clipStartSec <= 90 && !isFraming && !prev.highlight.id.startsWith('mha_opener_')) {
-        prev.clipEndSec = Number(mergedEnd.toFixed(2));
-        if (
-          hl.priority > prev.highlight.priority ||
-          (hl.priority === prev.highlight.priority && hl.confidence > prev.highlight.confidence)
-        ) {
-          prev.highlight = hl;
-        }
-        continue;
-      }
-      // Trim current start forward past prev.end + 1.0s without cutting off the event anchor
-      const adjustedStart = Number((prev.clipEndSec + 1.0).toFixed(2));
-      if (adjustedStart < hl.triggerTime - 2.0 && e - adjustedStart >= 6.0) {
-        s = adjustedStart;
-      } else {
-        // Too tight to separate cleanly — fold into previous window
-        prev.clipEndSec = Number(Math.min(clipEnd, Math.max(prev.clipEndSec, e)).toFixed(2));
-        continue;
-      }
-    }
-
-    const minAllowedClip = Math.min(6.0, clipDur);
-    if (e - s >= minAllowedClip) {
-      resolvedWindows.push({
-        highlight: hl,
-        clipStartSec: Number(s.toFixed(2)),
-        clipEndSec: Number(e.toFixed(2)),
-      });
-    }
-  }
+    captions: speechCaptions,
+    lang,
+    pacing,
+    targetDurationSec: params.targetDurationSec,
+  });
 
   const homeTeam = (
     params.homeTeam ||
@@ -2658,7 +3035,7 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
       awayScore: runningAway,
       isAnnouncement: false,
       replayOverlay:
-        includeReplays && isReplayWorthy && dur >= 18
+        includeReplays && isReplayWorthy && !hl.approximate && dur >= 18
           ? {
               sourceOffsetRatio: replayOffsetRatio,
               startDelayRatio: 0.56,
@@ -2719,6 +3096,7 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
   if (ocrGoalHits > 0) detailPartsEn.push(`${ocrGoalHits} top-left OCR`);
   if (audioPeakHits > 0) detailPartsEn.push(`${audioPeakHits} audio surges`);
 
+  const notes = matchAnalysisNotes(analyzerResult, lang);
   const plan: AutoEditPlan = {
     templateId: 'match_highlights',
     title:
@@ -2729,8 +3107,8 @@ export async function buildDataDrivenMatchHighlightPlan(params: {
           : 'Match Highlights Summary',
     summary:
       lang === 'tr'
-        ? `Maç özeti kesildi${scoreTag}: ${shots.length} gerçek pozisyon (${totalSummarySec} sn) · ${detailPartsTr.join(', ')}.`
-        : `Assembled match highlights${scoreTagEn}: ${shots.length} real plays (${totalSummarySec}s) · ${detailPartsEn.join(', ')}.`,
+        ? `Maç özeti kesildi${scoreTag}: ${shots.length} gerçek pozisyon (${totalSummarySec} sn) · ${detailPartsTr.join(', ')}.${notes}`
+        : `Assembled match highlights${scoreTagEn}: ${shots.length} real plays (${totalSummarySec}s) · ${detailPartsEn.join(', ')}.${notes}`,
     aspectRatio: '16:9',
     targetLufs: -14,
     captionPresetId: 'match_broadcast',

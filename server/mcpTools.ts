@@ -349,7 +349,7 @@ const EDIT_TOOL = 'apply_edit_actions';
 export const toMcpWording = (text: string) => text.replaceAll('edit_timeline', EDIT_TOOL);
 
 const SHARED_READ_TOOLS: McpToolDefinition[] = buildAgentTools(ALLOWED_MCP_ACTION_TYPES)
-  .filter((t) => ['get_media', 'get_transcript', 'search_transcript', 'find_moments', 'run_edit_qa'].includes(t.name))
+  .filter((t) => ['get_media', 'get_transcript', 'search_transcript', 'search_visual', 'find_moments', 'run_edit_qa'].includes(t.name))
   .map((t) => ({
     name: t.name,
     description: toMcpWording(t.description),
@@ -463,7 +463,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
 export const MCP_INSTRUCTIONS = `ClipCut Studio is a video editor open in the user's browser. These tools read and edit the project in that tab.
 
 - Start with get_timeline_state. Take clip ids and times from it or from the read tools, never from a guess.
-- Find moments with search_transcript or find_moments; page through get_transcript for whole-video work. No transcript yet: run transcribe_media.
+- Find moments with search_transcript (said), search_visual (seen) or find_moments; page through get_transcript for whole-video work. No transcript yet: run transcribe_media.
 - Edit with ${EDIT_TOOL}, all actions of one edit in one call. get_action_catalog lists the parameters.
 - Read the status of every result. "no_change" means nothing happened: do not report it as done. "running" means the work goes on: poll get_command_result with the commandId.
 - assemble_theme_edit, apply_viral_clip and convert_to_shorts rebuild or replace the timeline. Use them only when the user wants a new video.
@@ -638,6 +638,7 @@ const STUDIO_TOOLS: Record<string, string> = {
   get_media: 'get_media',
   get_transcript: 'get_transcript',
   search_transcript: 'search_transcript',
+  search_visual: 'search_visual',
   find_moments: 'find_moments',
   run_edit_qa: 'run_edit_qa',
   view_frames: 'view_frames',

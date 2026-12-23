@@ -3,6 +3,7 @@
 import { runEditQaAudit } from '../engine/editQaEngine';
 import { getSemanticIndex } from '../engine/semanticIndexClient';
 import type { Language, MagicAction } from '../types/studio';
+import { searchTimelineVisually } from './visualSearch';
 import {
   buildTimelineBrief,
   diffTimeline,
@@ -89,6 +90,8 @@ export async function runAgentTool(
         const meaning = await raceWithAbort(getSemanticIndex().search(query), signal);
         return mergeSearchResults(keyword, meaning, query);
       }
+      case 'search_visual':
+        return await searchTimelineVisually(ctx, args, signal);
       case 'find_moments':
         return toolFindMoments(ctx, args);
       case 'run_edit_qa': {
