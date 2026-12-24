@@ -371,7 +371,29 @@ export async function scoreImageAgainstQueriesWithMobileClip(params: {
   };
 }
 
-function seekVideoElement(video: HTMLVideoElement, timeSec: number, timeoutMs = 4000): Promise<void> {
+function isCrossOriginUrl(videoUrl: string): boolean {
+  if (!videoUrl || videoUrl.startsWith('blob:') || videoUrl.startsWith('data:')) return false;
+  if (typeof window === 'undefined' || !window.location?.origin) return false;
+  try {
+    const parsed = new URL(videoUrl, window.location.href);
+    return parsed.origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function describeVideoError(video: HTMLVideoElement, fallback: string): string {
+  const code = video.error?.code;
+  const msg = video.error?.message;
+  if (msg) return `${fallback} (${msg})`;
+  if (code === 1) return `${fallback} (MEDIA_ERR_ABORTED)`;
+  if (code === 2) return `${fallback} (MEDIA_ERR_NETWORK)`;
+  if (code === 3) return `${fallback} (MEDIA_ERR_DECODE)`;
+  if (code === 4) return `${fallback} (MEDIA_ERR_SRC_NOT_SUPPORTED)`;
+  return fallback;
+}
+
+function seekVideoElement(video: HTMLVideoElement, timeSec: number, timeoutMs = 12000): Promise<void> {
   return new Promise((resolve, reject) => {
     const target = Math.max(0, Math.min(Math.max(0, (video.duration || 0) - 0.05), timeSec));
     if (Math.abs(video.currentTime - target) < 0.05 && video.readyState >= 2) {
@@ -383,7 +405,7 @@ function seekVideoElement(video: HTMLVideoElement, timeSec: number, timeoutMs = 
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error('Video frame seek timed out.'));
+      reject(new Error(`Video frame seek timed out at ${target.toFixed(1)}s.`));
     }, timeoutMs);
     const cleanup = () => {
       window.clearTimeout(timer);
@@ -394,13 +416,17 @@ function seekVideoElement(video: HTMLVideoElement, timeSec: number, timeoutMs = 
       if (settled) return;
       settled = true;
       cleanup();
-      resolve();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => window.setTimeout(resolve, 20));
+      } else {
+        window.setTimeout(resolve, 25);
+      }
     };
     const onError = () => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error('Video frame seek failed.'));
+      reject(new Error(describeVideoError(video, 'Video frame seek failed')));
     };
     video.addEventListener('seeked', onSeeked, { once: true });
     video.addEventListener('error', onError, { once: true });
@@ -416,25 +442,32 @@ function seekVideoElement(video: HTMLVideoElement, timeSec: number, timeoutMs = 
   });
 }
 
-async function openOffscreenVideo(videoUrl: string, timeoutMs = 8000): Promise<HTMLVideoElement> {
+async function openOffscreenVideo(videoUrl: string, timeoutMs = 20000): Promise<HTMLVideoElement> {
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
-  video.preload = 'auto';
-  video.crossOrigin = 'anonymous';
+  video.preload = 'metadata';
+  if (isCrossOriginUrl(videoUrl)) {
+    video.crossOrigin = 'anonymous';
+  }
   video.src = videoUrl;
+  const scheme = videoUrl.split(':')[0] || 'unknown';
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     const timer = window.setTimeout(() => {
       if (settled) return;
       settled = true;
+      const diag = `scheme=${scheme}, readyState=${video.readyState}, size=${video.videoWidth}x${video.videoHeight}, dur=${video.duration}`;
       cleanup();
-      reject(new Error('Video metadata load timed out.'));
+      disposeOffscreenVideo(video);
+      reject(new Error(`Video load timed out after ${Math.round(timeoutMs / 1000)}s (${diag}).`));
     }, timeoutMs);
     const cleanup = () => {
       window.clearTimeout(timer);
+      video.removeEventListener('loadedmetadata', onReady);
       video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('canplay', onReady);
       video.removeEventListener('error', onErr);
     };
     const onReady = () => {
@@ -447,9 +480,12 @@ async function openOffscreenVideo(videoUrl: string, timeoutMs = 8000): Promise<H
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error('Video could not be loaded for visual analysis.'));
+      disposeOffscreenVideo(video);
+      reject(new Error(describeVideoError(video, 'Video could not be loaded for visual analysis')));
     };
+    video.addEventListener('loadedmetadata', onReady, { once: true });
     video.addEventListener('loadeddata', onReady, { once: true });
+    video.addEventListener('canplay', onReady, { once: true });
     video.addEventListener('error', onErr, { once: true });
     video.load();
   });
@@ -755,23 +791,41 @@ async function getMatchGoalConceptEmbeddings(): Promise<{
  */
 export async function scoreMatchMomentFramesWithMobileClip(params: {
   videoUrl: string;
+  sourceVideo?: HTMLVideoElement | null;
   moments: Array<{ key: string; timesSec: number[] }>;
   lang: Language;
   signal?: AbortSignal;
   onProgress?: (done: number, total: number) => void;
+  onError?: (message: string) => void;
 }): Promise<MatchMomentVisualScore[]> {
-  const { videoUrl, moments, lang, signal, onProgress } = params;
+  const { videoUrl, sourceVideo, moments, lang, signal, onProgress, onError } = params;
   if (!videoUrl || moments.length === 0 || typeof document === 'undefined') return [];
 
   const labels = MATCH_GOAL_POSITIVE_CONCEPTS.map((c) => (lang === 'tr' ? c.labelTr : c.labelEn));
+  const borrowed =
+    sourceVideo &&
+    sourceVideo.readyState >= 1 &&
+    sourceVideo.videoWidth > 0 &&
+    Number.isFinite(sourceVideo.duration) &&
+    sourceVideo.duration > 0
+      ? sourceVideo
+      : null;
+  const prevTime = borrowed ? borrowed.currentTime : 0;
+  const prevMuted = borrowed ? borrowed.muted : true;
   let video: HTMLVideoElement | null = null;
+  let lastFrameErr: string | undefined;
   const out: MatchMomentVisualScore[] = [];
   try {
-    const [{ positiveEmbeds, negativeEmbeds, onPitchEmbeds, offPitchEmbeds }, loadedVideo] = await Promise.all([
-      getMatchGoalConceptEmbeddings(),
-      openOffscreenVideo(videoUrl),
-    ]);
-    video = loadedVideo;
+    const { positiveEmbeds, negativeEmbeds, onPitchEmbeds, offPitchEmbeds } =
+      await getMatchGoalConceptEmbeddings();
+    if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
+    if (borrowed) {
+      if (!borrowed.paused) borrowed.pause();
+      borrowed.muted = true;
+      video = borrowed;
+    } else {
+      video = await openOffscreenVideo(videoUrl);
+    }
 
     for (let i = 0; i < moments.length; i++) {
       if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
@@ -801,17 +855,32 @@ export async function scoreMatchMomentFramesWithMobileClip(params: {
         if ((frameErr as { name?: string })?.name === 'AbortError' || signal?.aborted) {
           throw frameErr;
         }
+        lastFrameErr = frameErr instanceof Error ? frameErr.message : String(frameErr);
       }
+    }
+    if (out.length === 0 && lastFrameErr) {
+      onError?.(lastFrameErr);
     }
     return out;
   } catch (err) {
     if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) {
       throw err;
     }
+    const msg = err instanceof Error ? err.message : String(err);
     console.warn('[mobileclip] match moment scoring skipped:', err);
+    onError?.(msg);
     return [];
   } finally {
-    disposeOffscreenVideo(video);
+    if (borrowed) {
+      try {
+        borrowed.muted = prevMuted;
+        if (Number.isFinite(prevTime)) borrowed.currentTime = prevTime;
+      } catch {
+        // ignore restore errors
+      }
+    } else {
+      disposeOffscreenVideo(video);
+    }
   }
 }
 

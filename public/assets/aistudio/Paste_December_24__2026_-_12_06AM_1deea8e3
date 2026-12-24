@@ -1,0 +1,1257 @@
+{
+  "at": "2026-12-23T20:44:40.550Z",
+  "clip": {
+    "startSec": 0,
+    "endSec": 7782.04,
+    "durationSec": 7782.04,
+    "speed": 1
+  },
+  "status": {
+    "ocrStatus": "error",
+    "ocrError": "Skorboard için video karesi okunamadı (video yüklenemedi veya zaman aşımı).",
+    "transcriptAiStatus": "ok",
+    "transcriptPartsDone": 3,
+    "transcriptPartsTotal": 3,
+    "visualStatus": "error",
+    "visualError": "Video load timed out after 20s.",
+    "visualRejected": 0
+  },
+  "score": {
+    "homeTeam": "HOME",
+    "awayTeam": "AWAY",
+    "expectedGoals": 0,
+    "hasScoreMap": false,
+    "scoreMapComplete": null
+  },
+  "phases": null,
+  "scoreMapGoals": [],
+  "scoreMapDisallowed": [],
+  "readings": [],
+  "events": {
+    "localHits": [
+      {
+        "t": 3214.21,
+        "type": "goal",
+        "conf": 0.84,
+        "excerpt": "Airways sunar. Birazdan maç başlayacak. Tek gol var. O tek"
+      },
+      {
+        "t": 3444.9,
+        "type": "goal",
+        "conf": 0.83,
+        "excerpt": "O tek gol. Olympik Lyon'dan 40. dakikada Openda'dan geldi. Temsilcimiz"
+      },
+      {
+        "t": 4438.56,
+        "type": "goal",
+        "conf": 0.83,
+        "excerpt": "Greenwood ceza sahasında. Greenwood Mason Greenwood açı aradı Greenwood gol"
+      },
+      {
+        "t": 6217,
+        "type": "penalty",
+        "conf": 0.82,
+        "excerpt": "pas gelmedi ondan. İtirazımız var. Dışarıda bir elle oynama bekledik."
+      },
+      {
+        "t": 6464.12,
+        "type": "woodwork",
+        "conf": 0.8,
+        "excerpt": "Genduzi pası Nene'ye Nene içeride Norgel Estene direkten döndü Norgelsene"
+      },
+      {
+        "t": 6472.22,
+        "type": "yellow_card",
+        "conf": 0.75,
+        "excerpt": "araya girmek istiyor yapılan hareket faul ve sarı kart Kante"
+      },
+      {
+        "t": 6868.9,
+        "type": "goal",
+        "conf": 0.84,
+        "excerpt": "geldi. O Kante'yi gördü. Son bölümde bir gol. Olağanüstü. da"
+      },
+      {
+        "t": 6872.84,
+        "type": "big_save",
+        "conf": 0.81,
+        "excerpt": "Brown. Archie brown. Onun ortası. Son anda müdahale geliyor. Sonrasında"
+      }
+    ],
+    "aiHits": [
+      {
+        "t": 3443.2,
+        "type": "goal",
+        "conf": 1,
+        "title": "Lyon Öne Geçti",
+        "quote": "Olympik Lyon'dan 40. dakikada Openda'dan geldi. Temsilcimiz 1-0 geride."
+      },
+      {
+        "t": 4434.6,
+        "type": "chance",
+        "conf": 1,
+        "title": "Greenwood Açı Aradı",
+        "quote": "Greenwood Mason Greenwood açı aradı Greenwood gol"
+      },
+      {
+        "t": 4434.6,
+        "type": "goal",
+        "conf": 1,
+        "title": "Greenwood Golü",
+        "quote": "Greenwood Mason Greenwood açı aradı Greenwood gol"
+      },
+      {
+        "t": 6461,
+        "type": "woodwork",
+        "conf": 1,
+        "title": "Direkten Dönen Top",
+        "quote": "Norgel Estene direkten döndü"
+      },
+      {
+        "t": 6469.9,
+        "type": "yellow_card",
+        "conf": 1,
+        "title": "Kante Sarı Kart Gördü",
+        "quote": "yapılan hareket faul ve sarı kart Kante"
+      },
+      {
+        "t": 6983.6,
+        "type": "chance",
+        "conf": 1,
+        "title": "Semedo Orta Denemesi",
+        "quote": "Semedo şimdi orta denemesi. Top dışarıda."
+      },
+      {
+        "t": 7220.4,
+        "type": "chance",
+        "conf": 1,
+        "title": "Lukaku Şutu",
+        "quote": "Genduuzi pası Lukaku'ya. Romelu Lukaku. Lukaku döndü vurdu. Top savunmadan dönüyor."
+      },
+      {
+        "t": 7309.5,
+        "type": "highlight",
+        "conf": 1,
+        "title": "Maç Sonucu",
+        "quote": "Kadıköy'de son düdük. Fenerbahçe bir sonraday. olimpik lyon bir maçın sonucu iş rövanşa kalıyor."
+      },
+      {
+        "t": 7644.8,
+        "type": "highlight",
+        "conf": 1,
+        "title": "Maç Sonu ve Kapanış",
+        "quote": "Yardık. Dorgeles neneyle yayınımızı noktalıyoruz."
+      }
+    ],
+    "stage3ADemoted": [],
+    "visualRejected": [],
+    "recapDropped": [],
+    "outOfPlayDropped": [],
+    "finalHighlights": [
+      {
+        "t": 3214.21,
+        "start": 3200.21,
+        "end": 3246.21,
+        "type": "goal",
+        "ocrVerified": false,
+        "source": "Transcript",
+        "label": "Gol: Kritik An · Skor Doğrulanmadı"
+      },
+      {
+        "t": 3443.2,
+        "start": 3425.2,
+        "end": 3478.2,
+        "type": "goal",
+        "ocrVerified": false,
+        "source": "Transcript",
+        "score": "1-0",
+        "min": "40",
+        "label": "Lyon Öne Geçti (1-0) · 40 · Skor Doğrulanmadı"
+      },
+      {
+        "t": 4434.6,
+        "start": 4421.9,
+        "end": 4453.9,
+        "type": "goal",
+        "ocrVerified": false,
+        "source": "Transcript",
+        "min": "73:54",
+        "label": "Greenwood Golü · 73:54 · Skor Doğrulanmadı"
+      },
+      {
+        "t": 4434.6,
+        "start": 4426.3,
+        "end": 4446.3,
+        "type": "chance",
+        "source": "Transcript",
+        "min": "73",
+        "label": "Greenwood Açı Aradı · 73"
+      },
+      {
+        "t": 6217,
+        "start": 6205,
+        "end": 6243,
+        "type": "penalty",
+        "source": "Transcript",
+        "label": "Penaltı: Kritik Karar"
+      },
+      {
+        "t": 6461,
+        "start": 6449,
+        "end": 6486,
+        "type": "woodwork",
+        "source": "Transcript",
+        "min": "107:41",
+        "label": "Direkten Dönen Top · 107:41"
+      },
+      {
+        "t": 6469.9,
+        "start": 6460.9,
+        "end": 6484.9,
+        "type": "yellow_card",
+        "source": "Transcript",
+        "min": "107:49",
+        "label": "Kante Sarı Kart Gördü · 107:49"
+      },
+      {
+        "t": 6868.9,
+        "start": 6854.9,
+        "end": 6900.9,
+        "type": "goal",
+        "ocrVerified": false,
+        "source": "Transcript",
+        "label": "Gol: Kritik An · Skor Doğrulanmadı"
+      },
+      {
+        "t": 6872.84,
+        "start": 6862.84,
+        "end": 6890.84,
+        "type": "big_save",
+        "source": "Transcript",
+        "label": "Kritik Kurtarış: Kaleci Sahneye Çıktı"
+      },
+      {
+        "t": 6983.6,
+        "start": 6979,
+        "end": 6997.3,
+        "type": "chance",
+        "source": "Transcript",
+        "min": "116:30",
+        "label": "Semedo Orta Denemesi · 116:30"
+      },
+      {
+        "t": 7220.4,
+        "start": 7201.7,
+        "end": 7237.6,
+        "type": "chance",
+        "source": "Transcript",
+        "min": "120:32",
+        "label": "Lukaku Şutu · 120:32"
+      },
+      {
+        "t": 7309.5,
+        "start": 7303.3,
+        "end": 7318.2,
+        "type": "highlight",
+        "source": "Transcript",
+        "min": "121:53",
+        "label": "Maç Sonucu · 121:53"
+      },
+      {
+        "t": 7644.8,
+        "start": 7639.6,
+        "end": 7653.6,
+        "type": "highlight",
+        "source": "Transcript",
+        "min": "127:24",
+        "label": "Maç Sonu ve Kapanış · 127:24"
+      }
+    ]
+  },
+  "transcript": {
+    "totalWords": 807,
+    "inPlayWords": 807,
+    "firstSec": 445.9,
+    "lastSec": 7682.4,
+    "lines": [
+      {
+        "t": 445.9,
+        "end": 456.8,
+        "inPlay": true,
+        "text": "Altyazı"
+      },
+      {
+        "t": 456.8,
+        "end": 459.9,
+        "inPlay": true,
+        "text": "M.K."
+      },
+      {
+        "t": 459.9,
+        "end": 465.9,
+        "inPlay": true,
+        "text": "UF Champions League resmi sponsoru Qatar"
+      },
+      {
+        "t": 465.9,
+        "end": 1000.3,
+        "inPlay": true,
+        "text": "Airways"
+      },
+      {
+        "t": 1000.3,
+        "end": 1382,
+        "inPlay": true,
+        "text": "sunar."
+      },
+      {
+        "t": 1382,
+        "end": 1992.7,
+        "inPlay": true,
+        "text": "Birazdan"
+      },
+      {
+        "t": 1992.7,
+        "end": 2221.8,
+        "inPlay": true,
+        "text": "maç"
+      },
+      {
+        "t": 2221.8,
+        "end": 2985.2,
+        "inPlay": true,
+        "text": "başlayacak."
+      },
+      {
+        "t": 2985.2,
+        "end": 3214.2,
+        "inPlay": true,
+        "text": "Tek"
+      },
+      {
+        "t": 3214.2,
+        "end": 3443.2,
+        "inPlay": true,
+        "text": "gol"
+      },
+      {
+        "t": 3443.2,
+        "end": 3447.7,
+        "inPlay": true,
+        "text": "var. O tek gol. Olympik Lyon'dan 40."
+      },
+      {
+        "t": 3447.7,
+        "end": 3449.7,
+        "inPlay": true,
+        "text": "dakikada Openda'dan geldi."
+      },
+      {
+        "t": 3450.6,
+        "end": 3455.6,
+        "inPlay": true,
+        "text": "Temsilcimiz 1-0 geride. Dileriz ikinci arıda işleri değiştiririz."
+      },
+      {
+        "t": 3456.9,
+        "end": 3459.8,
+        "inPlay": true,
+        "text": "İkinci 45 dakikada yeniden sizlerle birlikte olacağız."
+      },
+      {
+        "t": 3462.1,
+        "end": 3467.1,
+        "inPlay": true,
+        "text": "Müzik UEFA Champions League resmi sponsoru Katar Airways sundu."
+      },
+      {
+        "t": 3467.1,
+        "end": 3488.8,
+        "inPlay": true,
+        "text": "Müzik"
+      },
+      {
+        "t": 3488.8,
+        "end": 3490.3,
+        "inPlay": true,
+        "text": "İkinci arada görüşmek dileğiyle"
+      },
+      {
+        "t": 3492.9,
+        "end": 3502.6,
+        "inPlay": true,
+        "text": "Müzik UEFA Champions League resmi sponsoru Qatar Airways"
+      },
+      {
+        "t": 3502.6,
+        "end": 3503,
+        "inPlay": true,
+        "text": "sundu."
+      },
+      {
+        "t": 3503,
+        "end": 3512.6,
+        "inPlay": true,
+        "text": "Müzik Sizleri karı koca ilan"
+      },
+      {
+        "t": 3512.6,
+        "end": 3515.9,
+        "inPlay": true,
+        "text": "edelim. Bugün yüz birinci nikahıma kıymışım ben."
+      },
+      {
+        "t": 3516.5,
+        "end": 3517.1,
+        "inPlay": true,
+        "text": "Kızlarımıza"
+      },
+      {
+        "t": 3517.1,
+        "end": 3561.8,
+        "inPlay": true,
+        "text": "hâlâ"
+      },
+      {
+        "t": 3561.8,
+        "end": 3595.4,
+        "inPlay": true,
+        "text": "bir"
+      },
+      {
+        "t": 3595.4,
+        "end": 3629,
+        "inPlay": true,
+        "text": "yol"
+      },
+      {
+        "t": 3629,
+        "end": 3729.8,
+        "inPlay": true,
+        "text": "koyamadım."
+      },
+      {
+        "t": 3729.8,
+        "end": 3763.4,
+        "inPlay": true,
+        "text": "%48'e"
+      },
+      {
+        "t": 3763.4,
+        "end": 3768.5,
+        "inPlay": true,
+        "text": "kadar daha az sürtünmeyle koruyucu performans için Opet Ultra Force."
+      },
+      {
+        "t": 3777.4,
+        "end": 3777.9,
+        "inPlay": true,
+        "text": "Red Bull Kanatlandırır"
+      },
+      {
+        "t": 3791.6,
+        "end": 3801,
+        "inPlay": true,
+        "text": "İstikbal'den evlenenlere büyük zez Evini tasarlayanlara çok cazip indirimler Ve 134 bin TL'den başlayan avantajlı düğün paketleri sizi bekliyor"
+      },
+      {
+        "t": 3801.2,
+        "end": 3803.8,
+        "inPlay": true,
+        "text": "İstitbale gelin Fırsatları kaçırmayın"
+      },
+      {
+        "t": 3815.8,
+        "end": 3823.4,
+        "inPlay": true,
+        "text": "Müzik Bir küçük kutudan bir değil, iki değil, üç değil, dört değil, beş bardak çıkan bu dev hizmetten sende yer alın."
+      },
+      {
+        "t": 3824,
+        "end": 3828.1,
+        "inPlay": true,
+        "text": "Bizden Dimes'i Dimes Cool Line Mix. Aldığınızdan daha fazlası."
+      },
+      {
+        "t": 3837.3,
+        "end": 3837.6,
+        "inPlay": true,
+        "text": "İki toplantı arasında"
+      },
+      {
+        "t": 3841.6,
+        "end": 3843.5,
+        "inPlay": true,
+        "text": "yüksek proteinli bir şey ye. Sardanen sonlu aç ye. Don don don, don don don. İNTRO Altyazı M.K."
+      },
+      {
+        "t": 3860.9,
+        "end": 3863.3,
+        "inPlay": true,
+        "text": "Sen bunu nereden duydun? O benim babam."
+      },
+      {
+        "t": 3864.7,
+        "end": 3868.3,
+        "inPlay": true,
+        "text": "Beni çalıştırmanı istiyorum. Sağlam birine ihtiyacım var ve senden daha iyisini bulamam."
+      },
+      {
+        "t": 3868.5,
+        "end": 3869.7,
+        "inPlay": true,
+        "text": "Bu kadarını bana borçlusun."
+      },
+      {
+        "t": 3873,
+        "end": 3894,
+        "inPlay": true,
+        "text": "Neden"
+      },
+      {
+        "t": 3894,
+        "end": 3896.2,
+        "inPlay": true,
+        "text": "bir dövüşçünün hayatını? ...yatını tercih edesin ki. Bunu yapmak zorunda değilsin. Apollo burada olsaydı o da sana aynı şeyi söylerdi. Ama burada değil."
+      },
+      {
+        "t": 3896.7,
+        "end": 3905.3,
+        "inPlay": true,
+        "text": "İNTRO Obseso Obseso'nun yeni yıldızı."
+      },
+      {
+        "t": 3905.8,
+        "end": 3907.7,
+        "inPlay": true,
+        "text": "Bambaşka bir soğuk kahve deneyimi. Fıstık gibi. O zaman Obseso."
+      },
+      {
+        "t": 3911.6,
+        "end": 3918.5,
+        "inPlay": true,
+        "text": "İyi uyumak senin de hakkın. Herkes iyi uyusun diye seçili Bellona yatak ve bazalarda yılın indirim fırsatı başladı."
+      },
+      {
+        "t": 3918.9,
+        "end": 3922.1,
+        "inPlay": true,
+        "text": "Kaçırmayın. Evet."
+      },
+      {
+        "t": 3922.1,
+        "end": 3925.7,
+        "inPlay": true,
+        "text": "Ooo... Oh! Ve Limonata dans!"
+      },
+      {
+        "t": 3925.7,
+        "end": 3935.7,
+        "inPlay": true,
+        "text": "Hararet yaptığında uluda Limonat'a"
+      },
+      {
+        "t": 3935.7,
+        "end": 3939,
+        "inPlay": true,
+        "text": "Biz şimdi karar verdik mi? Ben çünkü çok rahatım, memnunum."
+      },
+      {
+        "t": 3939.2,
+        "end": 3941.7,
+        "inPlay": true,
+        "text": "Ben de çok güvendim. Gerçekten mi? Aramızda..."
+      },
+      {
+        "t": 4151.1,
+        "end": 4160.2,
+        "inPlay": true,
+        "text": "UEFA Champions League resmi sponsoru Qatar Airways sunar."
+      },
+      {
+        "t": 4160.2,
+        "end": 4169.6,
+        "inPlay": true,
+        "text": "Ormanda ışığla renkler, sarıl acivert çubuklu bir nasalet kum, bilmeyene dert asırlı tebih"
+      },
+      {
+        "t": 4169.6,
+        "end": 4172.6,
+        "inPlay": true,
+        "text": "sunarsın."
+      },
+      {
+        "t": 4172.6,
+        "end": 4181.7,
+        "inPlay": true,
+        "text": "UEFA Champions League resmi"
+      },
+      {
+        "t": 4181.7,
+        "end": 4191.1,
+        "inPlay": true,
+        "text": "sponsoru Qatar Airways sunar."
+      },
+      {
+        "t": 4191.1,
+        "end": 4194.5,
+        "inPlay": true,
+        "text": "Yeni denem"
+      },
+      {
+        "t": 4418,
+        "end": 4421.5,
+        "inPlay": true,
+        "text": "Kante ayak koydu. Devamında Genduzi. Şimdi yine Kante."
+      },
+      {
+        "t": 4421.9,
+        "end": 4426.3,
+        "inPlay": true,
+        "text": "Engolo Kante hızlı çıkmak istiyoruz. Kante pası Kerem'e."
+      },
+      {
+        "t": 4426.3,
+        "end": 4430.6,
+        "inPlay": true,
+        "text": "Kerem Akdülkoğlu topu taşıdı. Kerem sağına çekti."
+      },
+      {
+        "t": 4430.6,
+        "end": 4434.6,
+        "inPlay": true,
+        "text": "Kerem şimdi en sağ Greenwood'a. Greenwood ceza sahasında."
+      },
+      {
+        "t": 4434.6,
+        "end": 4444.2,
+        "inPlay": true,
+        "text": "Greenwood Mason Greenwood açı aradı Greenwood gol gol gol gol ikinci"
+      },
+      {
+        "t": 4444.2,
+        "end": 4447.1,
+        "inPlay": true,
+        "text": "araya Golle başlıyoruz! Gürtme!"
+      },
+      {
+        "t": 5409.7,
+        "end": 5414.1,
+        "inPlay": true,
+        "text": "Bu top dışarıda."
+      },
+      {
+        "t": 5414.1,
+        "end": 5417.5,
+        "inPlay": true,
+        "text": "Mayton Ake."
+      },
+      {
+        "t": 5420.7,
+        "end": 5422.9,
+        "inPlay": true,
+        "text": "Ondan Archie Brown'a pas. Archie Brown."
+      },
+      {
+        "t": 5423.8,
+        "end": 5427,
+        "inPlay": true,
+        "text": "Archie brown topu taşıdı. Archie Brown."
+      },
+      {
+        "t": 5427.2,
+        "end": 5429.9,
+        "inPlay": true,
+        "text": "Şimdi kavisli bir ortağın Vedat Muric kaleci."
+      },
+      {
+        "t": 5430.1,
+        "end": 5431.2,
+        "inPlay": true,
+        "text": "Grav."
+      },
+      {
+        "t": 5435.5,
+        "end": 5439.4,
+        "inPlay": true,
+        "text": "Eski takım arkadaşını avlamak istedi ama olmadı Vedat Muric."
+      },
+      {
+        "t": 5441.7,
+        "end": 5444.3,
+        "inPlay": true,
+        "text": "Topu iyi getirdi Archie Brown. Ortası da iyiydi."
+      },
+      {
+        "t": 5445.7,
+        "end": 5448,
+        "inPlay": true,
+        "text": "Vedak Muric'in kafası. Graf'de kaldı top."
+      },
+      {
+        "t": 5448,
+        "end": 5936.3,
+        "inPlay": true,
+        "text": "Top."
+      },
+      {
+        "t": 5936.3,
+        "end": 5938,
+        "inPlay": true,
+        "text": "Topla buluştu Semedo."
+      },
+      {
+        "t": 5941.4,
+        "end": 5946.9,
+        "inPlay": true,
+        "text": "Nathan Ake. Topu dolaştırdık. Archie Brown."
+      },
+      {
+        "t": 5946.9,
+        "end": 5950.6,
+        "inPlay": true,
+        "text": "Şimdi Genduzi. Genduzu ilerledi."
+      },
+      {
+        "t": 5950.6,
+        "end": 5953.9,
+        "inPlay": true,
+        "text": "Topla Genduzi. Bırak. Archi Brown'a."
+      },
+      {
+        "t": 5954.3,
+        "end": 5957.7,
+        "inPlay": true,
+        "text": "Archi brown onun ortası. Kerem Kaleci."
+      },
+      {
+        "t": 5957.9,
+        "end": 5958.3,
+        "inPlay": true,
+        "text": "Graif."
+      },
+      {
+        "t": 5961.6,
+        "end": 5964.9,
+        "inPlay": true,
+        "text": "Kenarda bekliyor. Rasensio ile Nene."
+      },
+      {
+        "t": 5967.1,
+        "end": 5969.2,
+        "inPlay": true,
+        "text": "Klayvurt kendisini yere bıraktı."
+      },
+      {
+        "t": 5972,
+        "end": 5975.2,
+        "inPlay": true,
+        "text": "Kerem'in kafa uyuşu. Ekrana geldi."
+      },
+      {
+        "t": 5978.6,
+        "end": 5979.5,
+        "inPlay": true,
+        "text": "Ruben Klayverts."
+      },
+      {
+        "t": 6201,
+        "end": 6203.7,
+        "inPlay": true,
+        "text": "Mason Greenwood. Archie Brown."
+      },
+      {
+        "t": 6205.9,
+        "end": 6207.3,
+        "inPlay": true,
+        "text": "Budash'in baskısı."
+      },
+      {
+        "t": 6210.6,
+        "end": 6211.5,
+        "inPlay": true,
+        "text": "Nathan Ake."
+      },
+      {
+        "t": 6214.5,
+        "end": 6218.4,
+        "inPlay": true,
+        "text": "Ederson. Ederson İyi bir pas gelmedi ondan."
+      },
+      {
+        "t": 6220.3,
+        "end": 6227.4,
+        "inPlay": true,
+        "text": "İtirazımız var. Dışarıda bir elle oynama bekledik."
+      },
+      {
+        "t": 6230,
+        "end": 6232.9,
+        "inPlay": true,
+        "text": "Niyaka Mata."
+      },
+      {
+        "t": 6234.9,
+        "end": 6237.7,
+        "inPlay": true,
+        "text": "Maintenance Niles. Torliso Dampas. Tesman. Mata!"
+      },
+      {
+        "t": 6237.7,
+        "end": 6240.4,
+        "inPlay": true,
+        "text": "Maintenance-Niles. Torlisodan bas."
+      },
+      {
+        "t": 6240.7,
+        "end": 6241.3,
+        "inPlay": true,
+        "text": "Tesman!"
+      },
+      {
+        "t": 6241.3,
+        "end": 6254.8,
+        "inPlay": true,
+        "text": "Tesman-Tesman!"
+      },
+      {
+        "t": 6254.8,
+        "end": 6335.7,
+        "inPlay": true,
+        "text": "Mata-Telman-Mata-Maintenance-Mail-Map-Nile-Mauk-Nil-Mu-Ko-Ka-Kar-Kara-Kari-Ku-Mah-Ki-K-Ker-K"
+      },
+      {
+        "t": 6335.7,
+        "end": 6353.7,
+        "inPlay": true,
+        "text": "Kulisod-Kah-Tem-Kr-K"
+      },
+      {
+        "t": 6353.7,
+        "end": 6375.1,
+        "inPlay": true,
+        "text": "Kulisi-Kat-Kir-Kam-Kur-K"
+      },
+      {
+        "t": 6375.1,
+        "end": 6382.9,
+        "inPlay": true,
+        "text": "Kul-Kuh-K"
+      },
+      {
+        "t": 6382.9,
+        "end": 6390.8,
+        "inPlay": true,
+        "text": "Kulü-Kh-K"
+      },
+      {
+        "t": 6390.8,
+        "end": 6405.4,
+        "inPlay": true,
+        "text": "Kul'Ku'K-kir-Mak-K"
+      },
+      {
+        "t": 6405.4,
+        "end": 6408.8,
+        "inPlay": true,
+        "text": "Kul!"
+      },
+      {
+        "t": 6408.8,
+        "end": 6421.2,
+        "inPlay": true,
+        "text": "İzlediğiniz"
+      },
+      {
+        "t": 6421.2,
+        "end": 6429,
+        "inPlay": true,
+        "text": "Kul için"
+      },
+      {
+        "t": 6429,
+        "end": 6438,
+        "inPlay": true,
+        "text": "teşekkür"
+      },
+      {
+        "t": 6438,
+        "end": 6444.8,
+        "inPlay": true,
+        "text": "ederim."
+      },
+      {
+        "t": 6444.8,
+        "end": 6448.5,
+        "inPlay": true,
+        "text": "Mata Kareki Graif"
+      },
+      {
+        "t": 6453.8,
+        "end": 6463.4,
+        "inPlay": true,
+        "text": "Şikrinyar göğsüyle indirdi Greenwood Yine Şikriyar o da çıktı Savunmadan Genduzi pası Nene'ye Nene içeride Norgel"
+      },
+      {
+        "t": 6463.4,
+        "end": 6473,
+        "inPlay": true,
+        "text": "Estene direkten döndü Norgelsene ile gole çok yaklaştık Budes Kante araya girmek"
+      },
+      {
+        "t": 6473,
+        "end": 6481.4,
+        "inPlay": true,
+        "text": "istiyor yapılan hareket faul ve sarı kart Kante dakika 80 bir"
+      },
+      {
+        "t": 6481.4,
+        "end": 6487.5,
+        "inPlay": true,
+        "text": "hızlı çıkmak istemişti Lyon kantini"
+      },
+      {
+        "t": 6855.8,
+        "end": 6860.3,
+        "inPlay": true,
+        "text": "Mason Greenwood."
+      },
+      {
+        "t": 6861.2,
+        "end": 6864.9,
+        "inPlay": true,
+        "text": "Semedo yardıma geldi. O Kante'yi gördü."
+      },
+      {
+        "t": 6867.5,
+        "end": 6869.8,
+        "inPlay": true,
+        "text": "Son bölümde bir gol."
+      },
+      {
+        "t": 6871.1,
+        "end": 6875,
+        "inPlay": true,
+        "text": "Olağanüstü. da olur. Archie Brown. Archie brown."
+      },
+      {
+        "t": 6875.1,
+        "end": 6879.9,
+        "inPlay": true,
+        "text": "Onun ortası. Son anda müdahale geliyor. Sonrasında Tesmi şimdi Lukaku indirdi."
+      },
+      {
+        "t": 6880,
+        "end": 6884.5,
+        "inPlay": true,
+        "text": "Genduzi. Gendiuzi Kaleci Graif'a gönderdi topu."
+      },
+      {
+        "t": 6899.4,
+        "end": 6899.5,
+        "inPlay": true,
+        "text": "Graif. Şükür."
+      },
+      {
+        "t": 6963.7,
+        "end": 6973.4,
+        "inPlay": true,
+        "text": "Guzi Kante Mason Greenwood Greenwood"
+      },
+      {
+        "t": 6974.1,
+        "end": 6979.6,
+        "inPlay": true,
+        "text": "pas geçmedi Topkante'de Semedo Greenwood."
+      },
+      {
+        "t": 6980.2,
+        "end": 6983.6,
+        "inPlay": true,
+        "text": "Greenwood'dan Lukaku. Romelu Lukaku onun pası Semedo'ya."
+      },
+      {
+        "t": 6983.6,
+        "end": 6987.5,
+        "inPlay": true,
+        "text": "Semedo şimdi orta denemesi. Top dışarıda."
+      },
+      {
+        "t": 6990.8,
+        "end": 6997.3,
+        "inPlay": true,
+        "text": "Karar aldı."
+      },
+      {
+        "t": 6997.3,
+        "end": 7004.9,
+        "inPlay": true,
+        "text": "Lyon'da yine hazırlık var."
+      },
+      {
+        "t": 7004.9,
+        "end": 7201.7,
+        "inPlay": true,
+        "text": "Ve"
+      },
+      {
+        "t": 7201.7,
+        "end": 7208.9,
+        "inPlay": true,
+        "text": "Semedo'ya Semedo bıraktı topu Mason Greenwood'a Şimdikante Kante."
+      },
+      {
+        "t": 7212.1,
+        "end": 7215.1,
+        "inPlay": true,
+        "text": "Greenwood. 90 artı 3."
+      },
+      {
+        "t": 7215.3,
+        "end": 7219.5,
+        "inPlay": true,
+        "text": "Genduzi hareketlendi. Genduzi ceza sahasını oynadı savunma."
+      },
+      {
+        "t": 7219.5,
+        "end": 7223.3,
+        "inPlay": true,
+        "text": "Yine Genduzu. Genduuzi pası Lukaku'ya. Romelu Lukaku."
+      },
+      {
+        "t": 7223.5,
+        "end": 7226.4,
+        "inPlay": true,
+        "text": "Lukaku döndü vurdu. Top savunmadan dönüyor."
+      },
+      {
+        "t": 7227.5,
+        "end": 7231.2,
+        "inPlay": true,
+        "text": "İntirazımız var. Archie Brown."
+      },
+      {
+        "t": 7232.8,
+        "end": 7235.1,
+        "inPlay": true,
+        "text": "Archie brown. Top dışarıda."
+      },
+      {
+        "t": 7236.8,
+        "end": 7237.6,
+        "inPlay": true,
+        "text": "Kaç bizim?"
+      },
+      {
+        "t": 7240.6,
+        "end": 7244.6,
+        "inPlay": true,
+        "text": "90 artı 3. Taça. Kullanıldı Kante. İzlediğiniz için teşekkür ederim."
+      },
+      {
+        "t": 7244.6,
+        "end": 7245.5,
+        "inPlay": true,
+        "text": "Bu"
+      },
+      {
+        "t": 7301.6,
+        "end": 7305.1,
+        "inPlay": true,
+        "text": "tarafta bir boşluk var. Dikkat edelim. Nene geriye döndü."
+      },
+      {
+        "t": 7305.2,
+        "end": 7311.7,
+        "inPlay": true,
+        "text": "Oedrago Nene. Mükemmel müdahale ve Kadıköy'de son düdük."
+      },
+      {
+        "t": 7312,
+        "end": 7318.2,
+        "inPlay": true,
+        "text": "Fenerbahçe bir sonraday. olimpik lyon bir maçın sonucu iş rövanşa kalıyor."
+      },
+      {
+        "t": 7321.5,
+        "end": 7326.4,
+        "inPlay": true,
+        "text": "Uyufa Champions League resmi sponsoru Katar Airways sundu."
+      },
+      {
+        "t": 7343.4,
+        "end": 7345.9,
+        "inPlay": true,
+        "text": "az sonra yeniden sizlerle birlikte olacağız"
+      },
+      {
+        "t": 7349.5,
+        "end": 7359.3,
+        "inPlay": true,
+        "text": "Müzik UEFA Champions League resmi sponsoru Qatar Airways sundu."
+      },
+      {
+        "t": 7359.3,
+        "end": 7375.4,
+        "inPlay": true,
+        "text": "Müzik"
+      },
+      {
+        "t": 7375.4,
+        "end": 7381.2,
+        "inPlay": true,
+        "text": "Sizleri karı"
+      },
+      {
+        "t": 7381.2,
+        "end": 7387,
+        "inPlay": true,
+        "text": "koca"
+      },
+      {
+        "t": 7387,
+        "end": 7392.7,
+        "inPlay": true,
+        "text": "ilan"
+      },
+      {
+        "t": 7392.7,
+        "end": 7401.3,
+        "inPlay": true,
+        "text": "edelim."
+      },
+      {
+        "t": 7401.3,
+        "end": 7408.4,
+        "inPlay": true,
+        "text": "Bugün"
+      },
+      {
+        "t": 7408.4,
+        "end": 7412.7,
+        "inPlay": true,
+        "text": "yüz"
+      },
+      {
+        "t": 7412.7,
+        "end": 7422.8,
+        "inPlay": true,
+        "text": "birinci"
+      },
+      {
+        "t": 7422.8,
+        "end": 7434.2,
+        "inPlay": true,
+        "text": "nikahıma"
+      },
+      {
+        "t": 7434.2,
+        "end": 7445.7,
+        "inPlay": true,
+        "text": "kıymışım"
+      },
+      {
+        "t": 7445.7,
+        "end": 7450,
+        "inPlay": true,
+        "text": "ben."
+      },
+      {
+        "t": 7450,
+        "end": 7465.7,
+        "inPlay": true,
+        "text": "Kızlarımıza"
+      },
+      {
+        "t": 7465.7,
+        "end": 7471.4,
+        "inPlay": true,
+        "text": "hâlâ"
+      },
+      {
+        "t": 7471.4,
+        "end": 7475.8,
+        "inPlay": true,
+        "text": "bir"
+      },
+      {
+        "t": 7475.8,
+        "end": 7491.5,
+        "inPlay": true,
+        "text": "uygulamadım."
+      },
+      {
+        "t": 7491.5,
+        "end": 7494.9,
+        "inPlay": true,
+        "text": "Çıcaklık süresinde Uğurda limonata"
+      },
+      {
+        "t": 7509.1,
+        "end": 7515.4,
+        "inPlay": true,
+        "text": "Müzik Müzik Müzik Müzik Müzik Müzik Bu düpedüz darbe anlaşılan bu ihanet bizim karargahıda bulaşmış."
+      },
+      {
+        "t": 7516.9,
+        "end": 7521.4,
+        "inPlay": true,
+        "text": "Ben bu saatten sonra o hain darbecilere boyun eğmem!"
+      },
+      {
+        "t": 7523.1,
+        "end": 7527.7,
+        "inPlay": true,
+        "text": "Kaçak saray. ...nefes aldığı sürece bu harita bize teslim olmaz."
+      },
+      {
+        "t": 7529.9,
+        "end": 7533.7,
+        "inPlay": true,
+        "text": "Lan keçeye basmadan kimse mermi yakmasın!"
+      },
+      {
+        "t": 7639.6,
+        "end": 7643.3,
+        "inPlay": true,
+        "text": "Yardık. Dorgeles neneyle yayınımızı noktalıyoruz."
+      },
+      {
+        "t": 7643.3,
+        "end": 7646.7,
+        "inPlay": true,
+        "text": "Ben Özkan Öztürk. Maçın anlatımında mikrofondaydım."
+      },
+      {
+        "t": 7646.7,
+        "end": 7649.3,
+        "inPlay": true,
+        "text": "Bir başka yayında görüşmek dileğiyle."
+      },
+      {
+        "t": 7649.3,
+        "end": 7650.9,
+        "inPlay": true,
+        "text": "Hoşçakalın. Mutlu geceler."
+      },
+      {
+        "t": 7660.7,
+        "end": 7670.4,
+        "inPlay": true,
+        "text": "Müzik Müzik Müzik Müzik Müzik Müzik Müzik Müzik"
+      },
+      {
+        "t": 7670.4,
+        "end": 7680,
+        "inPlay": true,
+        "text": "Müzik Müzik Müzik Müzik Müzik Müzik Müzik Müzik"
+      },
+      {
+        "t": 7680,
+        "end": 7682.4,
+        "inPlay": true,
+        "text": "Müzik Müzik"
+      }
+    ]
+  }
+}

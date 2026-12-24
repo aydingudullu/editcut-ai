@@ -1,7 +1,10 @@
 import React from 'react';
 import {
   Bookmark,
+  Check,
   Clapperboard,
+  Copy,
+  Download,
   ScanLine,
   Sparkles,
   Star,
@@ -63,6 +66,44 @@ export function DirectorOcrPanel({
   setDirectorPanelOpen,
   setOcrConfig,
 }: DirectorOcrPanelProps) {
+  const [diagStatus, setDiagStatus] = React.useState<'idle' | 'copied' | 'downloaded' | 'empty'>('idle');
+  const readDiagJson = () => {
+    const snap =
+      typeof window !== 'undefined'
+        ? (window as unknown as { __matchDiag?: unknown }).__matchDiag
+        : undefined;
+    if (!snap) {
+      setDiagStatus('empty');
+      setTimeout(() => setDiagStatus('idle'), 2000);
+      return null;
+    }
+    return JSON.stringify(snap, null, 2);
+  };
+  const handleDownloadDiag = () => {
+    const json = readDiagJson();
+    if (!json) return;
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `match-diag-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setDiagStatus('downloaded');
+    setTimeout(() => setDiagStatus('idle'), 2000);
+  };
+  const handleCopyDiag = async () => {
+    const json = readDiagJson();
+    if (!json) return;
+    try {
+      await navigator.clipboard.writeText(json);
+      setDiagStatus('copied');
+      setTimeout(() => setDiagStatus('idle'), 2000);
+    } catch {
+      handleDownloadDiag();
+    }
+  };
+
   return (
     <div
       onMouseDown={(e) => e.stopPropagation()}
@@ -298,6 +339,42 @@ export function DirectorOcrPanel({
               {lang === 'tr'
                 ? 'Özet Kurgusunu Oluştur (Highlight Reel)'
                 : 'Build Highlight Reel on Timeline'}
+            </button>
+          </div>
+        )}
+
+        {import.meta.env.DEV && (
+          <div className="flex items-center gap-1.5 pt-1 border-t border-cc-border">
+            <button
+              type="button"
+              onClick={() => void handleCopyDiag()}
+              className="flex-1 py-1 px-2 rounded bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-[10px] font-mono text-cc-secondary flex items-center justify-center gap-1 transition-colors"
+            >
+              {diagStatus === 'copied' ? (
+                <Check className="w-3 h-3 text-[#10B981]" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              {diagStatus === 'copied'
+                ? lang === 'tr'
+                  ? 'Kopyalandı'
+                  : 'Copied'
+                : diagStatus === 'empty'
+                  ? lang === 'tr'
+                    ? 'Önce analiz et'
+                    : 'Run analysis first'
+                  : lang === 'tr'
+                    ? 'DEV: Tanı Kopyala'
+                    : 'DEV: Copy Diag'}
+            </button>
+            <button
+              type="button"
+              title={lang === 'tr' ? 'Tanı JSON indir' : 'Download diagnostic JSON'}
+              onClick={handleDownloadDiag}
+              className="py-1 px-2 rounded bg-cc-subtle hover:bg-cc-hover border border-cc-strong text-[10px] font-mono text-cc-secondary flex items-center justify-center gap-1 transition-colors"
+            >
+              <Download className="w-3 h-3" />
+              {diagStatus === 'downloaded' ? '✓' : 'JSON'}
             </button>
           </div>
         )}

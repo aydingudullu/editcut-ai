@@ -127,7 +127,7 @@ export async function requestScoreboardOcrBatch(params: {
   ollamaBaseUrl?: string;
   onBatchProgress?: (completedBatches: number, totalBatches: number) => void;
 }): Promise<{ engine: string; modelUsed: string; readings: ScoreboardOcrReading[] }> {
-  const BATCH_SIZE = params.provider === 'ollama' ? 6 : 14;
+  const BATCH_SIZE = params.provider === 'ollama' ? 1 : 14;
   const batches: Array<Array<{ timeSec: number; mimeType: 'image/jpeg'; data: string }>> = [];
   for (let i = 0; i < params.frames.length; i += BATCH_SIZE) {
     batches.push(params.frames.slice(i, i + BATCH_SIZE));
@@ -147,10 +147,8 @@ export async function requestScoreboardOcrBatch(params: {
           baseUrl: params.ollamaBaseUrl,
           model: params.ollamaModel || DEFAULT_OLLAMA_MODEL,
           systemPrompt:
-            'You are a precision football broadcast scoreboard OCR engine. The scoreboard is in the top-left (or specified) corner. Read ONLY visible team codes (2-5 letters), integer scores (0-15, NEVER confuse the match clock minutes with scores!), match clock minute (e.g. "34\'", "45+2\'"), and event banners (goal/penalty/var/red_card). If no scoreboard is visible (replay/closeup), set visible:false, homeScore:-1, awayScore:-1. Return strictly valid JSON: {"readings":[{"frameIndex":0,"timeSec":0,"visible":true,"homeTeam":"GS","awayTeam":"FB","homeScore":1,"awayScore":0,"minute":"24\'","eventType":"none","rawText":"GS 1-0 FB 24\'","confidence":0.9}]}',
-          userPrompt: `Read the ${params.corner} scoreboard corner in these ${batch.length} cropped frames at timestamps (seconds): ${batch
-            .map((f, idx) => `#${idx}=${f.timeSec.toFixed(1)}s`)
-            .join(', ')}.`,
+            'You are a precision football broadcast scoreboard OCR engine. Read ONLY what is visibly drawn in the cropped scoreboard image: team abbreviations (2-5 letters), integer scores (0-15, never confuse clock digits with scores), the exact match clock string (use MM:SS when seconds are shown, or empty string "" if unreadable), and event banners (goal/penalty/var/red_card). NEVER guess or invent a minute or score; if no scoreboard graphic is visible in the image (e.g. commercial, studio, replay, close-up), return visible:false, homeTeam:"", awayTeam:"", homeScore:-1, awayScore:-1, minute:"", eventType:"none", rawText:"". Return strictly valid JSON: {"readings":[{"frameIndex":0,"visible":true,"homeTeam":"<HOME>","awayTeam":"<AWAY>","homeScore":0,"awayScore":0,"minute":"<MM:SS or empty>","eventType":"none","rawText":"<verbatim text>","confidence":0.9}]}',
+          userPrompt: `Read the ${params.corner} scoreboard graphic strictly from the pixels of ${batch.length === 1 ? 'this single cropped frame (#0)' : `these ${batch.length} cropped frames (#0..#${batch.length - 1})`}. Do not infer any minute from frame order.`,
           imagesBase64: batch.map((f) => f.data),
           imagesRequired: true,
         });
@@ -160,23 +158,38 @@ export async function requestScoreboardOcrBatch(params: {
         if (rawReadings.length > 0) {
           engineUsed = 'ollama';
           modelUsed = res.modelUsed;
-          // A small model may skip a frame, so the frame it names wins over its place in the list.
           const frameOf = (r: ScoreboardOcrReading, idx: number) => {
+            if (batch.length === 1) return batch[0];
             const named = (r as { frameIndex?: unknown }).frameIndex;
             return batch[typeof named === 'number' && batch[named] ? named : idx];
           };
-          batchReadings = rawReadings.map((r, idx) => ({ r, frame: frameOf(r, idx) })).filter(({ frame }) => frame).map(({ r, frame }) => ({
-            ...r,
-            visible: Boolean(r.visible),
-            homeTeam: String(r.homeTeam ?? '').trim(),
-            awayTeam: String(r.awayTeam ?? '').trim(),
-            minute: String(r.minute ?? '').trim(),
-            rawText: String(r.rawText ?? '').trim(),
-            confidence: Number(r.confidence ?? 0.78),
-            timeSec: frame.timeSec,
-            homeScore: typeof r.homeScore === 'number' && r.homeScore >= 0 && r.homeScore <= 20 ? Math.round(r.homeScore) : null,
-            awayScore: typeof r.awayScore === 'number' && r.awayScore >= 0 && r.awayScore <= 20 ? Math.round(r.awayScore) : null,
-          }));
+          batchReadings = rawReadings
+            .slice(0, batch.length)
+            .map((r, idx) => ({ r, frame: frameOf(r, idx) }))
+            .filter(({ frame }) => frame)
+            .map(({ r, frame }) => {
+              const rawText = String(r.rawText ?? '').trim();
+              const rawMin = String(r.minute ?? '').trim();
+              const exactClock = rawText.match(/\b\d{1,3}:\d{2}\b/)?.[0];
+              const minute =
+                rawMin === '-1' || /^<.*>$/.test(rawMin)
+                  ? ''
+                  : exactClock && !rawMin.includes(':')
+                    ? exactClock
+                    : rawMin;
+              return {
+                ...r,
+                visible: Boolean(r.visible),
+                homeTeam: String(r.homeTeam ?? '').trim(),
+                awayTeam: String(r.awayTeam ?? '').trim(),
+                minute,
+                rawText,
+                confidence: Number(r.confidence ?? 0.78),
+                timeSec: frame.timeSec,
+                homeScore: typeof r.homeScore === 'number' && r.homeScore >= 0 && r.homeScore <= 20 ? Math.round(r.homeScore) : null,
+                awayScore: typeof r.awayScore === 'number' && r.awayScore >= 0 && r.awayScore <= 20 ? Math.round(r.awayScore) : null,
+              };
+            });
         }
       } catch {
         // Fall through to server proxy
@@ -366,7 +379,7 @@ export function extractScoreTransitionsFromReadings(
 export function parseMatchClockMinutes(minuteStr?: string): number | null {
   if (!minuteStr) return null;
   const s = minuteStr.trim().toUpperCase();
-  if (!s) return null;
+  if (!s || s.startsWith('-')) return null;
   if (/^(HT|İY|IY|DEVRE|HALF)/.test(s)) return 45;
   if (/^(FT|MS|SON|FULL)/.test(s)) return 90;
   // e.g. "45+2'" or "90+4"
@@ -374,7 +387,7 @@ export function parseMatchClockMinutes(minuteStr?: string): number | null {
   if (added) {
     const base = Number(added[1]);
     const extra = Number(added[2]);
-    if (base >= 0 && base <= 125) return base + extra * 0.5;
+    if (base >= 0 && base <= 125) return base + extra;
   }
   // e.g. "34:18"
   const mmss = s.match(/(\d{1,3})\s*:\s*(\d{2})/);
@@ -721,6 +734,7 @@ export function detectHighlightsFromOcrReadings(
  */
 export async function sampleScoreboardFramesFromVideo(params: {
   videoUrl: string;
+  sourceVideo?: HTMLVideoElement | null;
   clipStartTime: number;
   sourceOffset: number;
   clipDuration: number;
@@ -730,9 +744,11 @@ export async function sampleScoreboardFramesFromVideo(params: {
   maxSamples?: number;
   customTimestamps?: number[]; // local clip seconds for targeted fine refinement
   onProgress?: (pct: number) => void;
+  onError?: (message: string) => void;
 }): Promise<Array<{ timeSec: number; mimeType: 'image/jpeg'; data: string }>> {
   const {
     videoUrl,
+    sourceVideo,
     clipStartTime,
     sourceOffset,
     clipDuration,
@@ -742,106 +758,192 @@ export async function sampleScoreboardFramesFromVideo(params: {
     maxSamples = 44,
     customTimestamps,
     onProgress,
+    onError,
   } = params;
 
-  const video = document.createElement('video');
-  video.src = videoUrl;
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = 'auto';
-
-  await new Promise<void>((resolve) => {
-    if (video.readyState >= 2 && video.videoWidth > 0) {
-      resolve();
-      return;
-    }
-    const done = () => {
-      video.removeEventListener('loadeddata', done);
-      video.removeEventListener('canplay', done);
-      video.removeEventListener('error', done);
-      resolve();
-    };
-    video.addEventListener('loadeddata', done);
-    video.addEventListener('canplay', done);
-    video.addEventListener('error', done);
-    setTimeout(done, 12000);
-  });
-
-  if (!video.videoWidth || !video.duration) return [];
-
-  let timestamps: number[] = [];
-  if (Array.isArray(customTimestamps) && customTimestamps.length > 0) {
-    timestamps = customTimestamps
-      .map((t) => Math.max(0.1, Math.min(Math.max(0.1, clipDuration - 0.15), t)))
-      .sort((a, b) => a - b);
+  const hasValidDims = (v: HTMLVideoElement | null | undefined): v is HTMLVideoElement =>
+    Boolean(v && v.videoWidth > 0 && Number.isFinite(v.duration) && v.duration > 0);
+  const borrowed = sourceVideo && sourceVideo.readyState >= 1 && hasValidDims(sourceVideo) ? sourceVideo : null;
+  const video = borrowed ?? document.createElement('video');
+  const prevTime = borrowed ? borrowed.currentTime : 0;
+  const prevMuted = borrowed ? borrowed.muted : true;
+  if (borrowed) {
+    if (!borrowed.paused) borrowed.pause();
+    borrowed.muted = true;
   } else {
-    const safeMax = Math.max(4, Math.min(56, maxSamples));
-    const effStep = Math.max(Math.max(1.5, intervalSec), clipDuration / Math.max(1, safeMax - 1));
-    for (let local = 0.5; local < clipDuration - 0.3; local += effStep) {
-      timestamps.push(Number(local.toFixed(2)));
-      if (timestamps.length >= safeMax - 1) break;
-    }
-    const endSample = Math.max(0.25, Number((clipDuration - 0.6).toFixed(2)));
-    if (timestamps.length === 0 || endSample - timestamps[timestamps.length - 1] > 1.5) {
-      timestamps.push(endSample);
-    }
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.src = videoUrl;
   }
+  const scheme = videoUrl.split(':')[0] || 'unknown';
+  const borrowedState = sourceVideo
+    ? `borrowedReady=${sourceVideo.readyState},borrowedSize=${sourceVideo.videoWidth}x${sourceVideo.videoHeight},borrowedDur=${sourceVideo.duration}`
+    : 'borrowed=none';
+  let loadFailureReason = '';
 
-  const sampled: Array<{ timeSec: number; mimeType: 'image/jpeg'; data: string }> = [];
+  const formatMediaErr = (): string => {
+    const code = video.error?.code;
+    const msg = video.error?.message;
+    const codeName =
+      code === 1
+        ? 'MEDIA_ERR_ABORTED'
+        : code === 2
+          ? 'MEDIA_ERR_NETWORK'
+          : code === 3
+            ? 'MEDIA_ERR_DECODE'
+            : code === 4
+              ? 'MEDIA_ERR_SRC_NOT_SUPPORTED'
+              : code != null
+                ? `code=${code}`
+                : 'no-error-code';
+    return msg ? `${codeName}: ${msg}` : codeName;
+  };
 
-  for (let i = 0; i < timestamps.length; i++) {
-    const local = timestamps[i];
-    const srcTime = Math.max(0, Math.min(video.duration - 0.05, sourceOffset + local * clipSpeed));
-    let didSeek = Math.abs(video.currentTime - srcTime) < 0.08 && video.readyState >= 2;
-    if (!didSeek) {
+  try {
+    if (!borrowed) {
       await new Promise<void>((resolve) => {
-        let settled = false;
-        const finish = (ok: boolean) => {
-          if (settled) return;
-          settled = true;
-          didSeek = ok;
-          video.removeEventListener('seeked', onSeeked);
-          video.removeEventListener('error', onErr);
+        if (video.readyState >= 1 && hasValidDims(video)) {
           resolve();
-        };
-        const onSeeked = () => finish(true);
-        const onErr = () => finish(false);
-        video.addEventListener('seeked', onSeeked);
-        video.addEventListener('error', onErr);
-        try {
-          video.currentTime = srcTime;
-        } catch {
-          finish(false);
           return;
         }
-        setTimeout(() => finish(Math.abs(video.currentTime - srcTime) <= 2.5), 3500);
-      });
-      // Give the browser decoder one animation frame to paint the decoded video frame before canvas draw
-      await new Promise<void>((r) => {
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => setTimeout(r, 20));
-        } else {
-          setTimeout(r, 35);
-        }
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          video.removeEventListener('loadedmetadata', onReady);
+          video.removeEventListener('loadeddata', onReady);
+          video.removeEventListener('canplay', onReady);
+          video.removeEventListener('error', onErr);
+        };
+        const finish = (reason?: string) => {
+          if (settled) return;
+          settled = true;
+          if (reason) loadFailureReason = reason;
+          cleanup();
+          resolve();
+        };
+        const onReady = () => {
+          if (hasValidDims(video)) finish();
+        };
+        const onErr = () => finish(`video error (${formatMediaErr()}, ${borrowedState})`);
+        const timer = setTimeout(
+          () =>
+            finish(
+              `timeout 12s (scheme=${scheme}, readyState=${video.readyState}, size=${video.videoWidth}x${video.videoHeight}, dur=${video.duration}, ${borrowedState})`
+            ),
+          12000
+        );
+        video.addEventListener('loadedmetadata', onReady);
+        video.addEventListener('loadeddata', onReady);
+        video.addEventListener('canplay', onReady);
+        video.addEventListener('error', onErr);
+        video.load();
       });
     }
 
-    if (didSeek && video.readyState >= 2 && Math.abs(video.currentTime - srcTime) <= 3.5) {
-      const cropped = cropScoreboardRoiFromVideo(video, corner);
-      if (cropped) {
-        sampled.push({
-          timeSec: Number((clipStartTime + local).toFixed(2)),
-          mimeType: cropped.mimeType,
-          data: cropped.data,
-        });
+    if (!video.videoWidth || !Number.isFinite(video.duration) || !video.duration) {
+      onError?.(
+        loadFailureReason ||
+          `missing dimensions/duration (scheme=${scheme}, readyState=${video.readyState}, size=${video.videoWidth}x${video.videoHeight}, dur=${video.duration}, ${borrowedState})`
+      );
+      return [];
+    }
+
+    let timestamps: number[] = [];
+    if (Array.isArray(customTimestamps) && customTimestamps.length > 0) {
+      timestamps = customTimestamps
+        .map((t) => Math.max(0.1, Math.min(Math.max(0.1, clipDuration - 0.15), t)))
+        .sort((a, b) => a - b);
+    } else {
+      const safeMax = Math.max(4, Math.min(56, maxSamples));
+      const effStep = Math.max(Math.max(1.5, intervalSec), clipDuration / Math.max(1, safeMax - 1));
+      for (let local = 0.5; local < clipDuration - 0.3; local += effStep) {
+        timestamps.push(Number(local.toFixed(2)));
+        if (timestamps.length >= safeMax - 1) break;
+      }
+      const endSample = Math.max(0.25, Number((clipDuration - 0.6).toFixed(2)));
+      if (timestamps.length === 0 || endSample - timestamps[timestamps.length - 1] > 1.5) {
+        timestamps.push(endSample);
       }
     }
-    onProgress?.(Math.round(((i + 1) / timestamps.length) * 100));
-  }
 
-  video.src = '';
-  video.load();
-  return sampled;
+    const sampled: Array<{ timeSec: number; mimeType: 'image/jpeg'; data: string }> = [];
+    let seekFailures = 0;
+
+    for (let i = 0; i < timestamps.length; i++) {
+      const local = timestamps[i];
+      const srcTime = Math.max(0, Math.min(video.duration - 0.05, sourceOffset + local * clipSpeed));
+      let didSeek = Math.abs(video.currentTime - srcTime) < 0.08 && video.readyState >= 2;
+      if (!didSeek) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const cleanup = () => {
+            clearTimeout(seekTimer);
+            video.removeEventListener('seeked', onSeeked);
+            video.removeEventListener('error', onErr);
+          };
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            didSeek = ok;
+            cleanup();
+            resolve();
+          };
+          const onSeeked = () => finish(true);
+          const onErr = () => finish(false);
+          const seekTimer = setTimeout(() => finish(Math.abs(video.currentTime - srcTime) <= 2.5), 3500);
+          video.addEventListener('seeked', onSeeked);
+          video.addEventListener('error', onErr);
+          try {
+            video.currentTime = srcTime;
+          } catch {
+            finish(false);
+          }
+        });
+        // Give the browser decoder one animation frame to paint the decoded video frame before canvas draw
+        await new Promise<void>((r) => {
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => setTimeout(r, 20));
+          } else {
+            setTimeout(r, 35);
+          }
+        });
+      }
+
+      if (didSeek && video.readyState >= 2 && Math.abs(video.currentTime - srcTime) <= 3.5) {
+        const cropped = cropScoreboardRoiFromVideo(video, corner);
+        if (cropped) {
+          sampled.push({
+            timeSec: Number((clipStartTime + local).toFixed(2)),
+            mimeType: cropped.mimeType,
+            data: cropped.data,
+          });
+        }
+      } else {
+        seekFailures++;
+      }
+      onProgress?.(Math.round(((i + 1) / timestamps.length) * 100));
+    }
+
+    if (sampled.length === 0) {
+      onError?.(
+        `0/${timestamps.length} frames decoded (seekFailures=${seekFailures}, readyState=${video.readyState}, ${formatMediaErr()})`
+      );
+    }
+    return sampled;
+  } finally {
+    if (borrowed) {
+      try {
+        borrowed.muted = prevMuted;
+        if (Number.isFinite(prevTime)) borrowed.currentTime = prevTime;
+      } catch {
+        // ignore restore errors
+      }
+    } else {
+      video.removeAttribute('src');
+      video.load();
+    }
+  }
 }
 
 /**

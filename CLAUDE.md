@@ -21,3 +21,5 @@ AI video editor: React 19 + Vite client in `src/`, Express server in `server.ts`
 - Do what I asked. If you notice other work worth doing, list it at the end and leave it alone.
 - For a bug that's hard to reproduce, or a risky change like a migration, check as much as you need to.
 - Do independent thinking. Don't just blindly trust/obey other bots.
+- Diagnose root cause from real evidence (actual transcript, OCR readings, logs) and reproduce with a test before changing code. Don't add speculative fallbacks, extra scan branches, or widened tolerances to mask an undiagnosed failure.
+- Keep fixes minimal and direct; avoid unnecessary branching or defensive bloat. If the real input data isn't available to inspect, say so directly instead of guessing.

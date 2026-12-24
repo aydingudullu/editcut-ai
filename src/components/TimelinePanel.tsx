@@ -3015,7 +3015,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* ClipCut Layer Track Headers: Eye Visibility, Solo, Mute, Lock & Inline Volume */}
         <div className="w-[188px] shrink-0 bg-cc-surface border-r border-cc-border flex flex-col">
-          <div className="h-6 border-b border-cc-border px-2 flex items-center justify-between text-[10px] font-mono text-cc-muted shrink-0">
+          <div
+            className={`${
+              markers.some((mk) => mk.kind === 'highlight' || Boolean(mk.eventType)) ? 'h-11' : 'h-6'
+            } border-b border-cc-border px-2 flex items-end pb-1 justify-between text-[10px] font-mono text-cc-muted shrink-0`}
+          >
             <span>{lang === 'tr' ? 'KATMANLAR' : 'LAYERS'}</span>
             <div className="flex items-center gap-1">
               <button
@@ -3431,102 +3435,137 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           className="flex-1 overflow-x-auto overflow-y-auto relative bg-cc-canvas"
         >
           <div style={{ width: `${timelineWidth}px` }} className="relative min-h-full flex flex-col">
-            {/* Time Ruler with In/Out Range Highlight & Markers */}
-            <div
-              onMouseDown={handleRulerMouseDown}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                setContextMenu({
-                  kind: 'ruler',
-                  x: e.clientX,
-                  y: e.clientY,
-                  timeSec: clientXToTimeSec(e.clientX),
-                });
-              }}
-              className="h-6 border-b border-cc-border bg-cc-surface relative cursor-ew-resize shrink-0 sticky top-0 z-20"
-            >
-              {hasInOut && rangeEnd > rangeStart && (
+            {/* Dedicated Highlight Strip ABOVE the Ruler + Unobstructed Time Ruler */}
+            <div className="sticky top-0 z-20 shrink-0 flex flex-col">
+              {markers.some((mk) => mk.kind === 'highlight' || Boolean(mk.eventType)) && (
                 <div
-                  style={{
-                    left: `${rangeStart * pxPerSec}px`,
-                    width: `${(rangeEnd - rangeStart) * pxPerSec}px`,
-                  }}
-                  className="absolute top-0 bottom-0 bg-[#3B82F6]/20 border-x border-[#3B82F6] pointer-events-none"
-                />
+                  data-testid="timeline-highlight-strip"
+                  className="h-5 border-b border-cc-border/70 bg-cc-surface/95 relative overflow-hidden shrink-0"
+                >
+                  {markers
+                    .filter((mk) => mk.kind === 'highlight' || Boolean(mk.eventType))
+                    .map((mk) => {
+                      const hasRange = typeof mk.endTime === 'number' && mk.endTime > mk.time + 0.5;
+                      const rangeDur = hasRange ? mk.endTime! - mk.time : 0;
+                      const bgColor = mk.color || '#10B981';
+                      return (
+                        <div
+                          key={mk.id}
+                          style={{
+                            left: `${mk.time * pxPerSec}px`,
+                            width: hasRange ? `${Math.max(18, rangeDur * pxPerSec - 2)}px` : undefined,
+                            backgroundColor: bgColor,
+                          }}
+                          title={
+                            hasRange
+                              ? `${mk.label} (${mk.time.toFixed(1)}s → ${mk.endTime!.toFixed(1)}s · ${rangeDur.toFixed(0)}s${mk.sourceBadge ? ` · ${mk.sourceBadge}` : ''})`
+                              : `${mk.label} (${mk.time.toFixed(2)}s)`
+                          }
+                          className={`absolute top-0.5 overflow-hidden ${
+                            hasRange ? '' : '-ml-1.5 max-w-[110px]'
+                          } flex items-center justify-between gap-0.5 px-1 h-4 text-[#09090B] text-[9px] font-mono font-bold rounded-sm z-10 group/mk shadow-xs`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onSeek(mk.time)}
+                            onDoubleClick={() => onDeleteMarker(mk.id)}
+                            className="flex items-center gap-0.5 leading-none hover:opacity-80 truncate min-w-0"
+                          >
+                            <Star className="w-2.5 h-2.5 fill-current shrink-0" />
+                            <span className="truncate">
+                              {hasRange
+                                ? `${mk.label} · ${Math.round(rangeDur)}s`
+                                : mk.label.slice(0, 14)}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteMarker(mk.id);
+                            }}
+                            title={lang === 'tr' ? 'İşaretçiyi sil' : 'Remove marker'}
+                            className="hidden group-hover/mk:flex items-center justify-center hover:text-[#B91C1C] shrink-0"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                </div>
               )}
 
-              {ticks.map((sec) => (
-                <div
-                  key={sec}
-                  style={{ left: `${sec * pxPerSec}px` }}
-                  className="absolute top-0 bottom-0 border-l border-cc-border pl-1 text-[10px] font-mono tabular-nums text-cc-muted pointer-events-none whitespace-nowrap"
-                >
-                  {formatRulerTick(sec)}
-                </div>
-              ))}
-
-              {markers.map((mk) => {
-                const isHighlight = mk.kind === 'highlight' || Boolean(mk.eventType);
-                const hasRange =
-                  isHighlight && typeof mk.endTime === 'number' && mk.endTime > mk.time + 0.5;
-                const rangeDur = hasRange ? mk.endTime! - mk.time : 0;
-                const bgColor = isHighlight ? mk.color || '#10B981' : '#E5A93C';
-                return (
+              {/* Time Ruler (100% open and clickable for seeking everywhere) */}
+              <div
+                onMouseDown={handleRulerMouseDown}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setContextMenu({
+                    kind: 'ruler',
+                    x: e.clientX,
+                    y: e.clientY,
+                    timeSec: clientXToTimeSec(e.clientX),
+                  });
+                }}
+                className="h-6 border-b border-cc-border bg-cc-surface relative cursor-ew-resize shrink-0"
+              >
+                {hasInOut && rangeEnd > rangeStart && (
                   <div
-                    key={mk.id}
-                    onMouseDown={(e) => e.stopPropagation()}
                     style={{
-                      left: `${mk.time * pxPerSec}px`,
-                      width: hasRange ? `${Math.max(18, rangeDur * pxPerSec - 2)}px` : undefined,
-                      backgroundColor: bgColor,
+                      left: `${rangeStart * pxPerSec}px`,
+                      width: `${(rangeEnd - rangeStart) * pxPerSec}px`,
                     }}
-                    title={
-                      hasRange
-                        ? `${mk.label} (${mk.time.toFixed(1)}s → ${mk.endTime!.toFixed(1)}s · ${rangeDur.toFixed(0)}s${mk.sourceBadge ? ` · ${mk.sourceBadge}` : ''})`
-                        : `${mk.label} (${mk.time.toFixed(2)}s)`
-                    }
-                    className={`absolute top-0.5 overflow-hidden ${
-                      hasRange ? '' : '-ml-1.5'
-                    } flex items-center justify-between gap-0.5 px-1 h-4 text-[#09090B] text-[9px] font-mono font-bold rounded-sm z-30 group/mk shadow-xs ${
-                      isHighlight && !hasRange ? 'max-w-[110px]' : ''
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onSeek(mk.time)}
-                      onDoubleClick={() => onDeleteMarker(mk.id)}
-                      className="flex items-center gap-0.5 leading-none hover:opacity-80 truncate min-w-0"
-                    >
-                      {isHighlight ? (
-                        <>
-                          <Star className="w-2.5 h-2.5 fill-current shrink-0" />
-                          <span className="truncate">
-                            {hasRange
-                              ? `${mk.label} · ${Math.round(rangeDur)}s`
-                              : mk.label.slice(0, 14)}
-                          </span>
-                        </>
-                      ) : (
-                        'M'
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteMarker(mk.id);
-                      }}
-                      title={lang === 'tr' ? 'İşaretçiyi sil' : 'Remove marker'}
-                      className="hidden group-hover/mk:flex items-center justify-center hover:text-[#B91C1C] shrink-0"
-                    >
-                      <X className="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-                );
-              })}
+                    className="absolute top-0 bottom-0 bg-[#3B82F6]/20 border-x border-[#3B82F6] pointer-events-none"
+                  />
+                )}
 
-              {/* Keyframes are now rendered inside/under the collapsible V1 Video Keyframe sub-lane */}
+                {ticks.map((sec) => (
+                  <div
+                    key={sec}
+                    style={{ left: `${sec * pxPerSec}px` }}
+                    className="absolute top-0 bottom-0 border-l border-cc-border pl-1 text-[10px] font-mono tabular-nums text-cc-muted pointer-events-none whitespace-nowrap"
+                  >
+                    {formatRulerTick(sec)}
+                  </div>
+                ))}
+
+                {/* Keep only compact manual 'M' pins in the ruler so highlight bars never block seeking */}
+                {markers
+                  .filter((mk) => mk.kind !== 'highlight' && !mk.eventType)
+                  .map((mk) => (
+                    <div
+                      key={mk.id}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      style={{
+                        left: `${mk.time * pxPerSec}px`,
+                        backgroundColor: '#E5A93C',
+                      }}
+                      title={`${mk.label} (${mk.time.toFixed(2)}s)`}
+                      className="absolute top-0.5 -ml-1.5 flex items-center justify-between gap-0.5 px-1 h-4 text-[#09090B] text-[9px] font-mono font-bold rounded-sm z-30 group/mk shadow-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSeek(mk.time)}
+                        onDoubleClick={() => onDeleteMarker(mk.id)}
+                        className="flex items-center gap-0.5 leading-none hover:opacity-80"
+                      >
+                        M
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteMarker(mk.id);
+                        }}
+                        title={lang === 'tr' ? 'İşaretçiyi sil' : 'Remove marker'}
+                        className="hidden group-hover/mk:flex items-center justify-center hover:text-[#B91C1C] shrink-0"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  ))}
+              </div>
             </div>
 
             {/* Track Lanes + Beat Grid + Highlight (-5s/+15s) Spans + Director Colored Vertical Scene Transition Lines */}

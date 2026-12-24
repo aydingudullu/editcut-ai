@@ -49,6 +49,7 @@ export type ReadScoreboard = (timesSec: number[]) => Promise<ScoreboardOcrReadin
 
 const HALF_SEC = 45 * 60;
 const CLOCK_TOLERANCE_SEC = 90;
+const TIGHT_CLOCK_TOLERANCE_SEC = 18;
 /** Stop narrowing once the change is inside this range. */
 const GOAL_PRECISION_SEC = 10;
 /** Where to look inside a range; the later ones are for when the scoreboard is hidden. */
@@ -69,6 +70,19 @@ export function clusterCenter(values: number[], tolerance = CLOCK_TOLERANCE_SEC)
   if (best.length === 0) return null;
   best.sort((a, b) => a - b);
   return { center: best[best.length >> 1], size: best.length };
+}
+
+function refinedClockZero(values: number[]): { center: number; size: number } | null {
+  const coarse = clusterCenter(values, CLOCK_TOLERANCE_SEC);
+  if (!coarse) return null;
+  const tight = clusterCenter(
+    values.filter((v) => Math.abs(v - coarse.center) <= CLOCK_TOLERANCE_SEC),
+    TIGHT_CLOCK_TOLERANCE_SEC
+  );
+  if (tight && tight.size >= 2) {
+    return { center: tight.center, size: coarse.size };
+  }
+  return coarse;
 }
 
 export function isInPlay(phases: MatchPhase[], timeSec: number, slackSec = 0): boolean {
@@ -108,15 +122,16 @@ export async function buildMatchScoreMap(params: {
   /** Timeline second at which the running clock would have shown 0:00. */
   const clockZero = (r: ScoreboardOcrReading): { minutes: number; zero: number } | null => {
     if (!r.visible) return null;
-    const minutes = parseMatchClockMinutes(r.minute);
+    const exactClock = r.rawText?.match(/\b\d{1,3}:\d{2}\b/)?.[0];
+    const minutes = parseMatchClockMinutes(exactClock ?? r.minute);
     return minutes === null ? null : { minutes, zero: r.timeSec - matchSec(minutes * 60) };
   };
   const locate = () => {
     const clocks = [...known.values()].map(clockZero).filter((c) => c !== null);
     // 45-50 can be stoppage time or the restart, so neither half is placed from it.
-    const first = clusterCenter(clocks.filter((c) => c.minutes < 45).map((c) => c.zero));
-    const second = clusterCenter(clocks.filter((c) => c.minutes > 50 && c.minutes < 91).map((c) => c.zero));
-    const extra = clusterCenter(
+    const first = refinedClockZero(clocks.filter((c) => c.minutes < 45).map((c) => c.zero));
+    const second = refinedClockZero(clocks.filter((c) => c.minutes > 50 && c.minutes < 91).map((c) => c.zero));
+    const extra = refinedClockZero(
       clocks
         .filter((c) => c.minutes > 91 && (!second || c.zero > second.center + matchSec(150)))
         .map((c) => c.zero)
@@ -194,17 +209,17 @@ export async function buildMatchScoreMap(params: {
     await readAll(later);
     let last = [...later].reverse().find(onAir) ?? p.regularEnd - matchSec(20);
     let next = later.find((t) => t > last) ?? Math.min(limit, last + matchSec(60));
-    while (next - last > 12) {
+    while (next - last > 4) {
       const mid = (last + next) / 2;
       await readAll([mid]);
       if (onAir(mid)) last = mid;
       else next = mid;
     }
-    // A board hidden by a late replay looks like the end; a few seconds of slack keep the whistle.
+    // A board hidden by a late replay looks like the end; a short slack keeps the whistle without dragging studio frames in.
     phases.push({
       kind: p.kind,
       startSec: p.start,
-      endSec: Math.min(limit, next + matchSec(10)),
+      endSec: Math.min(limit, next + matchSec(4)),
       startsInClip: p.start >= startSec - 5,
     });
   }
@@ -213,7 +228,7 @@ export async function buildMatchScoreMap(params: {
   // ---- Score at both ends of each half ----
   /** First agreed score walking from a boundary into the phase. */
   const edgeScore = async (p: MatchPhase, from: 'start' | 'end') => {
-    const steps = [30, 55, 80, 110, 150, 200, 260, 340].map(matchSec);
+    const steps = (from === 'end' ? [15, 35, 60, 90, 125, 165, 210, 265, 330] : [30, 55, 80, 110, 150, 200, 260, 340]).map(matchSec);
     for (let i = 0; i < steps.length; i = i === 0 ? 1 : i + 2) {
       const times = steps
         .slice(i, i === 0 ? 1 : i + 2)
@@ -253,7 +268,18 @@ export async function buildMatchScoreMap(params: {
       edges.push(null);
       continue;
     }
-    edges.push({ lo: begin.timeSec, a: begin.score, end });
+    // Check if an already-read frame closer to phase end showed a higher agreed score (e.g. a very late 1-1 goal)
+    let finalEnd = end;
+    if (p.endSec - end.timeSec > matchSec(18)) {
+      const lateProbe = p.endSec - matchSec(8);
+      if (lateProbe > end.timeSec + matchSec(4)) {
+        const [lateScore] = await readSure([lateProbe]);
+        if (lateScore && atLeast(lateScore, end.score) && total(lateScore) > total(end.score) && total(lateScore) - total(end.score) <= 2) {
+          finalEnd = { timeSec: lateProbe, score: lateScore };
+        }
+      }
+    }
+    edges.push({ lo: begin.timeSec, a: begin.score, end: finalEnd });
   }
   // The next half opens with the score the last one closed on; prefer it over a late or wrong read.
   for (let i = 0; i < edges.length; i++) {

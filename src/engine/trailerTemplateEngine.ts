@@ -1165,7 +1165,7 @@ export function buildLocalAutoEditPlan(params: {
                 sourceOffsetRatio: Number(Math.min(0.84, ev.offset + 0.04).toFixed(2)),
                 startDelayRatio: 0.56,
                 durationSec: replayDur,
-                speed: 0.7,
+                speed: 1.0,
                 label: lang === 'tr' ? 'TEKRAR' : 'REPLAY',
               }
             : undefined,
@@ -1435,7 +1435,10 @@ export function applyAutoEditPlanToProject(
       id: `mk_act_${Date.now()}_${idx}`,
       time: Number(cursor.toFixed(2)),
       endTime: Number((cursor + dur).toFixed(2)),
-      label: shot.matchMinute ? `${shot.matchMinute} ${shot.actLabel}` : shot.actLabel || `Shot ${idx + 1}`,
+      label:
+        shot.matchMinute && !(shot.actLabel || '').includes(shot.matchMinute)
+          ? `${shot.matchMinute} ${shot.actLabel}`
+          : shot.actLabel || `Shot ${idx + 1}`,
       color: markerColor,
       kind: isMatchHighlights ? 'highlight' : 'manual',
       eventType: shot.eventType,
@@ -1580,7 +1583,7 @@ export function applyAutoEditPlanToProject(
       }
 
       // Match Highlights Commentary L-Cut Replay Cutaway on V2:
-      // Plays slow-motion muted replay over the commentator's voice on V1/A1 WITHOUT adding extra runtime!
+      // Plays muted replay at native speed (1x by default) over the commentator's voice on V1/A1 WITHOUT adding extra runtime!
       if (isMatchHighlights && shot.replayOverlay) {
         const delayRatio = Math.max(0.35, Math.min(0.75, shot.replayOverlay.startDelayRatio ?? 0.56));
         const replayStart = Number((cursor + dur * delayRatio).toFixed(3));
@@ -1610,7 +1613,7 @@ export function applyAutoEditPlanToProject(
             contrast: 10,
             saturation: 8,
           },
-          speed: Math.max(0.5, Math.min(0.88, Number(shot.replayOverlay.speed) || 0.7)),
+          speed: Math.max(0.5, Math.min(1.0, Number(shot.replayOverlay.speed) || 1.0)),
           speedRamp: 'constant',
           audioMuted: true,
           transform: { ...DEFAULT_TRANSFORM },

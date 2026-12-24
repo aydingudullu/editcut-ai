@@ -279,3 +279,88 @@ export function clampTrimRightEnd(params: {
   }
   return Math.min(ceiling, desiredEnd);
 }
+
+/**
+ * Closes timeline gaps on the primary video track (V1) while keeping linked audio
+ * locked to its video clip and shifting overlay tracks (V2, V3, ...) by the exact
+ * V1 gap closed before each overlay — NEVER slamming overlays back to t = 0.
+ */
+export function closeTimelineGapsPreservingSync(
+  tracks: TimelineTrack[],
+  clips: TimelineClip[]
+): TimelineClip[] {
+  if (clips.length === 0) return clips;
+  const primaryVideoTrack =
+    tracks.find((tr) => tr.type === 'video' && tr.id === 'V1') ??
+    tracks.filter((tr) => tr.type === 'video').slice(-1)[0];
+
+  const primaryId = primaryVideoTrack?.id;
+  const v1Sorted = primaryId
+    ? clips
+        .filter((c) => c.trackId === primaryId && c.type !== 'audio')
+        .sort((a, b) => a.startTime - b.startTime)
+    : [];
+
+  // Fallback when there is no V1 video timeline at all: close gaps per track sequentially.
+  if (v1Sorted.length === 0) {
+    const out: TimelineClip[] = [];
+    for (const track of tracks) {
+      const tClips = clips
+        .filter((c) => c.trackId === track.id)
+        .sort((a, b) => a.startTime - b.startTime);
+      let cursor = 0;
+      for (const c of tClips) {
+        out.push({ ...c, startTime: Number(cursor.toFixed(3)) });
+        cursor += c.duration;
+      }
+    }
+    return out;
+  }
+
+  // Build exact new start times and removed-gap mapping for every V1 clip.
+  const v1NewStartById = new Map<string, number>();
+  const v1NewStartByLink = new Map<string, number>();
+  const ranges: Array<{ origStart: number; origEnd: number; newStart: number; gapRemovedBefore: number }> = [];
+  let cursor = 0;
+  let removedAccum = 0;
+  let prevOrigEnd = 0;
+  for (const c of v1Sorted) {
+    const gap = Math.max(0, c.startTime - prevOrigEnd);
+    removedAccum += gap;
+    const newStart = Number(cursor.toFixed(3));
+    v1NewStartById.set(c.id, newStart);
+    if (c.linkGroupId) v1NewStartByLink.set(c.linkGroupId, newStart);
+    ranges.push({
+      origStart: c.startTime,
+      origEnd: c.startTime + c.duration,
+      newStart,
+      gapRemovedBefore: removedAccum,
+    });
+    cursor += c.duration;
+    prevOrigEnd = Math.max(prevOrigEnd, c.startTime + c.duration);
+  }
+
+  // Shift any non-V1 clip anchored over V1 by the cumulative gap closed before its anchor.
+  const shiftOverlayStart = (startTime: number, duration: number): number => {
+    const anchor = startTime + Math.min(duration * 0.25, 0.5);
+    const containing = ranges.find((r) => anchor >= r.origStart - OVERLAP_EPS_SEC && anchor < r.origEnd + OVERLAP_EPS_SEC);
+    if (containing) {
+      return Math.max(0, Number((startTime - containing.gapRemovedBefore).toFixed(3)));
+    }
+    const preceding = [...ranges].reverse().find((r) => r.origEnd <= anchor + OVERLAP_EPS_SEC);
+    if (preceding) {
+      return Math.max(0, Number((startTime - preceding.gapRemovedBefore).toFixed(3)));
+    }
+    return Math.max(0, Number(startTime.toFixed(3)));
+  };
+
+  return clips.map((c) => {
+    if (v1NewStartById.has(c.id)) {
+      return { ...c, startTime: v1NewStartById.get(c.id)! };
+    }
+    if (c.linkGroupId && v1NewStartByLink.has(c.linkGroupId)) {
+      return { ...c, startTime: v1NewStartByLink.get(c.linkGroupId)! };
+    }
+    return { ...c, startTime: shiftOverlayStart(c.startTime, c.duration) };
+  });
+}

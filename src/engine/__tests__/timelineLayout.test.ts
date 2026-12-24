@@ -9,6 +9,7 @@ import {
   clampTrimLeftStart,
   clampTrimRightEnd,
   clipsOverlap,
+  closeTimelineGapsPreservingSync,
   resolveClipBatchPlacement,
   resolveNonOverlappingTrack,
 } from '../timelineLayout';
@@ -232,5 +233,33 @@ describe('timelineLayout (CapCut-style non-overlapping placement)', () => {
         excludeClipIds: exclude,
       })
     ).toBe(12);
+  });
+
+  it('keeps V2 replay overlays locked over their underlying V1 clip when closing gaps', () => {
+    const tracks = [
+      makeTrack('V2', 'video'),
+      makeTrack('V1', 'video'),
+      makeTrack('A1', 'audio'),
+    ];
+    const clips: TimelineClip[] = [
+      { ...makeClip('v1_open', 'V1', 0, 15, 'video'), linkGroupId: 'l1' },
+      { ...makeClip('a1_open', 'A1', 0, 15, 'audio'), linkGroupId: 'l1' },
+      // User shortened v1_open, leaving a 5s gap before v1_goal (starts at 20s)
+      { ...makeClip('v1_goal', 'V1', 20, 30, 'video'), linkGroupId: 'l2' },
+      { ...makeClip('a1_goal', 'A1', 20, 30, 'audio'), linkGroupId: 'l2' },
+      // Replay overlay sits 12s into v1_goal (at 32s) and was extended to 10s
+      makeClip('v2_rep', 'V2', 32, 10, 'video'),
+    ];
+
+    const closed = closeTimelineGapsPreservingSync(tracks, clips);
+    const byId = new Map(closed.map((c) => [c.id, c]));
+
+    expect(byId.get('v1_open')!.startTime).toBe(0);
+    expect(byId.get('a1_open')!.startTime).toBe(0);
+    expect(byId.get('v1_goal')!.startTime).toBe(15);
+    expect(byId.get('a1_goal')!.startTime).toBe(15);
+    // V2 shifts by the exact 5s gap closed before v1_goal (32 -> 27), NEVER jumping to 0!
+    expect(byId.get('v2_rep')!.startTime).toBe(27);
+    expect(byId.get('v2_rep')!.duration).toBe(10);
   });
 });

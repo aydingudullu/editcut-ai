@@ -344,6 +344,25 @@ describe('Phase 2 — Auto-QA Engine & 1-Click Fixes', () => {
     expect(sfxClip).toBeDefined();
     expect(sfxClip!.volume).toBeLessThanOrEqual(0.6);
   });
+
+  it('compares V1 (not V2 overlay) against A1 for av_sync even when V2 is listed first', () => {
+    const project = makeProject({
+      tracks: [
+        { id: 'V2', name: 'Overlay', type: 'video', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
+        { id: 'V1', name: 'Video', type: 'video', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
+        { id: 'A1', name: 'Ses 1', type: 'audio', muted: false, solo: false, locked: false, hidden: false, volume: 1, pan: 0 },
+      ],
+      clips: [
+        makeClip({ id: 'v1_main', trackId: 'V1', type: 'video', startTime: 0, duration: 100, audioMuted: true }),
+        makeClip({ id: 'a1_main', trackId: 'A1', type: 'audio', startTime: 0, duration: 100, volume: 1 }),
+        makeClip({ id: 'v2_rep', trackId: 'V2', type: 'video', startTime: 40, duration: 26.26, audioMuted: true }),
+      ],
+    });
+    const report = runEditQaAudit(project, 'tr');
+    const av = report.items.find((i) => i.id === 'av_sync')!;
+    expect(av.severity).toBe('pass');
+    expect(av.metric).toBe('0.00s');
+  });
 });
 
 describe('Phase 2 — Smith-Waterman Best-Take Selector', () => {

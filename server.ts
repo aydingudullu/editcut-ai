@@ -2609,25 +2609,32 @@ For EACH candidate id, return strictly valid JSON:
         ? corner
         : 'top-left';
       const systemPrompt = `You are a precision sports broadcast OCR engine specializing in football/soccer match scorebugs cropped from the ${safeCorner} corner of video frames (beIN Sports, Süper Lig, UEFA Champions League, Premier League, TRT Spor, Exxen, A Spor, LaLiga, etc.).
-For EACH provided frame (in exact 0-based order), carefully inspect the top/corner overlay graphic and read:
-1. visible (boolean): true ONLY if an actual broadcast match scoreboard / scorebug / event graphic is visibly present. During replays, close-ups, intros, or commercials where no scoreboard is shown, set visible: false, homeScore: -1, awayScore: -1, eventType: "none".
-2. homeTeam & awayTeam: 2–5 char team codes/abbreviations (e.g. "GS", "FB", "BJK", "TS", "GSA", "FNB", "RMA", "BAR", "MCI", "LIV", "TUR", "ESP") exactly as shown left-to-right (or top-to-bottom).
-3. homeScore & awayScore: exact integer goals (0..15) sitting directly next to the two team codes (e.g. "GS 2 - 1 FB" -> homeScore: 2, awayScore: 1).
-   CRITICAL: NEVER confuse the match clock/timer (e.g. "12:34", "45+2", "78:05") with the team scores! Scores are small single-digit (or rarely 10-15) integers right next to the team names/badges, separated by a dash, bar, or color box. If the score digits are occluded, blurry, or missing, return -1.
-4. minute: match clock string (e.g. "14:22", "34'", "45+2'", "88:10") if visible, otherwise "".
+For EACH provided frame (in exact 0-based order), carefully inspect ONLY the pixels of the overlay graphic and read:
+1. visible (boolean): true ONLY if an actual broadcast match scoreboard / scorebug / event graphic is visibly present. During replays, close-ups, intros, studio talk, or commercials where no scoreboard is shown, set visible: false, homeTeam: "", awayTeam: "", homeScore: -1, awayScore: -1, minute: "", eventType: "none", rawText: "".
+2. homeTeam & awayTeam: 2–5 char team codes/abbreviations exactly as shown left-to-right (or top-to-bottom).
+3. homeScore & awayScore: exact integer goals (0..15) sitting directly next to the two team codes.
+   CRITICAL: NEVER confuse the match clock/timer with the team scores! If the score digits are occluded, blurry, or missing, return -1.
+4. minute: exact match clock string strictly as drawn (prefer MM:SS when seconds are shown, e.g. digits separated by ':') or "" if unreadable. NEVER guess or infer the minute from frame order.
 5. eventType:
    - "goal" if a GOAL / GOL banner, flashing goal animation, or scorer overlay is visible in the scoreboard area
    - "penalty" if PENALTY / PENALTI / PEN banner is visible
    - "var" if VAR / VAR CHECK / VAR İNCELEMESİ banner is visible
    - "red_card" if RED CARD / KIRMIZI KART banner OR a small red-card rectangle icon appears next to a team code
    - otherwise "none".
-6. rawText: verbatim text read from the scoreboard bar (e.g. "GS 1-0 FB 34:12").
+6. rawText: verbatim text read from the scoreboard bar.
 7. confidence: 0.0..1.0 honest reading certainty.
 Respond strictly with valid JSON matching the requested schema.`;
 
       const frameIndexText = sanitizedFrames
-        .map((f, idx) => `Frame #${idx} at t=${f.timeSec}s`)
+        .map((_, idx) => `Frame #${idx}`)
         .join('\n');
+
+      const normalizeOcrMinute = (rawMin: unknown, rawText: string): string => {
+        const s = String(rawMin ?? '').trim().slice(0, 12);
+        if (!s || s === '-1' || /^<.*>$/.test(s)) return '';
+        const exactClock = rawText.match(/\b\d{1,3}:\d{2}\b/)?.[0];
+        return exactClock && !s.includes(':') ? exactClock : s;
+      };
 
       if (safeProvider === 'gemini') {
         const ai = getGeminiClient();
@@ -2635,12 +2642,12 @@ Respond strictly with valid JSON matching the requested schema.`;
           { text: string } | { inlineData: { mimeType: string; data: string } }
         > = [
           {
-            text: `Perform precision scoreboard OCR on these ${sanitizedFrames.length} ${safeCorner} cropped frames (${language === 'tr' ? 'Turkish / International football broadcast' : 'Football broadcast'}):\n${frameIndexText}`,
+            text: `Perform precision scoreboard OCR on these ${sanitizedFrames.length} ${safeCorner} cropped frames (${language === 'tr' ? 'Turkish / International football broadcast' : 'Football broadcast'}). Read strictly from pixels:\n${frameIndexText}`,
           },
         ];
         for (let i = 0; i < sanitizedFrames.length; i++) {
           const f = sanitizedFrames[i];
-          parts.push({ text: `--- Frame #${i} (t=${f.timeSec}s) ---` });
+          parts.push({ text: `--- Frame #${i} ---` });
           parts.push({ inlineData: { mimeType: f.mimeType, data: f.data } });
         }
 
@@ -2660,7 +2667,6 @@ Respond strictly with valid JSON matching the requested schema.`;
                     type: Type.OBJECT,
                     properties: {
                       frameIndex: { type: Type.INTEGER },
-                      timeSec: { type: Type.NUMBER },
                       visible: { type: Type.BOOLEAN },
                       homeTeam: { type: Type.STRING },
                       awayTeam: { type: Type.STRING },
@@ -2696,16 +2702,17 @@ Respond strictly with valid JSON matching the requested schema.`;
               : null;
           const ev = String(r.eventType ?? 'none').toLowerCase();
           const safeEv = ['goal', 'penalty', 'var', 'red_card'].includes(ev) ? ev : 'none';
+          const rawText = String(r.rawText ?? '').trim().slice(0, 96);
           return {
-            timeSec: sanitizedFrames[fi]?.timeSec ?? Number(r.timeSec ?? 0),
+            timeSec: sanitizedFrames[fi]?.timeSec ?? 0,
             visible: Boolean(r.visible),
             homeTeam: String(r.homeTeam ?? '').trim().slice(0, 14),
             awayTeam: String(r.awayTeam ?? '').trim().slice(0, 14),
             homeScore: hs,
             awayScore: as,
-            minute: String(r.minute ?? '').trim().slice(0, 12),
+            minute: normalizeOcrMinute(r.minute, rawText),
             eventType: safeEv,
-            rawText: String(r.rawText ?? '').trim().slice(0, 96),
+            rawText,
             confidence: Math.max(0, Math.min(1, Number(r.confidence ?? 0.78))),
           };
         });
@@ -2725,11 +2732,11 @@ Respond strictly with valid JSON matching the requested schema.`;
         ollamaBaseUrl,
         imagesRequired: true,
         systemPrompt,
-        userPrompt: `Read the ${safeCorner} scoreboard in each of the ${sanitizedFrames.length} frames below and return JSON { "readings": [ { "frameIndex": 0, "timeSec": 0, "visible": true, "homeTeam": "GS", "awayTeam": "FB", "homeScore": 1, "awayScore": 0, "minute": "34'", "eventType": "none"|"goal"|"penalty"|"var"|"red_card", "rawText": "GS 1-0 FB 34'", "confidence": 0.9 } ] }.\n${frameIndexText}`,
+        userPrompt: `Read the ${safeCorner} scoreboard in each of the ${sanitizedFrames.length} frames below strictly from pixels and return JSON { "readings": [ { "frameIndex": 0, "visible": true, "homeTeam": "<HOME>", "awayTeam": "<AWAY>", "homeScore": 0, "awayScore": 0, "minute": "<MM:SS or empty>", "eventType": "none"|"goal"|"penalty"|"var"|"red_card", "rawText": "<verbatim>", "confidence": 0.9 } ] }.\n${frameIndexText}`,
         imagesBase64: sanitizedFrames.map((f, idx) => ({
           mimeType: f.mimeType,
           data: f.data,
-          label: `Frame #${idx} at t=${f.timeSec}s`,
+          label: `Frame #${idx}`,
         })),
       });
 
@@ -2750,16 +2757,17 @@ Respond strictly with valid JSON matching the requested schema.`;
             : null;
         const ev = String(r.eventType ?? 'none').toLowerCase();
         const safeEv = ['goal', 'penalty', 'var', 'red_card'].includes(ev) ? ev : 'none';
+        const rawText = String(r.rawText ?? '').trim().slice(0, 96);
         return {
-          timeSec: sanitizedFrames[fi]?.timeSec ?? Number(r.timeSec ?? 0),
+          timeSec: sanitizedFrames[fi]?.timeSec ?? 0,
           visible: Boolean(r.visible),
           homeTeam: String(r.homeTeam ?? '').trim().slice(0, 14),
           awayTeam: String(r.awayTeam ?? '').trim().slice(0, 14),
           homeScore: hs,
           awayScore: as,
-          minute: String(r.minute ?? '').trim().slice(0, 12),
+          minute: normalizeOcrMinute(r.minute, rawText),
           eventType: safeEv,
-          rawText: String(r.rawText ?? '').trim().slice(0, 96),
+          rawText,
           confidence: Math.max(0, Math.min(1, Number(r.confidence ?? 0.78))),
         };
       });

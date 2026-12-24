@@ -19,6 +19,7 @@ const state = vi.hoisted(() => ({
   frames: 0,
   offPitch: (_t: number): boolean => false,
   clockReadable: true,
+  ocrFramesAvailable: true,
 }));
 
 function read(t: number): ScoreboardOcrReading {
@@ -41,7 +42,9 @@ function read(t: number): ScoreboardOcrReading {
 vi.mock('../directorOcrEngine', async (original) => ({
   ...(await original<typeof import('../directorOcrEngine')>()),
   sampleScoreboardFramesFromVideo: async (p: { clipStartTime: number; customTimestamps: number[] }) =>
-    p.customTimestamps.map((t) => ({ timeSec: Number((p.clipStartTime + t).toFixed(2)), mimeType: 'image/jpeg', data: '' })),
+    state.ocrFramesAvailable
+      ? p.customTimestamps.map((t) => ({ timeSec: Number((p.clipStartTime + t).toFixed(2)), mimeType: 'image/jpeg', data: '' }))
+      : [],
   requestScoreboardOcrBatch: async (p: { frames: Array<{ timeSec: number }> }) => ({
     engine: 'test',
     modelUsed: 'test',
@@ -65,7 +68,12 @@ vi.mock('../mobileClipEngine', async (original) => ({
     })),
 }));
 
-import { buildDataDrivenMatchHighlightPlan, buildMatchCutMarkers, runMatchHighlightAnalyzer } from '../matchHighlightAnalyzer';
+import {
+  buildDataDrivenMatchHighlightPlan,
+  buildMatchCutMarkers,
+  enforceMonotonicScores,
+  runMatchHighlightAnalyzer,
+} from '../matchHighlightAnalyzer';
 
 const say = (t: number, text: string): CaptionWord[] =>
   text.split(' ').map((w, i) => ({
@@ -118,6 +126,7 @@ beforeEach(() => {
   state.llm = () => [];
   state.offPitch = () => false;
   state.clockReadable = true;
+  state.ocrFramesAvailable = true;
   state.frames = 0;
 });
 
@@ -133,12 +142,15 @@ describe('match summary', () => {
       expect(cut[0].replay! + 6).toBeGreaterThan(g.t);
     }
     expect(cuts.slice(1).filter(deadTime)).toEqual([]);
-    expect(cuts[0].from).toBeGreaterThan(570);
-    expect(cuts[0].from).toBeLessThan(577);
+    // Opening starts strictly at kickoff, closing ends strictly at the detected final whistle phase end
+    const phases = res.analyzerResult!.scoreMap!.phases;
+    expect(cuts[0].from).toBeGreaterThanOrEqual(phases[0].startSec - 0.1);
     expect(cuts[0].to).toBeGreaterThan(KICKOFF);
     const last = cuts[cuts.length - 1];
-    expect(last.from).toBeLessThan(7323);
-    expect(last.to).toBeGreaterThan(7325);
+    expect(last.from).toBeLessThan(FULL_TIME);
+    expect(last.to).toBeLessThanOrEqual(phases[phases.length - 1].endSec + 0.1);
+    // Replays ONLY on goal and penalty plays
+    expect(cuts.filter((c) => c.type !== 'goal' && c.type !== 'penalty').every((c) => c.replay === null)).toBe(true);
   });
 
   it('keeps the goal in the cut without commentary, and cuts no replay from a guess', async () => {
@@ -167,9 +179,12 @@ describe('match summary', () => {
 
   it('says so when the match clock cannot be read', async () => {
     state.clockReadable = false;
-    const { res } = await summary(commentary());
+    const { res, cuts } = await summary(commentary());
     expect(res.analyzerResult!.scoreMap).toBeUndefined();
     expect(res.plan.summary).toContain('Maç saati okunamadığı');
+    expect(res.plan.summary).toContain('3/3 gol doğrulandı');
+    expect(res.plan.summary).toContain('1 doğrulanmamış gol adayı');
+    expect(cuts.filter((c) => c.type === 'goal' && c.label.includes('Doğrulanmadı')).every((c) => c.replay === null)).toBe(true);
   });
 
   it('gives the HUD the same cuts and does not analyse twice', async () => {
@@ -184,5 +199,173 @@ describe('match summary', () => {
     expect(cuts.map((c) => [Math.round(c.from), Math.round(c.to)])).toEqual(
       markers.map((m) => [Math.round(m.time), Math.round(m.endTime!)])
     );
+  });
+
+  it('never lets a later LLM event revert the score backward (1-1 -> 0-1) or invent a raw video MM:SS minute', async () => {
+    state.llm = () => [
+      {
+        eventType: 'woodwork',
+        triggerTime: 6200,
+        startTime: 6188,
+        endTime: 6225,
+        title: 'Direkten Dönen Gol',
+        scoreSnapshot: '0-1',
+        minute: "80'",
+        priority: 7,
+        confidence: 0.9,
+      },
+      {
+        eventType: 'penalty',
+        triggerTime: 6000,
+        startTime: 5988,
+        endTime: 6025,
+        title: 'Penaltı: Kritik Karar',
+        priority: 9,
+        confidence: 0.9,
+      },
+    ];
+    const { res } = await summary(commentary());
+    const woodwork = res.plan.shots.find((s) => s.actLabel.includes('Direkten Dönen Gol'));
+    expect(woodwork).toBeDefined();
+    expect(woodwork!.scoreDisplay).toBe('1-1');
+    expect(woodwork!.actLabel).toContain('(1-1)');
+    expect(woodwork!.actLabel).not.toContain('(0-1)');
+    const penalty = res.plan.shots.find((s) => s.eventType === 'penalty');
+    expect(penalty).toBeDefined();
+    expect(penalty!.matchMinute).toBeUndefined();
+  });
+
+  it('clamps backward scores chronologically even without a scoreMap', () => {
+    const fixed = enforceMonotonicScores([
+      {
+        id: 'a',
+        eventType: 'goal',
+        triggerTime: 4433,
+        startTime: 4418,
+        endTime: 4442,
+        label: "Mason Greenwood Golü (1-1) · 73'",
+        scoreSnapshot: '1-1',
+        homeScore: 1,
+        awayScore: 1,
+        confidence: 0.9,
+        priority: 8,
+        source: 'Transcript',
+        color: '#10B981',
+      },
+      {
+        id: 'b',
+        eventType: 'woodwork',
+        triggerTime: 6461,
+        startTime: 6453,
+        endTime: 6469,
+        label: "Direkten Dönen Gol (0-1) · 80'",
+        scoreSnapshot: '0-1',
+        homeScore: 0,
+        awayScore: 1,
+        confidence: 0.8,
+        priority: 7,
+        source: 'Transcript',
+        color: '#E5A93C',
+      },
+    ]);
+    expect(fixed[0].scoreSnapshot).toBe('1-1');
+    expect(fixed[1].scoreSnapshot).toBe('1-1');
+    expect(fixed[1].homeScore).toBe(1);
+    expect(fixed[1].awayScore).toBe(1);
+    expect(fixed[1].label).toBe("Direkten Dönen Gol (1-1) · 80'");
+  });
+
+  it('drops non-VAR goal replay chatter when scoreMap is complete and strips punctuation-only minutes', async () => {
+    state.llm = () => [
+      {
+        eventType: 'goal',
+        triggerTime: 6250,
+        startTime: 6238,
+        endTime: 6275,
+        title: 'Greenwood Beraberliği Getirdi',
+        minute: ',',
+        priority: 10,
+        confidence: 1,
+        quote: 'Enfes bir gol attı. Beraberliği getirdi.',
+      },
+      {
+        eventType: 'big_save',
+        triggerTime: 1800,
+        startTime: 1790,
+        endTime: 1815,
+        title: 'Kaleci Kurtarışı',
+        minute: ',',
+        priority: 7,
+        confidence: 0.9,
+      },
+    ];
+    const { res } = await summary(commentary());
+    expect(res.plan.shots.some((s) => s.actLabel.includes('Greenwood Beraberliği Getirdi'))).toBe(false);
+    const save = res.plan.shots.find((s) => s.actLabel.includes('Kaleci Kurtarışı'));
+    expect(save).toBeDefined();
+    expect(save!.matchMinute).toBeUndefined();
+    expect(save!.actLabel).not.toContain('· ,');
+  });
+
+  it('uses the spoken goal call instead of an LLM timestamp echoing the scoreboard flip time', async () => {
+    const goal2 = GOALS[1]; // t=5580
+    const captions = [
+      ...commentary(false),
+      ...say(goal2.t + 3, 'Gooool top ağlarda!'),
+    ].sort((a, b) => a.startTime - b.startTime);
+    state.llm = (prompt) => {
+      const m = prompt.match(/"timeSec":\s*(56\d\d(?:\.\d+)?)/);
+      if (!m) return [];
+      return [
+        {
+          eventType: 'goal',
+          triggerTime: Number(m[1]), // mimics LLM copying afterSec verbatim
+          startTime: Number(m[1]) - 15,
+          endTime: Number(m[1]) + 25,
+          title: 'Eşitlik Golü',
+          priority: 10,
+          confidence: 1,
+          quote: 'Gooool top ağlarda!',
+        },
+      ];
+    };
+    const { res, cuts } = await summary(captions);
+    const g2Cut = cuts.find((c) => c.type === 'goal' && c.from < goal2.t && c.to > goal2.t);
+    expect(g2Cut).toBeDefined();
+    expect(g2Cut!.replay).not.toBeNull();
+    // Replay runs at 1.0x and covers the actual goal second (5580), not just celebration.
+    const g2Shot = res.plan.shots.find(
+      (s) => s.eventType === 'goal' && s.sourceOffsetRatio * DURATION < goal2.t && s.sourceOffsetRatio * DURATION + s.durationSec > goal2.t
+    );
+    expect(g2Shot!.replayOverlay?.speed).toBe(1.0);
+    expect(g2Cut!.replay!).toBeLessThan(goal2.t);
+    expect(g2Cut!.replay! + g2Shot!.replayOverlay!.durationSec).toBeGreaterThan(goal2.t);
+  });
+
+  it('reports OCR as error instead of skipped when no video frames can be decoded', async () => {
+    state.ocrFramesAvailable = false;
+    const analysis = await runMatchHighlightAnalyzer({
+      videoClip,
+      asset,
+      captions: commentary(),
+      totalDuration: DURATION,
+      corner: 'top-left',
+      lang: 'tr',
+      provider: 'ollama',
+      ollamaBaseUrl: 'http://x',
+    });
+    expect(analysis.scoreMap).toBeUndefined();
+    expect(analysis.ocrStatus).toBe('error');
+    expect(analysis.ocrError).toBeTruthy();
+  });
+
+  it('does not treat outside-the-box handball complaints as penalties', async () => {
+    const captions = [
+      ...commentary(),
+      ...say(6214, 'İtirazımız var. Dışarıda bir elle oynama bekledik.'),
+    ].sort((a, b) => a.startTime - b.startTime);
+    const { cuts } = await summary(captions);
+    const falsePenalty = cuts.find((c) => c.type === 'penalty' && c.from <= 6225 && c.to >= 6214);
+    expect(falsePenalty).toBeUndefined();
   });
 });

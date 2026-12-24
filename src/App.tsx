@@ -351,6 +351,7 @@ import { formatKeyEventCombo } from './app/keyboard';
 import { playheadStore } from './app/playheadStore';
 import { applyJumpCut, clipsToSlice } from './engine/jumpCut';
 import {
+  closeTimelineGapsPreservingSync,
   insertTrackInOrder,
   resolveClipBatchPlacement,
   resolveNonOverlappingTrack,
@@ -2885,7 +2886,10 @@ export default function App() {
   const handleApplyCustomPresetToAllV1 = useCallback(
     (preset: CustomClipPreset) => {
       commitProject((prev) => {
-        const v1TrackId = prev.tracks.find((tr) => tr.type === 'video')?.id ?? 'V1';
+        const v1TrackId =
+          prev.tracks.find((tr) => tr.type === 'video' && tr.id === 'V1')?.id ??
+          prev.tracks.find((tr) => tr.type === 'video')?.id ??
+          'V1';
         return {
           ...prev,
           clips: prev.clips.map((c) =>
@@ -3002,27 +3006,17 @@ export default function App() {
     [commitProject]
   );
 
-  // Close Gaps across every track
+  // Close Gaps on V1 while keeping linked audio and V2/overlay clips locked in sync
   const handleCloseGaps = useCallback(() => {
     commitProject((prev) => {
-      const nextClips: TimelineClip[] = [];
-      for (const track of prev.tracks) {
-        const tClips = prev.clips
-          .filter((c) => c.trackId === track.id)
-          .sort((a, b) => a.startTime - b.startTime);
-        let cursor = 0;
-        for (const c of tClips) {
-          nextClips.push({ ...c, startTime: Number(cursor.toFixed(3)) });
-          cursor += c.duration;
-        }
-      }
+      const nextClips = closeTimelineGapsPreservingSync(prev.tracks, prev.clips);
       return {
         ...prev,
         clips: nextClips,
         cropFrame: moveFramingWithClips(prev.cropFrame, prev.clips, nextClips),
       };
     });
-    showToast(lang === 'tr' ? 'Tüm kanallardaki boşluklar kapatıldı.' : 'Closed gaps across all tracks.');
+    showToast(lang === 'tr' ? 'Boşluklar kapatıldı (üst katmanlar senkron korundu).' : 'Closed gaps while keeping overlays in sync.');
   }, [commitProject, lang, showToast]);
 
   // Duplicate Selected Clip (and linked A/V partner if linked) right after itself
@@ -5389,9 +5383,11 @@ export default function App() {
     try {
       const bestCaps = resolveBestMatchCaptions(proj.captions, assets);
       const analyzer = await loadMatchHighlightAnalyzer();
+      const previewEl = mediaElementsRef.current.get(asset.id);
       const res = await analyzer.runMatchHighlightAnalyzer({
         videoClip,
         asset,
+        sourceVideo: previewEl instanceof HTMLVideoElement ? previewEl : null,
         captions: bestCaps,
         totalDuration,
         corner: ocrConfig.corner,
@@ -5872,6 +5868,7 @@ export default function App() {
           emitMagicProgress(initialMatchStage);
           const result = await (await loadMatchHighlightAnalyzer()).buildDataDrivenMatchHighlightPlan({
             assets,
+            mediaElements: mediaElementsRef.current,
             v1Clips: curProj.clips.filter((c) => c.trackId === 'V1'),
             captions: curProj.captions,
             markers: curProj.markers,
@@ -9421,6 +9418,7 @@ export default function App() {
           const curProj = projectRef.current;
           const result = await (await loadMatchHighlightAnalyzer()).buildDataDrivenMatchHighlightPlan({
             assets,
+            mediaElements: mediaElementsRef.current,
             v1Clips: curProj.clips.filter((c) => c.trackId === 'V1'),
             captions: curProj.captions,
             markers: curProj.markers,

@@ -72,6 +72,18 @@ function isMusicOrSfxClip(clip: TimelineClip, project: ProjectState): 'sfx' | 'm
   return 'voice';
 }
 
+function findPrimaryVideoTrackId(project: ProjectState): string | undefined {
+  const v1 = project.tracks.find((t) => t.type === 'video' && t.id === 'V1');
+  if (v1) return v1.id;
+  const videoTracks = project.tracks.filter((t) => t.type === 'video');
+  if (videoTracks.length === 0) return undefined;
+  return videoTracks.reduce((best, tr) => {
+    const count = project.clips.filter((c) => c.trackId === tr.id && c.type === 'video').length;
+    const bestCount = project.clips.filter((c) => c.trackId === best.id && c.type === 'video').length;
+    return count > bestCount ? tr : best;
+  }, videoTracks[videoTracks.length - 1]).id;
+}
+
 export function runEditQaAudit(project: ProjectState, lang: Language = 'tr'): EditQaReport {
   const items: EditQaItem[] = [];
   const videoClips = project.clips
@@ -242,7 +254,7 @@ export function runEditQaAudit(project: ProjectState, lang: Language = 'tr'): Ed
   });
 
   // 6. A/V Sync & Micro-Gap Black Flash Check
-  const primaryTrackId = project.tracks.find((t) => t.type === 'video')?.id;
+  const primaryTrackId = findPrimaryVideoTrackId(project);
   const v1Clips = videoClips.filter((c) => c.trackId === primaryTrackId);
   const microGaps: number[] = [];
   for (let i = 1; i < v1Clips.length; i++) {
@@ -252,7 +264,11 @@ export function runEditQaAudit(project: ProjectState, lang: Language = 'tr'): Ed
     }
   }
   const v1End = v1Clips.length > 0 ? Math.max(...v1Clips.map((c) => c.startTime + c.duration)) : 0;
-  const speechAudioClips = audioClips.filter((c) => isMusicOrSfxClip(c, project) === 'voice');
+  const a1TrackClips = audioClips.filter((c) => c.trackId === 'A1' && isMusicOrSfxClip(c, project) === 'voice');
+  const speechAudioClips =
+    a1TrackClips.length > 0
+      ? a1TrackClips
+      : audioClips.filter((c) => isMusicOrSfxClip(c, project) === 'voice');
   const a1End =
     speechAudioClips.length > 0
       ? Math.max(...speechAudioClips.map((c) => c.startTime + c.duration))
@@ -378,7 +394,7 @@ export function applyEditQaFix(project: ProjectState, checkId: EditQaCheckId): P
       };
     }
     case 'av_sync': {
-      const primaryTrackId = project.tracks.find((t) => t.type === 'video')?.id;
+      const primaryTrackId = findPrimaryVideoTrackId(project);
       const sortedV1 = project.clips
         .filter((c) => c.type === 'video' && c.trackId === primaryTrackId)
         .sort((a, b) => a.startTime - b.startTime);

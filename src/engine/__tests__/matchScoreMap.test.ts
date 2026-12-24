@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ScoreboardOcrReading } from '../../types/studio';
+import { parseMatchClockMinutes } from '../directorOcrEngine';
 import { buildMatchScoreMap, clusterCenter, isInPlay } from '../matchScoreMap';
 
 interface Goal {
@@ -160,5 +161,36 @@ describe('buildMatchScoreMap', () => {
 describe('clusterCenter', () => {
   it('drops values that stand alone', () => {
     expect(clusterCenter([600, 604, 598, 4200])).toEqual({ center: 600, size: 3 });
+  });
+});
+
+describe('parseMatchClockMinutes', () => {
+  it('rejects -1 and handles added time and MM:SS', () => {
+    expect(parseMatchClockMinutes('-1')).toBeNull();
+    expect(parseMatchClockMinutes("45+2'")).toBe(47);
+    expect(parseMatchClockMinutes('29:23')).toBeCloseTo(29.38, 2);
+  });
+});
+
+describe('rawText MM:SS clock precision', () => {
+  it('uses exact MM:SS from rawText when minute is rounded', async () => {
+    const m: Match = {
+      kickoff: 613,
+      half1End: 3420,
+      half2Start: 4380,
+      end: 7320,
+      duration: 7782,
+      goals: [{ t: 3013, side: 'away', lag: 25 }],
+    };
+    const board = scoreboard(m, (r) => ({
+      ...r,
+      minute: `${r.minute.split(':')[0]}'`,
+      rawText: `FEN ${r.homeScore} ${r.awayScore} LYO ${r.minute}`,
+    }));
+    const r = await buildMatchScoreMap({ startSec: 0, endSec: m.duration, read: board.read });
+    expect(r).not.toBeNull();
+    expect(Math.abs(r!.phases[0].startSec - 613)).toBeLessThan(3);
+    expect(r!.goals).toHaveLength(1);
+    expect(`${r!.goals[0].home}-${r!.goals[0].away}`).toBe('0-1');
   });
 });

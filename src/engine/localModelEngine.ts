@@ -1515,6 +1515,9 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     stride_length_s: finalPlan.strideLengthSec,
     task: 'transcribe',
     num_beams: finalPlan.numBeams,
+    // Prevents Whisper hallucination loops on crowd/music (e.g. repeating one name 50+ times)
+    no_repeat_ngram_size: 3,
+    repetition_penalty: 1.05,
   };
   let resolvedDetectedCode: string | null = null;
   if (language !== 'auto') {

@@ -1,0 +1,2569 @@
+{
+  "at": "2026-12-23T18:19:21.562Z",
+  "clip": {
+    "startSec": 0,
+    "endSec": 7782.04,
+    "durationSec": 7782.04,
+    "speed": 1
+  },
+  "status": {
+    "ocrStatus": "ok",
+    "transcriptAiStatus": "ok",
+    "transcriptPartsDone": 4,
+    "transcriptPartsTotal": 4,
+    "visualStatus": "error",
+    "visualError": "Video load timed out after 20s.",
+    "visualRejected": 0
+  },
+  "score": {
+    "homeTeam": "FEN",
+    "awayTeam": "LYO",
+    "startScore": "0-0",
+    "halfTimeScore": "0-1",
+    "finalScore": "1-1",
+    "expectedGoals": 2,
+    "hasScoreMap": true,
+    "scoreMapComplete": true
+  },
+  "phases": [
+    {
+      "kind": "first_half",
+      "startSec": 613.3399999999999,
+      "endSec": 3449.05875,
+      "startsInClip": true
+    },
+    {
+      "kind": "second_half",
+      "startSec": 4371.56,
+      "endSec": 7211.96625,
+      "startsInClip": true
+    }
+  ],
+  "scoreMapGoals": [
+    {
+      "beforeSec": 2976.79,
+      "afterSec": 2982.3,
+      "prevHome": 0,
+      "prevAway": 0,
+      "home": 0,
+      "away": 1,
+      "minute": "39:29"
+    },
+    {
+      "beforeSec": 4438.25,
+      "afterSec": 4444.36,
+      "prevHome": 0,
+      "prevAway": 1,
+      "home": 1,
+      "away": 1,
+      "minute": "46:13"
+    }
+  ],
+  "scoreMapDisallowed": [],
+  "readings": [
+    {
+      "t": 280.8,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 1,
+      "raw": ""
+    },
+    {
+      "t": 439.3,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 681.9,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 1066.9,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "7:34",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 0 LYO 7:34"
+    },
+    {
+      "t": 1083.1,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "7:50",
+      "ev": "none",
+      "conf": 1,
+      "raw": "7:50 FEN 0 0 LYO"
+    },
+    {
+      "t": 1484.2,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "14:31",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 0 LYO"
+    },
+    {
+      "t": 1694.5,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "18:01",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 0 0 LYO 18:01"
+    },
+    {
+      "t": 1885.3,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "21:12",
+      "ev": "none",
+      "conf": 1,
+      "raw": "21:12 FEN 0 0 LYO"
+    },
+    {
+      "t": 2023.7,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "23:30",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 0 0 LYO 23:30"
+    },
+    {
+      "t": 2286.5,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "27:53",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 0 0 LYO 27:53"
+    },
+    {
+      "t": 2322.1,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "28:29",
+      "ev": "none",
+      "conf": 1,
+      "raw": "28:29 FEN 0 0 LYO"
+    },
+    {
+      "t": 2687.6,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "34:34",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 0 0 LYO 34:34"
+    },
+    {
+      "t": 2728.9,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "35:16",
+      "ev": "none",
+      "conf": 1,
+      "raw": "35:16 FEN 0 0 LYO"
+    },
+    {
+      "t": 2905.2,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "38:12",
+      "ev": "none",
+      "conf": 1,
+      "raw": "38:12 FEN 0 0 LYO"
+    },
+    {
+      "t": 2949.3,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "38:56",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 0 LYO 38:56"
+    },
+    {
+      "t": 2949.6,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "38:56",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 0 LYO"
+    },
+    {
+      "t": 2971.3,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "39:18",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 0 0 LYO 39:18"
+    },
+    {
+      "t": 2976.8,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "39:23",
+      "ev": "none",
+      "conf": 1,
+      "raw": "39:23 FEN 0 0 LYO"
+    },
+    {
+      "t": 2978.8,
+      "vis": true,
+      "hs": 0,
+      "as": 0,
+      "min": "39:25",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 0 LYO 39:25"
+    },
+    {
+      "t": 2982.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "39:29",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 0 1 LYO 39:29"
+    },
+    {
+      "t": 2984.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "39:31",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 1 LYO"
+    },
+    {
+      "t": 2993.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "39:40",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 1 LYO 39:40"
+    },
+    {
+      "t": 3057.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "40:44",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 1 LYO 40:44"
+    },
+    {
+      "t": 3081.5,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "41:08",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 0 1 LYO 41:08"
+    },
+    {
+      "t": 3088.8,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "41:15",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 0 1 LYO"
+    },
+    {
+      "t": 3112.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "41:39",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 1 LYO"
+    },
+    {
+      "t": 3167.3,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3222.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "43:29",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 1 LYO"
+    },
+    {
+      "t": 3313.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "45:00",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 0 1 LYO 45:00"
+    },
+    {
+      "t": 3433.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "45:00",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 0 1 LYO 45:00"
+    },
+    {
+      "t": 3434.1,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "45:00",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 0 1 LYO 45:00"
+    },
+    {
+      "t": 3436.1,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "45:00",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 1 LYO 45:00"
+    },
+    {
+      "t": 3442.7,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "45:00",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "45:00 FEN 0 1 LYO"
+    },
+    {
+      "t": 3445.1,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3447.4,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3452.1,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3470.8,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3489.9,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3508.3,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3577.2,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3583.3,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3793.3,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 3891,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 4033.3,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 4204.8,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 4292.2,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 4401.6,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "45:30",
+      "ev": "none",
+      "conf": 1,
+      "raw": "45:30 FEN 0 1 LYO"
+    },
+    {
+      "t": 4403.6,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "45:32",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 0 1 LYO 45:32"
+    },
+    {
+      "t": 4426,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "45:54",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "45:54 FEN 0 1 LYO"
+    },
+    {
+      "t": 4436.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "46:04",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 0 1 LYO"
+    },
+    {
+      "t": 4438.3,
+      "vis": true,
+      "hs": 0,
+      "as": 1,
+      "min": "46:06",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 0 1 LYO 46:06"
+    },
+    {
+      "t": 4440.3,
+      "vis": true,
+      "hs": null,
+      "as": null,
+      "min": "46:08",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "46:08"
+    },
+    {
+      "t": 4442.3,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "46:10",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 1 1 LYO 46:10"
+    },
+    {
+      "t": 4444.4,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "46:13",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 1 LYO 46:13"
+    },
+    {
+      "t": 4446.4,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "46:15",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 1 LYO 1 46:15"
+    },
+    {
+      "t": 4450.5,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "46:19",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 1 1 LYO 46:19"
+    },
+    {
+      "t": 4499.4,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "47:08",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "47:08 FEN 1 1 LYO"
+    },
+    {
+      "t": 4519.4,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 4541.3,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 4574.4,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 1,
+      "raw": ""
+    },
+    {
+      "t": 4576.3,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 4611.2,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 4629.4,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "49:18",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 1 LYO 49:18"
+    },
+    {
+      "t": 4684.4,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "50:13",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 LYO 1 50:13"
+    },
+    {
+      "t": 4693.3,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "50:22",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 1 LYO 50:22"
+    },
+    {
+      "t": 4751,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "51:19",
+      "ev": "none",
+      "conf": 1,
+      "raw": "51:19 FEN 1 1 LYO"
+    },
+    {
+      "t": 4832.4,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 5094.4,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "57:03",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 LYO 1 57:03"
+    },
+    {
+      "t": 5100.4,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "57:09",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 1 LYO 57:09"
+    },
+    {
+      "t": 5460,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 1,
+      "raw": ""
+    },
+    {
+      "t": 5495.6,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "63:44",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "63:44 FEN 1 1 LYO"
+    },
+    {
+      "t": 5799.3,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "68:47",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 LYO 1 68:47"
+    },
+    {
+      "t": 5896.7,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "70:25",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 1 LYO 1 70:25"
+    },
+    {
+      "t": 6087.6,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "73:36",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 1 1 LYO 73:36"
+    },
+    {
+      "t": 6297.8,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "77:06",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 1 1 LYO 77:06"
+    },
+    {
+      "t": 6699,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "83:47",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "83:47 FEN 1 1 LYO"
+    },
+    {
+      "t": 6715.1,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 7071.6,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 1,
+      "raw": "FEN 1 1 LYO 90:00"
+    },
+    {
+      "t": 7100.1,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 1 LYO 90:00 0:28 +3"
+    },
+    {
+      "t": 7191.6,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "90:00 FEN 1 1 LYO"
+    },
+    {
+      "t": 7197,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 1 1 LYO 90:00"
+    },
+    {
+      "t": 7199,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 1 LYO 90:00"
+    },
+    {
+      "t": 7200.9,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 1 LYO 90:00 2:09 +3"
+    },
+    {
+      "t": 7205.6,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 1 1 LYO 90:00"
+    },
+    {
+      "t": 7208,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "2:16",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "FEN 1 1 LYO 2:16"
+    },
+    {
+      "t": 7210.3,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 0.9,
+      "raw": "FEN 1 1 LYO 90:00"
+    },
+    {
+      "t": 7229.1,
+      "vis": true,
+      "hs": 1,
+      "as": 1,
+      "min": "90:00",
+      "ev": "none",
+      "conf": 0.95,
+      "raw": "90:00 FEN 1 1 LYO 2:37 +3"
+    },
+    {
+      "t": 7266.6,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 7341.6,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 7342.7,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 7501.2,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    },
+    {
+      "t": 7551.6,
+      "vis": false,
+      "hs": null,
+      "as": null,
+      "min": "",
+      "ev": "none",
+      "conf": 0,
+      "raw": ""
+    }
+  ],
+  "events": {
+    "localHits": [
+      {
+        "t": 2987.21,
+        "type": "goal",
+        "conf": 0.82,
+        "excerpt": "yaptı. çıktı bu 40. dakikada öne geçiyor olimpik Lyon"
+      },
+      {
+        "t": 4438.34,
+        "type": "goal",
+        "conf": 0.83,
+        "excerpt": "sahasında. Greenwood Mason Greenwood açı aradı Greenwood gol gol gol"
+      },
+      {
+        "t": 4582.16,
+        "type": "goal",
+        "conf": 0.83,
+        "excerpt": "Bizi ateşleyecektir. Kante. Denduzi. Harika bir dakikada geldi gol. Şikrinyar."
+      },
+      {
+        "t": 6217,
+        "type": "penalty",
+        "conf": 0.82,
+        "excerpt": "pas gelmedi ondan. İtirazımız var. Dışarıda bir elle oynama bekledik."
+      },
+      {
+        "t": 6464.12,
+        "type": "woodwork",
+        "conf": 0.8,
+        "excerpt": "Genduzi pası Nene'ye Nene içeride Norgel Estene direkten döndü Norgelsene"
+      },
+      {
+        "t": 6472.22,
+        "type": "yellow_card",
+        "conf": 0.75,
+        "excerpt": "araya girmek istiyor yapılan hareket faul ve sarı kart Kante"
+      },
+      {
+        "t": 6723.44,
+        "type": "goal",
+        "conf": 0.86,
+        "excerpt": "anın başında Topu Tavana gönderdi. Enfes bir gol attı. Beraberliği"
+      },
+      {
+        "t": 6868.9,
+        "type": "goal",
+        "conf": 0.84,
+        "excerpt": "O Kante'yi gördü. Son bölümde bir gol. Olağanüstü. da olur."
+      },
+      {
+        "t": 6874.12,
+        "type": "big_save",
+        "conf": 0.81,
+        "excerpt": "Archie brown. Onun ortası. Son anda müdahale geliyor. Sonrasında Tesmi"
+      }
+    ],
+    "aiHits": [
+      {
+        "t": 613.3,
+        "type": "highlight",
+        "conf": 1,
+        "title": "Maç Başlıyor",
+        "quote": "Milyonlar hazır. İlk Tarihi maç başladı."
+      },
+      {
+        "t": 1132.2,
+        "type": "big_save",
+        "conf": 1,
+        "title": "Kaleci Kurtarışı",
+        "quote": "Semedo onun ortası. Kaleci Greif. yumurtladı"
+      },
+      {
+        "t": 2982.3,
+        "type": "goal",
+        "conf": 1,
+        "title": "Lyon Öne Geçiyor",
+        "quote": "çıktı bu 40. dakikada öne geçiyor olimpik Lyon"
+      },
+      {
+        "t": 3347.1,
+        "type": "foul",
+        "conf": 1,
+        "title": "Tališka Yere Yatırılıyor",
+        "quote": "Tališka. Yerde kaldı Taliska! İtirazımız var oyun sürüyor."
+      },
+      {
+        "t": 4444.36,
+        "type": "goal",
+        "conf": 1,
+        "title": "Fenerbahçe Eşitliği Yakaladı",
+        "quote": "Greenwood gol... gol gol gol ikinci arıya Golle başlıyoruz!"
+      },
+      {
+        "t": 5445.7,
+        "type": "chance",
+        "conf": 1,
+        "title": "Vedat Muric Kafa Şansı",
+        "quote": "Vedak Muric'in kafası. Graf'de kaldı top."
+      },
+      {
+        "t": 6461,
+        "type": "woodwork",
+        "conf": 1,
+        "title": "Direkten Dönen Top",
+        "quote": "Norgel Estene direkten döndü"
+      },
+      {
+        "t": 6469.9,
+        "type": "yellow_card",
+        "conf": 1,
+        "title": "Kante Sarı Kart Görmeyi Görmüş",
+        "quote": "yapılan hareket faul ve sarı kart Kante"
+      },
+      {
+        "t": 6715.2,
+        "type": "chance",
+        "conf": 1,
+        "title": "Greenwood Beraberliği Getirdi",
+        "quote": "Enfes bir gol attı. Beraberliği getirdi."
+      },
+      {
+        "t": 6844.3,
+        "type": "highlight",
+        "conf": 1,
+        "title": "Oyuna Giren Oyuncu",
+        "quote": "Oyuna girdi Bistrup."
+      },
+      {
+        "t": 7212.1,
+        "type": "highlight",
+        "conf": 1,
+        "title": "Maçın Sonu",
+        "quote": "Greenwood 90 artı"
+      }
+    ],
+    "stage3ADemoted": [
+      {
+        "t": 6715.2,
+        "title": "Greenwood Beraberliği Getirdi",
+        "quote": "Enfes bir gol attı. Beraberliği getirdi.",
+        "reason": "scoreMap_complete_no_matching_goal"
+      },
+      {
+        "t": 4582.16,
+        "title": "Gol: Kritik An",
+        "quote": "Bizi ateşleyecektir. Kante. Denduzi. Harika bir dakikada geldi gol. Şikrinyar.",
+        "reason": "scoreMap_complete_no_matching_goal"
+      },
+      {
+        "t": 6868.9,
+        "title": "Gol: Kritik An",
+        "quote": "O Kante'yi gördü. Son bölümde bir gol. Olağanüstü. da olur.",
+        "reason": "scoreMap_complete_no_matching_goal"
+      }
+    ],
+    "visualRejected": [],
+    "recapDropped": [],
+    "outOfPlayDropped": [],
+    "finalHighlights": [
+      {
+        "t": 613.3,
+        "start": 611.6,
+        "end": 625.6,
+        "type": "highlight",
+        "source": "Transcript",
+        "score": "0-0",
+        "min": ",",
+        "label": "Maç Başlıyor (0-0) · ,"
+      },
+      {
+        "t": 1132.2,
+        "start": 1124.8,
+        "end": 1139.3,
+        "type": "big_save",
+        "source": "Transcript",
+        "score": "0-0",
+        "min": ",",
+        "label": "Kaleci Kurtarışı (0-0) · ,"
+      },
+      {
+        "t": 2982.3,
+        "start": 2968.3,
+        "end": 3014.3,
+        "type": "goal",
+        "ocrVerified": true,
+        "source": "OCR + Transcript",
+        "score": "0-1",
+        "min": "39:29",
+        "label": "Lyon Öne Geçiyor (0-1) · 39:29"
+      },
+      {
+        "t": 3347.1,
+        "start": 3339.8,
+        "end": 3356.5,
+        "type": "foul",
+        "source": "Transcript",
+        "score": "0-1",
+        "min": ",",
+        "label": "Tališka Yere Yatırılıyor (0-1) · ,"
+      },
+      {
+        "t": 4444.36,
+        "start": 4430.36,
+        "end": 4476.36,
+        "type": "goal",
+        "ocrVerified": true,
+        "source": "OCR + Transcript",
+        "score": "1-1",
+        "min": "46:13",
+        "label": "Fenerbahçe Eşitliği Yakaladı (1-1) · 46:13"
+      },
+      {
+        "t": 4582.16,
+        "start": 4568.16,
+        "end": 4614.16,
+        "type": "chance",
+        "source": "Transcript",
+        "score": "1-1",
+        "label": "NET GOL POZİSYONU (1-1)"
+      },
+      {
+        "t": 5445.7,
+        "start": 5430.1,
+        "end": 5448,
+        "type": "chance",
+        "source": "Transcript",
+        "score": "1-1",
+        "min": "90:30",
+        "label": "Vedat Muric Kafa Şansı (1-1) · 90:30"
+      },
+      {
+        "t": 6217,
+        "start": 6205,
+        "end": 6243,
+        "type": "penalty",
+        "source": "Transcript",
+        "score": "1-1",
+        "label": "Penaltı: Kritik Karar (1-1)"
+      },
+      {
+        "t": 6461,
+        "start": 6449,
+        "end": 6477.2,
+        "type": "woodwork",
+        "source": "Transcript",
+        "score": "1-1",
+        "min": "107:41",
+        "label": "Direkten Dönen Top (1-1) · 107:41"
+      },
+      {
+        "t": 6469.9,
+        "start": 6459.9,
+        "end": 6487.5,
+        "type": "yellow_card",
+        "source": "Transcript",
+        "score": "1-1",
+        "min": "107:49",
+        "label": "Kante Sarı Kart Görmeyi Görmüş (1-1) · 107:49"
+      },
+      {
+        "t": 6715.2,
+        "start": 6700.2,
+        "end": 6738.4,
+        "type": "chance",
+        "source": "Transcript",
+        "score": "1-1",
+        "min": "111:55",
+        "label": "Greenwood Beraberliği Getirdi (1-1) · 111:55"
+      },
+      {
+        "t": 6844.3,
+        "start": 6839.3,
+        "end": 6855.8,
+        "type": "highlight",
+        "source": "Transcript",
+        "score": "1-1",
+        "min": "114:04",
+        "label": "Oyuna Giren Oyuncu (1-1) · 114:04"
+      },
+      {
+        "t": 6868.9,
+        "start": 6854.9,
+        "end": 6900.9,
+        "type": "chance",
+        "source": "Transcript",
+        "score": "1-1",
+        "label": "NET GOL POZİSYONU (1-1)"
+      },
+      {
+        "t": 6874.12,
+        "start": 6864.12,
+        "end": 6892.12,
+        "type": "big_save",
+        "source": "Transcript",
+        "score": "1-1",
+        "label": "Kritik Kurtarış: Kaleci Sahneye Çıktı (1-1)"
+      },
+      {
+        "t": 7212.1,
+        "start": 7200.1,
+        "end": 7215.2,
+        "type": "highlight",
+        "source": "Transcript",
+        "score": "1-1",
+        "min": "120:12",
+        "label": "Maçın Sonu (1-1) · 120:12"
+      }
+    ]
+  },
+  "transcript": {
+    "totalWords": 1053,
+    "inPlayWords": 980,
+    "firstSec": 597.6,
+    "lastSec": 7272,
+    "lines": [
+      {
+        "t": 597.6,
+        "end": 599,
+        "inPlay": false,
+        "text": "yofturu ilk maçı."
+      },
+      {
+        "t": 605.2,
+        "end": 606.6,
+        "inPlay": false,
+        "text": "Maça Lyon başlayacak."
+      },
+      {
+        "t": 609.2,
+        "end": 612.8,
+        "inPlay": false,
+        "text": "Kadıköy hazır. Milyonlar hazır."
+      },
+      {
+        "t": 613.6,
+        "end": 618.1,
+        "inPlay": true,
+        "text": "İlk Tarihi maç başladı. Başarılar Fenerbahçe."
+      },
+      {
+        "t": 644.1,
+        "end": 646.8,
+        "inPlay": true,
+        "text": "Fenerahçe."
+      },
+      {
+        "t": 646.8,
+        "end": 650,
+        "inPlay": true,
+        "text": "Şikriniar. Ne?"
+      },
+      {
+        "t": 650,
+        "end": 657.1,
+        "inPlay": true,
+        "text": "Tınake. Ederson bu sezon ilk kez Fenerbahçe formasıyla sağda uzun oynadı."
+      },
+      {
+        "t": 657.1,
+        "end": 658.3,
+        "inPlay": true,
+        "text": "Ederson. Munic"
+      },
+      {
+        "t": 1117.7,
+        "end": 1118,
+        "inPlay": true,
+        "text": "tak. mi?"
+      },
+      {
+        "t": 1121.6,
+        "end": 1124.8,
+        "inPlay": true,
+        "text": "Semedo kaç atışını kullandı. Greenwood bıraktı Semedo'ya."
+      },
+      {
+        "t": 1124.8,
+        "end": 1128.6,
+        "inPlay": true,
+        "text": "Semedo onun ortası. Kaleci Greif."
+      },
+      {
+        "t": 1130,
+        "end": 1139.9,
+        "inPlay": true,
+        "text": "yumurtladı toku Opel da yerde top bizde Semedo içeride Semedo Genduzi Genduzu bir otada ondan Muric dışarıya Vedat Muric"
+      },
+      {
+        "t": 1140.8,
+        "end": 1148.7,
+        "inPlay": true,
+        "text": "gole yaklaştık Vedat Muric'le sevdiği toplar yüksek toplar da çok etkili Bakın."
+      },
+      {
+        "t": 1148.7,
+        "end": 1153.1,
+        "inPlay": true,
+        "text": "Bakın! Bakın, bakın! Bakın... Lukaku da yedekler arasında."
+      },
+      {
+        "t": 1153.1,
+        "end": 1160.5,
+        "inPlay": true,
+        "text": "Böyle geldik az önce. Denduzi o da eski bir Marsilyalı."
+      },
+      {
+        "t": 1160.5,
+        "end": 2380.6,
+        "inPlay": true,
+        "text": "Morten"
+      },
+      {
+        "t": 2382.3,
+        "end": 2385.6,
+        "inPlay": true,
+        "text": "Avner Ondan Fofana"
+      },
+      {
+        "t": 2388.2,
+        "end": 2395.3,
+        "inPlay": true,
+        "text": "Poliso Miyakate'den Ruben Klaivert araya girmek istiyor."
+      },
+      {
+        "t": 2395.3,
+        "end": 2398.2,
+        "inPlay": true,
+        "text": "Vedat Muric başarılı da oldu. Vedat muric."
+      },
+      {
+        "t": 2400,
+        "end": 2403.1,
+        "inPlay": true,
+        "text": "Kararsız kaldı. Devam edeyim mi?"
+      },
+      {
+        "t": 2403.1,
+        "end": 2405.9,
+        "inPlay": true,
+        "text": "Talishka'yı mı düşüneyim derken Topkay var."
+      },
+      {
+        "t": 2406.4,
+        "end": 2409.9,
+        "inPlay": true,
+        "text": "Morton. Maintenant Niles."
+      },
+      {
+        "t": 2412.4,
+        "end": 2418.1,
+        "inPlay": true,
+        "text": "Ruben Clivert. Sonrası yavaş yavaş toparlıyor"
+      },
+      {
+        "t": 2418.1,
+        "end": 2672.9,
+        "inPlay": true,
+        "text": "Vedat"
+      },
+      {
+        "t": 2672.9,
+        "end": 2927.8,
+        "inPlay": true,
+        "text": "Muric."
+      },
+      {
+        "t": 2927.8,
+        "end": 2929.7,
+        "inPlay": true,
+        "text": "İsmail Asensio,"
+      },
+      {
+        "t": 2932.9,
+        "end": 2934.8,
+        "inPlay": true,
+        "text": "Tesman, Nuama."
+      },
+      {
+        "t": 2937.8,
+        "end": 2941.4,
+        "inPlay": true,
+        "text": "Açık oyunu. Şimdi Abler tek top. Morton'a baskı."
+      },
+      {
+        "t": 2941.5,
+        "end": 2943.8,
+        "inPlay": true,
+        "text": "Morton pasını yakate."
+      },
+      {
+        "t": 2944.9,
+        "end": 2949,
+        "inPlay": true,
+        "text": "Fofen."
+      },
+      {
+        "t": 2949,
+        "end": 2954,
+        "inPlay": true,
+        "text": "Yeni bu."
+      },
+      {
+        "t": 2954,
+        "end": 2958.1,
+        "inPlay": true,
+        "text": "Yaptı."
+      },
+      {
+        "t": 2958.1,
+        "end": 2963.3,
+        "inPlay": true,
+        "text": "Matut Niles."
+      },
+      {
+        "t": 2964.2,
+        "end": 2969.2,
+        "inPlay": true,
+        "text": "Tessman. Topun dibine girdi. Toliso. O pendayı düşündü Nathan Ake."
+      },
+      {
+        "t": 2969.9,
+        "end": 2975.3,
+        "inPlay": true,
+        "text": "Toliso yine Ake bir kez daha Toliso çok rahat top aldı arka arkaya."
+      },
+      {
+        "t": 2975.7,
+        "end": 2976.3,
+        "inPlay": true,
+        "text": "Toliso ortaya."
+      },
+      {
+        "t": 2978.4,
+        "end": 2983.3,
+        "inPlay": true,
+        "text": "Topağlarımızda. Yani o kadar rahat buluştu ki arka arkaya."
+      },
+      {
+        "t": 2983.6,
+        "end": 2987.3,
+        "inPlay": true,
+        "text": "Toliso, engel olamadık. Devamında asisti de yaptı."
+      },
+      {
+        "t": 2990.6,
+        "end": 2994.5,
+        "inPlay": true,
+        "text": "çıktı bu 40. dakikada öne geçiyor olimpik Lyon"
+      },
+      {
+        "t": 3099.8,
+        "end": 3103.7,
+        "inPlay": true,
+        "text": "Genduzi. Nathan Akedan Kante."
+      },
+      {
+        "t": 3106.6,
+        "end": 3112.8,
+        "inPlay": true,
+        "text": "Genduzi. En sağda Greenwood yine topla buluştu Mason Greenwood."
+      },
+      {
+        "t": 3112.8,
+        "end": 3117.8,
+        "inPlay": true,
+        "text": "Greenwood soluna çek. Bayson Greenwood College Drive."
+      },
+      {
+        "t": 3117.8,
+        "end": 3121,
+        "inPlay": true,
+        "text": "Vedat Nuric itirazı var ceza sahası içinde yerde."
+      },
+      {
+        "t": 3121.2,
+        "end": 3124.1,
+        "inPlay": true,
+        "text": "Genduzi. Genduzu aradan Semedo'ya."
+      },
+      {
+        "t": 3124.2,
+        "end": 3127.9,
+        "inPlay": true,
+        "text": "Semedo dıştık aktı içeri girdi. Semedo şimdi ortaya..."
+      },
+      {
+        "t": 3127.9,
+        "end": 3132.1,
+        "inPlay": true,
+        "text": "Tayı yaptı. Ceza saz dışına açıldı top. Archie Brown."
+      },
+      {
+        "t": 3132.1,
+        "end": 3136.9,
+        "inPlay": true,
+        "text": "Ondan Talishka. Anderson Talishkaradan Greenwood'a."
+      },
+      {
+        "t": 3136.9,
+        "end": 3141.7,
+        "inPlay": true,
+        "text": "Mason Greenwood. Kalabalık geldik. Mason Greenwald çekti sağını içeri girdi."
+      },
+      {
+        "t": 3141.7,
+        "end": 3143.5,
+        "inPlay": true,
+        "text": "Ortasını da yaptı savunmada"
+      },
+      {
+        "t": 3332.8,
+        "end": 3342.6,
+        "inPlay": true,
+        "text": "Angolo Kante Akeden Talishka Archibron Archibon topu"
+      },
+      {
+        "t": 3342.6,
+        "end": 3347.9,
+        "inPlay": true,
+        "text": "taşıdı Archibroon pası Kerem'e Kerem şimdi Talishk'a İyi döndü."
+      },
+      {
+        "t": 3348,
+        "end": 3352,
+        "inPlay": true,
+        "text": "Taliska. Yerde kaldı Taliska! İtirazımız var oyun sürüyor."
+      },
+      {
+        "t": 3352.4,
+        "end": 3356.5,
+        "inPlay": true,
+        "text": "Dinduzi. O da yerde. Araya girdi Semedo."
+      },
+      {
+        "t": 3356.5,
+        "end": 3359.2,
+        "inPlay": true,
+        "text": "Top bizde Semedo! Reyten Aker."
+      },
+      {
+        "t": 3362,
+        "end": 3364.9,
+        "inPlay": true,
+        "text": "Aker topu havalandırdı Taliska'yı. Talişka'ya doğru."
+      },
+      {
+        "t": 3364.9,
+        "end": 3368,
+        "inPlay": true,
+        "text": "Tališka yerde. Top uzaklaştırıldı."
+      },
+      {
+        "t": 3368.5,
+        "end": 3370.7,
+        "inPlay": true,
+        "text": "Şimdi Şikrinyar."
+      },
+      {
+        "t": 3370.8,
+        "end": 3372.5,
+        "inPlay": true,
+        "text": "Openda. Sevme."
+      },
+      {
+        "t": 4388.7,
+        "end": 4394,
+        "inPlay": true,
+        "text": "Vedat Muric'e pas. Vedat... Onun pası geçmedi ama top Archie Brown'da."
+      },
+      {
+        "t": 4394,
+        "end": 4403.9,
+        "inPlay": true,
+        "text": "Archie brown... ortasında topuna müdahale geliyor Archibron Toliso yükseldi şimdi Tesman Şikrinyar"
+      },
+      {
+        "t": 4403.9,
+        "end": 4407.6,
+        "inPlay": true,
+        "text": "topa yakın Ederson"
+      },
+      {
+        "t": 4413.1,
+        "end": 4414.1,
+        "inPlay": true,
+        "text": "Semedo."
+      },
+      {
+        "t": 4414.1,
+        "end": 4418.1,
+        "inPlay": true,
+        "text": "Top Openda'da."
+      },
+      {
+        "t": 4418.1,
+        "end": 4421.4,
+        "inPlay": true,
+        "text": "Kante ayak koydu. Devamında Genduzi. Şimdi yine Kante."
+      },
+      {
+        "t": 4421.4,
+        "end": 4424.1,
+        "inPlay": true,
+        "text": "Kante Engolo Kante hızlı çıkmak istiyoruz."
+      },
+      {
+        "t": 4424.4,
+        "end": 4428.7,
+        "inPlay": true,
+        "text": "Kante pası Kerem'e. Kerem Akdülkoğlu topu taşıdı."
+      },
+      {
+        "t": 4428.7,
+        "end": 4432.9,
+        "inPlay": true,
+        "text": "Kerem sağına çekti. Kerem şimdi en sağ Greenwood'a."
+      },
+      {
+        "t": 4432.9,
+        "end": 4442.8,
+        "inPlay": true,
+        "text": "Greenwood ceza sahasında. Greenwood Mason Greenwood açı aradı Greenwood gol gol gol gol"
+      },
+      {
+        "t": 4442.8,
+        "end": 4446.8,
+        "inPlay": true,
+        "text": "ikinci arıya Golle başlıyoruz!"
+      },
+      {
+        "t": 4446.8,
+        "end": 4447.1,
+        "inPlay": true,
+        "text": "Uuuu!"
+      },
+      {
+        "t": 4570.2,
+        "end": 4573.6,
+        "inPlay": true,
+        "text": "Bizi ateşleyecektir. Kante."
+      },
+      {
+        "t": 4573.7,
+        "end": 4575,
+        "inPlay": true,
+        "text": "Denduzi."
+      },
+      {
+        "t": 4580.5,
+        "end": 4583.2,
+        "inPlay": true,
+        "text": "Harika bir dakikada geldi gol. Şikrinyar."
+      },
+      {
+        "t": 4584.5,
+        "end": 4588.6,
+        "inPlay": true,
+        "text": "Uzun oynadı Greenwood'a doğru. Mason Greenwood topu ayağına yapıştırdı."
+      },
+      {
+        "t": 4589.1,
+        "end": 4592.2,
+        "inPlay": true,
+        "text": "Greenwood. pasını verdi Semedo'ya Semedo çevirdi."
+      },
+      {
+        "t": 4593.1,
+        "end": 4595.5,
+        "inPlay": true,
+        "text": "Kerem'i bulamadı Semedo. Matnott Niles."
+      },
+      {
+        "t": 4601.2,
+        "end": 4604.4,
+        "inPlay": true,
+        "text": "Noama. Top dışarıda."
+      },
+      {
+        "t": 4605.6,
+        "end": 4653.6,
+        "inPlay": true,
+        "text": "Yüzü"
+      },
+      {
+        "t": 4653.6,
+        "end": 4713.6,
+        "inPlay": true,
+        "text": "Yüzün"
+      },
+      {
+        "t": 4713.6,
+        "end": 4785.5,
+        "inPlay": true,
+        "text": "Yüzüne"
+      },
+      {
+        "t": 4785.5,
+        "end": 4857.4,
+        "inPlay": true,
+        "text": "Yüzünü"
+      },
+      {
+        "t": 4857.4,
+        "end": 4941.4,
+        "inPlay": true,
+        "text": "Yüzünde"
+      },
+      {
+        "t": 4941.4,
+        "end": 5013.3,
+        "inPlay": true,
+        "text": "Archie"
+      },
+      {
+        "t": 5013.3,
+        "end": 5073.3,
+        "inPlay": true,
+        "text": "Brown"
+      },
+      {
+        "t": 5074.1,
+        "end": 5083.3,
+        "inPlay": true,
+        "text": "şimdi Kerem önünde boş bir alan var Kerem driplinkle topu taşıyor pasını verdi Vedat Nurist'ten önce Niyakate Genduzi"
+      },
+      {
+        "t": 5083.5,
+        "end": 5093.3,
+        "inPlay": true,
+        "text": "Genduzu en sağda Greenwood top ona gelince taraftarlar hemen ayağa kalkıyor Greenwood Talishka uzak mesafe Talishkan Taliş Kayan'dan"
+      },
+      {
+        "t": 5093.3,
+        "end": 5094.1,
+        "inPlay": true,
+        "text": "dışarıya."
+      },
+      {
+        "t": 5097.1,
+        "end": 5100.1,
+        "inPlay": true,
+        "text": "Sevdiği noktalar. Hafif sağ çapraz."
+      },
+      {
+        "t": 5100.5,
+        "end": 5106.1,
+        "inPlay": true,
+        "text": "Sol ayak için uzak köşe. Top dışarı çıkıyor."
+      },
+      {
+        "t": 5106.1,
+        "end": 5115.5,
+        "inPlay": true,
+        "text": "İzlediğiniz için teşekkür ederim."
+      },
+      {
+        "t": 5409.7,
+        "end": 5414.1,
+        "inPlay": true,
+        "text": "Bu top dışarıda."
+      },
+      {
+        "t": 5414.1,
+        "end": 5417.5,
+        "inPlay": true,
+        "text": "Mayton Ake."
+      },
+      {
+        "t": 5420.7,
+        "end": 5422.9,
+        "inPlay": true,
+        "text": "Ondan Archie Brown'a pas. Archie Brown."
+      },
+      {
+        "t": 5423.8,
+        "end": 5427,
+        "inPlay": true,
+        "text": "Archie brown topu taşıdı. Archie Brown."
+      },
+      {
+        "t": 5427.2,
+        "end": 5429.9,
+        "inPlay": true,
+        "text": "Şimdi kavisli bir ortağın Vedat Muric kaleci."
+      },
+      {
+        "t": 5430.1,
+        "end": 5431.2,
+        "inPlay": true,
+        "text": "Grav."
+      },
+      {
+        "t": 5435.5,
+        "end": 5439.4,
+        "inPlay": true,
+        "text": "Eski takım arkadaşını avlamak istedi ama olmadı Vedat Muric."
+      },
+      {
+        "t": 5441.7,
+        "end": 5444.3,
+        "inPlay": true,
+        "text": "Topu iyi getirdi Archie Brown. Ortası da iyiydi."
+      },
+      {
+        "t": 5445.7,
+        "end": 5448,
+        "inPlay": true,
+        "text": "Vedak Muric'in kafası. Graf'de kaldı top."
+      },
+      {
+        "t": 5448,
+        "end": 5561,
+        "inPlay": true,
+        "text": "Top."
+      },
+      {
+        "t": 5561,
+        "end": 5568.6,
+        "inPlay": true,
+        "text": "Milan Şikriyar Yine Ederson mu oynadı"
+      },
+      {
+        "t": 5571.1,
+        "end": 5576.6,
+        "inPlay": true,
+        "text": "Ederson Kerem'i düşünüyor Klaivert kafayı vuran isim."
+      },
+      {
+        "t": 5577.9,
+        "end": 5581.9,
+        "inPlay": true,
+        "text": "Morton. Morton, Talishka orada topu kazandırdı."
+      },
+      {
+        "t": 5581.9,
+        "end": 5587,
+        "inPlay": true,
+        "text": "Brown, Archie Brown. Talishca. En sağ dönme düşüncesi."
+      },
+      {
+        "t": 5587,
+        "end": 5591.7,
+        "inPlay": true,
+        "text": "Mason Greenwood top aldı. Mason Green wood, dakika 66."
+      },
+      {
+        "t": 5592.1,
+        "end": 5593.1,
+        "inPlay": true,
+        "text": "Pası Semedo'ya."
+      },
+      {
+        "t": 5594.1,
+        "end": 5597.5,
+        "inPlay": true,
+        "text": "Genduzi. Greenwood."
+      },
+      {
+        "t": 5598.6,
+        "end": 5602.2,
+        "inPlay": true,
+        "text": "Mason Greenwood onun ortası savunmadan sekti top."
+      },
+      {
+        "t": 5602.6,
+        "end": 5604.5,
+        "inPlay": true,
+        "text": "Morton'un topu uzaklaştırdı. O panda"
+      },
+      {
+        "t": 5784.8,
+        "end": 5789.6,
+        "inPlay": true,
+        "text": "gördü onu. Top yine Greenwood'da."
+      },
+      {
+        "t": 5789.6,
+        "end": 5791.6,
+        "inPlay": true,
+        "text": "Yine gezmeye başladı Mason Greenwood."
+      },
+      {
+        "t": 5793.9,
+        "end": 5800.1,
+        "inPlay": true,
+        "text": "Archie Brown ve Genduzi."
+      },
+      {
+        "t": 5801.3,
+        "end": 5802.2,
+        "inPlay": true,
+        "text": "Meitin Ake. Pop istedi Greenwood."
+      },
+      {
+        "t": 5805.2,
+        "end": 5812,
+        "inPlay": true,
+        "text": "Genduzi."
+      },
+      {
+        "t": 5812.4,
+        "end": 5815.6,
+        "inPlay": true,
+        "text": "Matteo Genduzu. Vedat Nuric'le verkaç."
+      },
+      {
+        "t": 5815.6,
+        "end": 5825.4,
+        "inPlay": true,
+        "text": "Genduzi ceza sahasında Genduzu çekti topu Genduzi yine top onda kaldı Gendzuzi pası Kante'ye Kante onun pası geçmiyor ama hatamız sürecek"
+      },
+      {
+        "t": 5825.4,
+        "end": 5828.5,
+        "inPlay": true,
+        "text": "Greenwood Mason Greenwood Talish"
+      },
+      {
+        "t": 5828.5,
+        "end": 5936.3,
+        "inPlay": true,
+        "text": "Kamp"
+      },
+      {
+        "t": 5936.3,
+        "end": 5938,
+        "inPlay": true,
+        "text": "Topla buluştu Semedo."
+      },
+      {
+        "t": 5941.4,
+        "end": 5946.9,
+        "inPlay": true,
+        "text": "Nathan Ake. Topu dolaştırdık. Archie Brown."
+      },
+      {
+        "t": 5946.9,
+        "end": 5950.6,
+        "inPlay": true,
+        "text": "Şimdi Genduzi. Genduzu ilerledi."
+      },
+      {
+        "t": 5950.6,
+        "end": 5953.9,
+        "inPlay": true,
+        "text": "Topla Genduzi. Bırak. Archi Brown'a."
+      },
+      {
+        "t": 5954.3,
+        "end": 5957.7,
+        "inPlay": true,
+        "text": "Archi brown onun ortası. Kerem Kaleci."
+      },
+      {
+        "t": 5957.9,
+        "end": 5958.3,
+        "inPlay": true,
+        "text": "Graif."
+      },
+      {
+        "t": 5961.6,
+        "end": 5964.9,
+        "inPlay": true,
+        "text": "Kenarda bekliyor. Rasensio ile Nene."
+      },
+      {
+        "t": 5967.1,
+        "end": 5969.2,
+        "inPlay": true,
+        "text": "Klayvurt kendisini yere bıraktı."
+      },
+      {
+        "t": 5972,
+        "end": 5975.2,
+        "inPlay": true,
+        "text": "Kerem'in kafa uyuşu. Ekrana geldi."
+      },
+      {
+        "t": 5978.6,
+        "end": 5979.5,
+        "inPlay": true,
+        "text": "Ruben Klayverts."
+      },
+      {
+        "t": 6201,
+        "end": 6203.7,
+        "inPlay": true,
+        "text": "Mason Greenwood. Archie Brown."
+      },
+      {
+        "t": 6205.9,
+        "end": 6207.3,
+        "inPlay": true,
+        "text": "Budash'in baskısı."
+      },
+      {
+        "t": 6210.6,
+        "end": 6211.5,
+        "inPlay": true,
+        "text": "Nathan Ake."
+      },
+      {
+        "t": 6214.5,
+        "end": 6218.4,
+        "inPlay": true,
+        "text": "Ederson. Ederson İyi bir pas gelmedi ondan."
+      },
+      {
+        "t": 6220.3,
+        "end": 6227.4,
+        "inPlay": true,
+        "text": "İtirazımız var. Dışarıda bir elle oynama bekledik."
+      },
+      {
+        "t": 6230,
+        "end": 6232.9,
+        "inPlay": true,
+        "text": "Niyaka Mata."
+      },
+      {
+        "t": 6234.9,
+        "end": 6237.7,
+        "inPlay": true,
+        "text": "Maintenance Niles. Torliso Dampas. Tesman. Mata!"
+      },
+      {
+        "t": 6237.7,
+        "end": 6240.4,
+        "inPlay": true,
+        "text": "Maintenance-Niles. Torlisodan bas."
+      },
+      {
+        "t": 6240.7,
+        "end": 6241.3,
+        "inPlay": true,
+        "text": "Tesman!"
+      },
+      {
+        "t": 6241.3,
+        "end": 6254.8,
+        "inPlay": true,
+        "text": "Tesman-Tesman!"
+      },
+      {
+        "t": 6254.8,
+        "end": 6335.7,
+        "inPlay": true,
+        "text": "Mata-Telman-Mata-Maintenance-Mail-Map-Nile-Mauk-Nil-Mu-Ko-Ka-Kar-Kara-Kari-Ku-Mah-Ki-K-Ker-K"
+      },
+      {
+        "t": 6335.7,
+        "end": 6353.7,
+        "inPlay": true,
+        "text": "Kulisod-Kah-Tem-Kr-K"
+      },
+      {
+        "t": 6353.7,
+        "end": 6375.1,
+        "inPlay": true,
+        "text": "Kulisi-Kat-Kir-Kam-Kur-K"
+      },
+      {
+        "t": 6375.1,
+        "end": 6382.9,
+        "inPlay": true,
+        "text": "Kul-Kuh-K"
+      },
+      {
+        "t": 6382.9,
+        "end": 6390.8,
+        "inPlay": true,
+        "text": "Kulü-Kh-K"
+      },
+      {
+        "t": 6390.8,
+        "end": 6405.4,
+        "inPlay": true,
+        "text": "Kul'Ku'K-kir-Mak-K"
+      },
+      {
+        "t": 6405.4,
+        "end": 6408.8,
+        "inPlay": true,
+        "text": "Kul!"
+      },
+      {
+        "t": 6408.8,
+        "end": 6421.2,
+        "inPlay": true,
+        "text": "İzlediğiniz"
+      },
+      {
+        "t": 6421.2,
+        "end": 6429,
+        "inPlay": true,
+        "text": "Kul için"
+      },
+      {
+        "t": 6429,
+        "end": 6438,
+        "inPlay": true,
+        "text": "teşekkür"
+      },
+      {
+        "t": 6438,
+        "end": 6444.8,
+        "inPlay": true,
+        "text": "ederim."
+      },
+      {
+        "t": 6444.8,
+        "end": 6448.5,
+        "inPlay": true,
+        "text": "Mata Kareki Graif"
+      },
+      {
+        "t": 6453.8,
+        "end": 6463.4,
+        "inPlay": true,
+        "text": "Şikrinyar göğsüyle indirdi Greenwood Yine Şikriyar o da çıktı Savunmadan Genduzi pası Nene'ye Nene içeride Norgel"
+      },
+      {
+        "t": 6463.4,
+        "end": 6473,
+        "inPlay": true,
+        "text": "Estene direkten döndü Norgelsene ile gole çok yaklaştık Budes Kante araya girmek"
+      },
+      {
+        "t": 6473,
+        "end": 6481.4,
+        "inPlay": true,
+        "text": "istiyor yapılan hareket faul ve sarı kart Kante dakika 80 bir"
+      },
+      {
+        "t": 6481.4,
+        "end": 6487.5,
+        "inPlay": true,
+        "text": "hızlı çıkmak istemişti Lyon kantini"
+      },
+      {
+        "t": 6696.4,
+        "end": 6698.4,
+        "inPlay": true,
+        "text": "Şikrinyar."
+      },
+      {
+        "t": 6698.9,
+        "end": 6704.5,
+        "inPlay": true,
+        "text": "Kante'de. 81'de kart görmüştü."
+      },
+      {
+        "t": 6706.8,
+        "end": 6709.9,
+        "inPlay": true,
+        "text": "Bistrup oyuna girecek."
+      },
+      {
+        "t": 6711.4,
+        "end": 6713.7,
+        "inPlay": true,
+        "text": "Mason Greenwood soluna aldı."
+      },
+      {
+        "t": 6715.2,
+        "end": 6722.6,
+        "inPlay": true,
+        "text": "Harika bir şut. İkinci anın başında Topu Tavana gönderdi."
+      },
+      {
+        "t": 6722.7,
+        "end": 6725.6,
+        "inPlay": true,
+        "text": "Enfes bir gol attı. Beraberliği getirdi."
+      },
+      {
+        "t": 6726.9,
+        "end": 6730.4,
+        "inPlay": true,
+        "text": "Tam bir Greenwood golü Sol ayağı bir raket"
+      },
+      {
+        "t": 6738.4,
+        "end": 6755.9,
+        "inPlay": true,
+        "text": "Altyazı"
+      },
+      {
+        "t": 6755.9,
+        "end": 6760.9,
+        "inPlay": true,
+        "text": "M.K."
+      },
+      {
+        "t": 6760.9,
+        "end": 6768.4,
+        "inPlay": true,
+        "text": "Biz"
+      },
+      {
+        "t": 6768.4,
+        "end": 6778.4,
+        "inPlay": true,
+        "text": "grup"
+      },
+      {
+        "t": 6778.4,
+        "end": 6790.9,
+        "inPlay": true,
+        "text": "Oyuna"
+      },
+      {
+        "t": 6790.9,
+        "end": 6803.4,
+        "inPlay": true,
+        "text": "dahil"
+      },
+      {
+        "t": 6803.4,
+        "end": 6818.4,
+        "inPlay": true,
+        "text": "oluyor"
+      },
+      {
+        "t": 6823.5,
+        "end": 6825.6,
+        "inPlay": true,
+        "text": "Morton şimdi işaret edildi."
+      },
+      {
+        "t": 6828.4,
+        "end": 6835.9,
+        "inPlay": true,
+        "text": "Önce 6 olarak kaldırdılar."
+      },
+      {
+        "t": 6836.2,
+        "end": 6839.3,
+        "inPlay": true,
+        "text": "tabelayı sonrasında değişti. 23 oldu Morton yani."
+      },
+      {
+        "t": 6844.3,
+        "end": 6845.4,
+        "inPlay": true,
+        "text": "Oyuna girdi Bistrup."
+      },
+      {
+        "t": 6855.8,
+        "end": 6860.3,
+        "inPlay": true,
+        "text": "Söğürün pesleken dönümün Mason Greenwood."
+      },
+      {
+        "t": 6861.2,
+        "end": 6864.9,
+        "inPlay": true,
+        "text": "Semedo yardıma geldi. O Kante'yi gördü."
+      },
+      {
+        "t": 6867.5,
+        "end": 6869.8,
+        "inPlay": true,
+        "text": "Son bölümde bir gol."
+      },
+      {
+        "t": 6871.1,
+        "end": 6875,
+        "inPlay": true,
+        "text": "Olağanüstü. da olur. Archie Brown. Archie brown."
+      },
+      {
+        "t": 6875.1,
+        "end": 6879.9,
+        "inPlay": true,
+        "text": "Onun ortası. Son anda müdahale geliyor. Sonrasında Tesmi şimdi Lukaku indirdi."
+      },
+      {
+        "t": 6880,
+        "end": 6884.5,
+        "inPlay": true,
+        "text": "Genduzi. Gendiuzi Kaleci Graif'a gönderdi topu."
+      },
+      {
+        "t": 6884.5,
+        "end": 6899.4,
+        "inPlay": true,
+        "text": "Graif."
+      },
+      {
+        "t": 6899.4,
+        "end": 6901.7,
+        "inPlay": true,
+        "text": "Şikrinyar yükseldi. Vuramadı kafayı."
+      },
+      {
+        "t": 6902.6,
+        "end": 6907.6,
+        "inPlay": true,
+        "text": "Toliso. Toliso Ederson. Ardından Şikriyar ve tak."
+      },
+      {
+        "t": 6908.8,
+        "end": 6911,
+        "inPlay": true,
+        "text": "Poliso denemeye devam ediyor."
+      },
+      {
+        "t": 6914.8,
+        "end": 6920.7,
+        "inPlay": true,
+        "text": "Lyon'dan yıllar önce Bayern'e gitmişti. Sonrası da tekrar Lyon'a döndü."
+      },
+      {
+        "t": 6920.7,
+        "end": 6963.7,
+        "inPlay": true,
+        "text": "Lyon!"
+      },
+      {
+        "t": 6963.7,
+        "end": 6973.4,
+        "inPlay": true,
+        "text": "Guzi Kante Mason Greenwood Greenwood"
+      },
+      {
+        "t": 6974.1,
+        "end": 6979.6,
+        "inPlay": true,
+        "text": "pas geçmedi Topkante'de Semedo Greenwood."
+      },
+      {
+        "t": 6980.2,
+        "end": 6983.6,
+        "inPlay": true,
+        "text": "Greenwood'dan Lukaku. Romelu Lukaku onun pası Semedo'ya."
+      },
+      {
+        "t": 6983.6,
+        "end": 6987.5,
+        "inPlay": true,
+        "text": "Semedo şimdi orta denemesi. Top dışarıda."
+      },
+      {
+        "t": 6990.8,
+        "end": 6997.3,
+        "inPlay": true,
+        "text": "Karar aldı."
+      },
+      {
+        "t": 6997.3,
+        "end": 7004.9,
+        "inPlay": true,
+        "text": "Lyon'da yine hazırlık var."
+      },
+      {
+        "t": 7004.9,
+        "end": 7149.7,
+        "inPlay": true,
+        "text": "Ve"
+      },
+      {
+        "t": 7149.7,
+        "end": 7152.7,
+        "inPlay": true,
+        "text": "Bir taç daha."
+      },
+      {
+        "t": 7152.7,
+        "end": 7154.7,
+        "inPlay": true,
+        "text": "90 artı 2."
+      },
+      {
+        "t": 7154.7,
+        "end": 7157.8,
+        "inPlay": true,
+        "text": "Abner."
+      },
+      {
+        "t": 7165.6,
+        "end": 7175.1,
+        "inPlay": true,
+        "text": "Kante Open da orada Top bizde Taç temsilcimizin"
+      },
+      {
+        "t": 7175.1,
+        "end": 7176.7,
+        "inPlay": true,
+        "text": "Semedo."
+      },
+      {
+        "t": 7176.7,
+        "end": 7179.2,
+        "inPlay": true,
+        "text": "Greenwood."
+      },
+      {
+        "t": 7179.2,
+        "end": 7188.6,
+        "inPlay": true,
+        "text": "topu gönderdiği noktada Budes Budes Openda kapattı"
+      },
+      {
+        "t": 7188.6,
+        "end": 7196.4,
+        "inPlay": true,
+        "text": "orayı Neytan Ake Şimdi bastı topa çekti Ondan Genduzzi."
+      },
+      {
+        "t": 7196.9,
+        "end": 7204.3,
+        "inPlay": true,
+        "text": "Genduzi en sağda Greenwood var. Onun pası Semedo'ya Semedo bıraktı topu."
+      },
+      {
+        "t": 7204.7,
+        "end": 7207.3,
+        "inPlay": true,
+        "text": "Mason Greenwood'a şimdi Kant'e."
+      },
+      {
+        "t": 7208.3,
+        "end": 7209,
+        "inPlay": true,
+        "text": "Kante."
+      },
+      {
+        "t": 7212.1,
+        "end": 7221.9,
+        "inPlay": true,
+        "text": "Greenwood 90 artı 3 Genduzi hareketlendi Genduzi ceza sahasını oynadı Savunma yine Genduzu Gendusi pası Lukaku'ya"
+      },
+      {
+        "t": 7222.3,
+        "end": 7231.2,
+        "inPlay": false,
+        "text": "Romelu Lukaku Lukaku döndü vurdu Top savunmadan dönüyor İtirazımız var Archie Brown"
+      },
+      {
+        "t": 7232.8,
+        "end": 7237.5,
+        "inPlay": false,
+        "text": "Archie brown Top dışarıda Kaç bizim"
+      },
+      {
+        "t": 7240.7,
+        "end": 7242.9,
+        "inPlay": false,
+        "text": "90 artı 3 takım Çatışı kullanıldı Kante."
+      },
+      {
+        "t": 7245.9,
+        "end": 7251.2,
+        "inPlay": false,
+        "text": "Kante'den pas. O Fenda bilerek o topu oyun alanında tutuyor."
+      },
+      {
+        "t": 7251.8,
+        "end": 7254.6,
+        "inPlay": false,
+        "text": "Oyunu durdurmadı maçına kemiği de yaptı Genduzi'yi."
+      },
+      {
+        "t": 7255.3,
+        "end": 7260.6,
+        "inPlay": false,
+        "text": "Genduzi. Şimdi Semedo düşüncesi Taç."
+      },
+      {
+        "t": 7260.8,
+        "end": 7264.1,
+        "inPlay": false,
+        "text": "Son anlar mücadelede."
+      },
+      {
+        "t": 7264.1,
+        "end": 7272,
+        "inPlay": false,
+        "text": "Az önce."
+      }
+    ]
+  }
+}
