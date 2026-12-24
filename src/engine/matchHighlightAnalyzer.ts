@@ -980,6 +980,13 @@ async function searchPlaysByMeaning(
  * (strictly respecting Settings `provider`: direct browser Ollama, OpenAI, Claude, or Gemini —
  * NEVER silently switching providers/models!) and merges all part responses chronologically.
  */
+/** A local model takes a minute or more per part, so it reads only the stretches where something may have happened. */
+const READ_BEFORE_SEC = 12;
+const READ_AFTER_SEC = 18;
+const MAX_LOCAL_READ_MOMENTS = 40;
+/** A model that failed this many parts in a row will not manage the rest either. */
+const MAX_FAILED_PARTS_IN_A_ROW = 2;
+
 async function requestSemanticTranscriptHighlights(params: {
   captions: CaptionWord[];
   totalDuration: number;
@@ -992,6 +999,8 @@ async function requestSemanticTranscriptHighlights(params: {
   ollamaModel?: string;
   ollamaBaseUrl?: string;
   onProgress?: (pct: number, stage: string) => void;
+  /** Moments a sign points at. A local model reads only around these; left out, it reads everything. */
+  moments?: number[];
 }): Promise<{
   events: SemanticTranscriptEvent[];
   homeTeam?: string;
@@ -1000,7 +1009,10 @@ async function requestSemanticTranscriptHighlights(params: {
   partsTotal: number;
   partsSucceeded: number;
 }> {
-  const lines = buildTimestampedTranscriptLines(params.captions);
+  const { moments } = params;
+  const lines = buildTimestampedTranscriptLines(params.captions).filter(
+    (l) => !moments || moments.some((t) => l.endTime >= t - READ_BEFORE_SEC && l.startTime <= t + READ_AFTER_SEC)
+  );
   if (lines.length === 0) return { events: [], partsTotal: 0, partsSucceeded: 0 };
 
   const chunks = buildTranscriptLlmParts(lines, params.provider);
@@ -1024,6 +1036,8 @@ async function requestSemanticTranscriptHighlights(params: {
   let detectedFinalScore = '';
   let succeededChunks = 0;
   let lastChunkErr: string | null = null;
+  let failedInARow = 0;
+  const readingSince = Date.now();
 
   const providerDisplay =
     params.provider === 'ollama'
@@ -1056,16 +1070,17 @@ async function requestSemanticTranscriptHighlights(params: {
       }
     : undefined;
 
-  for (let partIdx = 0; partIdx < chunks.length; partIdx++) {
+  for (let partIdx = 0; partIdx < chunks.length && failedInARow < MAX_FAILED_PARTS_IN_A_ROW; partIdx++) {
     const chunk = chunks[partIdx];
     const chunkStart = chunk[0].startTime;
     const chunkEnd = chunk[chunk.length - 1].endTime;
-    const partPct = 52 + Math.round((partIdx / Math.max(1, chunks.length)) * 9);
+    const partPct = 60 + Math.round((partIdx / Math.max(1, chunks.length)) * 9);
+    const left = remainingLabel(readingSince, partIdx, chunks.length, params.lang);
     params.onProgress?.(
       partPct,
       params.lang === 'tr'
-        ? `Transkript ${providerDisplay} LLM'e parça parça gönderiliyor (Parça ${partIdx + 1}/${chunks.length} · ${formatMmSsLocal(chunkStart)}–${formatMmSsLocal(chunkEnd)} · ${allEvents.length} pozisyon)...`
-        : `Sending transcript to ${providerDisplay} part-by-part (Part ${partIdx + 1}/${chunks.length} · ${formatMmSsLocal(chunkStart)}–${formatMmSsLocal(chunkEnd)} · ${allEvents.length} plays)...`
+        ? `Transkript ${providerDisplay} LLM'e parça parça gönderiliyor (Parça ${partIdx + 1}/${chunks.length} · ${formatMmSsLocal(chunkStart)}–${formatMmSsLocal(chunkEnd)} · ${allEvents.length} pozisyon${left})...`
+        : `Sending transcript to ${providerDisplay} part-by-part (Part ${partIdx + 1}/${chunks.length} · ${formatMmSsLocal(chunkStart)}–${formatMmSsLocal(chunkEnd)} · ${allEvents.length} plays${left})...`
     );
 
     const localOcr = (params.recon?.scoreBrackets ?? [])
@@ -1138,8 +1153,9 @@ Return ONLY valid JSON:
       }
     }
 
-    // Path B: Server proxy strictly using the user's configured provider (Ollama tunnel / OpenAI / Claude / Gemini)
-    if (!data) {
+    // Path B: the server, for cloud providers. The Ollama path already goes through the server when the
+    // browser cannot reach it, and asking again would only wait for the same slow answer again.
+    if (!data && params.provider !== 'ollama') {
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const resp = await fetch('/api/ai/analyze-match-transcript', {
@@ -1177,7 +1193,11 @@ Return ONLY valid JSON:
       }
     }
 
-    if (!data) continue;
+    if (!data) {
+      failedInARow++;
+      continue;
+    }
+    failedInARow = 0;
 
     if (data.homeTeam && !detectedHome) detectedHome = data.homeTeam;
     if (data.awayTeam && !detectedAway) detectedAway = data.awayTeam;
@@ -1261,6 +1281,17 @@ Return ONLY valid JSON:
   };
 }
 
+
+function minutesLeft(sec: number, lang: Language): string {
+  const min = Math.max(1, Math.round(sec / 60));
+  return lang === 'tr' ? `yaklaşık ${min} dk kaldı` : `about ${min} min left`;
+}
+
+/** " · about 5 min left" from how long the parts so far took; empty before the first one is done. */
+function remainingLabel(sinceMs: number, done: number, total: number, lang: Language): string {
+  if (done === 0) return '';
+  return ` · ${minutesLeft((((Date.now() - sinceMs) / done) * (total - done)) / 1000, lang)}`;
+}
 
 /** How long before kick-off and after the final whistle the commentators' own words are listened to. */
 const OPENING_LISTEN_SEC = 90;
@@ -1438,12 +1469,13 @@ async function autoTranscribeMatchAudioForAnalysis(params: {
     const modelLabel = spec?.name ?? selectedModel;
 
     onProgress?.(
-      42,
+      36,
       lang === 'tr'
         ? `Ayarlardaki yerel Whisper modeli (${modelLabel}) ile spiker sesi yazıya dökülüyor...`
         : `Transcribing commentary with local Whisper model (${modelLabel})...`
     );
 
+    let left = '';
     const words = await transcribePcmWithLocalOnnxModel({
       modelId: selectedModel,
       pcm,
@@ -1457,9 +1489,17 @@ async function autoTranscribeMatchAudioForAnalysis(params: {
       timeOffsetSec: clipStartTime,
       speed: clipSpeed,
       uiLang: lang,
+      // Listening to the whole match a second time only for finer word times doubles the longest step
+      wordTimingPass: false,
+      // The analysis after this can fail or be closed; the transcript must not be made again for that
+      keepCheckpoint: true,
+      onTelemetry: (t) => {
+        left = t.etaSec === null ? '' : ` · ${minutesLeft(t.etaSec, lang)}`;
+      },
       onProgress: (subPct, subStage) => {
-        const mappedPct = 42 + Math.round((Math.max(0, Math.min(100, subPct)) / 100) * 10);
-        onProgress?.(mappedPct, `${modelLabel}: ${subStage}`);
+        // 0-55 is loading, 55-58 finds the speech, 58-96 is the transcription itself
+        const mappedPct = 36 + Math.round((Math.max(0, Math.min(1, (subPct - 55) / 41))) * 22);
+        onProgress?.(mappedPct, `${modelLabel}: ${subStage}${left}`);
       },
     });
 
@@ -1485,7 +1525,7 @@ async function autoTranscribeMatchAudioForAnalysis(params: {
     if (slice.length < SR * 0.5) continue;
 
     onProgress?.(
-      42 + Math.round((i / windows.length) * 10),
+      36 + Math.round((i / windows.length) * 22),
       lang === 'tr'
         ? `Spiker sesi Gemini ile deşifre ediliyor (${i + 1}/${windows.length})...`
         : `Transcribing commentary with Gemini (${i + 1}/${windows.length})...`
@@ -1845,9 +1885,33 @@ export async function runMatchHighlightAnalyzer(params: {
 
   const localTranscriptHits = detectHighlightsFromHarfiyenTranscript(activeCaptions, rmsPerSec, seqEnd);
 
+  // Meaning search over the whole commentary, for plays told in words nobody listed
+  const { hits: meaning, status: meaningStatus, error: meaningError } = await searchPlaysByMeaning(activeCaptions, (done, total) =>
+    onProgress?.(
+      59,
+      lang === 'tr'
+        ? `Transkriptte anlamsal arama (${done}/${total})...`
+        : `Searching the transcript by meaning (${done}/${total})...`
+    )
+  );
+  const loudest = Math.max(0.01, ...timelineAudioSpikes.map((sp) => sp.zScore));
+  const crowd: SignalHit[] = timelineAudioSpikes
+    .filter((sp) => inPlay(sp.timeSec))
+    .map((sp) => ({ timeSec: sp.timeSec, strength: Number((sp.zScore / loudest).toFixed(2)) }));
+
+  // Goals and known phrases always; of the weaker signs only the strongest
+  const momentsToRead = [
+    ...(scoreMap?.goals ?? []).flatMap((g) => [g.beforeSec, g.afterSec]),
+    ...localTranscriptHits.map((h) => h.triggerTime),
+    ...[...meaning, ...crowd]
+      .sort((a, b) => b.strength - a.strength)
+      .slice(0, MAX_LOCAL_READ_MOMENTS)
+      .map((h) => h.timeSec),
+  ];
+
   if (activeCaptions.length > 0) {
     onProgress?.(
-      52,
+      60,
       lang === 'tr'
         ? `Transkript parça parça LLM'e gönderiliyor (${activeCaptions.length} kelime)...`
         : `Sending transcript part-by-part to LLM (${activeCaptions.length} words)...`
@@ -1865,6 +1929,7 @@ export async function runMatchHighlightAnalyzer(params: {
         ollamaModel,
         ollamaBaseUrl,
         onProgress,
+        moments: provider === 'ollama' && meaningStatus === 'ok' ? momentsToRead : undefined,
       });
       aiTranscriptEvents = aiRes.events;
       transcriptPartsTotal = aiRes.partsTotal;
@@ -1879,19 +1944,6 @@ export async function runMatchHighlightAnalyzer(params: {
     }
   }
 
-  // Meaning search over the whole commentary, for plays told in words nobody listed
-  const { hits: meaning, status: meaningStatus, error: meaningError } = await searchPlaysByMeaning(activeCaptions, (done, total) =>
-    onProgress?.(
-      61,
-      lang === 'tr'
-        ? `Transkriptte anlamsal arama (${done}/${total})...`
-        : `Searching the transcript by meaning (${done}/${total})...`
-    )
-  );
-  const loudest = Math.max(0.01, ...timelineAudioSpikes.map((sp) => sp.zScore));
-  const crowd: SignalHit[] = timelineAudioSpikes
-    .filter((sp) => inPlay(sp.timeSec))
-    .map((sp) => ({ timeSec: sp.timeSec, strength: Number((sp.zScore / loudest).toFixed(2)) }));
   const picture: SignalHit[] = [];
 
   // Merge AI semantic anchors with fixed Turkish/English local transcript hits so NO real play is ever dropped
@@ -1997,7 +2049,7 @@ export async function runMatchHighlightAnalyzer(params: {
     }
   } else if (ocrStatus === 'ok' && transcriptGoalCandidates.length > 0 && videoClip.duration >= 6) {
     onProgress?.(
-      62,
+      69,
       lang === 'tr'
         ? `Transkriptteki ${transcriptGoalCandidates.length} gol adayı sol üst skorboard ile doğrulanıyor...`
         : `Verifying ${transcriptGoalCandidates.length} transcript goal anchor(s) against top-left scoreboard...`

@@ -1379,6 +1379,8 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   signal?: AbortSignal;
   /** Persist segment checkpoints to IndexedDB on >= 3 min media so reloads resume seamlessly. */
   enableCheckpoint?: boolean;
+  /** Keep the checkpoint when the transcription is done, so asking again within a day returns at once. */
+  keepCheckpoint?: boolean;
   onProgress?: (pct: number, statusText: string) => void;
   onTelemetry?: (telemetry: WhisperTelemetry) => void;
   onPartialWords?: (words: CaptionWord[]) => void;
@@ -1411,6 +1413,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
     uiLang = 'tr',
     signal,
     enableCheckpoint = true,
+    keepCheckpoint = false,
     onProgress,
     onTelemetry,
     onPartialWords,
@@ -1451,7 +1454,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   let speechSegments: Array<{ startSec: number; endSec: number }>;
   if (Array.isArray(targetWindows) && targetWindows.length > 0) {
     speechSegments = [];
-    for (const win of targetWindows) {
+    for (const [winIdx, win] of targetWindows.entries()) {
       const s0 = Math.max(0, win.startSec);
       const e0 = Math.min(duration, win.endSec);
       if (e0 - s0 < 0.25) continue;
@@ -1461,7 +1464,17 @@ export async function transcribePcmWithLocalOnnxModel(params: {
       const slice = pcm.subarray(startSample, endSample);
       const silero =
         vadMode === 'silero'
-          ? await detectSpeechSegmentsWithSileroVad(slice, SR, { maxSegmentSec: preliminaryPlan.maxSegmentSec, signal })
+          ? await detectSpeechSegmentsWithSileroVad(slice, SR, {
+              maxSegmentSec: preliminaryPlan.maxSegmentSec,
+              signal,
+              onProgress: (vadPct) =>
+                onProgress?.(
+                  55 + Math.round(((winIdx + vadPct / 100) / targetWindows.length) * 2),
+                  uiLang === 'tr'
+                    ? `Konuşma aralıkları aranıyor (${winIdx + 1}/${targetWindows.length} · %${vadPct})...`
+                    : `Finding speech (${winIdx + 1}/${targetWindows.length} · ${vadPct}%)...`
+                ),
+            })
           : null;
       const subSegs =
         silero && silero.segments.length > 0
@@ -1662,7 +1675,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   const shouldCheckpoint = enableCheckpoint && duration >= 180 && speechSegments.length >= 6;
   const checkpointKey = shouldCheckpoint
     ? buildWhisperCheckpointKey({
-        cacheKey,
+        cacheKey: keepCheckpoint ? `keep:${accuracyMode}:${cacheKey ?? ''}` : cacheKey,
         modelId,
         language,
         durationSec: duration,
@@ -1674,7 +1687,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
   let preCompletedResults: WhisperSegmentOutput[] = [];
   if (checkpointKey && !signal?.aborted) {
     const saved = await loadWhisperCheckpoint(checkpointKey, speechSegments.length);
-    if (saved && saved.segments.length > 0 && saved.segments.length < speechSegments.length) {
+    if (saved && saved.segments.length > 0 && (keepCheckpoint || saved.segments.length < speechSegments.length)) {
       preCompletedResults = saved.segments;
       if (saved.detectedLanguageCode) {
         resolvedDetectedCode = saved.detectedLanguageCode;
@@ -1786,7 +1799,7 @@ export async function transcribePcmWithLocalOnnxModel(params: {
           if (seg) appendSegmentOutput(r.segIdx, seg, r, r.timestampMode);
         }
         if (checkpointKey) {
-          if (wasAborted && poolRes.results.length > 0 && poolRes.results.length < jobs.length) {
+          if (keepCheckpoint || (wasAborted && poolRes.results.length > 0 && poolRes.results.length < jobs.length)) {
             await saveWhisperCheckpoint({
               key: checkpointKey,
               modelId,
