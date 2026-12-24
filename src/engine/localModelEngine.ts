@@ -1356,6 +1356,10 @@ async function detectSpokenLanguageWithWhisper(
   }
 }
 
+/** Whisper hears at most 30 s at a time, so a word cannot move further than that when it is timed. */
+const MAX_WHISPER_WINDOW_SEC = 30;
+const MAX_WORD_SEC = 3;
+
 export async function transcribePcmWithLocalOnnxModel(params: {
   modelId: LocalModelId;
   pcm: Float32Array;
@@ -1455,7 +1459,14 @@ export async function transcribePcmWithLocalOnnxModel(params: {
       const endSample = Math.min(pcm.length, Math.ceil(e0 * SR));
       if (endSample - startSample < SR * 0.2) continue;
       const slice = pcm.subarray(startSample, endSample);
-      const subSegs = detectSpeechSegmentsFromPcm(slice, SR, Math.min(20, preliminaryPlan.maxSegmentSec));
+      const silero =
+        vadMode === 'silero'
+          ? await detectSpeechSegmentsWithSileroVad(slice, SR, { maxSegmentSec: preliminaryPlan.maxSegmentSec, signal })
+          : null;
+      const subSegs =
+        silero && silero.segments.length > 0
+          ? silero.segments
+          : detectSpeechSegmentsFromPcm(slice, SR, Math.min(20, preliminaryPlan.maxSegmentSec));
       if (subSegs.length > 0) {
         for (const sub of subSegs) {
           speechSegments.push({
@@ -1966,6 +1977,10 @@ export async function transcribePcmWithLocalOnnxModel(params: {
           );
           if (alignmentCoverage(aligned) >= 0.3) {
             aligned.forEach((a, i) => {
+              // A word stays in the piece of audio it was heard in. Words without a match are spread
+              // between their neighbours, which can be many minutes apart across a silent stretch.
+              if (Math.abs(a.start - allWords[i].startTime) > MAX_WHISPER_WINDOW_SEC) return;
+              if (a.end - a.start > MAX_WORD_SEC) a.end = a.start + MAX_WORD_SEC;
               allWords[i].startTime = Number(a.start.toFixed(2));
               allWords[i].endTime = Number(Math.max(a.end, a.start + 0.04).toFixed(2));
               allWords[i].timing = a.timing === 'aligned' ? 'aligned' : 'interpolated';

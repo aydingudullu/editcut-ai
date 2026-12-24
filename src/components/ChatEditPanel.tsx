@@ -967,8 +967,8 @@ export const ChatEditPanel: React.FC<ChatEditPanelProps> = ({
                   <span>
                     {semantic.status === 'downloading'
                       ? tr
-                        ? 'MobileCLIP-S2 indiriliyor (ortak görsel + metin modeli)'
-                        : 'Downloading MobileCLIP-S2 (unified visual + text model)'
+                        ? 'Model indiriliyor (~120 MB, tek sefer)'
+                        : 'Downloading model (~120 MB, once)'
                       : tr
                         ? 'Transkript indeksleniyor…'
                         : 'Indexing transcript…'}

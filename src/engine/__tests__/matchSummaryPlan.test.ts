@@ -20,6 +20,9 @@ const state = vi.hoisted(() => ({
   offPitch: (_t: number): boolean => false,
   clockReadable: true,
   ocrFramesAvailable: true,
+  pcm: null as Float32Array | null,
+  heard: [] as unknown[],
+  embedError: false,
 }));
 
 function read(t: number): ScoreboardOcrReading {
@@ -68,6 +71,25 @@ vi.mock('../mobileClipEngine', async (original) => ({
     })),
 }));
 
+// Stands in for the sentence model: talk about a chance points one way, all other talk another way
+vi.mock('../semanticIndexClient', () => ({
+  getSemanticIndex: () => ({
+    state: { enabled: true },
+    embedTexts: async (_kind: string, texts: string[]) => {
+      if (state.embedError) throw new Error('model yok');
+      return texts.map((t) => (/kaçtı|kaçırdı/.test(t) ? [1, 0] : [0, 1]));
+    },
+  }),
+}));
+vi.mock('../localModelEngine', async (original) => ({
+  ...(await original<typeof import('../localModelEngine')>()),
+  resampleTo16kMonoFloat32: async () => ({ pcm: state.pcm, duration: DURATION }),
+  transcribePcmWithLocalOnnxModel: async () => {
+    if (state.heard.length === 0) throw new Error('model yok');
+    return state.heard;
+  },
+}));
+
 import {
   buildDataDrivenMatchHighlightPlan,
   buildMatchCutMarkers,
@@ -105,9 +127,9 @@ const videoClip = {
   id: 'v', assetId: 'match', trackId: 'V1', type: 'video', name: 'mac', startTime: 0, duration: DURATION, sourceOffset: 0, speed: 1,
 } as TimelineClip;
 
-const summary = async (captions: CaptionWord[]) => {
+const summary = async (captions: CaptionWord[], targetDurationSec?: number) => {
   const res = await buildDataDrivenMatchHighlightPlan({
-    assets: [asset], v1Clips: [videoClip], captions, markers: [], lang: 'tr', provider: 'ollama', ollamaBaseUrl: 'http://x',
+    assets: [asset], v1Clips: [videoClip], captions, markers: [], lang: 'tr', provider: 'ollama', ollamaBaseUrl: 'http://x', targetDurationSec,
   });
   const cuts = res.plan.shots.map((s) => ({
     type: s.eventType,
@@ -118,6 +140,12 @@ const summary = async (captions: CaptionWord[]) => {
   }));
   return { res, cuts };
 };
+/** Ordinary talk all through both halves, as in a full transcript. */
+const chatter = (): CaptionWord[] =>
+  Array.from({ length: 125 }, (_, m) => m * 60 + 20)
+    .filter((t) => (t > KICKOFF && t < HALF_TIME - 10) || (t > RESTART && t < FULL_TIME - 10))
+    .flatMap((t) => say(t, 'Orta sahada topu çeviriyorlar şimdi.'));
+const inOrder = (...parts: CaptionWord[][]) => parts.flat().sort((a, b) => a.startTime - b.startTime);
 const deadTime = (c: { from: number; to: number }) => (c.from < KICKOFF - 1 || c.to > HALF_TIME + 25) && c.from < RESTART - 1;
 
 let run = 0;
@@ -128,6 +156,10 @@ beforeEach(() => {
   state.clockReadable = true;
   state.ocrFramesAvailable = true;
   state.frames = 0;
+  state.pcm = null;
+  state.heard = [];
+  state.embedError = false;
+  asset.file = undefined;
 });
 
 describe('match summary', () => {
@@ -142,13 +174,13 @@ describe('match summary', () => {
       expect(cut[0].replay! + 6).toBeGreaterThan(g.t);
     }
     expect(cuts.slice(1).filter(deadTime)).toEqual([]);
-    // Opening starts strictly at kickoff, closing ends strictly at the detected final whistle phase end
-    const phases = res.analyzerResult!.scoreMap!.phases;
-    expect(cuts[0].from).toBeGreaterThanOrEqual(phases[0].startSec - 0.1);
+    expect(cuts[0].from).toBeLessThanOrEqual(KICKOFF + 1);
     expect(cuts[0].to).toBeGreaterThan(KICKOFF);
+    // The call of the final whistle is heard to its end
     const last = cuts[cuts.length - 1];
-    expect(last.from).toBeLessThan(FULL_TIME);
-    expect(last.to).toBeLessThanOrEqual(phases[phases.length - 1].endSec + 0.1);
+    expect(last.from).toBeLessThan(FULL_TIME + 2);
+    expect(last.to).toBeGreaterThanOrEqual(7325);
+    expect(last.to).toBeLessThan(FULL_TIME + 30);
     // Replays ONLY on goal and penalty plays
     expect(cuts.filter((c) => c.type !== 'goal' && c.type !== 'penalty').every((c) => c.replay === null)).toBe(true);
   });
@@ -232,7 +264,7 @@ describe('match summary', () => {
     expect(woodwork!.actLabel).not.toContain('(0-1)');
     const penalty = res.plan.shots.find((s) => s.eventType === 'penalty');
     expect(penalty).toBeDefined();
-    expect(penalty!.matchMinute).toBeUndefined();
+    expect(penalty!.matchMinute).toMatch(/^7[23]'$/); // from the match clock, whatever the model said
   });
 
   it('clamps backward scores chronologically even without a scoreMap', () => {
@@ -303,7 +335,7 @@ describe('match summary', () => {
     expect(res.plan.shots.some((s) => s.actLabel.includes('Greenwood Beraberliği Getirdi'))).toBe(false);
     const save = res.plan.shots.find((s) => s.actLabel.includes('Kaleci Kurtarışı'));
     expect(save).toBeDefined();
-    expect(save!.matchMinute).toBeUndefined();
+    expect(save!.matchMinute).toMatch(/^2[01]'$/);
     expect(save!.actLabel).not.toContain('· ,');
   });
 
@@ -342,21 +374,69 @@ describe('match summary', () => {
     expect(g2Cut!.replay! + g2Shot!.replayOverlay!.durationSec).toBeGreaterThan(goal2.t);
   });
 
-  it('reports OCR as error instead of skipped when no video frames can be decoded', async () => {
+  it('makes no summary of a long match whose score cannot be read', async () => {
     state.ocrFramesAvailable = false;
-    const analysis = await runMatchHighlightAnalyzer({
-      videoClip,
-      asset,
-      captions: commentary(),
-      totalDuration: DURATION,
-      corner: 'top-left',
-      lang: 'tr',
-      provider: 'ollama',
-      ollamaBaseUrl: 'http://x',
-    });
-    expect(analysis.scoreMap).toBeUndefined();
-    expect(analysis.ocrStatus).toBe('error');
-    expect(analysis.ocrError).toBeTruthy();
+    await expect(summary(commentary())).rejects.toThrow('Skor okunamadığı için maç özeti çıkarılmadı');
+  });
+
+  it('keeps a goal that follows a play whose minute the model took from the video time', async () => {
+    state.llm = () => [
+      { eventType: 'woodwork', triggerTime: 5200, startTime: 5190, endTime: 5215, title: 'Direk', minute: '86:40', confidence: 0.9 },
+    ];
+    const { res, cuts } = await summary(commentary());
+    expect(res.goalCount).toBe(3);
+    expect(cuts.some((c) => c.type === 'goal' && c.from < 5580 && c.to > 5580)).toBe(true);
+  });
+
+  it('keeps to the length that was asked for and still shows every goal', async () => {
+    const free = await summary(commentary());
+    const { res, cuts } = await summary(commentary(), 120);
+    expect(free.res.totalSummarySec).toBeGreaterThan(140);
+    expect(res.totalSummarySec).toBeLessThanOrEqual(126);
+    for (const g of GOALS) expect(cuts.some((c) => c.type === 'goal' && c.from < g.t && c.to > g.t)).toBe(true);
+  });
+
+  it('cuts the opening words, the final whistle and a goodbye that comes after the adverts', async () => {
+    const captions = inOrder(
+      commentary().filter((w) => w.startTime < 7300),
+      say(596, 'Kadıköy hazır. Milyonlar hazır.'),
+      say(7318, "Ve Kadıköy'de son düdük."),
+      say(7323, 'Bu karşılaşmayı resmi sponsorumuz sundu.'),
+      say(7340, 'Yepyeni arabalar şimdi bayilerde.'),
+      say(7440, 'Yayınımızı noktalıyoruz. Maçın anlatımında mikrofondaydım.'),
+      say(7443, 'Bir başka yayında görüşmek dileğiyle. Hoşça kalın, mutlu geceler.')
+    );
+    const { cuts } = await summary(captions);
+    expect(cuts[0].from).toBeLessThan(596.5);
+    const [whistle, bye] = cuts.slice(-2);
+    expect(whistle.from).toBeLessThan(7318);
+    expect(whistle.to).toBeGreaterThan(7319);
+    expect(whistle.to).toBeLessThan(7323);
+    expect(bye.from).toBeGreaterThan(7435);
+    expect(bye.to).toBeGreaterThan(7446);
+  });
+
+  it('writes down the whole of both halves when an earlier transcript holds only the loud parts', async () => {
+    asset.file = new File([], 'mac.mp4');
+    state.pcm = new Float32Array(16000 * 60);
+    state.heard = inOrder(chatter(), commentary());
+    const { res } = await summary(say(690, 'Gooool top ağlarda!'));
+    expect(res.analyzerResult!.autoGeneratedCaptions).toBe(state.heard);
+  });
+
+  it('says so when the commentary cannot be transcribed', async () => {
+    asset.file = new File([], 'mac.mp4');
+    state.pcm = new Float32Array(16000 * 60);
+    const { res } = await summary([]);
+    expect(res.goalCount).toBe(3);
+    expect(res.plan.summary).toContain('Spiker sesi yazıya dökülemedi');
+  });
+
+  it('says so when the meaning search does not run', async () => {
+    state.embedError = true;
+    const { res } = await summary(inOrder(chatter(), commentary()));
+    expect(res.goalCount).toBe(3);
+    expect(res.plan.summary).toContain('anlamsal arama çalışmadı');
   });
 
   it('does not treat outside-the-box handball complaints as penalties', async () => {
