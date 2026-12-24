@@ -1,7 +1,7 @@
 // Main-thread side of the meaning index. Owns the worker, keeps vectors in
 // memory, indexes new text in small batches when the browser is idle, and
 // answers meaning-based searches for the chat agent.
-import { buildSemanticDocs, IndexLine, IndexScene, rankDocs, SemanticDoc, SemanticHit } from './semanticIndex';
+import { buildSemanticDocs, hashText, IndexLine, IndexScene, rankDocs, SemanticDoc, SemanticHit } from './semanticIndex';
 
 export type SemanticStatus = 'off' | 'idle' | 'downloading' | 'indexing' | 'ready' | 'error';
 
@@ -120,6 +120,18 @@ class SemanticIndexClient {
     });
   }
 
+  /** Vectors for any texts, for analyses that search by meaning on their own. */
+  async embedTexts(kind: 'query' | 'passage', texts: string[]): Promise<Float32Array[]> {
+    if (!this.state.enabled) throw new Error('Meaning search is turned off.');
+    const vectors: Float32Array[] = [];
+    for (let i = 0; i < texts.length; i += BATCH) {
+      const part = texts.slice(i, i + BATCH);
+      const r = await this.embed(kind, part.map((t) => hashText(`${kind}|${t}`)), part);
+      vectors.push(...r.vectors);
+    }
+    return vectors;
+  }
+
   /** Called whenever the transcript or scene analyses change. Cheap: real work is debounced. */
   sync(lines: IndexLine[], scenes: IndexScene[]) {
     const docs = buildSemanticDocs(lines, scenes);
@@ -215,10 +227,10 @@ class SemanticIndexClient {
       return { hits: [], ...base, error: this.state.error };
     }
     const r = await this.embed('query', [`q:${query}`], [query]);
-    const ranked = rankDocs(r.vectors[0], this.docs, this.vectors, { k, minScore: 0.25 });
-    // MobileCLIP-S2 text cosine scores span a wider band than e5: keep hits close to the best match.
+    const ranked = rankDocs(r.vectors[0], this.docs, this.vectors, { k, minScore: 0.7 });
+    // e5 scores sit in a narrow band: keep only hits close to the best one.
     const best = ranked[0]?.score ?? 0;
-    return { hits: ranked.filter((h) => h.score >= best - 0.14), ...base };
+    return { hits: ranked.filter((h) => h.score >= best - 0.08), ...base };
   }
 
   /** Whether meaning search can answer right now without waiting on indexing. */
@@ -232,7 +244,7 @@ class SemanticIndexClient {
     const scenes = this.docs.filter((d) => d.kind === 'scene');
     if (scenes.length === 0) return [];
     const r = await this.embed('query', [`q:${query}`], [query]);
-    return rankDocs(r.vectors[0], scenes, this.vectors, { k, minScore: 0.2 });
+    return rankDocs(r.vectors[0], scenes, this.vectors, { k, minScore: 0.6 });
   }
 }
 

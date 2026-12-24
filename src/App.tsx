@@ -6091,8 +6091,8 @@ export default function App() {
             const hits = await index.searchScenes(windows[i].text, 4);
             for (const h of hits) {
               const src = sources.find((x) => x.name === h.assetName);
-              // MobileCLIP-S2 cosine scores span a wider band than e5; map 0.25..0.65 onto 0..1.
-              if (src) semantic.set(`${i}|${src.assetId}`, Math.max(0, Math.min(1, (h.score - 0.25) / 0.4)));
+              // e5 cosine scores sit in a narrow band; map 0.76..0.88 onto 0..1.
+              if (src) semantic.set(`${i}|${src.assetId}`, Math.max(0, Math.min(1, (h.score - 0.76) / 0.12)));
             }
           } catch {
             break;
