@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ScoreboardOcrReading } from '../../types/studio';
 import { parseMatchClockMinutes } from '../directorOcrEngine';
-import { buildMatchScoreMap, clusterCenter, isInPlay } from '../matchScoreMap';
+import { buildMatchScoreMap, clusterCenter, isInPlay, matchMinuteAt } from '../matchScoreMap';
 
 interface Goal {
   t: number;
@@ -103,6 +103,41 @@ describe('buildMatchScoreMap', () => {
     expect(r.halfTimeScore).toEqual([1, 0]);
     expect(r.finalScore).toEqual([2, 1]);
     expect(r.complete).toBe(true);
+  });
+
+  describe('stoppage time', () => {
+    // 90:00 falls on 7080; the whistle goes 237 s later, as in a real broadcast
+    const late: Match = { ...base, end: 7317 };
+    const frozen = (r: ScoreboardOcrReading) => (r.timeSec >= 7080 ? { ...r, minute: '90:00' } : r);
+    const counter = (r: ScoreboardOcrReading) => {
+      const added = Math.floor(r.timeSec - 7080);
+      return added >= 0 ? { ...r, minute: `${Math.floor(added / 60)}:${String(added % 60).padStart(2, '0')}` } : r;
+    };
+
+    it.each([['stands still at 90:00', frozen], ['counts the added time from 0:00', counter]])(
+      'follows the match to the whistle and finds a 90+3 goal when the clock %s',
+      async (_name, clock) => {
+        const goals: Goal[] = [{ t: 7260, side: 'away', lag: 20 }];
+        const { map: r } = await map({ ...late, goals }, clock);
+        expect(r.phases[1].endSec).toBeGreaterThanOrEqual(7317);
+        expect(r.phases[1].endSec).toBeLessThan(7342);
+        expect(r.goals.map((g) => `${g.home}-${g.away}`)).toEqual(['0-1']);
+        expect(matchMinuteAt(r.phases, 7270)).toBe("90+4'");
+      }
+    );
+
+    it('looks past a replay that hides the board near the end', async () => {
+      const { map: r } = await map({ ...late, hidden: [[7240, 7300]] }, frozen);
+      expect(r.phases[1].endSec).toBeGreaterThanOrEqual(7300);
+    });
+  });
+
+  it('gives the match minute of a moment', async () => {
+    const { map: r } = await map(base);
+    expect(matchMinuteAt(r.phases, 690)).toBe("2'");
+    expect(matchMinuteAt(r.phases, 5590)).toBe("66'");
+    expect(matchMinuteAt(r.phases, 3400)).toBe("45+2'");
+    expect(matchMinuteAt(r.phases, 3900)).toBeUndefined();
   });
 
   it('does not search a half without goals', async () => {

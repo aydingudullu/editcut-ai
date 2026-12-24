@@ -17,6 +17,8 @@ export interface MatchPhase {
   endSec: number;
   /** False when the clip begins after this phase had already started. */
   startsInClip: boolean;
+  /** Timeline second at which the match clock would have shown 0:00. */
+  zeroSec: number;
 }
 
 export interface ScoreMapGoal {
@@ -161,6 +163,16 @@ export async function buildMatchScoreMap(params: {
   if (zeros.extra) addPhase('extra_time', zeros.extra.center, 90, 120);
 
   const phaseAt = (t: number) => [...starts].reverse().find((p) => t >= p.start - 5) ?? null;
+  /**
+   * In stoppage time many broadcasts stop the main clock at 45:00 or 90:00 and count the added
+   * minutes from 0:00 beside it, and either of the two can be the clock that was read.
+   */
+  const inStoppage = (minutes: number, t: number, phase: (typeof starts)[number]) => {
+    const added = (t - phase.regularEnd) * speed;
+    if (added < 0) return false;
+    const regular = (phase.regularEnd - phase.zero) * speed;
+    return Math.abs(minutes * 60 - regular) < 2 || Math.abs(minutes * 60 - added) < 20;
+  };
   /** The score at t, unless the board is hidden or its clock belongs to a recap of another moment. */
   const scoreIn = (t: number): Score | null => {
     const r = known.get(clamp(t));
@@ -168,7 +180,9 @@ export async function buildMatchScoreMap(params: {
     if (r.homeScore < 0 || r.awayScore < 0 || r.homeScore > 15 || r.awayScore > 15) return null;
     const clock = clockZero(r);
     const phase = phaseAt(t);
-    if (clock && phase && Math.abs(clock.zero - phase.zero) > CLOCK_TOLERANCE_SEC * 1.5) return null;
+    if (clock && phase && !inStoppage(clock.minutes, t, phase) && Math.abs(clock.zero - phase.zero) > CLOCK_TOLERANCE_SEC * 1.5) {
+      return null;
+    }
     return [r.homeScore, r.awayScore];
   };
 
@@ -203,12 +217,19 @@ export async function buildMatchScoreMap(params: {
       .map((m) => p.regularEnd + matchSec(m * 60))
       .filter((t) => t < limit - 1);
     if (later.length === 0) {
-      phases.push({ kind: p.kind, startSec: p.start, endSec: limit, startsInClip: p.start >= startSec - 5 });
+      phases.push({ kind: p.kind, startSec: p.start, endSec: limit, startsInClip: p.start >= startSec - 5, zeroSec: p.zero });
       continue;
     }
     await readAll(later);
     let last = [...later].reverse().find(onAir) ?? p.regularEnd - matchSec(20);
     let next = later.find((t) => t > last) ?? Math.min(limit, last + matchSec(60));
+    // A replay hides the board too, so look all along the stretch before halving it
+    const step = matchSec(20);
+    const along: number[] = [];
+    for (let t = last + step; t < next - 4; t += step) along.push(t);
+    await readAll(along);
+    last = [...along].reverse().find(onAir) ?? last;
+    next = along.find((t) => t > last) ?? next;
     while (next - last > 4) {
       const mid = (last + next) / 2;
       await readAll([mid]);
@@ -221,6 +242,7 @@ export async function buildMatchScoreMap(params: {
       startSec: p.start,
       endSec: Math.min(limit, next + matchSec(4)),
       startsInClip: p.start >= startSec - 5,
+      zeroSec: p.zero,
     });
   }
   for (const p of phases) p.startSec = Math.max(startSec, p.startSec);
@@ -424,6 +446,15 @@ export async function buildMatchScoreMap(params: {
     complete,
     readings: [...known.values()].sort((a, b) => a.timeSec - b.timeSec),
   };
+}
+
+/** The match minute at a moment, as broadcasts write it: "63'" or "90+3'". */
+export function matchMinuteAt(phases: MatchPhase[], timeSec: number, speed = 1): string | undefined {
+  const phase = phases.find((p) => timeSec >= p.startSec - 3 && timeSec <= p.endSec + 3);
+  if (!phase) return undefined;
+  const last = phase.kind === 'first_half' ? 45 : phase.kind === 'second_half' ? 90 : 120;
+  const minute = Math.max(1, Math.floor(((timeSec - phase.zeroSec) * speed) / 60) + 1);
+  return minute > last ? `${last}+${minute - last}'` : `${minute}'`;
 }
 
 /** The score on the board at a moment, from the goals found. */

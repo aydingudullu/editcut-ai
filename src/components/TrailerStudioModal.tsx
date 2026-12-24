@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { subscribeMagicProgress } from '../app/magicProgressBus';
 import {
   AudioWaveform,
   Bookmark,
@@ -258,8 +259,8 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
   const [pacing, setPacing] = useState<EditPacing>('balanced');
   const [includeTitleCards, setIncludeTitleCards] = useState<boolean>(true);
   const [prompt, setPrompt] = useState<string>('');
-  const [homeTeam, setHomeTeam] = useState<string>('EV');
-  const [awayTeam, setAwayTeam] = useState<string>('DEP');
+  const [homeTeam, setHomeTeam] = useState<string>('');
+  const [awayTeam, setAwayTeam] = useState<string>('');
   const [enableReplayLcut, setEnableReplayLcut] = useState<boolean>(true);
   const [trackScoreboard, setTrackScoreboard] = useState<boolean>(true);
   const [keepAnnouncements, setKeepAnnouncements] = useState<boolean>(true);
@@ -275,6 +276,12 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
   const [reelTargetSec, setReelTargetSec] = useState<number>(45);
   const [reelHookFirst, setReelHookFirst] = useState<boolean>(true);
   const [selectedViralIds, setSelectedViralIds] = useState<string[]>([]);
+
+  const [planStage, setPlanStage] = useState<string>('');
+  React.useEffect(() => {
+    if (!isGeneratingPlan) return setPlanStage('');
+    return subscribeMagicProgress(setPlanStage);
+  }, [isGeneratingPlan]);
 
   React.useEffect(() => {
     if (viralCandidates.length > 0) {
@@ -359,8 +366,8 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
     includeTitleCards,
     matchOptions: isMatchMode
       ? {
-          homeTeam: homeTeam.trim() || 'EV',
-          awayTeam: awayTeam.trim() || 'DEP',
+          homeTeam: homeTeam.trim(),
+          awayTeam: awayTeam.trim(),
           enableReplayLcut,
           trackScoreboard,
           keepAnnouncements,
@@ -645,7 +652,7 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                           <input
                             value={homeTeam}
                             onChange={(e) => setHomeTeam(e.target.value.toUpperCase().slice(0, 5))}
-                            placeholder="EV"
+                            placeholder={lang === 'tr' ? 'Skorboarddan' : 'From board'}
                             className="w-full bg-cc-canvas border border-cc-border rounded px-2 py-1 text-xs font-mono text-cc-text focus:outline-none focus:border-[#2FB37E]"
                           />
                         </label>
@@ -656,7 +663,7 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                           <input
                             value={awayTeam}
                             onChange={(e) => setAwayTeam(e.target.value.toUpperCase().slice(0, 5))}
-                            placeholder="DEP"
+                            placeholder={lang === 'tr' ? 'Skorboarddan' : 'From board'}
                             className="w-full bg-cc-canvas border border-cc-border rounded px-2 py-1 text-xs font-mono text-cc-text focus:outline-none focus:border-[#2FB37E]"
                           />
                         </label>
@@ -807,7 +814,8 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
 
                 {/* Generate Buttons */}
                 <div className="flex flex-wrap items-center justify-end gap-2">
-                  <button
+                  {/* Without analysis a match summary could only invent goals and cards */}
+                  {!isMatchMode && <button
                     type="button"
                     disabled={isGeneratingPlan}
                     onClick={() => onGeneratePlan(buildParams(), true)}
@@ -819,7 +827,7 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                     className="px-3.5 py-2 text-xs font-medium bg-cc-subtle hover:bg-cc-hover disabled:opacity-40 border border-cc-border text-cc-secondary rounded-md transition-colors whitespace-nowrap"
                   >
                     {lang === 'tr' ? 'Kural Tabanlı Plan (AI’sız)' : 'Rule-Based Plan (No AI)'}
-                  </button>
+                  </button>}
 
                   <button
                     type="button"
@@ -833,7 +841,11 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                       <Wand2 className="w-3.5 h-3.5" />
                     )}
                     {isGeneratingPlan
-                      ? lang === 'tr'
+                      ? isMatchMode
+                        ? lang === 'tr'
+                          ? 'Maç analiz ediliyor...'
+                          : 'Analysing the match...'
+                        : lang === 'tr'
                         ? '6 Kare & Transkript İnceleniyor...'
                         : 'Inspecting Frames & Transcript...'
                       : activeProvider === 'ollama'
@@ -845,6 +857,10 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                           : `Generate Blueprint (${activeProvider.toUpperCase()} AI)`}
                   </button>
                 </div>
+
+                {isGeneratingPlan && planStage && (
+                  <p className="text-right text-[11px] font-mono text-cc-muted">{planStage}</p>
+                )}
 
                 {directorError && (
                   <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-[#5C242B] rounded px-3 py-2 leading-relaxed">
