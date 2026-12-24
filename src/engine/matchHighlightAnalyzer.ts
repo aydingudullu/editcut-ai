@@ -320,14 +320,14 @@ const PENALTY_PATTERNS = [
 ];
 
 const RED_CARD_PATTERNS = [
-  /\bkirmizi\s*kart\b/,
+  /\bkirmizi\s*kart(i|ini|la|tan)?\b/,
   /\bred\s+card\b/,
   /\bstraight\s+red\b/,
   /\boyundan\s+atildi\b/,
   /\bihrac\b/,
   /\bsent\s+off\b/,
   /\bdismissed\b/,
-  /\bikinci\s+sari\b/,
+  /\bikinci\s+sari(yi|dan|sini|sindan)?\b/,
   /\bsecond\s+yellow\b/,
   /\bon\s+kisi\s+kaldi\b/,
   /\bdokuz\s+kisi\b/,
@@ -335,7 +335,7 @@ const RED_CARD_PATTERNS = [
 ];
 
 const YELLOW_CARD_PATTERNS = [
-  /\bsari\s*kart\b/,
+  /\bsari\s*kart(i|ini|la|tan)?\b/,
   /\bsariyi\s+gordu\b/,
   /\byellow\s+card\b/,
   /\bbooked\b/,

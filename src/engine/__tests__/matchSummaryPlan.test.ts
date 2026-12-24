@@ -420,6 +420,17 @@ describe('match summary', () => {
     expect(cuts.some((c) => c.type === 'var')).toBe(false);
   });
 
+  it.each([
+    ['Hakem kırmızı kart gösterdi.', 'red_card'],
+    ['Kırmızı kartını gördü ve oyun dışında.', 'red_card'],
+    ['Hakemden Kırmızıkart geldi.', 'red_card'],
+    ['İkinci sarıdan oyun dışı kaldı.', 'red_card'],
+    ['Hakem sarı kartını çıkardı.', 'yellow_card'],
+  ])('shows the card in "%s" at the template length', async (said, type) => {
+    const { cuts } = await summary(inOrder(commentary(), say(5300, said)), 150);
+    expect(cuts.some((c) => c.type === type && c.from < 5300 && c.to > 5302)).toBe(true);
+  });
+
   it('has room for saves, cards and the woodwork at the template length of 2.5 minutes', async () => {
     const captions = inOrder(
       commentary(),
