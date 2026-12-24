@@ -186,6 +186,18 @@ function disposeTensor(t: unknown): void {
   }
 }
 
+/** Lets the page draw. Timers are held back to once a second or a minute in a hidden tab; messages are not. */
+function yieldToPage(): Promise<void> {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+}
+
 /**
  * Runs Silero VAD neural speech detection over 16 kHz mono PCM.
  * Runs intentionally on WASM because 512-sample sequential LSTM frames are faster
@@ -266,7 +278,7 @@ export async function detectSpeechSegmentsWithSileroVad(
         if (now - lastYieldAt >= 35) {
           lastYieldAt = now;
           opts.onProgress?.(Math.min(99, Math.round((i / totalFrames) * 100)));
-          await new Promise((r) => setTimeout(r, 0));
+          await yieldToPage();
         }
       }
     }
