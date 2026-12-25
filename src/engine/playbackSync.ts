@@ -234,6 +234,22 @@ export function canSwapStandbyMedia(params: {
 }
 
 /**
+ * Source time of the <audio> element that a muted video follows, or null when it
+ * cannot be followed. The video is synced before the audio, so on the first tick
+ * of a cut the audio element is still at the previous clip; following it then
+ * rejected the ready standby video and forced a cold seek at every cut.
+ */
+export function linkedAudioPosition(
+  el: Pick<HTMLAudioElement, 'paused' | 'seeking' | 'readyState' | 'currentTime'> | undefined,
+  elementClipId: string | undefined,
+  clipId: string
+): number | null {
+  if (!el || elementClipId !== clipId) return null;
+  if (el.paused || el.seeking || el.readyState < 2) return null;
+  return el.currentTime;
+}
+
+/**
  * Decides how to handle a standby decoder at a jump-cut seam:
  * - 'ready': standby is already decoded at the seam -> instant zero-seek swap.
  * - 'in_flight': standby is ALREADY seeking toward this exact clip -> swap to it

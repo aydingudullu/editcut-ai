@@ -7,6 +7,7 @@ import {
   computeVideoSyncCorrection,
   findUpcomingJumpCutClip,
   followVideoClock,
+  linkedAudioPosition,
   needsPlaybackSeek,
   seekVideoAndWait,
   shouldSwapStandbyOnSeam,
@@ -294,5 +295,32 @@ describe('export seeks wait for the frame (stuttering, stale frames)', () => {
     await vi.advanceTimersByTimeAsync(600);
     await expect(p).resolves.toBe(false);
     expect(remove).toHaveBeenCalledWith('seeked', expect.any(Function));
+  });
+});
+
+describe('linkedAudioPosition at a cut', () => {
+  const audio = { paused: false, seeking: false, readyState: 4, currentTime: 707.3 };
+  // Clip B starts at source 2721.3; its standby video is already waiting there.
+  const swapAt = (targetSrc: number) =>
+    shouldSwapStandbyOnSeam({
+      standbyClipId: 'B',
+      targetClipId: 'B',
+      standbySrcTime: 2721.3,
+      targetSrc,
+      seeking: false,
+      readyState: 4,
+    });
+
+  it('ignores the audio element while it still plays the previous clip, so the standby is used', () => {
+    expect(swapAt(audio.currentTime)).toBe('none');
+    const pos = linkedAudioPosition(audio, 'A', 'B');
+    expect(pos).toBeNull();
+    expect(swapAt(pos ?? 2721.3)).toBe('ready');
+  });
+
+  it('follows the audio element once it plays the same clip', () => {
+    expect(linkedAudioPosition(audio, 'A', 'A')).toBe(707.3);
+    expect(linkedAudioPosition({ ...audio, seeking: true }, 'A', 'A')).toBeNull();
+    expect(linkedAudioPosition(undefined, 'A', 'A')).toBeNull();
   });
 });
