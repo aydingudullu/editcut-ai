@@ -427,21 +427,31 @@ describe('match summary', () => {
     ['İkinci sarıdan oyun dışı kaldı.', 'red_card'],
     ['Hakem sarı kartını çıkardı.', 'yellow_card'],
   ])('shows the card in "%s" at the template length', async (said, type) => {
-    const { cuts } = await summary(inOrder(commentary(), say(5300, said)), 150);
+    const { cuts } = await summary(inOrder(commentary(), say(5300, said)), 180);
     expect(cuts.some((c) => c.type === type && c.from < 5300 && c.to > 5302)).toBe(true);
   });
 
-  it('has room for saves, cards and the woodwork at the template length of 2.5 minutes', async () => {
+  it('has room for saves, cards and the woodwork at the template length of 3 minutes', async () => {
     const captions = inOrder(
       commentary(),
       say(1500, 'Hakemden Sarıkart geldi.'), // Whisper writes it as one word
       say(5300, 'Hakem penaltı noktasını gösterdi.')
     );
-    const { res, cuts } = await summary(captions, 150);
+    const { res, cuts } = await summary(captions, 180);
     const types = cuts.map((c) => c.type);
     expect(types).toEqual(expect.arrayContaining(['big_save', 'yellow_card', 'woodwork', 'penalty']));
     expect(types.filter((t) => t === 'goal')).toHaveLength(3);
-    expect(res.totalSummarySec).toBeLessThanOrEqual(158);
+    expect(res.totalSummarySec).toBeLessThanOrEqual(189);
+  });
+
+  it.each([undefined, 180])('shows how a play developed even when the model starts it late (length %s)', async (target) => {
+    state.llm = () => [
+      { eventType: 'chance', triggerTime: 5200, startTime: 5196, endTime: 5207, title: 'Şut', confidence: 0.99 },
+      { eventType: 'big_save', triggerTime: 6000, startTime: 5996, endTime: 6048, title: 'Kurtarış', confidence: 0.99 },
+    ];
+    const { cuts } = await summary(inOrder(commentary(), say(5199, 'Uzaktan sert bir şut.')), target);
+    for (const t of [5200, 6000]) expect(cuts.some((c) => c.from <= t - 10.5 && c.to >= t + 6)).toBe(true);
+    for (const g of GOALS) expect(cuts.some((c) => c.type === 'goal' && c.from <= g.t - 9 && c.to > g.t)).toBe(true);
   });
 
   it('writes down the whole of both halves when an earlier transcript holds only the loud parts', async () => {
