@@ -16,7 +16,6 @@ import {
   EDGE_VOICE_PRESETS,
   ELEVENLABS_VOICE_PRESETS,
   groupCaptionWordsForDubbing,
-  OPENAI_VOICE_PRESETS,
   resolveDubSegmentConfig,
   TtsVoiceName,
   buildCloudTtsFields,
@@ -65,7 +64,6 @@ function voiceKeyOf(r: ResolvedSegmentDubConfig): string {
     r.customStyle ?? '',
     r.voiceName,
     r.edgeVoiceId,
-    r.openaiVoiceId,
     r.elevenVoiceId ?? '',
     r.fishReferenceId ?? '',
     r.voiceId ?? '',
@@ -343,15 +341,13 @@ export async function synthesizeDubSegment(params: {
     };
   }
 
-  // Resolve voiceName field cleanly for Edge & OpenAI vs Gemini
+  // Resolve voiceName field cleanly for Edge vs Gemini
   const resolvedVoiceName =
     options.provider === 'edge'
       ? options.edgeVoiceId || options.model || 'tr-TR-AhmetNeural'
-      : options.provider === 'openai'
-        ? options.openaiVoiceId || 'coral'
-        : options.voiceName;
+      : options.voiceName;
 
-  // Unified server proxy route for Edge Neural, OpenAI, Gemini, ElevenLabs, Fish Audio, and tunnel VoxCPM2
+  // Unified server proxy route for Edge Neural, Gemini, ElevenLabs, Fish Audio, and tunnel VoxCPM2
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     if (signal?.aborted) {
@@ -473,12 +469,6 @@ export async function synthesizeTimeAlignedTranscriptDub(
   const orderedEdgePool: string[] = orderEdgeVoicePool(primaryEdge).filter(
     (id) => id === primaryEdge || id.slice(0, 2) === primaryEdge.slice(0, 2) || /Multilingual/.test(id)
   );
-  const orderedOpenAiPool: string[] = [
-    params.openaiVoiceId || OPENAI_VOICE_PRESETS[0].id,
-    ...OPENAI_VOICE_PRESETS.map((v) => v.id).filter(
-      (id) => id !== (params.openaiVoiceId || OPENAI_VOICE_PRESETS[0].id)
-    ),
-  ];
 
   const speakerById = new Map<string, SpeakerProfile>();
   for (const sp of speakers) {
@@ -504,7 +494,6 @@ export async function synthesizeTimeAlignedTranscriptDub(
   const pools = {
     gemini: assignSpeakerVoices(orderedPool, withoutVoice, genderOf),
     edge: assignSpeakerVoices(orderedEdgePool, withoutVoice, genderOf),
-    openai: assignSpeakerVoices(orderedOpenAiPool, withoutVoice, genderOf),
     eleven: assignSpeakerVoices(orderedElevenPool, withoutVoice, genderOf),
     generic: assignSpeakerVoices(orderedGenericPool, withoutVoice, genderOf),
   };
@@ -574,7 +563,6 @@ export async function synthesizeTimeAlignedTranscriptDub(
         tone: segTone,
         voiceName: segVoice,
         edgeVoiceId: segEdgeVoice,
-        openaiVoiceId: segOpenAiVoice,
         elevenVoiceId: segElevenVoice,
         voiceId: segVoiceId,
         refAudioBase64: segRefAudio,
@@ -587,8 +575,6 @@ export async function synthesizeTimeAlignedTranscriptDub(
             ? localModelName(resolved.model)
             : segProvider === 'edge'
               ? EDGE_VOICE_PRESETS.find((v) => v.id === segEdgeVoice)?.tr.split(' · ')[0] || segEdgeVoice.split('-')[2]?.replace('Neural', '') || 'Edge'
-              : segProvider === 'openai'
-                ? `OpenAI ${segOpenAiVoice}`
                 : segProvider === 'gemini'
                   ? segVoice
                   : segProvider === 'voxcpm2'

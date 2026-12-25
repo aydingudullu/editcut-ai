@@ -113,11 +113,15 @@ export function normalizeLoadedProject(raw: Partial<ProjectState>, lang: Languag
     captions: Array.isArray(raw.captions) ? raw.captions : [],
     translatedCaptions: Array.isArray(raw.translatedCaptions) ? raw.translatedCaptions : [],
     speakers: Array.isArray(raw.speakers)
-      ? raw.speakers.map((sp) =>
-          (sp as { dubProvider?: string }).dubProvider === 'harfiyen_local'
-            ? { ...sp, dubProvider: 'clipcut_local' }
-            : sp
-        )
+      ? raw.speakers.map((sp) => {
+          const provider = (sp as { dubProvider?: string }).dubProvider;
+          if (provider === 'harfiyen_local') return { ...sp, dubProvider: 'clipcut_local' };
+          // OpenAI closed its speech models on 2027-01-06: back to "auto", so the panel's voice is used.
+          if (provider === 'openai') {
+            return { ...sp, dubProvider: undefined, dubVoiceId: undefined, dubVoiceName: undefined };
+          }
+          return sp;
+        })
       : [],
     logoOverlay: raw.logoOverlay,
     dubTrack: isDubTrack(raw.dubTrack) ? raw.dubTrack : undefined,

@@ -12,7 +12,6 @@ export type DubProviderId =
   | 'edge'
   | 'gemini'
   | 'voxcpm2'
-  | 'openai'
   | 'elevenlabs'
   | 'fishaudio'
   | 'minimax'
@@ -178,23 +177,6 @@ export const DUB_PROVIDER_MODELS: Record<DubProviderId, DubProviderModelSpec[]> 
       labelEn: 'openbmb/VoxCPM2 (2B · Emotion + Voice Clone)',
     },
   ],
-  openai: [
-    {
-      id: 'gpt-4o-mini-tts',
-      labelTr: 'GPT-4o Mini TTS (Duygu Aktarımı & Doğal Türkçe)',
-      labelEn: 'GPT-4o Mini TTS (Emotion Control & Natural)',
-    },
-    {
-      id: 'tts-1-hd',
-      labelTr: 'OpenAI TTS-1 HD (Stüdyo Kalite)',
-      labelEn: 'OpenAI TTS-1 HD (Studio Quality)',
-    },
-    {
-      id: 'tts-1',
-      labelTr: 'OpenAI TTS-1 (Hızlı)',
-      labelEn: 'OpenAI TTS-1 (Fast)',
-    },
-  ],
   elevenlabs: [
     {
       id: 'eleven_v4',
@@ -284,16 +266,6 @@ export const EDGE_VOICE_PRESETS: VoicePresetItem[] = [
   { id: 'fr-FR-DeniseNeural', tr: 'Denise · Fransızca (Kadın)', en: 'Denise · French (F)' },
   { id: 'es-ES-AlvaroNeural', tr: 'Alvaro · İspanyolca (Erkek)', en: 'Alvaro · Spanish (M)' },
   { id: 'ar-SA-HamedNeural', tr: 'Hamed · Arapça (Erkek)', en: 'Hamed · Arabic (M)' },
-];
-
-export const OPENAI_VOICE_PRESETS: VoicePresetItem[] = [
-  { id: 'coral', tr: 'Coral · Sıcak & Doğal (Kadın)', en: 'Coral · Warm & Natural (F)' },
-  { id: 'ash', tr: 'Ash · Net Sunucu (Erkek)', en: 'Ash · Crisp Host (M)' },
-  { id: 'onyx', tr: 'Onyx · Derin Belgesel (Erkek)', en: 'Onyx · Deep Doc (M)' },
-  { id: 'nova', tr: 'Nova · Dinamik Anlatıcı (Kadın)', en: 'Nova · Dynamic Narrator (F)' },
-  { id: 'echo', tr: 'Echo · Yumuşak Bariton (Erkek)', en: 'Echo · Smooth Baritone (M)' },
-  { id: 'sage', tr: 'Sage · Sakin & Dengeli (Kadın)', en: 'Sage · Calm & Balanced (F)' },
-  { id: 'alloy', tr: 'Alloy · Nötr Stüdyo', en: 'Alloy · Neutral Studio' },
 ];
 
 export const ELEVENLABS_VOICE_PRESETS: ElevenLabsVoicePreset[] = [
@@ -400,9 +372,8 @@ export interface DubSynthesisOptions {
   tone: DubTonePreset;
   emotion: DubEmotionId;
   customStyle?: string;
-  // Edge / OpenAI / Local overrides
+  // Edge / Local overrides
   edgeVoiceId?: string;
-  openaiVoiceId?: string;
   localSeed?: number;
   localSpeed?: number;
   /** Browser voices: pitch change in semitones (-3..3). */
@@ -562,7 +533,6 @@ export interface ResolvedSegmentDubConfig {
   customStyle?: string;
   voiceName: TtsVoiceName;
   edgeVoiceId: string;
-  openaiVoiceId: string;
   elevenVoiceId?: string;
   fishReferenceId?: string;
   /** Plain voice id for MiniMax, Cartesia, Qwen, Inworld and Speechify. */
@@ -621,7 +591,6 @@ export function resolveDubSegmentConfig(args: {
   pools: {
     gemini: Map<string, TtsVoiceName>;
     edge: Map<string, string>;
-    openai: Map<string, string>;
     eleven: Map<string, string>;
     /** Per-speaker voice ids for the default generic provider. */
     generic?: Map<string, string>;
@@ -662,10 +631,6 @@ export function resolveDubSegmentConfig(args: {
     autoMultiSpeaker && segment.speakerId && pools.edge.has(segment.speakerId)
       ? pools.edge.get(segment.speakerId)!
       : defaults.edgeVoiceId || defaults.model;
-  let openaiVoiceId =
-    autoMultiSpeaker && segment.speakerId && pools.openai.has(segment.speakerId)
-      ? pools.openai.get(segment.speakerId)!
-      : defaults.openaiVoiceId || 'coral';
   let fishReferenceId = defaults.fishReferenceId;
   // A generic voice id only carries over when the provider is the default one,
   // because a MiniMax id means nothing to Cartesia.
@@ -685,8 +650,6 @@ export function resolveDubSegmentConfig(args: {
       voiceName = vid as TtsVoiceName;
     } else if (provider === 'edge') {
       edgeVoiceId = vid;
-    } else if (provider === 'openai') {
-      openaiVoiceId = vid;
     } else if (provider === 'elevenlabs') {
       elevenVoiceId = vid;
     } else if (provider === 'fishaudio') {
@@ -713,7 +676,6 @@ export function resolveDubSegmentConfig(args: {
     customStyle,
     voiceName,
     edgeVoiceId,
-    openaiVoiceId,
     elevenVoiceId,
     fishReferenceId,
     voiceId,
@@ -743,7 +705,6 @@ const PROVIDER_DISPLAY_NAMES: Record<DubProviderId, string> = {
   edge: 'Edge',
   gemini: 'Gemini',
   voxcpm2: 'VoxCPM2',
-  openai: 'OpenAI',
   elevenlabs: 'ElevenLabs',
   fishaudio: 'Fish Audio',
   minimax: 'MiniMax',
@@ -809,7 +770,6 @@ export function resolvedToSynthesisOptions(
     customStyle: resolved.customStyle,
     voiceName: resolved.voiceName,
     edgeVoiceId: resolved.edgeVoiceId,
-    openaiVoiceId: resolved.openaiVoiceId,
     elevenVoiceId: resolved.elevenVoiceId,
     fishReferenceId: resolved.fishReferenceId,
     voiceId: resolved.voiceId,

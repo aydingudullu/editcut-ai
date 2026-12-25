@@ -45,7 +45,6 @@ export interface SpeakerProfile {
     | 'edge'
     | 'gemini'
     | 'voxcpm2'
-    | 'openai'
     | 'elevenlabs'
     | 'fishaudio'
     | 'minimax'

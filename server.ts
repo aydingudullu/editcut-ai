@@ -7,6 +7,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { ALLOWED_MCP_ACTION_TYPES, MAGIC_ACTION_CATALOG } from './server/actionCatalog';
 import { callClaude, claudeModel } from './server/claudeMessages';
+import { callOpenAi, openAiModel } from './server/openAiResponses';
 import { registerChatEditRoute } from './server/chatEdit';
 import { registerChatAgentRoute } from './server/chatAgent';
 import {
@@ -144,9 +145,9 @@ function getProviderStatuses() {
     },
     {
       id: 'openai' as AiProviderId,
-      name: 'OpenAI (GPT-4o / Vision)',
+      name: 'OpenAI (GPT / Vision)',
       configured: hasRealKey(process.env.OPENAI_API_KEY),
-      defaultModel: process.env.OPENAI_MODEL || 'gpt-4o',
+      defaultModel: openAiModel(),
       supportsVision: true,
       envVar: 'OPENAI_API_KEY',
     },
@@ -612,40 +613,22 @@ async function runMultiProviderJson(
     if (!hasRealKey(key)) {
       throw new Error('OPENAI_API_KEY is not configured in server environment secrets.');
     }
-    const model = process.env.OPENAI_MODEL || 'gpt-4o';
-    const userContent: Array<Record<string, unknown>> = [{ type: 'text', text: userPrompt }];
+    const userContent: Array<Record<string, unknown>> = [{ type: 'input_text', text: userPrompt }];
     for (const img of imagesBase64.slice(0, 8)) {
-      if (img.label) userContent.push({ type: 'text', text: `Frame: ${img.label}` });
+      if (img.label) userContent.push({ type: 'input_text', text: `Frame: ${img.label}` });
       userContent.push({
-        type: 'image_url',
-        image_url: { url: `data:${img.mimeType};base64,${img.data}`, detail: 'low' },
+        type: 'input_image',
+        image_url: `data:${img.mimeType};base64,${img.data}`,
+        detail: 'low',
       });
     }
-    const resp = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${key}`,
-      },
-      body: JSON.stringify({
-        model,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userContent },
-        ],
-      }),
+    const answer = await callOpenAi(key!, {
+      system: systemPrompt,
+      input: [{ role: 'user', content: userContent }],
+      json: true,
     });
-    const data = (await resp.json()) as {
-      error?: { message?: string };
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    if (!resp.ok) {
-      throw new Error(data.error?.message || `OpenAI API error (${resp.status})`);
-    }
-    const content = data.choices?.[0]?.message?.content;
-    const parsed = parseProviderContent(content, 'openai');
-    return { providerUsed: 'openai', modelUsed: model, ...parsed };
+    const parsed = parseProviderContent(answer.text, 'openai');
+    return { providerUsed: 'openai', modelUsed: answer.model, ...parsed };
   }
 
   if (provider === 'claude') {
@@ -2126,7 +2109,6 @@ For EACH candidate id, return strictly valid JSON:
 
   // Multi-Provider Dubbing / TTS Readiness Endpoint (never returns secrets)
   app.get('/api/tts-providers', async (_req, res) => {
-    const openaiReady = hasRealKey(process.env.OPENAI_API_KEY);
     const voxCpmEnvUrl = (process.env.VOXCPM2_BASE_URL || '').trim();
     const localProviders = [
       {
@@ -2158,13 +2140,6 @@ For EACH candidate id, return strictly valid JSON:
         defaultBaseUrl: voxCpmEnvUrl || 'http://127.0.0.1:8000',
         models: ['openbmb/VoxCPM2'],
       },
-      {
-        id: 'openai',
-        label: 'OpenAI TTS',
-        configured: openaiReady,
-        supportsEmotion: true,
-        models: ['gpt-4o-mini-tts', 'tts-1-hd', 'tts-1'],
-      },
     ];
     try {
       const cloud = await ttsRoutes.catalog();
@@ -2175,7 +2150,7 @@ For EACH candidate id, return strictly valid JSON:
     }
   });
 
-  // ClipCut Studio Multi-Provider Dubbing / Text-to-Speech (Edge Neural TR, OpenAI, Gemini 3.8 TTS, VoxCPM2, ElevenLabs, Fish Audio)
+  // ClipCut Studio Multi-Provider Dubbing / Text-to-Speech (Edge Neural TR, Gemini 3.8 TTS, VoxCPM2, ElevenLabs, Fish Audio)
   app.post('/api/tts', async (req, res) => {
     try {
       const {
@@ -2345,67 +2320,11 @@ For EACH candidate id, return strictly valid JSON:
         }
       }
 
-      // ---------- PROVIDER 0.5: OPENAI TTS (gpt-4o-mini-tts / tts-1-hd / tts-1) ----------
+      // Dubs saved before OpenAI closed its speech models on 2027-01-06 still name it for their lines.
       if (provider === 'openai') {
-        const apiKey = (process.env.OPENAI_API_KEY || '').trim();
-        if (!hasRealKey(apiKey)) {
-          res.status(400).json({
-            error:
-              'OPENAI_API_KEY tanımlı değil. Settings > Secrets bölümünden OPENAI_API_KEY ekledikten sonra OpenAI TTS dublajı kullanabilirsiniz.',
-          });
-          return;
-        }
-
-        const allowedOpenAiModels = new Set(['gpt-4o-mini-tts', 'tts-1-hd', 'tts-1']);
-        const allowedOpenAiVoices = new Set([
-          'coral',
-          'alloy',
-          'ash',
-          'echo',
-          'fable',
-          'nova',
-          'onyx',
-          'sage',
-          'shimmer',
-        ]);
-        const oaiModel = model && allowedOpenAiModels.has(model) ? model : 'gpt-4o-mini-tts';
-        const oaiVoice = voiceName && allowedOpenAiVoices.has(voiceName) ? voiceName : 'coral';
-        const oaiInput =
-          mode === 'dual' && secondText.trim() ? `${cleaned}\n${secondText.trim()}` : cleaned;
-
-        const payload: Record<string, unknown> = {
-          model: oaiModel,
-          input: oaiInput,
-          voice: oaiVoice,
-          response_format: 'mp3',
-        };
-        if (oaiModel === 'gpt-4o-mini-tts') {
-          const instr = [emo.styleText, style && style.trim() ? style.trim() : '']
-            .filter(Boolean)
-            .join('. ');
-          if (instr) payload.instructions = instr;
-        }
-
-        const oaiResp = await fetch('https://api.openai.com/v1/audio/speech', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(90000),
-        });
-        if (!oaiResp.ok) {
-          const errText = await oaiResp.text().catch(() => '');
-          throw new Error(`OpenAI TTS HTTP ${oaiResp.status}: ${errText.slice(0, 260)}`);
-        }
-        const arrBuf = await oaiResp.arrayBuffer();
-        res.json({
-          audioBase64: Buffer.from(arrBuf).toString('base64'),
-          mimeType: 'audio/mpeg',
-          providerUsed: 'openai',
-          modelUsed: oaiModel,
-          voiceName: oaiVoice,
+        res.status(410).json({
+          error: 'OpenAI sesleri kapandı. Bu satır için başka bir ses seçin.',
+          code: 'PROVIDER_RETIRED',
         });
         return;
       }

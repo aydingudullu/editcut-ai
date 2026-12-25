@@ -1,6 +1,6 @@
 // Which voice each speaker gets when they have not been given one: a voice of the same
 // gender where that is known, and a different voice for each speaker while there are enough.
-import { EDGE_VOICE_PRESETS, ELEVENLABS_VOICE_PRESETS, OPENAI_VOICE_PRESETS } from './dubbingCatalog';
+import { EDGE_VOICE_PRESETS, ELEVENLABS_VOICE_PRESETS } from './dubbingCatalog';
 
 export type VoiceGender = 'male' | 'female';
 
@@ -9,7 +9,7 @@ const KNOWN: Record<string, VoiceGender> = {
   Kore: 'female', Zephyr: 'female', Leda: 'female', Aoede: 'female',
   Charon: 'male', Puck: 'male', Fenrir: 'male', Orus: 'male',
 };
-for (const v of [...EDGE_VOICE_PRESETS, ...OPENAI_VOICE_PRESETS, ...ELEVENLABS_VOICE_PRESETS]) {
+for (const v of [...EDGE_VOICE_PRESETS, ...ELEVENLABS_VOICE_PRESETS]) {
   if (/\(M\)$/.test(v.en)) KNOWN[v.id] = 'male';
   else if (/\(F\)$/.test(v.en)) KNOWN[v.id] = 'female';
 }

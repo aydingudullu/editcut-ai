@@ -3,7 +3,7 @@
  * vendor's own way of steering delivery.
  */
 export interface EmotionDescriptor {
-  /** Natural-language direction for prompt-steered models (Gemini, OpenAI). */
+  /** Natural-language direction for prompt-steered models (Gemini). */
   styleText: string;
   voxcpmTag: string;
   /** Inline audio tag for ElevenLabs v3 / v4 (`[whispers]`), empty = none. */

@@ -88,7 +88,7 @@ Claude Code gibi bir MCP istemcisi, tarayıcıda açık olan stüdyo sekmesindek
 Kotalar her kullanıcı için ayrı sayılır ve her gün UTC 00:00'da yenilenir.
 
 - **Yapay zekâ istekleri (`DAILY_AI_QUOTA`):** sohbetle kurgu, bulutta yazıya dökme, çeviri, video analizi, stil kopyalama, ses klonlama, ses tasarımı ve ses değiştirici. Ollama ile çalışan istekler sayılmaz.
-- **Ücretli seslendirme (`DAILY_TTS_CHAR_QUOTA`):** ElevenLabs, Gemini, OpenAI gibi sağlayıcılara gönderilen karakterler. Edge, VoxCPM2 ve tarayıcı içi sesler sayılmaz. Başarısız isteklerin karakterleri geri verilir.
+- **Ücretli seslendirme (`DAILY_TTS_CHAR_QUOTA`):** ElevenLabs, Gemini, Fish Audio gibi sağlayıcılara gönderilen karakterler. Edge, VoxCPM2 ve tarayıcı içi sesler sayılmaz. Başarısız isteklerin karakterleri geri verilir.
 
 ## Klon ve tasarlanmış sesler
 

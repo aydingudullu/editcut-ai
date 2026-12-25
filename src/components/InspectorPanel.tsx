@@ -130,7 +130,6 @@ import {
   EDGE_VOICE_PRESETS,
   ELEVENLABS_VOICE_PRESETS,
   groupCaptionWordsForDubbing,
-  OPENAI_VOICE_PRESETS,
   OriginalAudioHandling,
   TtsVoiceName,
   CLOUD_VOICE_PROVIDERS,
@@ -528,7 +527,6 @@ const DUB_PROVIDER_TABS: Array<{ id: DubProviderId; labelTr: string; labelEn: st
   { id: 'clipcut_local', labelTr: 'Türkçe Yerel (Ücretsiz)', labelEn: 'Turkish Local (Free)' },
   { id: 'gemini', labelTr: 'Gemini TTS', labelEn: 'Gemini TTS' },
   { id: 'voxcpm2', labelTr: 'VoxCPM2 (Klon)', labelEn: 'VoxCPM2 (Clone)' },
-  { id: 'openai', labelTr: 'OpenAI TTS', labelEn: 'OpenAI TTS' },
   { id: 'elevenlabs', labelTr: 'ElevenLabs', labelEn: 'ElevenLabs' },
   { id: 'fishaudio', labelTr: 'Fish AI', labelEn: 'Fish AI' },
   { id: 'minimax', labelTr: 'MiniMax', labelEn: 'MiniMax' },
@@ -780,7 +778,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   // The Edge voice follows the language being dubbed; a pick is remembered for its language.
   const [edgeVoicePicks, setEdgeVoicePicks] = useState<Partial<Record<TargetLangCode, string>>>({});
   const [lastEdgeVoice, setLastEdgeVoice] = useState<string>(EDGE_VOICE_PRESETS[0].id);
-  const [openaiVoiceId, setOpenaiVoiceId] = useState<string>(OPENAI_VOICE_PRESETS[0].id);
   const [cloningSpeakerId, setCloningSpeakerId] = useState<string | null>(null);
   // VoxCPM2 local/tunnel + zero-shot voice cloning
   const [voxcpm2BaseUrl, setVoxcpm2BaseUrl] = useState<string>(() => {
@@ -953,7 +950,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     voiceName: voVoice,
     secondVoiceName: voSecondVoice,
     edgeVoiceId,
-    openaiVoiceId,
     tone: voTone,
     emotion: dubEmotion,
     customStyle: dubCustomStyle.trim() || undefined,
@@ -1112,7 +1108,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         speaker: spk,
         autoMultiSpeaker: false,
         defaults,
-        pools: { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() },
+        pools: { gemini: new Map(), edge: new Map(), eleven: new Map() },
       });
       const spIdx = Math.max(0, speakers.findIndex((s) => s.id === spk.id));
       const local = localVoiceFor({
@@ -1192,7 +1188,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       (prov === 'edge' && EDGE_VOICE_PRESETS.some((v) => v.id === vid)) ||
       (prov === 'clipcut_local' && (isBrowserTtsModel(vid) || vid === 'supertonic-onnx')) ||
       (prov === 'gemini' && VOICES.some((v) => v.id === vid)) ||
-      (prov === 'openai' && OPENAI_VOICE_PRESETS.some((v) => v.id === vid)) ||
       (prov === 'elevenlabs' && ELEVENLABS_VOICE_PRESETS.some((v) => v.id === vid)) ||
       (cloudVoices[prov] ?? []).some((v) => v.id === vid);
     if (listed) return null;
@@ -1216,13 +1211,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       <optgroup label="Gemini">
         {VOICES.map((v) => (
           <option key={`gemini:${v.id}`} value={`gemini:${v.id}`}>
-            {v.id}
-          </option>
-        ))}
-      </optgroup>
-      <optgroup label="OpenAI">
-        {OPENAI_VOICE_PRESETS.slice(0, 5).map((v) => (
-          <option key={`openai:${v.id}`} value={`openai:${v.id}`}>
             {v.id}
           </option>
         ))}
@@ -1399,13 +1387,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 {VOICES.map((v) => (
                   <option key={`gemini:${v.id}`} value={`gemini:${v.id}`}>
                     Gemini · {lang === 'tr' ? v.tr : v.en}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="OpenAI TTS">
-                {OPENAI_VOICE_PRESETS.slice(0, 6).map((v) => (
-                  <option key={`openai:${v.id}`} value={`openai:${v.id}`}>
-                    OpenAI · {lang === 'tr' ? v.tr : v.en}
                   </option>
                 ))}
               </optgroup>
@@ -4389,7 +4370,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </span>
               </div>
 
-              {/* Provider selector: Edge TR | Türkçe Yerel (EMA) | Gemini | VoxCPM2 | OpenAI | ElevenLabs | Fish AI */}
+              {/* Provider selector: Edge TR | Türkçe Yerel (EMA) | Gemini | VoxCPM2 | ElevenLabs | Fish AI */}
               <div className="grid grid-cols-2 gap-1">
                 {DUB_PROVIDER_TABS.map((p) => {
                   const status = providerStatuses.find((s) => s.id === p.id);
@@ -4714,32 +4695,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       ? 'API anahtarı olmadan yüksek kaliteli Türkçe (Ahmet / Emel) ve çok dilli nöral dublaj üretir.'
                       : 'Free neural Turkish (Ahmet / Emel) and multilingual dubbing with zero API key setup.'}
                   </p>
-                </div>
-              )}
-
-              {dubProvider === 'openai' && (
-                <div className="space-y-1.5 pt-1 border-t border-cc-border">
-                  <span className="text-[10px] text-cc-muted">
-                    {lang === 'tr' ? 'OpenAI Ses Karakteri' : 'OpenAI Voice'}
-                  </span>
-                  <select
-                    value={openaiVoiceId}
-                    onChange={(e) => setOpenaiVoiceId(e.target.value)}
-                    className="w-full bg-cc-surface border border-cc-strong rounded px-2 py-1.5 text-[11px] text-cc-text focus:outline-none focus:border-[#E5A93C]"
-                  >
-                    {OPENAI_VOICE_PRESETS.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {lang === 'tr' ? v.tr : v.en}
-                      </option>
-                    ))}
-                  </select>
-                  {!providerStatuses.find((p) => p.id === 'openai')?.configured && (
-                    <p className="text-[10px] text-[#FDE68A] bg-[#E5A93C]/10 border border-[#E5A93C]/30 rounded px-2 py-1">
-                      {lang === 'tr'
-                        ? 'Sunucuda OPENAI_API_KEY tanımlı değil (Settings > Secrets).'
-                        : 'Set OPENAI_API_KEY in server Settings > Secrets.'}
-                    </p>
-                  )}
                 </div>
               )}
 
