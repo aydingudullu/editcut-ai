@@ -320,14 +320,14 @@ const PENALTY_PATTERNS = [
 ];
 
 const RED_CARD_PATTERNS = [
-  /\bkirmizi\s+kart\b/,
+  /\bkirmizi\s*kart(i|ini|la|tan)?\b/,
   /\bred\s+card\b/,
   /\bstraight\s+red\b/,
   /\boyundan\s+atildi\b/,
   /\bihrac\b/,
   /\bsent\s+off\b/,
   /\bdismissed\b/,
-  /\bikinci\s+sari\b/,
+  /\bikinci\s+sari(yi|dan|sini|sindan)?\b/,
   /\bsecond\s+yellow\b/,
   /\bon\s+kisi\s+kaldi\b/,
   /\bdokuz\s+kisi\b/,
@@ -335,7 +335,7 @@ const RED_CARD_PATTERNS = [
 ];
 
 const YELLOW_CARD_PATTERNS = [
-  /\bsari\s+kart\b/,
+  /\bsari\s*kart(i|ini|la|tan)?\b/,
   /\bsariyi\s+gordu\b/,
   /\byellow\s+card\b/,
   /\bbooked\b/,
@@ -1295,7 +1295,7 @@ function remainingLabel(sinceMs: number, done: number, total: number, lang: Lang
 
 /** How long before kick-off and after the final whistle the commentators' own words are listened to. */
 const OPENING_LISTEN_SEC = 90;
-const CLOSING_LISTEN_SEC = 480;
+const CLOSING_LISTEN_SEC = 200;
 
 /**
  * What is written down: the whole of every half, plus the commentators' words around the first and
@@ -1331,12 +1331,12 @@ const FINAL_WHISTLE_PATTERNS = [
   /\b(mac|karsilasma|mucadele|doksan\s+dakika)\s+(bitti|sona\s+erdi|sona\s+eriyor|burada\s+bitiyor)\b/,
   /\b(full\s*-?\s*time|final\s+whistle|it'?s\s+all\s+over)\b/,
 ];
-const SIGN_OFF_PATTERNS = [
-  /\bhosca\s*kalin\b/,
-  /\b(iyi|hayirli|mutlu)\s+(aksamlar|gunler|geceler)\b/,
-  /\bbir\s+baska\s+(mac|karsilasma|yayin)/,
-  /\byayin(imizi|i)\s+(noktali|tamamli|bitir|sonlandir)/,
-  /\b(good\s*night|goodbye)\b/,
+/** The result being said, with which the summary ends. */
+const RESULT_PATTERNS = [
+  /\b(\d|sifir|bir|iki|uc|dort|bes)\s*[-:]?\s*(\d|sifir|bir|iki|uc|dort|bes)\b/,
+  /\b(sonuc|sonucu|skor|skoru|skorla|berabere|beraberlik|beraberlikle)\b/,
+  /\b(kazandi|kazaniyor|galip|maglup|yendi|yenildi|galibiyet|galibiyetle|maglubiyet)\b/,
+  /\b(final\s+score|wins?|won|beat|draw)\b/,
 ];
 /** Sponsor and programme announcements read out between the match and the adverts. */
 const ANNOUNCEMENT_PATTERNS = [
@@ -1369,14 +1369,13 @@ interface SpeechSpan {
 }
 
 /**
- * The commentators' opening words that run into kick-off, their words at the final whistle, and
- * their goodbye, which can come minutes later. These are the only parts of the summary that may
- * lie outside the halves.
+ * The commentators' opening words that run into kick-off, and their words from the final whistle to
+ * the result. These are the only parts of the summary that may lie outside the halves.
  */
 export function findMatchSpeech(
   captions: CaptionWord[],
   phases: MatchPhase[]
-): { opening: SpeechSpan | null; closing: SpeechSpan | null; signOff: SpeechSpan | null } {
+): { opening: SpeechSpan | null; closing: SpeechSpan | null } {
   const lines = buildTimestampedTranscriptLines(captions);
   const first = phases[0];
   const last = phases[phases.length - 1];
@@ -1410,21 +1409,15 @@ export function findMatchSpeech(
     (l) => Math.abs(l.endTime - last.endSec) <= 45 && saysAny(l.text, FINAL_WHISTLE_PATTERNS)
   ) : -1;
   if (whistle >= 0) {
-    const finish = run(whistle, 1, (l) => l.endTime <= last.endSec + 25);
+    // The summary ends when the result is said, or with the whistle when it is not
+    const after = lines.slice(whistle).filter((l) => l.endTime <= last.endSec + 25);
+    const announced = after.findIndex((l) => saysAny(l.text, ANNOUNCEMENT_PATTERNS));
+    const finish =
+      after.slice(0, announced < 0 ? undefined : announced).find((l) => saysAny(l.text, RESULT_PATTERNS)) ?? lines[whistle];
     closing = { startSec: Math.max(last.startSec, lines[whistle].startTime - 8), endSec: finish.endTime + 0.4 };
   }
 
-  let signOff: SpeechSpan | null = null;
-  const bye = last ? lines.findIndex(
-    (l) => l.startTime > (closing?.endSec ?? last.endSec) && l.startTime <= last.endSec + CLOSING_LISTEN_SEC && saysAny(l.text, SIGN_OFF_PATTERNS)
-  ) : -1;
-  if (bye >= 0) {
-    const from = lines[bye].startTime;
-    const begin = run(bye, -1, (l) => l.startTime >= from - 15 && l.startTime > (closing?.endSec ?? last.endSec));
-    const finish = run(bye, 1, (l) => l.endTime <= from + 15);
-    signOff = { startSec: begin.startTime - 0.3, endSec: finish.endTime + 0.4 };
-  }
-  return { opening, closing, signOff };
+  return { opening, closing };
 }
 
 /**
@@ -2033,7 +2026,7 @@ export async function runMatchHighlightAnalyzer(params: {
           });
         }
         const folded = normalizeTurkishForMatch(`${ev.title} ${ev.quote ?? ''}`);
-        const isVarOrOffside = /\b(var|ofsayt|iptal|disallowed|offside)\b/.test(folded);
+        const isVarOrOffside = isCalledOff(folded);
         if (isVarOrOffside) {
           demoteFalseGoal(ev, lang);
         } else {
@@ -2942,9 +2935,13 @@ function isCallForGoal(timeSec: number, beforeSec: number, afterSec: number): bo
   return timeSec >= Math.max(beforeSec - 50, afterSec - 150) && timeSec <= afterSec + 10;
 }
 
+/** "Var" alone is the Turkish word for "there is" ("tek gol var"), so the video referee needs more than that. */
+const isCalledOff = (folded: string) =>
+  /\b(ofsayt|iptal|disallowed|offside)\b/.test(folded) || VAR_PATTERNS.some((re) => re.test(folded));
+
 function demoteFalseGoal(ev: SemanticTranscriptEvent, lang: Language): void {
   const folded = normalizeTurkishForMatch(`${ev.title} ${ev.quote ?? ''}`);
-  const isVarOrOffside = /\b(var|ofsayt|iptal|disallowed|offside)\b/.test(folded);
+  const isVarOrOffside = isCalledOff(folded);
   ev.eventType = isVarOrOffside ? 'var' : 'chance';
   ev.priority = isVarOrOffside ? 8 : 7;
   if (/^(gol|goal)/i.test(ev.title)) {
@@ -3132,9 +3129,6 @@ export function planMatchCut(params: {
         `${lang === 'tr' ? 'Maç Sonu' : 'Full Time'}${score}`,
         analysis.finalScore
       );
-      if (speech.signOff) {
-        push('mha_closer_bye_', speech.signOff.startSec, speech.signOff.endSec, lang === 'tr' ? 'Kapanış Konuşması' : 'Sign-off');
-      }
     }
   };
 
@@ -3251,17 +3245,20 @@ export function planMatchCut(params: {
     .sort((a, b) => b.priority - a.priority || b.confidence - a.confidence);
 
   const selected: AnalyzedMatchHighlight[] = [...mandatory];
-  const mandatorySec = mandatory.reduce(
-    (acc, h) => acc + Math.max(16, Math.min(90, (h.endTime - h.startTime) * pacingScale)),
-    0
-  );
+  // With a length to keep, every cut is shortened to fit, so plays are counted at their short length.
+  // Counted in full, two goals and the opening fill a 2.5-minute summary and no save or card gets in.
+  const roomFor = (h: AnalyzedMatchHighlight, min: number, max: number) =>
+    targetDurationSec
+      ? coreMargins(h).pre + coreMargins(h).post
+      : Math.max(min, Math.min(max, (h.endTime - h.startTime) * pacingScale));
+  const mandatorySec = mandatory.reduce((acc, h) => acc + roomFor(h, 16, 90), 0);
   const softBudgetSec = targetDurationSec
     ? Math.max(mandatorySec, targetDurationSec)
     : Math.max(mandatorySec + 180, Math.min(600, clipDur * 0.65));
 
   let runningSec = mandatorySec;
   for (const opt of optional) {
-    const est = Math.max(20, Math.min(55, (opt.endTime - opt.startTime) * pacingScale));
+    const est = roomFor(opt, 20, 55);
     if (runningSec + est <= softBudgetSec || (!targetDurationSec && selected.length < 10)) {
       selected.push(opt);
       runningSec += est;
@@ -3370,6 +3367,14 @@ export function planMatchCut(params: {
   return targetDurationSec ? fitToDuration(resolvedWindows, targetDurationSec) : resolvedWindows;
 }
 
+const isFramingCut = (h: AnalyzedMatchHighlight) => /^mha_(opener|closer)_/.test(h.id);
+
+/** The seconds around a moment that always stay when the summary has to be short. */
+function coreMargins(h: AnalyzedMatchHighlight): { pre: number; post: number } {
+  if (isFramingCut(h)) return { pre: 10, post: 0 };
+  return h.eventType === 'goal' ? { pre: 9, post: 11 } : { pre: 7, post: 6 };
+}
+
 /**
  * Trims the run-up and the aftermath of every cut alike until the summary has the length that was
  * asked for. The moment itself always stays, so many goals can still make it longer.
@@ -3378,16 +3383,10 @@ function fitToDuration(windows: MatchCutWindow[], targetSec: number): MatchCutWi
   const total = windows.reduce((sum, w) => sum + w.clipEndSec - w.clipStartSec, 0);
   if (total <= targetSec * 1.05) return windows;
   const cores = windows.map((w) => {
-    const { eventType, triggerTime, id } = w.highlight;
-    const isOpener = id.startsWith('mha_opener_');
-    const isFraming = isOpener || id.startsWith('mha_closer_');
-    const [pre, post] = eventType === 'goal' ? [9, 11] : [7, 6];
-    if (isFraming) {
-      return isOpener
-        ? { from: Math.max(w.clipStartSec, w.clipEndSec - 10), to: w.clipEndSec }
-        : { from: w.clipStartSec, to: Math.min(w.clipEndSec, w.clipStartSec + 10) };
-    }
-    return { from: Math.max(w.clipStartSec, triggerTime - pre), to: Math.min(w.clipEndSec, triggerTime + post) };
+    const { pre, post } = coreMargins(w.highlight);
+    // Opening and closing words lead up to the kick-off and to the result, so their end stays
+    const at = isFramingCut(w.highlight) ? w.clipEndSec : w.highlight.triggerTime;
+    return { from: Math.max(w.clipStartSec, at - pre), to: Math.min(w.clipEndSec, at + post) };
   });
   const slack = windows.reduce((sum, w, i) => sum + cores[i].from - w.clipStartSec + w.clipEndSec - cores[i].to, 0);
   if (slack <= 0) return windows;

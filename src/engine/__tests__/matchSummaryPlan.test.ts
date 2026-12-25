@@ -181,7 +181,7 @@ describe('match summary', () => {
     // The call of the final whistle is heard to its end
     const last = cuts[cuts.length - 1];
     expect(last.from).toBeLessThan(FULL_TIME + 2);
-    expect(last.to).toBeGreaterThanOrEqual(7325);
+    expect(last.to).toBeGreaterThan(7324);
     expect(last.to).toBeLessThan(FULL_TIME + 30);
     // Replays ONLY on goal and penalty plays
     expect(cuts.filter((c) => c.type !== 'goal' && c.type !== 'penalty').every((c) => c.replay === null)).toBe(true);
@@ -398,24 +398,50 @@ describe('match summary', () => {
     for (const g of GOALS) expect(cuts.some((c) => c.type === 'goal' && c.from < g.t && c.to > g.t)).toBe(true);
   });
 
-  it('cuts the opening words, the final whistle and a goodbye that comes after the adverts', async () => {
+  it('opens with the words at kick-off and ends when the result is said', async () => {
     const captions = inOrder(
       commentary().filter((w) => w.startTime < 7300),
       say(596, 'Kadıköy hazır. Milyonlar hazır.'),
-      say(7318, "Ve Kadıköy'de son düdük."),
-      say(7323, 'Bu karşılaşmayı resmi sponsorumuz sundu.'),
-      say(7340, 'Yepyeni arabalar şimdi bayilerde.'),
-      say(7440, 'Yayınımızı noktalıyoruz. Maçın anlatımında mikrofondaydım.'),
-      say(7443, 'Bir başka yayında görüşmek dileğiyle. Hoşça kalın, mutlu geceler.')
+      say(7316, "Ve Kadıköy'de son düdük."),
+      say(7324, 'İki takım da sahadan ikişer golle ayrılıyor, maçın sonucu iki iki.'),
+      say(7330, 'Şimdi oyuncular tribünlere gidiyor, taraftarlar onları alkışlıyor.'),
+      say(7440, 'Yayınımızı noktalıyoruz. Hoşça kalın, mutlu geceler.')
     );
     const { cuts } = await summary(captions);
     expect(cuts[0].from).toBeLessThan(596.5);
-    const [whistle, bye] = cuts.slice(-2);
-    expect(whistle.from).toBeLessThan(7318);
-    expect(whistle.to).toBeGreaterThan(7319);
-    expect(whistle.to).toBeLessThan(7323);
-    expect(bye.from).toBeGreaterThan(7435);
-    expect(bye.to).toBeGreaterThan(7446);
+    const last = cuts[cuts.length - 1];
+    expect(last.from).toBeLessThan(7316);
+    expect(last.to).toBeGreaterThan(7327);
+    expect(last.to).toBeLessThan(7330);
+  });
+
+  it('does not take "tek gol var" for a goal ruled out by the video referee', async () => {
+    const { cuts } = await summary(inOrder(commentary(), say(3400, 'Tek gol var. O tek gol dakikada.')));
+    expect(cuts.some((c) => c.type === 'var')).toBe(false);
+  });
+
+  it.each([
+    ['Hakem kırmızı kart gösterdi.', 'red_card'],
+    ['Kırmızı kartını gördü ve oyun dışında.', 'red_card'],
+    ['Hakemden Kırmızıkart geldi.', 'red_card'],
+    ['İkinci sarıdan oyun dışı kaldı.', 'red_card'],
+    ['Hakem sarı kartını çıkardı.', 'yellow_card'],
+  ])('shows the card in "%s" at the template length', async (said, type) => {
+    const { cuts } = await summary(inOrder(commentary(), say(5300, said)), 150);
+    expect(cuts.some((c) => c.type === type && c.from < 5300 && c.to > 5302)).toBe(true);
+  });
+
+  it('has room for saves, cards and the woodwork at the template length of 2.5 minutes', async () => {
+    const captions = inOrder(
+      commentary(),
+      say(1500, 'Hakemden Sarıkart geldi.'), // Whisper writes it as one word
+      say(5300, 'Hakem penaltı noktasını gösterdi.')
+    );
+    const { res, cuts } = await summary(captions, 150);
+    const types = cuts.map((c) => c.type);
+    expect(types).toEqual(expect.arrayContaining(['big_save', 'yellow_card', 'woodwork', 'penalty']));
+    expect(types.filter((t) => t === 'goal')).toHaveLength(3);
+    expect(res.totalSummarySec).toBeLessThanOrEqual(158);
   });
 
   it('writes down the whole of both halves when an earlier transcript holds only the loud parts', async () => {
