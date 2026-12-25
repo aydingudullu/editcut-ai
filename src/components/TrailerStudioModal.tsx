@@ -344,7 +344,7 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
   const durationChoices = isMatchMode
     ? [
         { sec: 60, label: '60s' },
-        { sec: 150, label: '2.5dk' },
+        { sec: 180, label: '3dk' },
         { sec: 240, label: '4dk' },
         { sec: 480, label: '8dk' },
       ]
@@ -638,8 +638,8 @@ export const TrailerStudioModal: React.FC<TrailerStudioModalProps> = ({
                       </span>
                       <span className="text-[10px] font-mono text-cc-muted">
                         {lang === 'tr'
-                          ? 'Standart: Sosyal 60s · Kısa 2.5dk · Standart 4dk · Geniş 8dk'
-                          : 'Tiers: Social 60s · Short 2.5m · Standard 4m · Extended 8m'}
+                          ? 'Standart: Sosyal 60s · Kısa 3dk · Standart 4dk · Geniş 8dk'
+                          : 'Tiers: Social 60s · Short 3m · Standard 4m · Extended 8m'}
                       </span>
                     </div>
 

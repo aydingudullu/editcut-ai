@@ -502,27 +502,27 @@ function getDefaultRollWindow(
 ): { pre: number; post: number } {
   if (eventType === 'goal') {
     return {
-      pre: preRollOverride ?? 14.0,
+      pre: preRollOverride ?? 18.0,
       post: postRollOverride ?? 32.0,
     };
   }
   if (eventType === 'penalty') {
     return {
-      pre: preRollOverride ?? 12.0,
+      pre: preRollOverride ?? 16.0,
       post: postRollOverride ?? 26.0,
     };
   }
   if (eventType === 'red_card' || eventType === 'var') {
-    return { pre: 12.0, post: 24.0 };
+    return { pre: 16.0, post: 24.0 };
   }
   if (eventType === 'woodwork' || eventType === 'big_save') {
-    return { pre: 10.0, post: 18.0 };
+    return { pre: 14.0, post: 18.0 };
   }
   if (eventType === 'highlight') {
     return { pre: 5.0, post: 18.0 };
   }
   // chance / yellow_card / foul
-  return { pre: 9.0, post: 16.0 };
+  return { pre: 13.0, post: 16.0 };
 }
 
 /**
@@ -3299,7 +3299,7 @@ export function planMatchCut(params: {
           : 55.0;
 
     // Opening and closing were already cut to the commentators' words
-    let s = isFraming ? hl.startTime : Math.max(clipStart, hl.triggerTime - Math.max(8, Math.min(35, preM)));
+    let s = isFraming ? hl.startTime : Math.max(clipStart, hl.triggerTime - Math.max(coreMargins(hl).pre, Math.min(35, preM)));
     let e = isFraming ? hl.endTime : Math.min(clipEnd, hl.triggerTime + Math.max(12, Math.min(65, postM)));
     if (!isFraming && e - s < minDur) {
       e = Math.min(clipEnd, s + minDur);
@@ -3307,9 +3307,9 @@ export function planMatchCut(params: {
     }
     if (!isFraming && e - s > maxDur) {
       const excess = e - s - maxDur;
-      // Preserve post-action completion/replay more than pre-roll so plays never cut off early
-      e -= excess * 0.35;
-      s += excess * 0.65;
+      // Preserve post-action completion/replay more than pre-roll, but never lose how the play developed
+      s = Math.min(s + excess * 0.65, Math.max(s, hl.triggerTime - coreMargins(hl).pre));
+      e = s + maxDur;
     }
 
     // Snap boundaries to natural transcript pauses / sentence ends (never cut mid-word/mid-sentence)
@@ -3369,10 +3369,10 @@ export function planMatchCut(params: {
 
 const isFramingCut = (h: AnalyzedMatchHighlight) => /^mha_(opener|closer)_/.test(h.id);
 
-/** The seconds around a moment that always stay when the summary has to be short. */
+/** The seconds around a moment that always stay: how the play developed, then what came of it. */
 function coreMargins(h: AnalyzedMatchHighlight): { pre: number; post: number } {
   if (isFramingCut(h)) return { pre: 10, post: 0 };
-  return h.eventType === 'goal' ? { pre: 9, post: 11 } : { pre: 7, post: 6 };
+  return h.eventType === 'goal' ? { pre: 13, post: 11 } : { pre: 11, post: 6 };
 }
 
 /**
