@@ -19,7 +19,7 @@ import {
   sanitizeAgentMessages,
   toClaudeMessages,
   toGeminiContents,
-  toOpenAiMessages,
+  toOpenAiInput,
   type AgentMessage,
 } from '../../../server/chatAgent';
 import { applyIntentGuard } from '../../../server/chatEdit';
@@ -167,10 +167,12 @@ describe('chat agent provider messages', () => {
     expect(m[2].content).toEqual([{ type: 'tool_result', tool_use_id: 't1', content: '{"matchCount":1}' }]);
   });
 
-  it('builds OpenAI tool_calls and tool messages', () => {
-    const m = toOpenAiMessages('sys', convo);
-    expect(m[2]).toMatchObject({ role: 'assistant', tool_calls: [{ id: 't1', function: { name: 'search_transcript' } }] });
-    expect(m[3]).toEqual({ role: 'tool', tool_call_id: 't1', content: '{"matchCount":1}' });
+  it('builds OpenAI function_call items', () => {
+    expect(toOpenAiInput(convo).slice(1)).toEqual([
+      { role: 'assistant', content: 'Arıyorum.' },
+      { type: 'function_call', call_id: 't1', name: 'search_transcript', arguments: '{"query":"fiyat"}' },
+      { type: 'function_call_output', call_id: 't1', output: '{"matchCount":1}' },
+    ]);
   });
 
   it('builds Gemini functionCall / functionResponse and replays raw parts', () => {
@@ -225,7 +227,10 @@ describe('runAgentStep', () => {
     process.env.OPENAI_API_KEY = 'sk-test-key';
     vi.stubGlobal('fetch', async () => ({
       ok: true,
-      json: async () => ({ choices: [{ message: { content: 'Lütfen transkripti paylaşın.' } }] }),
+      json: async () => ({
+        status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: 'Lütfen transkripti paylaşın.' }] }],
+      }),
     }));
     const r = await runAgentStep(deps, {
       provider: 'openai',
@@ -242,21 +247,14 @@ describe('runAgentStep', () => {
     vi.stubGlobal('fetch', async () => ({
       ok: true,
       json: async () => ({
-        choices: [
+        status: 'completed',
+        output: [
+          { type: 'message', content: [{ type: 'output_text', text: 'Sinema fragmanını oluşturuyorum.' }] },
           {
-            message: {
-              content: 'Sinema fragmanını oluşturuyorum.',
-              tool_calls: [
-                {
-                  id: 'tc_empty',
-                  type: 'function',
-                  function: {
-                    name: 'edit_timeline',
-                    arguments: JSON.stringify({ actions: [{ type: 'assemble_auto_edit', templateId: 'trailer' }] }),
-                  },
-                },
-              ],
-            },
+            type: 'function_call',
+            call_id: 'tc_empty',
+            name: 'edit_timeline',
+            arguments: JSON.stringify({ actions: [{ type: 'assemble_auto_edit', templateId: 'trailer' }] }),
           },
         ],
       }),

@@ -8,6 +8,7 @@ import type { Express } from 'express';
 import type { GoogleGenAI } from '@google/genai';
 import { chatActionTypes, MAGIC_ACTION_CATALOG } from './actionCatalog';
 import { callClaude as callClaudeApi } from './claudeMessages';
+import { callOpenAi as callOpenAiApi, toOpenAiTool } from './openAiResponses';
 import { asksForNewTranscript, isMatchHighlightRequest, isQuestion, parseAssemblyOptions } from '../src/engine/editIntent';
 import { generateGeminiWithFallback } from './geminiRetry';
 
@@ -417,42 +418,16 @@ async function callOpenAi(
 ): Promise<Omit<ChatEditResult, 'providerUsed'>> {
   const key = process.env.OPENAI_API_KEY;
   if (!deps.hasRealKey(key)) throw new Error('OPENAI_API_KEY is not configured on the server.');
-  const model = process.env.OPENAI_MODEL || 'gpt-4o';
-  const resp = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-    body: JSON.stringify({
-      model,
-      tools: [{ type: 'function', function: { name: TOOL_NAME, description: TOOL_DESCRIPTION, parameters: toolSchema } }],
-      tool_choice: 'auto',
-      messages: [
-        { role: 'system', content: system },
-        ...alternate(turns).map((t) => ({ role: t.role, content: t.text })),
-      ],
-    }),
+  const answer = await callOpenAiApi(key!, {
+    system,
+    input: alternate(turns).map((t) => ({ role: t.role, content: t.text })),
+    tools: [toOpenAiTool(TOOL_NAME, TOOL_DESCRIPTION, toolSchema)],
   });
-  const data = (await resp.json()) as {
-    error?: { message?: string };
-    choices?: Array<{
-      message?: {
-        content?: string | null;
-        tool_calls?: Array<{ function?: { name?: string; arguments?: string } }>;
-      };
-    }>;
-  };
-  if (!resp.ok) throw new Error(data.error?.message || `OpenAI API error (${resp.status})`);
-  const msg = data.choices?.[0]?.message;
   const actions: unknown[] = [];
-  for (const call of msg?.tool_calls ?? []) {
-    if (call.function?.name !== TOOL_NAME) continue;
-    try {
-      const args = JSON.parse(call.function.arguments || '{}') as { actions?: unknown };
-      if (Array.isArray(args.actions)) actions.push(...args.actions);
-    } catch {
-      // Malformed tool arguments: ignore this call, keep the text reply.
-    }
+  for (const call of answer.toolCalls) {
+    if (call.name === TOOL_NAME && Array.isArray(call.args.actions)) actions.push(...call.args.actions);
   }
-  return { reply: (msg?.content ?? '').trim(), actions: filterActions(actions, deps.allowedActionTypes), modelUsed: model };
+  return { reply: answer.text, actions: filterActions(actions, deps.allowedActionTypes), modelUsed: answer.model };
 }
 
 async function callGemini(

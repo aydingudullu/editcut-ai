@@ -309,12 +309,10 @@ describe('dubbingCatalog: segment grouping & per-segment voice/tone precedence',
       tone: 'normal' as const,
       emotion: 'neutral' as const,
       edgeVoiceId: 'tr-TR-AhmetNeural',
-      openaiVoiceId: 'coral',
     };
     const pools = {
       gemini: new Map([['spk_1', 'Kore' as const], ['spk_2', 'Charon' as const]]),
       edge: new Map([['spk_1', 'tr-TR-AhmetNeural'], ['spk_2', 'tr-TR-EmelNeural']]),
-      openai: new Map([['spk_1', 'coral'], ['spk_2', 'ash']]),
       eleven: new Map([['spk_1', 'v1'], ['spk_2', 'v2']]),
     };
 
@@ -332,8 +330,8 @@ describe('dubbingCatalog: segment grouping & per-segment voice/tone precedence',
     const fromSegment = resolveDubSegmentConfig({
       segment: segments[0],
       segmentOverride: {
-        provider: 'openai',
-        voiceId: 'onyx',
+        provider: 'elevenlabs',
+        voiceId: 'v9',
         emotion: 'dramatic',
         tone: 'bright',
       },
@@ -342,8 +340,8 @@ describe('dubbingCatalog: segment grouping & per-segment voice/tone precedence',
       defaults,
       pools,
     });
-    expect(fromSegment.provider).toBe('openai');
-    expect(fromSegment.openaiVoiceId).toBe('onyx');
+    expect(fromSegment.provider).toBe('elevenlabs');
+    expect(fromSegment.elevenVoiceId).toBe('v9');
     expect(fromSegment.emotion).toBe('dramatic');
     expect(fromSegment.tone).toBe('bright');
   });

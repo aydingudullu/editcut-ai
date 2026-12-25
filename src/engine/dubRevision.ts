@@ -261,7 +261,7 @@ export function dubLineOptions(args: {
     segmentOverride: override,
     autoMultiSpeaker: false,
     defaults: base,
-    pools: { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() },
+    pools: { gemini: new Map(), edge: new Map(), eleven: new Map() },
   });
   return {
     ...resolvedToSynthesisOptions(base, resolved),
@@ -368,7 +368,6 @@ export function correctionVoiceStands(
     // Which voice a service reads with is in its own field; the other fields are leftovers.
     const voice =
       o.provider === 'edge' ? o.edgeVoiceId
-      : o.provider === 'openai' ? o.openaiVoiceId
       : o.provider === 'elevenlabs' ? o.elevenVoiceId
       : o.provider === 'fishaudio' ? o.fishReferenceId
       : o.provider === 'gemini' ? o.voiceName

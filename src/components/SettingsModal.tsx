@@ -266,7 +266,7 @@ function formatKeycapParts(combo: string): string[] {
 
 const FALLBACK_PROVIDERS: AiProviderStatus[] = [
   { id: 'gemini', name: 'Google Gemini (Multimodal)', configured: true, defaultModel: 'gemini-4-hydrogen', supportsVision: true, envVar: 'GEMINI_API_KEY' },
-  { id: 'openai', name: 'OpenAI (GPT-4o / Vision)', configured: false, defaultModel: 'gpt-4o', supportsVision: true, envVar: 'OPENAI_API_KEY' },
+  { id: 'openai', name: 'OpenAI (GPT / Vision)', configured: false, defaultModel: 'gpt-6.2-sol', supportsVision: true, envVar: 'OPENAI_API_KEY' },
   { id: 'claude', name: 'Anthropic Claude (Sonnet Vision)', configured: false, defaultModel: 'claude-sonnet-5-5', supportsVision: true, envVar: 'ANTHROPIC_API_KEY' },
   { id: 'ollama', name: 'Local Ollama (On-Device)', configured: true, defaultModel: 'qwen3-vl:4b-instruct', supportsVision: true, envVar: 'OLLAMA_BASE_URL' },
 ];

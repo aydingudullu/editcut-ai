@@ -9,6 +9,7 @@
 import type { Express } from 'express';
 import { chatActionTypes, MAGIC_ACTION_CATALOG } from './actionCatalog';
 import { callClaude, type ClaudeBlock } from './claudeMessages';
+import { callOpenAi, toOpenAiTool, type OpenAiItem } from './openAiResponses';
 import {
   applyIntentGuard,
   buildToolSchema,
@@ -43,7 +44,7 @@ export type AgentMessage =
 export interface AgentStepResult {
   reply: string;
   toolCalls: AgentToolCall[];
-  /** Provider-native assistant content to send back verbatim on the next step (Gemini thought signatures, Claude thinking blocks). */
+  /** Provider-native assistant content to send back verbatim on the next step (Gemini thought signatures, Claude thinking blocks, OpenAI reasoning items). */
   providerRaw?: unknown;
   /** true: the client must not call another step (Ollama models that cannot call tools). */
   final: boolean;
@@ -300,9 +301,8 @@ export function sanitizeAgentMessages(raw: unknown): AgentMessage[] {
 
 // ---------- Provider converters (exported for tests) ----------
 
-/** A Claude answer can only be replayed as it was if every tool call in it also got a result. */
-function sameToolCalls(content: ClaudeBlock[], calls: AgentToolCall[] | undefined): boolean {
-  const ids = content.filter((b) => b.type === 'tool_use').map((b) => b.id);
+/** An answer can only be replayed as it was if every tool call in it also got a result. */
+function sameToolCalls(ids: unknown[], calls: AgentToolCall[] | undefined): boolean {
   return ids.length === (calls?.length ?? 0) && ids.every((id, i) => id === calls![i].id);
 }
 
@@ -319,7 +319,8 @@ export function toClaudeMessages(messages: AgentMessage[]): Array<{ role: 'user'
     else if (m.role === 'tool') push('user', [{ type: 'tool_result', tool_use_id: m.toolCallId, content: m.content }]);
     else {
       const raw = (m.providerRaw as { claude?: { content?: ClaudeBlock[] } } | undefined)?.claude?.content;
-      if (Array.isArray(raw) && raw.length && sameToolCalls(raw, m.toolCalls)) {
+      const ids = Array.isArray(raw) ? raw.filter((b) => b.type === 'tool_use').map((b) => b.id) : [];
+      if (Array.isArray(raw) && raw.length && sameToolCalls(ids, m.toolCalls)) {
         push('assistant', raw);
         continue;
       }
@@ -336,25 +337,23 @@ export function toClaudeMessages(messages: AgentMessage[]): Array<{ role: 'user'
   return out;
 }
 
-export function toOpenAiMessages(system: string, messages: AgentMessage[]): Array<Record<string, unknown>> {
-  const out: Array<Record<string, unknown>> = [{ role: 'system', content: system }];
+export function toOpenAiInput(messages: AgentMessage[]): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
   for (const m of messages) {
     if (m.role === 'user') out.push({ role: 'user', content: m.content });
-    else if (m.role === 'tool') out.push({ role: 'tool', tool_call_id: m.toolCallId, content: m.content });
-    else
-      out.push({
-        role: 'assistant',
-        content: m.content || null,
-        ...(m.toolCalls?.length
-          ? {
-              tool_calls: m.toolCalls.map((c) => ({
-                id: c.id,
-                type: 'function',
-                function: { name: c.name, arguments: JSON.stringify(c.args) },
-              })),
-            }
-          : {}),
-      });
+    else if (m.role === 'tool') out.push({ type: 'function_call_output', call_id: m.toolCallId, output: m.content });
+    else {
+      const raw = (m.providerRaw as { openai?: { output?: OpenAiItem[] } } | undefined)?.openai?.output;
+      const ids = Array.isArray(raw) ? raw.filter((i) => i.type === 'function_call').map((i) => i.call_id) : [];
+      if (Array.isArray(raw) && raw.length && sameToolCalls(ids, m.toolCalls)) {
+        out.push(...raw);
+        continue;
+      }
+      if (m.content.trim()) out.push({ role: 'assistant', content: m.content });
+      for (const c of m.toolCalls ?? []) {
+        out.push({ type: 'function_call', call_id: c.id, name: c.name, arguments: JSON.stringify(c.args) });
+      }
+    }
   }
   return out;
 }
@@ -427,37 +426,17 @@ async function stepClaude(deps: ChatEditDeps, system: string, messages: AgentMes
 async function stepOpenAi(deps: ChatEditDeps, system: string, messages: AgentMessage[], tools: ToolDef[]) {
   const key = process.env.OPENAI_API_KEY;
   if (!deps.hasRealKey(key)) throw new Error('OPENAI_API_KEY is not configured on the server.');
-  const model = process.env.OPENAI_MODEL || 'gpt-4o';
-  const resp = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-    body: JSON.stringify({
-      model,
-      tools: tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })),
-      tool_choice: 'auto',
-      messages: toOpenAiMessages(system, messages),
-    }),
+  const answer = await callOpenAi(key!, {
+    system,
+    input: toOpenAiInput(messages),
+    tools: tools.map((t) => toOpenAiTool(t.name, t.description, t.parameters)),
   });
-  const data = (await resp.json()) as {
-    error?: { message?: string };
-    choices?: Array<{
-      message?: { content?: string | null; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> };
-    }>;
+  return {
+    reply: answer.text,
+    calls: answer.toolCalls,
+    modelUsed: answer.model,
+    providerRaw: { openai: { output: answer.output } } as unknown,
   };
-  if (!resp.ok) throw new Error(data.error?.message || `OpenAI API error (${resp.status})`);
-  const msg = data.choices?.[0]?.message;
-  const calls: AgentToolCall[] = [];
-  for (const c of msg?.tool_calls ?? []) {
-    if (!c.function?.name) continue;
-    let args: Record<string, unknown> = {};
-    try {
-      args = JSON.parse(c.function.arguments || '{}');
-    } catch {
-      args = { __parseError: 'Tool arguments were not valid JSON.' };
-    }
-    calls.push({ id: c.id || newCallId('call'), name: c.function.name, args });
-  }
-  return { reply: (msg?.content ?? '').trim(), calls, modelUsed: model, providerRaw: undefined as unknown };
 }
 
 async function stepGemini(

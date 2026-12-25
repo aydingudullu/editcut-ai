@@ -36,7 +36,7 @@ describe('per-speaker browser voices', () => {
     tone: 'normal',
     emotion: 'neutral',
   };
-  const pools = { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() };
+  const pools = { gemini: new Map(), edge: new Map(), eleven: new Map() };
   const segment = { index: 0, startTime: 0, endTime: 1, text: 'Merhaba.', speakerId: 'a' };
 
   it("uses the speaker's own model, pitch and seed", () => {

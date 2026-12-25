@@ -111,7 +111,6 @@ describe('generic voice pool', () => {
     const pools = {
       gemini: new Map(),
       edge: new Map(),
-      openai: new Map(),
       eleven: new Map(),
       generic: new Map([['spk2', 'voice-b']]),
     };
@@ -242,7 +241,7 @@ describe('speaker voice mapping', () => {
       { id: 'spk_3', name: 'Sunucu', color: '#fff' },
     ];
     const defaults = baseOptions({ provider: 'gemini', model: 'gemini-3.8-flash-tts', voiceName: 'Kore' });
-    const pools = { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() };
+    const pools = { gemini: new Map(), edge: new Map(), eleven: new Map() };
     const segments = groupCaptionWordsForDubbing(words);
     expect(segments.map((s) => s.speakerId)).toEqual(['spk_1', 'spk_2', 'spk_3', 'spk_1']);
 
@@ -274,7 +273,7 @@ describe('speaker voice mapping', () => {
       speaker,
       autoMultiSpeaker: true,
       defaults: baseOptions(),
-      pools: { gemini: new Map(), edge: new Map(), openai: new Map(), eleven: new Map() },
+      pools: { gemini: new Map(), edge: new Map(), eleven: new Map() },
     });
     expect(resolved.elevenVoiceId).toBe('premadeRachel');
   });
