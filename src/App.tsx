@@ -373,6 +373,7 @@ import {
   computeVideoSyncCorrection,
   computeWebmVideoSyncAction,
   findUpcomingJumpCutClip,
+  linkedAudioPosition,
   needsPlaybackSeek,
   seekVideoAndWait,
   shouldSwapStandbyOnSeam,
@@ -4741,9 +4742,13 @@ export default function App() {
                 );
               }
             } else if (isAudioLockedVideo && linkedAudioAligned) {
-              const audEl = audioElementsRef.current.get(assetId);
-              if (audEl && !audEl.paused && !audEl.seeking && audEl.readyState >= 2) {
-                syncTargetSrc = Math.max(0, Math.min(maxDur - 0.02, audEl.currentTime));
+              const audioPos = linkedAudioPosition(
+                audioElementsRef.current.get(assetId),
+                lastAudioClipByAsset.get(assetId),
+                linkedAudio!.clip.id
+              );
+              if (audioPos != null) {
+                syncTargetSrc = Math.max(0, Math.min(maxDur - 0.02, audioPos));
               }
             }
 
